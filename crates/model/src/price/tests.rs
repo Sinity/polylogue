@@ -13,16 +13,25 @@ fn usage(input: u64, cached: Option<u64>, write: Option<u64>, output: u64) -> Us
 #[test]
 fn names_resolve_through_prefixes_dates_and_tags() {
     let c = Catalog::builtin();
-    assert!(c.price("claude-opus-4-1").is_some());
+    let rates = |model| {
+        c.price(model).map(|price| {
+            (
+                price.input.pico_usd_per_token(),
+                price.output.pico_usd_per_token(),
+            )
+        })
+    };
+    assert_eq!(rates("claude-opus-4-1"), Some((15_000_000, 75_000_000)));
     assert_eq!(
         c.price("anthropic/claude-opus-4-1-20250805"),
         c.price("claude-opus-4-1")
     );
+    assert_eq!(rates("claude-sonnet-4-5"), Some((3_000_000, 15_000_000)));
     assert_eq!(
         c.price("claude-sonnet-4-5[1m]"),
         c.price("claude-sonnet-4-5")
     );
-    assert!(c.price("gpt-5").is_some());
+    assert_eq!(rates("gpt-5"), Some((1_250_000, 10_000_000)));
     assert_eq!(strip_date("gpt-5-2025-08-07"), "gpt-5");
     assert_eq!(strip_date("o3"), "o3");
 }
@@ -81,19 +90,26 @@ fn claude_thinking_is_priced_once() {
 #[test]
 fn the_models_in_use_are_priced() {
     let c = Catalog::builtin();
-    for m in [
-        "claude-opus-5-5",
-        "claude-opus-5",
-        "claude-fable-5-1",
-        "claude-sonnet-5-5",
-        "claude-haiku-5-5",
-        "gpt-6.1-sol",
-        "gpt-6-luna",
+    for (model, input, output) in [
+        ("claude-opus-5-5", 4_000_000, 20_000_000),
+        ("claude-opus-5", 5_000_000, 25_000_000),
+        ("claude-fable-5-1", 10_000_000, 50_000_000),
+        ("claude-sonnet-5-5", 2_000_000, 10_000_000),
+        ("claude-haiku-5-5", 100_000, 500_000),
+        ("gpt-6.1-sol", 2_000_000, 10_000_000),
+        ("gpt-6-luna", 100_000, 500_000),
     ] {
-        assert!(c.price(m).is_some(), "{m} is unpriced");
+        assert_eq!(
+            c.price(model).map(|price| (
+                price.input.pico_usd_per_token(),
+                price.output.pico_usd_per_token()
+            )),
+            Some((input, output)),
+            "{model}"
+        );
     }
     // An alias names no version, so no price.
-    assert!(c.price("opus").is_none());
+    assert_eq!(c.price("opus"), None);
 }
 
 #[test]
@@ -177,14 +193,35 @@ fn money_round_trips_exactly() {
 
 #[test]
 fn rates_finer_than_pico_usd_or_negative_are_refused() {
-    for models in [
-        r#"{"m":{"input":0.0000001,"output":1}}"#,
-        r#"{"m":{"input":-1,"output":1}}"#,
-        r#"{"m":{"input":1,"output":1,"tiers":{"x":0.0000001}}}"#,
-    ] {
-        let text = format!(r#"{{"version":"test","models":{models}}}"#);
-        assert!(serde_json::from_str::<Catalog>(&text).is_err(), "{models}");
-    }
+    let mut model = serde_json::json!({"version":"test","models":{"m":{"input":0.000001,"output":1,"tiers":{"x":0.000001}}}});
+    let accepted = serde_json::from_value::<Catalog>(model.clone()).unwrap();
+    let price = accepted.price("m").unwrap();
+    assert_eq!(price.input.pico_usd_per_token(), 1);
+    assert_eq!(price.output.pico_usd_per_token(), 1_000_000);
+    assert_eq!(price.tiers["x"], Multiplier { millionths: 1 });
+
+    model["models"]["m"]["input"] = serde_json::from_str("0.0000001").unwrap();
+    assert_eq!(
+        serde_json::from_value::<Catalog>(model.clone())
+            .unwrap_err()
+            .to_string(),
+        "price 0.0000001 is not a non-negative USD rate with at most six decimals"
+    );
+    model["models"]["m"]["input"] = (-1).into();
+    assert_eq!(
+        serde_json::from_value::<Catalog>(model.clone())
+            .unwrap_err()
+            .to_string(),
+        "price -1 is not a non-negative USD rate with at most six decimals"
+    );
+    model["models"]["m"]["input"] = serde_json::from_str("0.000001").unwrap();
+    model["models"]["m"]["tiers"]["x"] = serde_json::from_str("0.0000001").unwrap();
+    assert_eq!(
+        serde_json::from_value::<Catalog>(model)
+            .unwrap_err()
+            .to_string(),
+        "multiplier 0.0000001 is not a non-negative number with at most six decimals"
+    );
 }
 
 #[test]

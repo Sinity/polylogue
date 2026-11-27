@@ -5,14 +5,14 @@ fn unknown_event_time_has_unknown_accuracy() {
     let old = r#"{"session":"hermes:native","kind":"observation","data":{"n":7}}"#;
     let event: Event = serde_json::from_str(old).unwrap();
     assert_eq!(event.time_accuracy(), crate::TimeAccuracy::UNKNOWN);
-    assert!(event.time_accuracy().validate(event.at).is_ok());
+    assert_eq!(event.time_accuracy().validate(event.at), Ok(()));
     let unbound = Event {
         session: None,
         range: Some((10, 20)),
         ..event
     };
     let wire = serde_json::to_value(&unbound).unwrap();
-    assert!(wire.get("session").is_none());
+    assert_eq!(wire.get("session"), None);
     assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), unbound);
 }
 

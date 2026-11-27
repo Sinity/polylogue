@@ -4,7 +4,13 @@ use super::*;
 fn parses_rfc3339_with_offset_only() {
     let t = Timestamp::parse_rfc3339("2026-01-02T03:04:05.678Z").unwrap();
     assert_eq!(t.unix_ms(), 1_767_323_045_678);
-    assert!(Timestamp::parse_rfc3339("2026-01-02T03:04:05").is_none());
+    assert_eq!(Timestamp::parse_rfc3339("2026-01-02T03:04:05"), None);
+    assert_eq!(
+        Timestamp::parse_rfc3339("2026-01-02T03:04:05Z")
+            .unwrap()
+            .unix_ms(),
+        1_767_323_045_000
+    );
     assert_eq!(
         Timestamp::parse_rfc3339("2026-01-02T04:04:05.678+01:00"),
         Some(t)
@@ -33,20 +39,20 @@ fn nanosecond_creation_refuses_values_outside_supported_instants() {
         i128::MAX,
         1712000001000i128 * 1_000_000_000,
     ] {
-        assert!(Timestamp::from_unix_ns(value).is_none());
+        assert_eq!(Timestamp::from_unix_ns(value), None);
     }
 }
 
 #[test]
 fn time_accuracy_tells_unknown_instants_from_periods() {
     let at = Timestamp::parse_rfc3339("2026-01-02T03:04:05.123456789Z").unwrap();
-    assert!(TimeAccuracy::UNKNOWN.validate(None).is_ok());
+    assert_eq!(TimeAccuracy::UNKNOWN.validate(None), Ok(()));
     assert_eq!(
         TimeAccuracy::UNKNOWN.validate(Some(at)),
         Err(TimeAccuracyError::UnknownQuality)
     );
     let instant = TimeAccuracy::intrinsic(Precision::Instant);
-    assert!(instant.validate(Some(at)).is_ok());
+    assert_eq!(instant.validate(Some(at)), Ok(()));
     assert_eq!(instant.validate(None), Err(TimeAccuracyError::MissingTime));
     let until = Timestamp::from_unix_ns(at.unix_ns() + 1).unwrap();
     let period = TimeAccuracy {
@@ -54,7 +60,7 @@ fn time_accuracy_tells_unknown_instants_from_periods() {
         precision: Some(Precision::Bounded),
         until: Some(until),
     };
-    assert!(period.validate(Some(at)).is_ok());
+    assert_eq!(period.validate(Some(at)), Ok(()));
     assert_eq!(
         TimeAccuracy {
             until: Some(at),

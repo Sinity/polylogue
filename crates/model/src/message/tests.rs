@@ -20,11 +20,11 @@ fn response_boundary_updates_preserve_absent_and_supplied_states() {
         serde_json::from_value::<Production>(encoded).unwrap(),
         production
     );
-    assert!(
+    assert_eq!(
         serde_json::to_value(Production::default())
             .unwrap()
-            .get("response_boundary_unknown")
-            .is_none()
+            .get("response_boundary_unknown"),
+        None
     );
 }
 

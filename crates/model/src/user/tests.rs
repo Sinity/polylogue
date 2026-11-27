@@ -63,14 +63,23 @@ fn revision_bases_are_pinned_annotation_references() {
         serde_json::from_value::<UserWrite>(encoded.clone()).unwrap(),
         write
     );
-    for invalid in [
-        serde_json::json!(["annotation:family"]),
-        serde_json::json!(["message:codex:message"]),
-        serde_json::json!([{"root":"family","revision":"revision"}]),
+    let exact_base = "an annotation revision base must be an exact annotation reference";
+    for (invalid, expected) in [
+        (serde_json::json!(["annotation:family"]), exact_base),
+        (serde_json::json!(["message:codex:message"]), exact_base),
+        (
+            serde_json::json!([{"root":"family","revision":"revision"}]),
+            "invalid type: map, expected a string",
+        ),
     ] {
         let mut invalid_write = encoded.clone();
         invalid_write["bases"] = invalid;
-        assert!(serde_json::from_value::<UserWrite>(invalid_write).is_err());
+        assert_eq!(
+            serde_json::from_value::<UserWrite>(invalid_write)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
     }
 }
 

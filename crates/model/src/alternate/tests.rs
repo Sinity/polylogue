@@ -51,5 +51,10 @@ fn absent_optional_fields_are_left_out_and_unknown_keys_are_refused() {
     );
     let mut extra = json;
     extra["extra"] = true.into();
-    assert!(serde_json::from_value::<Alternate>(extra).is_err());
+    assert_eq!(
+        serde_json::from_value::<Alternate>(extra)
+            .unwrap_err()
+            .to_string(),
+        "unknown field `extra`, expected one of `id`, `root`, `base`, `source`, `source_hash`, `kind`, `from_lang`, `to_lang`, `author`, `via`, `method`, `machine`, `created_at`, `commit_seq`"
+    );
 }

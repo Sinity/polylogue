@@ -115,8 +115,19 @@ fn accessible_empty_invents_no_body_or_coverage() {
         ),
         Err(TextFragmentError::Origin)
     );
-    assert!(
-        serde_json::from_str::<SourceTextBody>(r#"{"block":7,"field":"text","body":"unselected"}"#)
-            .is_err()
+    let mut body = serde_json::json!({"block": 7, "field": "text"});
+    assert_eq!(
+        serde_json::from_value::<SourceTextBody>(body.clone()).unwrap(),
+        SourceTextBody {
+            block: 7,
+            field: TextField::Text
+        }
+    );
+    body["body"] = "unselected".into();
+    assert_eq!(
+        serde_json::from_value::<SourceTextBody>(body)
+            .unwrap_err()
+            .to_string(),
+        "unknown field `body`, expected `block` or `field`"
     );
 }
