@@ -1,6 +1,7 @@
 //! Membership and selection across query stages.
 
 use super::*;
+use proptest::prelude::*;
 use std::collections::BTreeSet;
 
 fn row_ids(value: &Value) -> BTreeSet<String> {
@@ -55,27 +56,52 @@ fn a_scoped_query_keeps_the_session_selection_and_discards_its_ranking() {
     }
 }
 
-proptest::proptest! {
+pub(super) fn offset_cases()
+-> impl Strategy<Value = (i64, i64, &'static str, &'static str, &'static str)> {
+    (
+        0_i64..1000,
+        prop::sample::select(vec![
+            (-30, "2026-09-30T23:30:45", "2026-10-01T05:00:45", "+05:30"),
+            (-45, "2026-09-30T23:15:45", "2026-10-01T05:00:45", "+05:45"),
+            (60, "2026-10-01T01:00:45", "2026-09-30T21:30:45", "-03:30"),
+            (720, "2026-10-01T12:00:45", "2026-10-01T13:00:45", "+01:00"),
+        ]),
+    )
+        .prop_map(|(millis, (minute, utc, local, offset))| (millis, minute, utc, local, offset))
+}
+
+proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(32))]
 
     #[test]
-    fn equivalent_timestamp_offsets_select_the_same_instant(millis in 0_i64..1000, offset in -12_i32..12) {
+    fn equivalent_timestamp_offsets_select_the_same_instant(
+        (millis, minute, utc, local, offset) in offset_cases(),
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
         let session = fx.session(SessionFacts { id: "claude-code:time", ..SessionFacts::default() }).unwrap();
-        let instant = OCT1 + DAY + 30 * 60_000 + 45_000 + millis;
+        let midnight = OCT1 - DAY / 2;
+        let instant = midnight + minute * 60_000 + 45_000 + millis;
         for (name, time) in [("before", Some(instant - 1)), ("equal", Some(instant)), ("after", Some(instant + 1)), ("unknown", None)] {
             fx.message(session, msg(name, "user", "human", "synthetic", time)).unwrap();
         }
         let w = TestArchive { _dir: dir, fx };
-        let utc = format!("2026-10-02T12:30:45.{millis:03}Z");
-        let sign = if offset < 0 { '-' } else { '+' };
-        let local = format!("2026-10-02T{:02}:30:45.{millis:03}{sign}{:02}:00", 12 + offset, offset.abs());
-        for (operator, names) in [("=", vec!["equal"]), ("<", vec!["before"]), (">", vec!["after"]), ("!=", vec!["before", "after"])] {
-            let expected = names.into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
+        let utc = format!("{utc}.{millis:03}Z");
+        let local = format!("{local}.{millis:03}{offset}");
+        for (operator, expected) in [
+            ("=", &["equal"][..]),
+            ("!=", &["before", "after"]),
+            ("<", &["before"]),
+            ("<=", &["before", "equal"]),
+            (">", &["after"]),
+            (">=", &["equal", "after"]),
+        ] {
             for time in [&utc, &local] {
-                let query = format!("messages where at {operator} {time}");
-                proptest::prop_assert_eq!(row_ids(&q(&w, &query)), expected.clone(), "{}", query);
+                let query = format!("messages where at {operator} {time} | sort by at");
+                let answer = q(&w, &query);
+                let ids: Vec<_> = answer["rows"].as_array().unwrap().iter()
+                    .map(|row| row["id"].as_str().unwrap()).collect();
+                prop_assert_eq!(ids, expected, "{}", query);
             }
         }
     }
