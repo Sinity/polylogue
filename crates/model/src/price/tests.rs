@@ -205,7 +205,7 @@ fn rates_finer_than_pico_usd_or_negative_are_refused() {
         serde_json::from_value::<Catalog>(model.clone())
             .unwrap_err()
             .to_string(),
-        "price 0.0000001 is not a non-negative USD rate with at most six decimals"
+        "price 1e-7 is not a non-negative USD rate with at most six decimals"
     );
     model["models"]["m"]["input"] = (-1).into();
     assert_eq!(
@@ -220,7 +220,7 @@ fn rates_finer_than_pico_usd_or_negative_are_refused() {
         serde_json::from_value::<Catalog>(model)
             .unwrap_err()
             .to_string(),
-        "multiplier 0.0000001 is not a non-negative number with at most six decimals"
+        "multiplier 1e-7 is not a non-negative number with at most six decimals"
     );
 }
 
