@@ -13,7 +13,20 @@ fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sources")
 }
 
-fn run_case(origin: &str, dir: &Path) -> Result<(), String> {
+pub(super) fn cases() -> Vec<(String, PathBuf)> {
+    let mut cases = Vec::new();
+    for origin in fs::read_dir(examples()).expect("examples/sources exists") {
+        let origin = origin.unwrap().path();
+        let name = origin.file_name().unwrap().to_str().unwrap().to_owned();
+        for case in fs::read_dir(&origin).unwrap() {
+            cases.push((name.clone(), case.unwrap().path()));
+        }
+    }
+    cases.sort();
+    cases
+}
+
+pub(super) fn parse_case(origin: &str, dir: &Path) -> Result<polylogue_sources::Step, String> {
     let spec = by_name(origin).ok_or_else(|| format!("unknown origin {origin}"))?;
     let path = fs::read_to_string(dir.join("path")).map_err(|e| format!("path: {e}"))?;
     let path = Path::new(path.trim());
@@ -37,6 +50,11 @@ fn run_case(origin: &str, dir: &Path) -> Result<(), String> {
             input.len()
         ));
     }
+    Ok(step)
+}
+
+fn run_case(origin: &str, dir: &Path) -> Result<(), String> {
+    let step = parse_case(origin, dir)?;
     // Wire observations have their own independent shape/count tests. Historical
     // conversation goldens keep their public record-accounting view.
     let mut counts = serde_json::to_value(step.counts).map_err(|error| error.to_string())?;
@@ -97,19 +115,13 @@ fn goldens_hand_written_invalid_expectation_is_preserved() {
 #[test]
 fn golden_cases() {
     let mut failures = Vec::new();
-    let mut ran = 0;
-    for origin in fs::read_dir(examples()).expect("examples/sources exists") {
-        let origin = origin.unwrap().path();
-        let name = origin.file_name().unwrap().to_str().unwrap().to_owned();
-        for case in fs::read_dir(&origin).unwrap() {
-            let case = case.unwrap().path();
-            ran += 1;
-            if let Err(e) = run_case(&name, &case) {
-                failures.push(format!("{}: {e}", case.display()));
-            }
+    let cases = cases();
+    assert!(!cases.is_empty(), "no golden cases found");
+    for (origin, case) in cases {
+        if let Err(e) = run_case(&origin, &case) {
+            failures.push(format!("{}: {e}", case.display()));
         }
     }
-    assert!(ran > 0, "no golden cases found");
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 

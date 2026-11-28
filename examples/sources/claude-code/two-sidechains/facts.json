@@ -1,0 +1,116 @@
+{
+  "sessions": [
+    {
+      "id": "claude-code:two-sidechains",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "claude-code:main-user",
+          "role": "user",
+          "at": null,
+          "parent": null,
+          "text": "Review two files."
+        },
+        {
+          "id": "claude-code:task-one",
+          "role": "assistant",
+          "at": null,
+          "parent": "claude-code:main-user",
+          "text": "",
+          "calls": [
+            {
+              "name": "Task",
+              "result": null
+            }
+          ]
+        },
+        {
+          "id": "claude-code:task-two",
+          "role": "assistant",
+          "at": null,
+          "parent": "claude-code:task-one",
+          "text": "",
+          "calls": [
+            {
+              "name": "Task",
+              "result": null
+            }
+          ]
+        },
+        {
+          "id": "claude-code:main-note",
+          "role": "assistant",
+          "at": null,
+          "parent": "claude-code:task-two",
+          "text": "Both reviews are running."
+        }
+      ]
+    },
+    {
+      "id": "claude-code:two-sidechains~side-11111111-1111-4111-8111-111111111111",
+      "kind": "sidechain",
+      "messages": [
+        {
+          "id": "claude-code:11111111-1111-4111-8111-111111111111",
+          "role": "user",
+          "at": null,
+          "parent": null,
+          "text": "Review the first file."
+        },
+        {
+          "id": "claude-code:first-answer",
+          "role": "assistant",
+          "at": null,
+          "parent": "claude-code:11111111-1111-4111-8111-111111111111",
+          "text": "First file is correct."
+        },
+        {
+          "id": "claude-code:first-followup",
+          "role": "user",
+          "at": null,
+          "parent": "claude-code:first-answer",
+          "text": "Check the first test."
+        }
+      ]
+    },
+    {
+      "id": "claude-code:two-sidechains~side-22222222-2222-4222-8222-222222222222",
+      "kind": "sidechain",
+      "messages": [
+        {
+          "id": "claude-code:22222222-2222-4222-8222-222222222222",
+          "role": "user",
+          "at": null,
+          "parent": null,
+          "text": "Review the second file."
+        },
+        {
+          "id": "claude-code:second-answer",
+          "role": "assistant",
+          "at": null,
+          "parent": "claude-code:22222222-2222-4222-8222-222222222222",
+          "text": "Second file needs a test."
+        },
+        {
+          "id": "claude-code:second-followup",
+          "role": "user",
+          "at": null,
+          "parent": "claude-code:second-answer",
+          "text": "Add the second test."
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "kind": "spawn",
+      "parent": "claude-code:two-sidechains",
+      "child": "claude-code:two-sidechains~side-11111111-1111-4111-8111-111111111111"
+    },
+    {
+      "kind": "spawn",
+      "parent": "claude-code:two-sidechains",
+      "child": "claude-code:two-sidechains~side-22222222-2222-4222-8222-222222222222"
+    }
+  ]
+}
