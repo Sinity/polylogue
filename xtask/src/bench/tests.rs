@@ -166,6 +166,35 @@ fn a_drawn_sample_keeps_its_bytes_when_the_source_grows() {
 }
 
 #[test]
+fn a_drawn_sample_refuses_a_same_length_replacement() {
+    let directory = tempfile::tempdir().unwrap();
+    let drawn = Drawn::new(directory.path(), Some("sample".into()));
+    let home = drawn.home();
+    fs::create_dir_all(&home).unwrap();
+    let path = home.join("rollout.jsonl");
+    fs::write(&path, "first\n").unwrap();
+    let chosen = [Candidate {
+        path: path.clone(),
+        rel: "rollout.jsonl".into(),
+        stratum: "codex@2026".into(),
+        size: 6,
+        group: None,
+    }];
+    let manifest = Manifest::build("polylogue", &chosen, &chosen, 6, 1).unwrap();
+    manifest.write(&drawn.manifest()).unwrap();
+    assert_eq!(drawn_sample(&drawn).unwrap().id(), manifest.id());
+
+    fs::write(&path, "other\n").unwrap();
+    assert_eq!(
+        drawn_sample(&drawn).unwrap_err(),
+        format!(
+            "{} does not match the manifest; draw the sample again",
+            path.display()
+        )
+    );
+}
+
+#[test]
 fn a_database_sample_includes_committed_wal_rows_only() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, Stdio};
