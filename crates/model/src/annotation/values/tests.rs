@@ -1291,7 +1291,7 @@ fn seen_values_require_a_reference_and_a_valid_change_position() {
             },
         }))))
     );
-    let bad_position = "seen position needs GENERATION:INDEX:ARCHIVE";
+    let bad_position = "seen position needs INDEX_INSTANCE:INDEX:ARCHIVE";
     for (invalid, expected) in [
         (serde_json::json!({}), "missing field `position`"),
         (
