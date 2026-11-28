@@ -923,6 +923,60 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
 }
 
 #[test]
+fn messages_without_session_facts_show_a_transcript_in_either_reparse_order() {
+    for messages_first in [false, true] {
+        let w = test_archive();
+        let mut events = batch("events", Route::Live, 0, vec![], &[]);
+        events.parse[0].output.events.push(Event {
+            at_quality: polylogue_model::TimeQuality::Intrinsic,
+            at_precision: Some(polylogue_model::Precision::Instant),
+            at_until: None,
+            session: Some(sid("main")),
+            kind: "hook_notification".into(),
+            at: Timestamp::from_unix_ms(1_000),
+            after: None,
+            range: Some((1, 2)),
+            data: json!({"notification_type":"permission_prompt"}),
+        });
+        write(&w, [events.clone()]);
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let transcript = || {
+            pool.reader()
+                .unwrap()
+                .query("SELECT has_transcript FROM session", &[])
+                .unwrap()
+        };
+        assert_eq!(transcript(), [json!({"has_transcript": 0})]);
+        let messages = batch(
+            "messages",
+            Route::Live,
+            0,
+            vec![row(
+                10,
+                text_message("m", "main", Role::User, "A prompt", None),
+            )],
+            &[],
+        );
+        if messages_first {
+            write(&w, [messages.clone()]);
+            assert_eq!(transcript(), [json!({"has_transcript": 1})]);
+        }
+        events.parse[0].output.events[0].range = Some((2, 3));
+        let mut reading = Replacement::new().unwrap();
+        reading.push(&mut events.parse[0]).unwrap();
+        w.writer
+            .replace_chain(events.input, 1, 100, reading)
+            .unwrap();
+        w.writer.derive().unwrap();
+        if !messages_first {
+            assert_eq!(transcript(), [json!({"has_transcript": 0})]);
+            write(&w, [messages]);
+        }
+        assert_eq!(transcript(), [json!({"has_transcript": 1})]);
+    }
+}
+
+#[test]
 fn status_lists_capture_faults_by_kind() {
     use crate::{CaptureFault, CaptureFaultCategory};
     use polylogue_model::{Attachment, AttachmentFailure, RecordOutcome};

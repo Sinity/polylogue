@@ -78,6 +78,39 @@ fn a_session_without_a_title_is_named_by_its_first_prompt() {
 }
 
 #[test]
+fn the_first_prompt_still_decides_the_title_after_a_checkpoint() {
+    for first in [
+        None,
+        Some("<fork-boilerplate>Continue the work</fork-boilerplate>"),
+    ] {
+        let mut before = bash("a", 1, 1_000, "true", true, "");
+        if let Some(first) = first {
+            before.extend(prose("a", 2, 2_000, first));
+        }
+        let after = prose("a", 3, 3_000, "The next prompt");
+        let mut resumed = WriterArchive::new();
+        resumed.write("a", before.clone());
+        assert!(!resumed.rows("SELECT rows FROM summary_resume").is_empty());
+        resumed.restart();
+        resumed.write("a", after.clone());
+
+        let mut uninterrupted = WriterArchive::new();
+        before.extend(after);
+        uninterrupted.write("a", before);
+        let expected = if first.is_none() {
+            json!({"prompt_title": "The next prompt"})
+        } else {
+            json!({"prompt_title": null})
+        };
+        assert_eq!(
+            one(&uninterrupted, "SELECT prompt_title FROM session"),
+            expected
+        );
+        assert_eq!(one(&resumed, "SELECT prompt_title FROM session"), expected);
+    }
+}
+
+#[test]
 fn a_session_takes_its_repository_from_the_nearest_lookup() {
     let mut w = WriterArchive::new();
     let mut s = Session::new(sid("a"), SessionKind::Main);

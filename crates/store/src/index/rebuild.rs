@@ -401,7 +401,6 @@ impl Rebuild {
                 self.count(1);
             }
             self.stage(RebuildStage::Assembling);
-            crate::summary::mark_moved_versions(&mut self.conn)?;
             self.assemble(loaded, after_stream, assemblers, &mut assembly)?;
         } else {
             crate::log!(info, "index: resumed after assembly");
@@ -502,6 +501,9 @@ impl Rebuild {
     /// Settles fallback sessions and the summaries whose inputs reach
     /// across the composer batches, while the file is still private.
     fn finish_summaries(&mut self) -> Result<()> {
+        // An interrupted rebuild may carry summaries written by older rules,
+        // even when assembly itself has already finished.
+        crate::summary::mark_moved_versions(&mut self.conn)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
