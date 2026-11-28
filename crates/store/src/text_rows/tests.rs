@@ -49,7 +49,10 @@ fn fill(conn: &Connection) -> Result<()> {
             64 << 20,
             &crate::cancellation::Cancellation::default(),
         )?;
-        fill.settle(conn)?;
+        fill.settle(
+            conn,
+            std::path::Path::new(conn.path().unwrap()).with_file_name("sorted"),
+        )?;
         fill.wait()?;
         Ok(())
     })();

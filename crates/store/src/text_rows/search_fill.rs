@@ -16,37 +16,93 @@
 
 use super::{folded_text, groups, write_entry};
 use crate::cancellation::{Cancellation, CancellationWake};
-use crate::row::{Rows as _, row};
+use crate::row::{Row as _, Rows as _, row};
 use crate::search::files::{FILES, file_of};
+use crate::sorted_runs::{Merger, Sorter};
 use crate::{Result, StoreError};
 use crossbeam_channel::{Receiver, Select, Sender, TryRecvError, bounded, unbounded};
 use polylogue_model::LockExt as _;
 use rusqlite::{Connection, OpenFlags};
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 row! {
-    /// Where a text is: its group and its place in the group's bytes.
-    struct TextPlace {
+    /// One text and its full-text indexes, in content group order.
+    #[derive(Eq, PartialOrd, Ord)]
+    struct Place {
         group_id: i64,
+        id: i64,
         start: i64,
         length: i64,
+        bits: i64,
     }
     statements {
-        const OF_ID = "SELECT group_id, start, length FROM text WHERE id = ?1";
+        const REPORTED = "SELECT group_id, id, start, length, ?2 AS bits FROM text WHERE id = ?1";
+        const MEMBERS = "SELECT group_id, id, start, length, indexed AS bits FROM text WHERE id > ?1 ORDER BY id LIMIT ?2";
     }
 }
 
-row! {
-    /// Which full-text indexes a text belongs to.
-    struct TextMembership {
-        id: i64,
-        indexed: i64,
+enum MissingTexts {
+    InMemory(Vec<Place>),
+    Spilled {
+        dir: tempfile::TempDir,
+        sorter: Sorter,
+        bytes: Vec<u8>,
+    },
+}
+
+impl MissingTexts {
+    fn push(&mut self, place: Place, dir: &Path, memory: usize) -> Result<()> {
+        match self {
+            Self::InMemory(places) => {
+                places.push(place);
+                if places.len() <= FETCH_TEXTS {
+                    return Ok(());
+                }
+                std::fs::create_dir_all(dir)?;
+                let dir = tempfile::tempdir_in(dir)?;
+                let mut sorter = Sorter::new(dir.path(), "search-places".into(), memory);
+                let mut bytes = Vec::new();
+                for place in places.drain(..) {
+                    place.spill(&mut sorter, &mut bytes)?;
+                }
+                *self = Self::Spilled { dir, sorter, bytes };
+            }
+            Self::Spilled { sorter, bytes, .. } => place.spill(sorter, bytes)?,
+        }
+        Ok(())
     }
-    statements {
-        const AFTER = "SELECT id, indexed FROM text WHERE id > ?1 ORDER BY id LIMIT ?2";
+
+    fn write(self, coordinator: &mut Coordinator, work: &Receiver<Work>) -> Result<()> {
+        let memory = coordinator.held.memory / 4;
+        match self {
+            Self::InMemory(mut places) => {
+                places.sort_unstable();
+                coordinator.write_places(places.into_iter().map(Ok), work, memory)
+            }
+            Self::Spilled { dir, sorter, .. } => {
+                let mut sorted = Merger::open(sorter.finish()?, dir.path(), memory)?;
+                let places = std::iter::from_fn(|| match sorted.next() {
+                    Ok(None) => None,
+                    Ok(Some((_, mut bytes))) => Some(Place::from_bytes(&mut bytes)),
+                    Err(error) => Some(Err(error.into())),
+                });
+                coordinator.write_places(places, work, memory)
+            }
+        }
+    }
+}
+
+impl Place {
+    fn spill(&self, sorter: &mut Sorter, bytes: &mut Vec<u8>) -> Result<()> {
+        bytes.clear();
+        self.to_bytes(bytes);
+        sorter.push(&self.group_id.to_be_bytes(), bytes)?;
+        Ok(())
     }
 }
 
@@ -87,7 +143,7 @@ enum Work {
     /// Texts blocks were inserted holding, with the index bit of each.
     Members(Vec<(i64, u8)>),
     /// Composition has ended and every text's membership is set: settle.
-    Settle,
+    Settle(PathBuf),
     /// A queued batch released memory, or the build was stopped.
     Wake,
 }
@@ -283,7 +339,7 @@ impl SearchFill {
     /// Stops following the writer and settles the entries against every
     /// text's membership, which the writer has committed. The fill then
     /// ends on its own ([`SearchFill::wait`]).
-    pub(crate) fn settle(&mut self, index: &Connection) -> Result<()> {
+    pub(crate) fn settle(&mut self, index: &Connection, scratch: PathBuf) -> Result<()> {
         index.execute_batch(UNFOLLOW)?;
         {
             let mut feed = self.feed.locked();
@@ -291,7 +347,7 @@ impl SearchFill {
             feed.work = None;
         }
         if let Some(work) = self.work.take() {
-            let _ = work.send(Work::Settle);
+            let _ = work.send(Work::Settle(scratch));
         }
         Ok(())
     }
@@ -415,10 +471,9 @@ impl Keys {
         }
     }
 
-    /// The keys in `self` and not in `other`.
-    fn without<'a>(&'a self, other: &'a Keys) -> impl Iterator<Item = i64> + 'a {
-        self.0.iter().enumerate().flat_map(move |(at, &word)| {
-            let mut left = word & !other.0.get(at).copied().unwrap_or(0);
+    fn iter(&self) -> impl Iterator<Item = i64> + '_ {
+        self.0.iter().enumerate().flat_map(|(at, &word)| {
+            let mut left = word;
             std::iter::from_fn(move || {
                 (left != 0).then(|| {
                     let bit = left.trailing_zeros() as usize;
@@ -462,7 +517,7 @@ fn coordinate(
         wake,
         stop,
         wanted: Vec::new(),
-        settle: false,
+        settle: None,
     };
     let result = coordinator.run(work);
     // The files' threads commit and end once their queues close.
@@ -490,15 +545,15 @@ struct Coordinator {
     /// Entries newly reported, still to read.
     wanted: Vec<(i64, u8)>,
     /// The writer asked to settle.
-    settle: bool,
+    settle: Option<PathBuf>,
 }
 
 impl Coordinator {
     fn run(&mut self, work: &Receiver<Work>) -> Result<()> {
         loop {
             self.stop.check()?;
-            if self.settle {
-                return self.settle_entries(work);
+            if let Some(scratch) = self.settle.take() {
+                return self.settle_entries(work, &scratch);
             }
             let next = if self.wanted.is_empty() {
                 match work.recv() {
@@ -532,7 +587,7 @@ impl Coordinator {
                     }
                 }
             }
-            Work::Settle => self.settle = true,
+            Work::Settle(scratch) => self.settle = Some(scratch),
             Work::Wake => {}
         }
     }
@@ -604,14 +659,8 @@ impl Coordinator {
                 while next < texts.len() && read.elapsed() < READ_TIME {
                     let (id, bits) = texts[next];
                     next += 1;
-                    match tx.maybe(&TextPlace::OF_ID, [id])? {
-                        Some(TextPlace {
-                            group_id: group,
-                            start,
-                            length,
-                        }) => {
-                            places.push((group, start, length, id, bits));
-                        }
+                    match tx.maybe(&Place::REPORTED, [id, i64::from(bits)])? {
+                        Some(place) => places.push(place),
                         // Not committed yet, or removed: settling decides.
                         None => {
                             for bit in [1u8, 2] {
@@ -625,128 +674,183 @@ impl Coordinator {
                 tx.finish()?;
             }
             places.sort_unstable();
-            let mut batches: Vec<Vec<Entry>> = (0..FILES).map(|_| Vec::new()).collect();
-            let mut folded_bytes = 0;
-            let mut at = 0;
-            while at < places.len() {
-                // The next groups, each read once.
-                let mut groups: Vec<i64> = Vec::new();
-                let mut end = at;
-                while end < places.len() && groups.len() < READ_GROUPS {
-                    if groups.last() != Some(&places[end].0) {
-                        groups.push(places[end].0);
-                    }
-                    end += 1;
+            self.write_places(places.into_iter().map(Ok), work, self.held.memory / 2)?;
+            crate::timing::add(crate::timing::Stage::SearchIndex, started.elapsed());
+        }
+        Ok(())
+    }
+
+    /// Reads and folds a stream already ordered by group. A group can span
+    /// read windows, so keep its decoded bytes until the stream moves on.
+    fn write_places(
+        &mut self,
+        mut places: impl Iterator<Item = Result<Place>>,
+        work: &Receiver<Work>,
+        memory: usize,
+    ) -> Result<()> {
+        let mut batches: Vec<Vec<Entry>> = (0..FILES).map(|_| Vec::new()).collect();
+        let mut folded_bytes = 0;
+        let mut group = None;
+        let mut decoded = None;
+        let mut page = Vec::new();
+        let mut groups = Vec::new();
+        loop {
+            self.stop.check()?;
+            let mut last = group;
+            for place in places.by_ref().take(FETCH_TEXTS) {
+                let place = place?;
+                if last != Some(place.group_id) {
+                    last = Some(place.group_id);
+                    groups.push(place.group_id);
                 }
-                while end < places.len() && groups.last() == Some(&places[end].0) {
-                    end += 1;
+                page.push(place);
+                if groups.len() == READ_GROUPS {
+                    break;
                 }
-                let mut bodies = Vec::with_capacity(groups.len());
-                while bodies.len() < groups.len() {
-                    let read = Instant::now();
-                    let tx = self.reader.unchecked_transaction()?;
-                    while bodies.len() < groups.len() && read.elapsed() < READ_TIME {
-                        let bytes: Vec<u8> = tx
-                            .value(
-                                "SELECT body FROM content_group WHERE id = ?1",
-                                [groups[bodies.len()]],
-                            )?
-                            .ok_or_else(|| StoreError::stored(0, "a text row has no group"))?;
-                        bodies.push(bytes);
+            }
+            if page.is_empty() {
+                break;
+            }
+            crate::activity::progressed();
+            let mut bodies = Vec::with_capacity(groups.len());
+            while bodies.len() < groups.len() {
+                let read = Instant::now();
+                let tx = self.reader.unchecked_transaction()?;
+                while bodies.len() < groups.len() && read.elapsed() < READ_TIME {
+                    let id = groups[bodies.len()];
+                    let body: Option<Vec<u8>> =
+                        tx.value("SELECT body FROM content_group WHERE id = ?1", [id])?;
+                    if body.is_none()
+                        && tx
+                            .value::<i64>("SELECT 1 FROM text WHERE group_id = ?1 LIMIT 1", [id])?
+                            .is_some()
+                    {
+                        return Err(StoreError::stored(0, "a text row has no group"));
                     }
-                    tx.finish()?;
+                    // A group whose texts left after the location read is gone.
+                    bodies.push(body);
                 }
-                let mut decoded: Option<(i64, Vec<u8>)> = None;
-                for &(group, start, length, id, bits) in &places[at..end] {
-                    if decoded.as_ref().is_none_or(|(held, _)| *held != group) {
-                        let index = groups
-                            .iter()
-                            .position(|&g| g == group)
-                            .expect("the group was read");
-                        decoded = Some((group, groups::decode(&bodies[index])?));
-                    }
-                    let (_, body) = decoded.as_ref().expect("the group is decoded");
+                tx.finish()?;
+            }
+            let mut bodies = bodies.into_iter();
+            for Place {
+                group_id,
+                id,
+                start,
+                length,
+                bits,
+            } in page.drain(..)
+            {
+                if group != Some(group_id) {
+                    group = Some(group_id);
+                    decoded = bodies
+                        .next()
+                        .expect("the group was read")
+                        .as_deref()
+                        .map(groups::decode)
+                        .transpose()?;
+                }
+                if let Some(body) = &decoded {
                     #[cfg(feature = "faults")]
                     crate::fault::check("search.build.fold_text", &id.to_string())?;
                     let (folded, _) = folded_text(groups::slice_decoded(body, start, length)?);
-                    folded_bytes += folded.len();
-                    batches[file_of(id)].push(Entry::Write { id, bits, folded });
-                }
-                at = end;
-                // The other half of what the fill may hold is texts being
-                // read: past it, they go to their files' threads.
-                if folded_bytes >= self.held.memory / 2 {
-                    for (n, batch) in batches.iter_mut().enumerate() {
-                        if !batch.is_empty() {
-                            self.send(n, std::mem::take(batch), work)?;
+                    folded_bytes += folded.len() + 32;
+                    batches[file_of(id)].push(Entry::Write {
+                        id,
+                        bits: bits as u8,
+                        folded,
+                    });
+                } else {
+                    // The next report or settlement can still find this key
+                    // if its first read preceded the writer's commit.
+                    for bit in [1u8, 2] {
+                        if bits as u8 & bit != 0 {
+                            self.entered[usize::from(bit - 1)].remove(id);
                         }
                     }
+                }
+                if folded_bytes >= memory {
+                    self.send_batches(&mut batches, work)?;
                     folded_bytes = 0;
                 }
             }
-            crate::timing::add(crate::timing::Stage::SearchIndex, started.elapsed());
-            for (n, batch) in batches.into_iter().enumerate() {
-                if !batch.is_empty() {
-                    self.send(n, batch, work)?;
-                }
+            groups.clear();
+        }
+        self.send_batches(&mut batches, work)
+    }
+
+    fn send_batches(&mut self, batches: &mut [Vec<Entry>], work: &Receiver<Work>) -> Result<()> {
+        for (n, batch) in batches.iter_mut().enumerate() {
+            if !batch.is_empty() {
+                self.send(n, std::mem::take(batch), work)?;
             }
         }
         Ok(())
     }
 
     /// Brings the entries to every text's committed membership.
-    fn settle_entries(&mut self, work: &Receiver<Work>) -> Result<()> {
+    fn settle_entries(&mut self, work: &Receiver<Work>, scratch: &Path) -> Result<()> {
         let _doing = crate::activity::doing("settling the search index");
-        let mut members = [Keys::default(), Keys::default()];
-        let mut after = 0i64;
-        // Read from the writer's commit of the membership on, in short
-        // transactions beside the writer's next work: a change the writer
-        // makes between them is queued for upkeep by the index's triggers,
-        // which apply it as the same entry.
+        let started = Instant::now();
+        // The reports still waiting to be read never reached the files.
+        let mut gone = std::mem::take(&mut self.entered);
+        for (id, bit) in self.wanted.drain(..) {
+            gone[usize::from(bit - 1)].remove(id);
+        }
+        let mut missing = MissingTexts::InMemory(Vec::new());
+        let mut after = 0;
+        let memory = self.held.memory / 4;
+        // Read membership and positions together in text key order, beside
+        // the writer's next work. Its later changes are queued for upkeep.
         loop {
+            self.stop.check()?;
+            crate::activity::progressed();
+            let read = Instant::now();
             let tx = self.reader.unchecked_transaction()?;
-            let rows = tx.all(&TextMembership::AFTER, [after, SETTLE_ROWS])?;
+            let mut rows = Vec::new();
+            let _ = tx.each(&Place::MEMBERS, [after, SETTLE_ROWS], |row| {
+                rows.push(row);
+                Ok(if read.elapsed() >= READ_TIME {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            })?;
             tx.finish()?;
-            for &TextMembership { id, indexed } in &rows {
-                for (bit, keys) in members.iter_mut().enumerate() {
-                    if indexed & (1 << bit) != 0 {
-                        keys.insert(id);
+            if rows.is_empty() {
+                break;
+            }
+            for mut place in rows {
+                let id = place.id;
+                after = id;
+                place.bits &= 3;
+                for (n, gone) in gone.iter_mut().enumerate() {
+                    let bit = 1 << n;
+                    if place.bits & bit != 0 && gone.contains(id) {
+                        gone.remove(id);
+                        place.bits &= !bit;
                     }
                 }
-            }
-            match rows.last() {
-                Some(last) if rows.len() as i64 == SETTLE_ROWS => after = last.id,
-                _ => break,
-            }
-        }
-        let mut removed: Vec<Vec<Entry>> = (0..FILES).map(|_| Vec::new()).collect();
-        for (bit, members) in members.iter().enumerate() {
-            let gone: Vec<i64> = self.entered[bit].without(members).collect();
-            for id in gone {
-                self.entered[bit].remove(id);
-                removed[file_of(id)].push(Entry::Remove {
-                    id,
-                    bit: bit as u8 + 1,
-                });
-            }
-            let missing: Vec<i64> = members.without(&self.entered[bit]).collect();
-            for id in missing {
-                self.entered[bit].insert(id);
-                self.wanted.push((id, bit as u8 + 1));
+                if place.bits != 0 {
+                    missing.push(place, scratch, memory)?;
+                }
             }
         }
-        // A removed entry still waiting to be read is not written.
-        let entered = &self.entered;
-        self.wanted
-            .retain(|&(id, bit)| entered[usize::from(bit - 1)].contains(id));
-        for (n, batch) in removed.into_iter().enumerate() {
-            if !batch.is_empty() {
-                self.send(n, batch, work)?;
+        let entries = gone
+            .iter()
+            .enumerate()
+            .flat_map(|(n, gone)| gone.iter().map(move |id| (id, n as u8 + 1)));
+        let mut batches: Vec<Vec<Entry>> = (0..FILES).map(|_| Vec::new()).collect();
+        for (count, (id, bit)) in entries.enumerate() {
+            batches[file_of(id)].push(Entry::Remove { id, bit });
+            if (count + 1).is_multiple_of(FETCH_TEXTS) {
+                self.send_batches(&mut batches, work)?;
             }
         }
-        // A text removed since its membership was read is queued for
-        // upkeep by its removal.
-        self.fetch(work)
+        self.send_batches(&mut batches, work)?;
+        let result = missing.write(self, work);
+        crate::timing::add(crate::timing::Stage::SearchIndex, started.elapsed());
+        result
     }
 }
 
@@ -806,8 +910,7 @@ fn commit_file(file: &Connection, written: usize) -> Result<()> {
 /// The rows this module declares statements for, for the every-statement test.
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
-    check.row::<TextPlace>();
-    check.row::<TextMembership>();
+    check.row::<Place>();
 }
 
 #[cfg(test)]
@@ -833,7 +936,7 @@ fn stopping_wakes_search_fill_even_while_a_file_holds_its_batch() {
                     wake,
                     stop,
                     wanted: Vec::new(),
-                    settle: false,
+                    settle: None,
                 };
                 let entry = Entry::Remove { id: 1, bit: 1 };
                 result

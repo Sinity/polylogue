@@ -423,15 +423,16 @@ impl Rebuild {
             crate::summary::mark_moved_versions(&mut self.conn)?;
             self.assemble(loaded, after_stream, assemblers, &mut assembly)?;
         }
-        crate::archive::index_build::remove_runs(&Paths::of(&self.archive.root))?;
+        let paths = Paths::of(&self.archive.root);
+        crate::archive::index_build::remove_runs(&paths)?;
         let search = search
             .as_mut()
             .ok_or_else(|| StoreError::internal("a rebuild has no full-text fill"))?;
         if assembly.finalized {
             crate::log!(info, "index: resumed after finalizing the main index");
-            search.settle(&self.conn)?;
+            search.settle(&self.conn, paths.sorted)?;
         } else {
-            self.finish_index(&mut assembly, search)?;
+            self.finish_index(&mut assembly, search, paths.sorted)?;
         }
         self.stage(RebuildStage::FullText);
         search.wait()
@@ -441,6 +442,7 @@ impl Rebuild {
         &mut self,
         assembly: &mut progress::Assembly,
         search: &mut crate::text_rows::SearchFill,
+        sorted: PathBuf,
     ) -> Result<()> {
         self.stage(RebuildStage::Indexing);
         // The runs are read: what is left of the rebuild is its file's
@@ -461,7 +463,7 @@ impl Rebuild {
             tx.execute_batch(crate::schema::SEARCH_TRIGGERS)?;
             tx.commit()?;
         }
-        search.settle(&self.conn)?;
+        search.settle(&self.conn, sorted)?;
         let started = Instant::now();
         self.conn.execute(
             "INSERT INTO tool_call_trigram(tool_call_trigram) VALUES ('rebuild')",
