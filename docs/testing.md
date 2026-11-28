@@ -23,6 +23,10 @@ A golden is the expected parse of an input, written by hand from knowledge of th
 
 A parser fixture's `expected.json` checks its full output and record counts. Its `facts.json`, when present, checks the source facts independently of that snapshot. Write these from the input and the format rules. State sessions and links, messages in source order with roles, text, times and parents, and tool calls with the results named by their call IDs. Use `null` for a content-named message ID and its one-based position when another message names it as parent. Include documents, events or repository lookups when the fixture states them. `parser_outputs_match_the_hand_written_facts` compares the parse with each supplied fact file and names the differing fields.
 
+For an export whose session ID is the content address of the complete file, use `null` for the session ID. The test computes the expected name directly from the input bytes.
+
+For a Claude Code sidechain whose first record has no UUID, give its session or link endpoint as `{"sidechain_of":"claude-code:main-session","first_record":13}` with the one-based line number. The expected name comes from that record's canonical content.
+
 ## Test layout
 
 - A module's unit tests are in `name/tests.rs` (more files in `name/tests/`), declared last with `#[cfg(test)] mod tests;`.

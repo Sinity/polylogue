@@ -1,16 +1,16 @@
-//! Hand-written facts in `facts.json` beside the input,
-//! written by a person from the input file and the docs alone, never from
-//! the parser. It holds what a reader of the archive sees (sessions and
-//! their links, messages in order with role, time, parent and text, tool
-//! calls with their results) and nothing a person cannot work out (hashes,
-//! offsets, counts), so a refresh of `expected.json` cannot change it. The
-//! format is described in `docs/testing.md` (Goldens).
+//! Hand-written `facts.json` beside each input records what a reader of
+//! the archive sees: sessions and links, ordered messages, roles, times,
+//! parents, text, and tool calls and results. The facts come from the
+//! input and the format docs. A refresh of `expected.json` leaves them
+//! intact. Content-addressed IDs are derived from the specified input
+//! bytes. See the Goldens section of `docs/testing.md` for the format.
 
-use super::golden::{cases, parse_case};
+use super::golden::{cases, parse_case, source_bytes};
 use polylogue_model::{Block, IdKind, Output, Session, Timestamp};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 
 #[test]
 fn parser_outputs_match_the_hand_written_facts() {
@@ -34,7 +34,7 @@ fn parser_outputs_match_the_hand_written_facts() {
                 continue;
             }
         };
-        let facts = match normalized(facts) {
+        let facts = match normalized(facts, &origin, &case) {
             Ok(facts) => facts,
             Err(error) => {
                 failures.push(format!("{}: {error}", facts_path.display()));
@@ -48,7 +48,7 @@ fn parser_outputs_match_the_hand_written_facts() {
                 continue;
             }
         };
-        let parsed = projection(&step.output, facts.get("events").is_some());
+        let parsed = projection(&step.output, &origin, facts.get("events").is_some());
         let mut differences = Vec::new();
         differ("", &facts, &parsed, &mut differences);
         if !differences.is_empty() {
@@ -65,7 +65,7 @@ fn parser_outputs_match_the_hand_written_facts() {
 
 /// The parse in the shape of `facts.json`. Events are part of it only when
 /// the facts list them.
-fn projection(output: &Output, with_events: bool) -> Value {
+fn projection(output: &Output, origin: &str, with_events: bool) -> Value {
     let mut sessions: BTreeMap<String, Session> = BTreeMap::new();
     for session in &output.sessions {
         sessions
@@ -73,8 +73,8 @@ fn projection(output: &Output, with_events: bool) -> Value {
             .and_modify(|known| known.merge(session))
             .or_insert_with(|| session.clone());
     }
-    // Messages by session in output order; a message sent again replaces its
-    // earlier row in place, as the writer does.
+    // A growing Claude Code input keeps the first native statement. Updates
+    // to the same source row, including the rest of a split response, replace it.
     let mut messages: BTreeMap<String, Vec<(&polylogue_model::MessageRow, bool)>> = BTreeMap::new();
     for row in &output.messages {
         let rows = messages.entry(row.message.session.to_string()).or_default();
@@ -83,7 +83,11 @@ fn projection(output: &Output, with_events: bool) -> Value {
             .iter_mut()
             .find(|(known, _)| known.message.id == row.message.id)
         {
-            Some(known) => *known = (row, content_named),
+            Some(known) => {
+                if origin != "claude-code" || content_named || known.0.offset == row.offset {
+                    *known = (row, content_named);
+                }
+            }
             None => rows.push((row, content_named)),
         }
     }
@@ -354,12 +358,19 @@ fn link_order(link: &Value) -> (String, String, String) {
 
 /// The facts with every time as the instant the parse renders and sessions
 /// and links in the order the projection gives them.
-fn normalized(mut facts: Value) -> Result<Value, String> {
+fn normalized(mut facts: Value, origin: &str, case: &Path) -> Result<Value, String> {
     let sessions = facts
         .get_mut("sessions")
         .and_then(Value::as_array_mut)
         .ok_or("facts have no sessions list")?;
     for session in sessions.iter_mut() {
+        // An export with no native session ID takes its complete input's
+        // content address (docs/sessions.md, Sessions).
+        if session.get("id") == Some(&Value::Null) {
+            let hash = blake3::hash(&source_bytes(case)?);
+            session["id"] = json!(format!("{origin}:~{hash}"));
+        }
+        normalize_sidechain_id(&mut session["id"], case)?;
         for message in session
             .get_mut("messages")
             .and_then(Value::as_array_mut)
@@ -370,6 +381,10 @@ fn normalized(mut facts: Value) -> Result<Value, String> {
     }
     sessions.sort_by_key(|session| session["id"].as_str().unwrap_or_default().to_owned());
     if let Some(links) = facts.get_mut("links").and_then(Value::as_array_mut) {
+        for link in links.iter_mut() {
+            normalize_sidechain_id(&mut link["parent"], case)?;
+            normalize_sidechain_id(&mut link["child"], case)?;
+        }
         links.sort_by_key(link_order);
     }
     if let Some(events) = facts.get_mut("events").and_then(Value::as_array_mut) {
@@ -378,6 +393,32 @@ fn normalized(mut facts: Value) -> Result<Value, String> {
         }
     }
     Ok(facts)
+}
+
+/// A Claude Code sidechain without a UUID takes the canonical content
+/// hash of its first record (docs/sessions.md, Sessions).
+fn normalize_sidechain_id(id: &mut Value, case: &Path) -> Result<(), String> {
+    if !id.is_object() {
+        return Ok(());
+    }
+    let main = id["sidechain_of"]
+        .as_str()
+        .ok_or("an unnamed sidechain needs its main session ID")?;
+    let first = id["first_record"]
+        .as_u64()
+        .and_then(|line| line.checked_sub(1))
+        .and_then(|line| usize::try_from(line).ok())
+        .ok_or("the sidechain's first record needs a one-based line number")?;
+    let input = source_bytes(case)?;
+    let line = input
+        .split(|byte| *byte == b'\n')
+        .nth(first)
+        .ok_or("the sidechain's first record is outside the input")?;
+    let value: Value = serde_json::from_slice(line).map_err(|error| error.to_string())?;
+    let json = canonical_json::canonical_json(&value).map_err(|error| error.to_string())?;
+    let hash = blake3::hash(&json);
+    *id = json!(format!("{main}~side-{hash}"));
+    Ok(())
 }
 
 fn normalize_time(holder: &mut Value) -> Result<(), String> {

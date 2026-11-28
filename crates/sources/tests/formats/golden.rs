@@ -30,13 +30,7 @@ pub(super) fn parse_case(origin: &str, dir: &Path) -> Result<polylogue_sources::
     let spec = by_name(origin).ok_or_else(|| format!("unknown origin {origin}"))?;
     let path = fs::read_to_string(dir.join("path")).map_err(|e| format!("path: {e}"))?;
     let path = Path::new(path.trim());
-    let input_file = fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| p.file_stem().is_some_and(|s| s == "input"))
-        .ok_or("no input.* file")?;
-    let input = fs::read(&input_file).map_err(|e| format!("input: {e}"))?;
+    let input = source_bytes(dir)?;
     let head = polylogue_sources::document::Head::new(&input[..input.len().min(64)]);
     if !(spec.recognize)(path, &head) {
         return Err(format!("{} does not recognize {}", origin, path.display()));
@@ -51,6 +45,16 @@ pub(super) fn parse_case(origin: &str, dir: &Path) -> Result<polylogue_sources::
         ));
     }
     Ok(step)
+}
+
+pub(super) fn source_bytes(dir: &Path) -> Result<Vec<u8>, String> {
+    let input_file = fs::read_dir(dir)
+        .map_err(|error| error.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.file_stem().is_some_and(|stem| stem == "input"))
+        .ok_or("no input.* file")?;
+    fs::read(input_file).map_err(|error| format!("input: {error}"))
 }
 
 fn run_case(origin: &str, dir: &Path) -> Result<(), String> {
