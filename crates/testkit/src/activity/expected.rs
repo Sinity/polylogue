@@ -61,7 +61,6 @@ impl Activity {
         let mut links = Vec::new();
         for (index, transcript) in self.sessions.iter().enumerate() {
             let main = format!("claude-code:{}", transcript.session);
-            let side = format!("{main}/sidechain");
             let mut own = Vec::new();
             let mut side_own = Vec::new();
             for entry in &transcript.entries {
@@ -99,7 +98,8 @@ impl Activity {
                     read,
                 });
             }
-            if !side_own.is_empty() {
+            if let Some(first) = transcript.entries.iter().find(|entry| entry.sidechain) {
+                let side = format!("{main}~side-{}", first.uuid);
                 sessions.push(SessionView {
                     id: side.clone(),
                     kind: SessionKind::Sidechain,
