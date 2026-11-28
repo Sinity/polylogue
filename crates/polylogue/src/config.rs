@@ -181,14 +181,13 @@ pub struct ProcessInputs {
     pub output: OutputConfig,
     pub clock: WallClock,
     pub identity: Option<Identity>,
-    pub workers: Option<usize>,
-    pub memory_bytes: Option<u64>,
+    pub allowance: polylogue_engine::resources::ProcessAllowance,
     pub cwd: Option<PathBuf>,
 }
 impl ProcessInputs {
     pub fn capture() -> Self {
         let environment = EnvSnapshot::capture();
-        let (workers, memory_bytes) = process_allowance();
+        let allowance = polylogue_engine::resources::ProcessAllowance::capture();
         let output = OutputConfig::new(
             std::io::stdout().is_terminal(),
             std::io::stderr().is_terminal(),
@@ -200,86 +199,11 @@ impl ProcessInputs {
             output,
             clock: WallClock::new(jiff::Timestamp::now),
             identity: None,
-            workers,
-            memory_bytes,
+            allowance,
             cwd: std::env::current_dir().ok(),
         }
     }
 }
-/// What this process may use: its cores (physical cores within its CPU
-/// affinity, at most its control groups' CPU quota) and its memory (what
-/// the system has available now, at most its control groups' limit).
-fn process_allowance() -> (Option<usize>, Option<u64>) {
-    let mut workers =
-        physical_cores().or_else(|| std::thread::available_parallelism().ok().map(usize::from));
-    let mut bytes = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|memory| {
-            memory.lines().find_map(|line| {
-                let mut fields = line.split_whitespace();
-                if fields.next()? != "MemAvailable:" {
-                    return None;
-                }
-                fields.next()?.parse::<u64>().ok()?.checked_mul(1024)
-            })
-        });
-    if let Ok(groups) = std::fs::read_to_string("/proc/self/cgroup")
-        && let Some(group) = groups.lines().find_map(|line| line.strip_prefix("0::"))
-    {
-        let root = Path::new("/sys/fs/cgroup");
-        let path = root.join(group.trim_start_matches('/'));
-        for parent in path
-            .ancestors()
-            .take_while(|parent| parent.starts_with(root))
-        {
-            if let Ok(limit) = std::fs::read_to_string(parent.join("memory.max"))
-                && let Ok(limit) = limit.trim().parse::<u64>()
-            {
-                bytes = Some(bytes.map_or(limit, |bytes| bytes.min(limit)));
-            }
-            if let Ok(limit) = std::fs::read_to_string(parent.join("cpu.max")) {
-                let mut fields = limit.split_whitespace();
-                if let (Some(quota), Some(period)) = (fields.next(), fields.next())
-                    && let (Ok(quota), Ok(period)) = (quota.parse::<u64>(), period.parse::<u64>())
-                    && period > 0
-                {
-                    let cpus = (quota / period).max(1) as usize;
-                    workers = Some(workers.map_or(cpus, |workers| workers.min(cpus)));
-                }
-            }
-        }
-    }
-    (workers, bytes)
-}
-
-/// The physical cores among the CPUs this process may run on: hardware
-/// threads of one core share its execution units, so a second worker on a
-/// core adds little.
-fn physical_cores() -> Option<usize> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let allowed = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
-    let mut cores = std::collections::BTreeSet::new();
-    for range in allowed.trim().split(',') {
-        let (first, last) = match range.split_once('-') {
-            Some((first, last)) => (first.parse::<usize>().ok()?, last.parse::<usize>().ok()?),
-            None => {
-                let cpu = range.parse::<usize>().ok()?;
-                (cpu, cpu)
-            }
-        };
-        for cpu in first..=last {
-            let siblings = std::fs::read_to_string(format!(
-                "/sys/devices/system/cpu/cpu{cpu}/topology/core_cpus_list"
-            ))
-            .ok()?;
-            cores.insert(siblings.trim().to_owned());
-        }
-    }
-    (!cores.is_empty()).then_some(cores.len())
-}
-
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub home: PathBuf,
@@ -632,7 +556,8 @@ impl Startup {
             })
         })?;
         let workers = process
-            .workers
+            .allowance
+            .worker_limit(None)
             .ok_or_else(|| Error::Invalid("the process CPU allowance is unavailable".into()))?;
         let DeploymentFile {
             overrides,
@@ -708,9 +633,7 @@ impl Startup {
             process.clock.clone(),
         )
         .map_err(|error| Error::Invalid(error.to_string()))?
-        .with_memory_budget(polylogue_store::archive::MemoryBudget::from_allowance(
-            process.memory_bytes.unwrap_or(4 << 30),
-        ));
+        .with_memory_budget(process.allowance.memory_budget());
         let config = Arc::new(Config {
             paths: client.paths.clone(),
             archive: client.archive.clone(),

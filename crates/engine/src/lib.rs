@@ -18,6 +18,7 @@ mod local_files;
 pub mod pool;
 pub mod read;
 pub mod repo_lookup;
+pub mod resources;
 mod watch;
 
 use databases::Databases;
@@ -726,7 +727,14 @@ impl Engine {
         let config = config.with_memory_budget(budget);
         let archive = archive.with_memory_budget(config.memory_budget);
         let writer = Writer::start(&archive)?;
-        Self::with_writer(config, archive, writer)
+        let engine = Self::with_writer(config, archive, writer)?;
+        polylogue_store::log!(
+            info,
+            "engine: {} parse workers, {} byte memory budget",
+            engine.config.workers,
+            engine.archive.memory_budget().total()
+        );
+        Ok(engine)
     }
 
     fn with_writer(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {

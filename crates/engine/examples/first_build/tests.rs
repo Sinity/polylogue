@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn a_first_build_sizes_its_budget_within_the_process_allowance() {
+    let root = tempfile::tempdir().unwrap();
+    for (cores, memory, requested, workers, budget) in [
+        (24, 8u64 << 30, None, 16, 6 << 30),
+        (24, 8 << 30, Some(4), 4, 6 << 30),
+        (2, 8 << 30, Some(8), 2, 6 << 30),
+        (24, 1 << 30, Some(8), 2, 768 << 20),
+    ] {
+        let allowance = ProcessAllowance {
+            cores: Some(cores),
+            memory_bytes: Some(memory),
+        };
+        let config = measurement_config(root.path().into(), allowance, requested);
+        assert_eq!(config.workers, workers);
+        assert_eq!(config.memory_budget.total(), budget);
+    }
+}
+
+#[test]
 fn missing_or_bad_proc_readings_stay_unknown_and_measured_zero_stays_zero() {
     let io = Some("read_bytes: 0\nwrite_bytes: 4096\nwchar: broken\n");
     assert_eq!(io_count(io, "read_bytes:"), Some(0));
@@ -129,7 +148,11 @@ fn sample_candidates_equal_engine_discovery() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
-    let mut config = measurement_config(home.clone());
+    let allowance = ProcessAllowance {
+        cores: Some(1),
+        memory_bytes: None,
+    };
+    let mut config = measurement_config(home.clone(), allowance, None);
     config.tool_dirs = [
         ("CLAUDE_CONFIG_DIR".to_owned(), claude.clone()),
         ("CODEX_HOME".to_owned(), codex.clone()),
@@ -176,7 +199,7 @@ fn sample_candidates_equal_engine_discovery() {
         assert_eq!(input.bytes, fs::metadata(&to).unwrap().len());
     }
     let mut again: Vec<(PathBuf, &str)> =
-        polylogue_engine::collect::scan(&measurement_config(sample.clone()))
+        polylogue_engine::collect::scan(&measurement_config(sample.clone(), allowance, None))
             .0
             .into_iter()
             .map(|found| {

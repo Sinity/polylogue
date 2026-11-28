@@ -21,8 +21,10 @@ fn startup(home: &ClaudeHome) -> crate::config::Startup {
             machine: "synthetic-machine".into(),
             host: "synthetic-host".into(),
         }),
-        memory_bytes: Some(4 << 30),
-        workers: Some(1),
+        allowance: polylogue_engine::resources::ProcessAllowance {
+            cores: Some(1),
+            memory_bytes: Some(4 << 30),
+        },
         cwd: Some(home.dir.path().into()),
     };
     Client::load(

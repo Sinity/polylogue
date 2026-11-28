@@ -6,6 +6,7 @@
 //! ```
 //!
 //! `--max-rss-mb N` fails the run when its peak resident memory exceeds N.
+//! `--workers N` caps the number of workers for a controlled run.
 //!
 //! `first_build --list-inputs --home <dir>` prints, one JSON line each, the
 //! files the engine's discovery finds under `<dir>` and the tools' own root
@@ -45,8 +46,8 @@
 //! first_build --shape codex --generate-mb 4000 --largest-mb 600 --from-record --dir <scratch>
 //! ```
 
-use polylogue_engine::{Config, Engine};
-use polylogue_store::Archive;
+use polylogue_engine::{Config, Engine, resources::ProcessAllowance};
+use polylogue_store::{Archive, archive::MemoryBudget};
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -633,13 +634,14 @@ fn main() {
     if args.iter().any(|arg| arg == "--generate-only") {
         return;
     }
+    let allowance = ProcessAllowance::capture();
     if args.iter().any(|arg| arg == "--capture-only") {
-        capture_only(&home, &dir.join("archive")).unwrap();
+        capture_only(&home, &dir.join("archive"), allowance.memory_budget()).unwrap();
         return;
     }
     let from_record = args.iter().any(|arg| arg == "--from-record");
     if from_record {
-        capture_only(&home, &dir.join("archive")).unwrap();
+        capture_only(&home, &dir.join("archive"), allowance.memory_budget()).unwrap();
         for suffix in ["", "-wal", "-shm"] {
             let _ = fs::remove_file(dir.join(format!("archive/index.db{suffix}")));
         }
@@ -649,17 +651,13 @@ fn main() {
     let started = Instant::now();
     let root = dir.join("archive");
     let (archive, _lock) = Archive::open_or_create(&root).unwrap();
-    let mut config = measurement_config(home);
-    // The measured tree is exactly `--home`; the tools' own directory
-    // variables point at the real one.
-    config.tool_dirs.clear();
+    let requested_workers = arg("--workers").map(|value| value.parse().expect("--workers N"));
+    let mut config = measurement_config(home, allowance, requested_workers);
     // The stored corpus is the record; its files are not discovered again.
     config.reads_sources = !from_record;
     let input = input_size(&config);
-    if let Some(w) = arg("--workers") {
-        config.workers = w.parse().unwrap();
-    }
     let workers = config.workers;
+    let memory_budget_bytes = config.memory_budget.total();
     let mut engine = Engine::new(config, archive.clone()).unwrap();
     let setup_seconds = started.elapsed().as_secs_f64();
     let ingest_started = Instant::now();
@@ -729,6 +727,7 @@ fn main() {
         "{}",
         serde_json::json!({
             "workers": workers,
+            "memory_budget_bytes": memory_budget_bytes,
             "inputs": pass.inputs_changed,
             "input_mb": input as f64 / 1e6,
             "seconds": secs,
@@ -783,10 +782,11 @@ fn main() {
 }
 
 /// Prepare a stored corpus without paying for an initial parse before measuring a rebuild.
-fn capture_only(home: &Path, root: &Path) -> polylogue_store::Result<()> {
+fn capture_only(home: &Path, root: &Path, budget: MemoryBudget) -> polylogue_store::Result<()> {
     use polylogue_store::{Batch, Change, InputKey, Observation, Writer};
     use std::os::unix::ffi::OsStrExt as _;
     let (archive, _lock) = Archive::open_or_create(root)?;
+    let archive = archive.with_memory_budget(budget);
     let mut writer = Writer::start(&archive)?;
     let (mut inputs, mut bytes) = (0_u64, 0_u64);
     let mut files = Vec::new();
@@ -969,7 +969,7 @@ fn default_layout(config: &Config, path: &Path) -> Option<PathBuf> {
 /// Discovery as the daemon's would be: `home` and the tools' own root
 /// variables from the environment.
 fn discovery_config(home: PathBuf) -> Config {
-    let mut config = measurement_config(home);
+    let mut config = measurement_config(home, ProcessAllowance::capture(), None);
     config.tool_dirs = polylogue_sources::origin::variable_roots()
         .into_iter()
         .filter_map(|(variable, _)| {
@@ -980,18 +980,23 @@ fn discovery_config(home: PathBuf) -> Config {
     config
 }
 
-fn measurement_config(home: std::path::PathBuf) -> Config {
+fn measurement_config(
+    home: PathBuf,
+    allowance: ProcessAllowance,
+    requested_workers: Option<usize>,
+) -> Config {
     Config::new(
         home,
         Default::default(),
         "measurement-machine".into(),
         "measurement-host".into(),
-        std::thread::available_parallelism()
-            .map(usize::from)
+        allowance
+            .worker_limit(requested_workers)
             .expect("CPU allowance"),
         polylogue_model::WallClock::new(jiff::Timestamp::now),
     )
     .expect("measurement configuration")
+    .with_memory_budget(allowance.memory_budget())
 }
 
 /// One completed build's database after its committed WAL was copied home.
