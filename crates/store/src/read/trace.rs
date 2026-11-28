@@ -1,10 +1,12 @@
 //! The message's recorded source routes, without guessing a byte range or blob.
 use super::{tool_pairs::call_source, *};
+use crate::archive::writer::agreement;
 use polylogue_model::{
     Reference, Route,
     bundle::fragments::seek::SourceTextPiece,
     read::{ChainStep, Source, TraceCard},
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 row! {
     /// A reading of a message: its input and byte range, whether it is the
@@ -155,6 +157,7 @@ impl Reader<'_> {
                 reason: "record source is unavailable".into(),
             });
         }
+        let matching = matching_input_bytes(conn, &sources)?;
         for TraceSource {
             input,
             chain,
@@ -226,8 +229,47 @@ impl Reader<'_> {
                 });
             }
         }
+        card.chain.extend(matching);
         Ok(Some(card))
     }
+}
+
+fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Vec<ChainStep>> {
+    let mut readings = BTreeMap::<(&str, u64, u64), BTreeSet<i64>>::new();
+    for source in sources {
+        if source.source_end > source.source_start {
+            readings
+                .entry((&source.input, source.source_start, source.source_end))
+                .or_default()
+                .insert(source.chain);
+        }
+    }
+    let mut by_input = BTreeMap::new();
+    let mut steps = Vec::new();
+    for ((input, start, end), read_chains) in readings {
+        let agreements = match by_input.entry(input) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(agreement::recorded(conn, input)?)
+            }
+        };
+        let mut chains = BTreeSet::new();
+        for chain in &read_chains {
+            if !chains.contains(chain) {
+                chains.extend(agreements.matching_through(*chain, end));
+            }
+        }
+        chains.retain(|chain| !read_chains.contains(chain));
+        if !chains.is_empty() {
+            steps.push(ChainStep::MatchingInputBytes {
+                input: input.to_owned(),
+                chains: chains.into_iter().collect(),
+                start,
+                end,
+            });
+        }
+    }
+    Ok(steps)
 }
 
 /// The rows this module declares statements for, for the every-statement test.

@@ -683,6 +683,7 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
         lines.push(match step {
             ChainStep::Record{reference}=>format!("Record: {reference}"),
             ChainStep::InputRecord{input,chain,start,end,route,shown}=>format!("Input: {input}, chain {chain}, bytes {start}..{end}, route {}{}",route.as_str(),if *shown {" (shown source)"}else{" (additional source)"}),
+            ChainStep::MatchingInputBytes { input, chains, start, end } => format!("Matching bytes: {input}, chains {}, bytes {start}..{end}", chains.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")),
             ChainStep::StoredBytes{blob,size,offset,length,blob_offset}=>format!("Stored bytes: b3:{blob}, {size} bytes; chain offset {offset}, length {length}, blob offset {blob_offset}"),
             ChainStep::ReaderVersion{parse_version,status,parsed_upto}=>format!("Reader checkpoint: {parse_version}, {status}, parsed through byte {parsed_upto}"),
             ChainStep::Unavailable{reason}=>format!("Unavailable: {reason}"),
