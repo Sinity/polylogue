@@ -122,6 +122,40 @@ pub(crate) fn compose(context: &Context<'_>, touched: Touched) -> Result<u64> {
     Ok(work.written)
 }
 
+/// A reading's content group and its start within the decoded group.
+type ContentPlace = (i64, i64);
+
+#[derive(Default)]
+struct Located<T> {
+    at: Option<ContentPlace>,
+    value: T,
+}
+
+impl<T> Located<T> {
+    fn record(&mut self, place: ContentPlace) {
+        self.at = Some(self.at.map_or(place, |previous| previous.min(place)));
+    }
+}
+
+/// Rows with neighboring content read the same decoded group. Rows without
+/// a recorded location (such as retracted rows) are visited last, in ID order.
+fn in_content_order<T>(
+    mut rows: BTreeMap<String, Located<T>>,
+    whole: bool,
+) -> impl Iterator<Item = (String, T)> {
+    let mut ordered = Vec::new();
+    if whole {
+        ordered.extend(std::mem::take(&mut rows));
+        let place = |at: Option<ContentPlace>| at.unwrap_or((i64::MAX, i64::MAX));
+        ordered.sort_unstable_by(|(a, left), (b, right)| {
+            (place(left.at), a).cmp(&(place(right.at), b))
+        });
+    }
+    rows.into_iter()
+        .chain(ordered)
+        .map(|(id, row)| (id, row.value))
+}
+
 /// Each input's reading of a shown message: that of the newest of its
 /// chains holding it, without a content-named message an input's newer
 /// chain, read to its end, no longer holds (`gone` says whether it does).
@@ -392,31 +426,46 @@ impl<'c> Work<'_, 'c> {
             shown_whole.insert(stated.clone());
             shown_whole.insert(self.ids.session(stated)?);
         }
-        let mut message_ids = BTreeSet::new();
-        let mut event_work = events;
+        let mut message_ids = BTreeMap::<String, Located<()>>::new();
+        let mut event_work: BTreeMap<_, Located<()>> = events
+            .into_iter()
+            .map(|event| (event, Located::default()))
+            .collect();
         let mut link_work = links;
         for (_, message) in &messages {
-            message_ids.insert(self.ids.message(message)?);
+            message_ids.entry(self.ids.message(message)?).or_default();
         }
         let mut whole_sessions = Vec::new();
         for session in &shown_whole {
             let stated = self.ids.stated(session)?;
             for id in &stated {
-                for message in self
+                for row in self
                     .tx()
-                    .prepare_cached("SELECT message_id FROM message_parse WHERE session_id=?1")?
-                    .query_map([id], |row| row.get::<_, String>(0))?
+                    .prepare_cached(
+                        "SELECT message_id,content_group,content_start FROM message_parse
+                         WHERE session_id=?1",
+                    )?
+                    .query_map([id], |r| <(String, i64, i64)>::try_from(r))?
                 {
-                    message_ids.insert(self.ids.message(&message?)?);
+                    let (message, group, start) = row?;
+                    message_ids
+                        .entry(self.ids.message(&message)?)
+                        .or_default()
+                        .record((group, start));
                 }
                 for row in self
                     .tx()
                     .prepare_cached(
-                        "SELECT session_id,event_id FROM event_parse WHERE session_id=?1",
+                        "SELECT session_id,event_id,content_group,content_start FROM event_parse
+                         WHERE session_id=?1",
                     )?
-                    .query_map([id], |row| <(Option<String>, String)>::try_from(row))?
+                    .query_map([id], |r| <(Option<String>, String, i64, i64)>::try_from(r))?
                 {
-                    event_work.insert(row?);
+                    let (session, event, group, start) = row?;
+                    event_work
+                        .entry((session, event))
+                        .or_default()
+                        .record((group, start));
                 }
                 for row in self
                     .tx()
@@ -435,7 +484,7 @@ impl<'c> Work<'_, 'c> {
                 )?
                 .query_map([session], |row| row.get::<_, String>(0))?
             {
-                message_ids.insert(message?);
+                message_ids.entry(message?).or_default();
             }
             whole_sessions.push(session.clone());
         }
@@ -444,20 +493,26 @@ impl<'c> Work<'_, 'c> {
             session_work.insert(self.ids.session(stated)?);
             session_work.insert(stated.clone());
         }
-        for message in &message_ids {
-            if let Some(session) = self.compose_message(message)? {
+        for (message, ()) in in_content_order(message_ids, !whole.is_empty()) {
+            if let Some(session) = self.compose_message(&message)? {
                 session_work.insert(session);
             }
         }
         self.pair_calls(calls)?;
-        event_work.append(&mut std::mem::take(&mut self.events));
-        let mut shown_events = BTreeMap::<String, BTreeSet<String>>::new();
-        for (session, event) in event_work {
+        for event in std::mem::take(&mut self.events) {
+            event_work.entry(event).or_default();
+        }
+        let mut shown_events = BTreeMap::<String, Located<BTreeSet<String>>>::new();
+        for ((session, event), location) in event_work {
             let (shown, stated) = self.shown_event_id(&event)?;
             if let Some(session) = session {
                 session_work.insert(self.ids.session(&session)?);
             }
-            shown_events.entry(shown).or_default().extend(stated);
+            let shown = shown_events.entry(shown).or_default();
+            if let Some(place) = location.at {
+                shown.record(place);
+            }
+            shown.value.extend(stated);
         }
         for session in &whole_sessions {
             // An event a session shows that no reading states any more.
@@ -469,10 +524,10 @@ impl<'c> Work<'_, 'c> {
                 .query_map([session], |row| row.get::<_, String>(0))?
             {
                 let id = id?;
-                shown_events.entry(id.clone()).or_default().insert(id);
+                shown_events.entry(id.clone()).or_default().value.insert(id);
             }
         }
-        for (shown, stated) in shown_events {
+        for (shown, stated) in in_content_order(shown_events, !whole.is_empty()) {
             self.compose_event(&shown, &stated)?;
         }
         let mut shown_links = BTreeMap::<Vec<u8>, BTreeSet<Vec<u8>>>::new();
@@ -1477,14 +1532,28 @@ impl<'c> Work<'_, 'c> {
                 .iter()
                 .find(|r| r.event_id == stated)
                 .map(|r| r.piece),
-            None => self
-                .tx()
-                .prepare_cached(
-                    "SELECT content_group,content_start,content_length,data_length FROM event_parse
-                     WHERE event_id=?1 LIMIT 1",
-                )?
-                .query_row([stated], |r| crate::content::Piece::of(r, 0))
-                .optional()?,
+            None => {
+                type Stored = (Option<String>, Option<String>, crate::content::Piece);
+                let reading: Option<Stored> = self
+                    .tx()
+                    .prepare_cached(
+                        "SELECT session_id,after_message_id,content_group,content_start,
+                                content_length,data_length FROM event_parse WHERE event_id=?1 LIMIT 1",
+                    )?
+                    .query_row([stated], |r| {
+                        Ok((r.get(0)?, r.get(1)?, crate::content::Piece::of(r, 2)?))
+                    })
+                    .optional()?;
+                let Some((Some(session), after, piece)) = reading else {
+                    return Ok((stated.to_owned(), ids));
+                };
+                // These coordinates are also stored in the body. Only a
+                // rewrite needs the body to determine its shown ID.
+                if self.ids.moved_event(&session, after.as_deref())?.is_none() {
+                    return Ok((stated.to_owned(), ids));
+                }
+                Some(piece)
+            }
         };
         let event = piece
             .map(|piece| readings::read_event(self.tx(), &mut self.reader, piece))
