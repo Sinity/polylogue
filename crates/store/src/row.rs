@@ -145,6 +145,14 @@ impl<R> Statement<R> {
         }
     }
 
+    pub(crate) fn at_source(&self, source: crate::source::Source) -> Self {
+        Self {
+            name: self.name,
+            sql: Cow::Owned(source.sql(self.sql())),
+            row: PhantomData,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         self.name
     }
@@ -337,6 +345,15 @@ impl Check<'_> {
     pub(crate) fn row<R: Row>(&mut self) {
         for statement in R::STATEMENTS {
             self.checked += 1;
+            let source_statement;
+            let statement = if statement.sql().contains("@source.") {
+                let source =
+                    crate::source::Source::reading(self.conn).expect("read statement database");
+                source_statement = statement.at_source(source);
+                &source_statement
+            } else {
+                statement
+            };
             let checked = match self.conn.prepare(statement.sql()) {
                 Err(error) => Err(format!("{} does not prepare: {error}", statement.name())),
                 Ok(prepared) if prepared.column_count() > 0 => {

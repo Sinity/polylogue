@@ -208,17 +208,19 @@ pub(crate) trait Columns {
     fn id<T: StoredId>(&self, column: usize) -> rusqlite::Result<T>;
     fn optional_id<T: StoredId>(&self, column: usize) -> rusqlite::Result<Option<T>>;
     fn hash(&self, column: usize) -> rusqlite::Result<[u8; 32]>;
-    fn optional_hash(&self, column: usize) -> rusqlite::Result<Option<[u8; 32]>>;
     fn time_ms(&self, column: usize) -> rusqlite::Result<Timestamp>;
     fn optional_time_ms(&self, column: usize) -> rusqlite::Result<Option<Timestamp>>;
 }
 
-fn decode_name<T: polylogue_model::StoredName>(column: usize, name: String) -> rusqlite::Result<T> {
+pub(crate) fn decode_name<T: polylogue_model::StoredName>(
+    column: usize,
+    name: String,
+) -> rusqlite::Result<T> {
     T::from_name(&name)
         .ok_or_else(|| unreadable(column, rusqlite::types::Type::Text, Unreadable::Name(name)))
 }
 
-fn decode_id<T: StoredId>(column: usize, text: String) -> rusqlite::Result<T> {
+pub(crate) fn decode_id<T: StoredId>(column: usize, text: String) -> rusqlite::Result<T> {
     T::parse_stored(&text).map_err(|error| {
         unreadable(
             column,
@@ -228,14 +230,14 @@ fn decode_id<T: StoredId>(column: usize, text: String) -> rusqlite::Result<T> {
     })
 }
 
-fn decode_hash(column: usize, bytes: Vec<u8>) -> rusqlite::Result<[u8; 32]> {
+pub(crate) fn decode_hash(column: usize, bytes: Vec<u8>) -> rusqlite::Result<[u8; 32]> {
     let len = bytes.len();
     bytes
         .try_into()
         .map_err(|_| unreadable(column, rusqlite::types::Type::Blob, Unreadable::Hash(len)))
 }
 
-fn decode_time(column: usize, ms: i64) -> rusqlite::Result<Timestamp> {
+pub(crate) fn decode_time(column: usize, ms: i64) -> rusqlite::Result<Timestamp> {
     Timestamp::from_unix_ms(ms)
         .ok_or_else(|| unreadable(column, rusqlite::types::Type::Integer, Unreadable::Time(ms)))
 }
@@ -262,11 +264,6 @@ impl Columns for rusqlite::Row<'_> {
     }
     fn hash(&self, column: usize) -> rusqlite::Result<[u8; 32]> {
         decode_hash(column, self.get(column)?)
-    }
-    fn optional_hash(&self, column: usize) -> rusqlite::Result<Option<[u8; 32]>> {
-        self.get::<_, Option<Vec<u8>>>(column)?
-            .map(|bytes| decode_hash(column, bytes))
-            .transpose()
     }
     fn time_ms(&self, column: usize) -> rusqlite::Result<Timestamp> {
         decode_time(column, self.get(column)?)

@@ -4,6 +4,8 @@
 //! directly from their committed body; restored records apply recorded
 //! effects without selecting targets, families or claims again.
 mod records;
+#[cfg(test)]
+pub(crate) use records::declared_rows;
 pub(crate) use records::{delivery_events_from, insert_kept};
 
 use crate::source::Source;

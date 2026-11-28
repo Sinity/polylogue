@@ -66,7 +66,6 @@ fn readable_stored_values_decode_and_null_stays_absent() {
         read(&null, |row| row.optional_id::<SessionId>(0)).unwrap(),
         None
     );
-    assert_eq!(read(&null, |row| row.optional_hash(0)).unwrap(), None);
     assert_eq!(read(&null, |row| row.optional_time_ms(0)).unwrap(), None);
     assert_eq!(
         read(&one("1700000000000"), |row| row.time_ms(0)).unwrap(),
