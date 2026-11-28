@@ -4,13 +4,12 @@
     "used": {
       "inter_agent_communication_metadata": 1,
       "response_item/agent_message": 1,
-      "response_item/message": 2,
+      "response_item/message": 3,
       "session_meta": 1
     },
     "unreadable": {},
     "skipped": {
       "compacted: copied from the parent thread, which stores it": 1,
-      "response_item/message: copied from the parent thread, which stores it": 1,
       "turn_context: copied from the parent thread, which stores it": 1
     },
     "unread_fields": {
@@ -111,7 +110,7 @@
     ],
     "links": [
       {
-        "branch_point": "codex:msg_p2",
+        "branch_point": "codex:019a0000-0000-7000-8000-0000000000aa~user-99076a96f0882f3f-0",
         "child": "codex:019a0000-0000-7000-8000-000000000001",
         "evidence": "parent_thread_id",
         "kind": "spawn",
@@ -140,6 +139,26 @@
           "at_precision": "instant"
         },
         "offset": 1217
+      },
+      {
+        "end": 1614,
+        "id_kind": "content",
+        "message": {
+          "at": "2026-03-01T10:00:05Z",
+          "blocks": [
+            {
+              "text": "copied text that carries no ID",
+              "type": "text"
+            }
+          ],
+          "id": "codex:019a0000-0000-7000-8000-0000000000aa~user-99076a96f0882f3f-0",
+          "prompt_kind": "prose",
+          "role": "user",
+          "session": "codex:019a0000-0000-7000-8000-0000000000aa",
+          "at_quality": "intrinsic",
+          "at_precision": "instant"
+        },
+        "offset": 1422
       },
       {
         "end": 1975,

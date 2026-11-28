@@ -527,6 +527,8 @@ fn a_subagents_copied_history_is_stored_once_in_the_parent() {
     ];
     let mut parser_state = ParserState::default();
     let step = run(&rollout(), &mut parser_state, &jsonl(&records), 0).unwrap();
+    let settled = crate::chain_names::tests::settled(&[step]);
+    let step = &settled[0];
     assert_eq!(
         step.output.prefix_copies,
         [polylogue_model::PrefixCopy {
@@ -535,24 +537,22 @@ fn a_subagents_copied_history_is_stored_once_in_the_parent() {
             explicit_members: false,
         }]
     );
-    let msgs = final_messages(std::slice::from_ref(&step));
-    let placed: Vec<_> = msgs
+    let placed: Vec<_> = step
+        .output
+        .messages
         .iter()
-        .map(|m| {
-            (
-                m.id.native().as_str().to_owned(),
-                m.session.native().as_str().to_owned(),
-            )
-        })
+        .map(|row| (row.message.text(), row.message.session.native().as_str()))
         .collect();
     assert_eq!(
         placed,
         [
-            ("msg_p2".into(), PARENT.into()),
-            ("msg_c1".into(), THREAD.into())
+            ("parent answer".to_owned(), PARENT),
+            ("copied without an id".to_owned(), PARENT),
+            ("your task".to_owned(), THREAD),
         ]
     );
-    assert_eq!(step.counts.skipped.values().sum::<u64>(), 2);
+    assert_eq!(step.output.messages[1].id_kind, IdKind::Content);
+    assert_eq!(step.counts.skipped.values().sum::<u64>(), 1);
     let session = &step.output.sessions[0];
     assert_eq!(session.kind, SessionKind::Subagent);
     assert_eq!(session.title.as_ref().unwrap().text, "Volta");
@@ -562,8 +562,8 @@ fn a_subagents_copied_history_is_stored_once_in_the_parent() {
     assert_eq!(spawn.kind, LinkKind::Spawn);
     assert_eq!(spawn.parent.native().as_str(), PARENT);
     assert_eq!(
-        spawn.branch_point.as_ref().unwrap().native().as_str(),
-        "msg_p2"
+        spawn.branch_point.as_ref(),
+        Some(&step.output.messages[1].message.id)
     );
 }
 

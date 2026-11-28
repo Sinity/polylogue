@@ -17,6 +17,7 @@
         "at": "2026-08-01T10:00:02Z",
         "data": {
           "created_at": "2026-08-01T10:00:00Z",
+          "name": "",
           "title": "Origin capability matrix",
           "updated_at": "2026-08-01T10:00:02Z",
           "uuid": "origin-matrix-claude-ai"
@@ -24,7 +25,7 @@
         "kind": "conversation_settings",
         "range": [
           3,
-          326
+          340
         ],
         "session": "claude-ai:origin-matrix-claude-ai",
         "at_quality": "intrinsic",
@@ -34,7 +35,7 @@
     "links": [],
     "messages": [
       {
-        "end": 326,
+        "end": 340,
         "message": {
           "at": "2026-08-01T10:00:01Z",
           "blocks": [

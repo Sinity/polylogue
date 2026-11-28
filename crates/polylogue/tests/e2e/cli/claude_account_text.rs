@@ -156,7 +156,21 @@ fn account_and_project_text_import_without_turns_or_invented_document_authorship
     ] {
         std::fs::write(source.join(name), serde_json::to_vec(&value).unwrap()).unwrap();
     }
-    std::fs::write(source.join("conversations.json"),r#"[{"uuid":"old-conversation","name":"Existing conversation","chat_messages":[{"uuid":"old-message","sender":"human","text":"Existing conversation text."}]}]"#).unwrap();
+    let conversation = r#"[{
+        "uuid": "old-conversation",
+        "name": "Existing conversation",
+        "chat_messages": [{
+            "uuid": "old-message",
+            "sender": "human",
+            "text": "Existing conversation text.",
+            "attachments": [
+                {"file_name": "upload.txt", "file_size": 100, "file_type": "text/plain",
+                 "extracted_content": "Words extracted from the upload."},
+                {"file_name": "empty.txt", "extracted_content": ""}
+            ]
+        }]
+    }]"#;
+    std::fs::write(source.join("conversations.json"), conversation).unwrap();
     let archive = dir.path().join("archive");
     let config = dir.path().join("config");
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
@@ -165,6 +179,16 @@ fn account_and_project_text_import_without_turns_or_invented_document_authorship
     let _ = import_report(&imported);
     let old = messages(&env, "claude-ai:old-conversation");
     assert_eq!(old[0]["blocks"][0]["text"], "Existing conversation text.");
+    assert_eq!(old[0]["blocks"][1]["name"], "upload.txt");
+    assert_eq!(old[0]["blocks"][2]["name"], "empty.txt");
+    let attachment = "document:claude-ai:attachment:16:old-conversation:11:old-message:0";
+    let extracted = document(&env, attachment);
+    assert_eq!(
+        extracted["blocks"][0]["text"],
+        "Words extracted from the upload."
+    );
+    assert_eq!(extracted["metadata"]["message"], "claude-ai:old-message");
+    assert_eq!(extracted["metadata"]["attachment_position"], 0);
     let documents = cli(
         &env,
         &[
@@ -277,10 +301,11 @@ fn account_and_project_text_import_without_turns_or_invented_document_authorship
     std::fs::remove_dir_all(&source).unwrap();
     polylogue_testkit::delete_index(&archive);
     let daemon = start_daemon(&env);
-    wait_status(&env, |s| s["store"]["documents"].as_u64() == Some(4));
+    wait_status(&env, |s| s["store"]["documents"].as_u64() == Some(5));
     let after = cli(&env, &["--json", reference, "read"]);
     assert!(after.status.success(), "{after:?}");
     assert_eq!(document(&env, reference), before);
+    assert_eq!(document(&env, attachment), extracted);
     drop(daemon);
 }
 

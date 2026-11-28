@@ -9,7 +9,7 @@
 //! a success.
 
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 parser_modules! {}
 
@@ -41,6 +41,9 @@ fn content_block(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Block {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_default()
                 .to_owned(),
+        },
+        "code" if item.str("code").is_some() => Block::Text {
+            text: item.str("code").unwrap_or_default().to_owned(),
         },
         "input_image" | "image" => Block::Image(image(item, AttachmentDirection::Input, blobs)),
         "input_file" => Block::File(Attachment {
@@ -282,12 +285,43 @@ fn exit(code: i64) -> ToolOutcome {
     }
 }
 
-/// The value after `marker` on a header line that starts with it. The
-/// header is the lines before `Output:`; a marker inside the command's own
-/// output is not the harness speaking.
-/// The line that ends the harness header and starts the command's output.
-fn is_output_marker(line: &str) -> bool {
-    line.trim_end() == "Output:"
+/// A harness header starts at the first line. The command echo may span
+/// lines, so go past its closing quote before looking for status fields.
+fn harness_header(output: &str) -> impl Iterator<Item = &str> {
+    let mut lines = output.lines().peekable();
+    if lines
+        .peek()
+        .is_some_and(|line| line.starts_with("Command: "))
+    {
+        let first = lines.next().unwrap_or_default();
+        if !first.trim_end().ends_with('\'') {
+            while lines.peek().is_some_and(|line| {
+                !line.starts_with("Chunk ID: ") && !line.starts_with("Wall time: ")
+            }) {
+                if lines
+                    .next()
+                    .is_some_and(|line| line.trim_end().ends_with('\''))
+                {
+                    break;
+                }
+            }
+        }
+    }
+    lines.take_while(|line| {
+        [
+            "Chunk ID: ",
+            "Wall time: ",
+            "Process exited with code ",
+            "Process running with session ID ",
+            "Exit code: ",
+            "Original token count: ",
+            "Total output lines: ",
+            "Script running with cell ID ",
+        ]
+        .iter()
+        .any(|marker| line.starts_with(marker))
+            || matches!(*line, "Script completed" | "Script failed")
+    })
 }
 
 fn number_after<'a>(header: &[&'a str], marker: &str) -> Option<&'a str> {
@@ -303,11 +337,7 @@ fn number_after<'a>(header: &[&'a str], marker: &str) -> Option<&'a str> {
 
 /// The outcome a tool output reports, and the command it left running.
 pub fn output_outcome(tool: &str, output: &str) -> (ToolOutcome, Option<Running>) {
-    let head: Vec<&str> = output
-        .lines()
-        .take(8)
-        .take_while(|l| !is_output_marker(l))
-        .collect();
+    let head: Vec<&str> = harness_header(output).collect();
     if let Some(code) = number_after(&head, "Process exited with code")
         .or_else(|| number_after(&head, "Exit code:"))
         .and_then(|n| n.parse().ok())
@@ -368,9 +398,7 @@ pub fn output_outcome(tool: &str, output: &str) -> (ToolOutcome, Option<Running>
 
 /// The harness header reports seconds independently of command output.
 pub fn reported_duration(output: &str) -> Option<u64> {
-    output
-        .lines()
-        .take_while(|line| !is_output_marker(line))
+    harness_header(output)
         .find_map(|line| {
             line.trim()
                 .strip_prefix("Wall time: ")

@@ -175,8 +175,19 @@ fn uploads_keep_name_size_and_extracted_text() {
     assert!(
         matches!(&blocks[1], Block::File(a) if a.name.as_deref() == Some("a.txt") && a.size == Some(5))
     );
-    assert!(matches!(&blocks[2], Block::Other { type_name, .. } if type_name == "attachment_text"));
-    assert!(matches!(&blocks[3], Block::Image(a) if a.source_id.as_deref() == Some("f-1")));
+    assert!(matches!(&blocks[2], Block::Image(a) if a.source_id.as_deref() == Some("f-1")));
+    let [row] = step.output.documents.as_slice() else {
+        panic!("the uploaded file has one supplied extraction");
+    };
+    assert_eq!(row.document.title.as_deref(), Some("a.txt"));
+    assert_eq!(
+        row.document.blocks,
+        vec![Block::Text {
+            text: "hello".into()
+        }]
+    );
+    assert_eq!(row.document.metadata["message"], "claude-ai:u1");
+    assert_eq!(row.document.metadata["attachment_position"], 0);
 }
 
 #[test]

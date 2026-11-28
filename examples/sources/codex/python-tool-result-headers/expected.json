@@ -544,18 +544,14 @@
             {
               "call_id": "call_prose_decoy",
               "outcome": {
-                "kind": "error",
-                "reason": {
-                  "detail": 1,
-                  "kind": "exit_code"
-                }
+                "kind": "unknown",
+                "reason": "status_field_unreadable"
               },
               "output": "notes follow\nExit code: 1\nWall time: 0 seconds\nOutput:\n",
-              "type": "tool_result",
-              "reported_duration_ms": 0
+              "type": "tool_result"
             }
           ],
-          "id": "codex:tool-result-headers~user-6e249fd5a7f83306-0",
+          "id": "codex:tool-result-headers~user-4d0ef71c412cb058-0",
           "prompt_kind": "harness",
           "role": "user",
           "session": "codex:tool-result-headers",

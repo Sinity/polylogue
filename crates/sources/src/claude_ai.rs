@@ -10,7 +10,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 parser_modules! {
     mod fields;
@@ -25,8 +25,9 @@ use crate::fields::{Fields, Rule};
 use crate::parse::{DocumentParser, ExtractedBlob, MessageRow, Output, Parse};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
-    Attachment, AttachmentDirection, BlobHash, Block, Event, IdKind, Json, Message, MessageId,
-    PromptKind, Role, Session, SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome,
+    Attachment, AttachmentDirection, BlobHash, Block, Document, DocumentId, DocumentPurpose,
+    DocumentRow, Event, IdKind, Json, Message, MessageId, NativeId, PromptKind, Role, Session,
+    SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -346,7 +347,7 @@ pub fn conversation(conv: &Json, sink: &mut Sink<'_>) {
             .to_owned();
         sink.records.fields(&kind, m, &MESSAGE_FIELDS);
         match message(&sid, position + 1, m, model.as_deref()) {
-            Ok((msg, id_kind)) => {
+            Ok((mut msg, id_kind)) => {
                 // Summaries are readable messages; the boundary names that
                 // message and preserves the provider's replacement context.
                 if let Some(summary) = m
@@ -436,6 +437,14 @@ pub fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                 if id_kind == IdKind::Content || stated_messages.insert(msg.id.clone()) {
                     collect_inline(m, &mut sink.out.blobs);
                     let offset = sink.position();
+                    sink.out
+                        .documents
+                        .extend(attachment_documents(m, &msg, id_kind, i, offset));
+                    // The attachment text participates in content naming and
+                    // is read from its document after the message is named.
+                    msg.blocks.retain(|block| {
+                        !matches!(block, Block::Other { type_name, .. } if type_name == "attachment_text")
+                    });
                     sink.out.messages.push(MessageRow {
                         response: None,
                         page_text: false,
@@ -794,6 +803,57 @@ fn tool_result(b: &Json, direction: AttachmentDirection) -> Block {
         data: structured,
         attachments,
     }
+}
+
+/// A provider extraction is text from a file, independent of its bytes.
+/// A filename can repeat within one upload, so preserve each source slot.
+fn attachment_documents<'a>(
+    raw: &'a Json,
+    message: &'a Message,
+    id_kind: IdKind,
+    message_position: usize,
+    offset: u64,
+) -> impl Iterator<Item = DocumentRow> + 'a {
+    raw.array("attachments")
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(move |(position, value)| {
+            let text = value
+                .str("extracted_content")
+                .filter(|text| !text.is_empty())?;
+            let session = message.session.native().as_str();
+            let item = message.id.native().as_str();
+            let name = format!(
+                "attachment:{}:{session}:{}:{item}:{position}",
+                session.len(),
+                item.len()
+            );
+            let id = DocumentId::new(message.session.origin().clone(), NativeId::new(&name).ok()?);
+            let mut document = Document::new(id, DocumentPurpose::Context);
+            document.title = value
+                .str("file_name")
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
+            document
+                .set_time(message.at, message.time_accuracy())
+                .expect("decoded message time");
+            document.metadata = serde_json::json!({
+                "session": message.session,
+                "message": (id_kind == IdKind::Native).then_some(&message.id),
+                "message_position": message_position,
+                "attachment_position": position,
+                "source_kind": "extracted_attachment",
+            });
+            document.blocks.push(Block::Text {
+                text: text.to_owned(),
+            });
+            Some(DocumentRow {
+                offset,
+                end: offset + 1,
+                document,
+            })
+        })
 }
 
 /// Uploaded files: `attachments` (with the text claude.ai extracted from
