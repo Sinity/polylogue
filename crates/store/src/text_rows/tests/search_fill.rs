@@ -132,7 +132,7 @@ fn a_build_fills_the_files_upkeep_would_write_while_it_composes() {
             [],
         )
         .unwrap();
-    fill.settle(&built).unwrap();
+    fill.settle(&built, dir.path().join("sorted")).unwrap();
     fill.wait().unwrap();
     drop(fill);
     crate::search::files::attach(&built).unwrap();
@@ -194,4 +194,111 @@ fn a_build_fills_the_files_upkeep_would_write_while_it_composes() {
             .collect::<Vec<_>>(),
         [3]
     );
+}
+
+#[test]
+fn settling_dispersed_groups_preserves_phrase_order_and_removes_stale_entries() {
+    const GROUPS: i64 = 128;
+    let id = |group, member| member * GROUPS + group + 1;
+    let dir = tempfile::tempdir().unwrap();
+    let built = open_write(&dir.path().join("built.db"), cache::SETUP).unwrap();
+    crate::schema::ensure_build_index(&built).unwrap();
+    let tx = built.unchecked_transaction().unwrap();
+    for group in 0..GROUPS {
+        let mut packer = crate::content::Packer::default();
+        let mut texts = Vec::new();
+        for member in 0..128 {
+            let words = match (group, member) {
+                (0, 2) => "linden reef linden reef",
+                (0, 96) | (1, 34) | (2, 49) => "linden reef green glass",
+                (3, 50) => "reef linden green glass",
+                _ => "juniper pine sand clay",
+            };
+            let text = format!("{words} {group} {member}");
+            let place = packer.add(text.as_bytes()).unwrap();
+            texts.push((id(group, member), text, place));
+        }
+        let groups = packer.finish().unwrap();
+        let stored = crate::content::store(&tx, groups.get(0).unwrap()).unwrap();
+        for (id, text, place) in texts {
+            assert_eq!(place.group, 0);
+            let hash = blake3::hash(text.as_bytes());
+            tx.prepare_cached(
+                "INSERT INTO text(id, hash, normalized_hash, group_id, start, length)
+                 VALUES (?1, ?2, ?2, ?3, ?4, ?5)",
+            )
+            .unwrap()
+            .execute(params![
+                id,
+                &hash.as_bytes()[..],
+                stored,
+                place.start as i64,
+                place.length as i64,
+            ])
+            .unwrap();
+        }
+    }
+    let deleted = id(2, 49);
+    let lost_output = id(1, 34);
+    tx.execute(
+        "UPDATE text SET indexed = 3 WHERE id IN (?1, ?2)",
+        [deleted, lost_output],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let settle = || {
+        let mut fill = SearchFill::start(
+            &built,
+            2 << 20,
+            &crate::cancellation::Cancellation::default(),
+        )
+        .unwrap();
+        fill.settle(&built, dir.path().join("sorted")).unwrap();
+        fill.wait().unwrap();
+    };
+    settle();
+    built
+        .execute("DELETE FROM text WHERE id = ?1", [deleted])
+        .unwrap();
+    built.execute("UPDATE text SET indexed = 3", []).unwrap();
+    built
+        .execute("UPDATE text SET indexed = 1 WHERE id = ?1", [lost_output])
+        .unwrap();
+    // The same text is due in both indexes, on opposite sides of the old
+    // text-key windows. It must be folded once and kept when reopened.
+    #[cfg(feature = "faults")]
+    crate::fault::arm(
+        "search.build.fold_text",
+        &id(0, 96).to_string(),
+        crate::fault::Action::Fail,
+        1,
+        1,
+    );
+    settle();
+    // Reopening a complete fill leaves each committed entry as it was.
+    settle();
+    #[cfg(feature = "faults")]
+    crate::fault::clear();
+    crate::search::files::attach(&built).unwrap();
+    let phrase_ids = |index| {
+        ranked(&built, index, "\"linden reef\"")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        phrase_ids(SnippetIndex::Prose),
+        [id(0, 2), lost_output, id(0, 96)]
+    );
+    assert_eq!(phrase_ids(SnippetIndex::Output), [id(0, 2), id(0, 96)]);
+    for (table, count, green) in [("text_fts", 16_383, 3), ("output_fts", 16_382, 2)] {
+        assert_eq!(
+            vocabulary(&built, table)
+                .into_iter()
+                .find(|(term, _, _)| term == "green"),
+            Some(("green".into(), green, green))
+        );
+        assert_eq!(super::entries(&built, table), count);
+    }
 }

@@ -44,7 +44,8 @@ fn membership(index: &Connection, id: i64, bits: i64) {
 }
 
 fn finish(index: &Connection, mut fill: SearchFill) {
-    fill.settle(index).unwrap();
+    let sorted = std::path::Path::new(index.path().unwrap()).with_file_name("sorted");
+    fill.settle(index, sorted).unwrap();
     fill.wait().unwrap();
 }
 
