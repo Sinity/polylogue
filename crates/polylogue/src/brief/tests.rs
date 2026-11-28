@@ -145,6 +145,60 @@ fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
     );
 }
 
+#[test]
+fn recall_with_no_exact_hit_says_semantic_search_is_off() {
+    use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new(dir.path()).unwrap();
+    let session = fixture
+        .session(SessionFacts {
+            id: "test:s1",
+            ..Default::default()
+        })
+        .unwrap();
+    fixture
+        .message(
+            session,
+            MessageFacts {
+                id: "m1",
+                role: "user",
+                written_by: "human",
+                text: Some("check the quokka migration"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let brief = prepare(
+        BriefContext {
+            reader: &reader,
+            pending_deliveries: &[],
+            delivery_id: "d1",
+            context: &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
+            ranking_identity: None,
+            near: None,
+        },
+        &SharedScopeIndex::default(),
+        &[],
+        &Ask::Words {
+            text: "wombat".into(),
+            cwd: None,
+            for_session: None,
+            cursor: None,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let search = brief.search_summary.unwrap();
+    assert_eq!(search.indexes, ["prose", "output"]);
+    assert_eq!(search.hits, 0);
+    assert_eq!(
+        brief.text.lines().find(|line| line.contains("semantic")),
+        Some("semantic search is off, so related work under other wording may exist")
+    );
+}
+
 const T0: i64 = 1_790_856_000_000;
 
 /// A directory with one session that edited a file, failed `cargo test`,

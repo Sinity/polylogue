@@ -51,6 +51,7 @@ pub(super) struct Roots {
     watcher: RecommendedWatcher,
     active: BTreeMap<PathBuf, bool>,
     changes: Arc<Mutex<Changes>>,
+    deferred: Changes,
     retry: bool,
 }
 
@@ -70,6 +71,7 @@ impl Roots {
             watcher,
             active: BTreeMap::new(),
             changes,
+            deferred: Changes::default(),
             retry: false,
         };
         if let Err(error) = roots.refresh(config) {
@@ -79,6 +81,43 @@ impl Roots {
     }
 
     pub fn take(&mut self) -> Changes {
+        let mut changes = self.read_changes();
+        let deferred = std::mem::take(&mut self.deferred);
+        changes.full |= deferred.full;
+        changes.paths.extend(deferred.paths);
+        changes.errors.extend(deferred.errors);
+        changes
+    }
+
+    /// The pool can read arriving files. The following pass still reconciles
+    /// these paths, including disappearing files and plans the pool skipped.
+    pub fn take_live(&mut self, config: &Config) -> BTreeSet<PathBuf> {
+        let changes = self.read_changes();
+        if changes.pending()
+            && let Err(error) = self.refresh(config)
+        {
+            self.deferred.record(Err(error));
+        }
+        self.deferred.full |= changes.full;
+        self.deferred.paths.extend(changes.paths.iter().cloned());
+        self.deferred.errors.extend(changes.errors);
+        changes.paths
+    }
+
+    pub fn has_deferred(&self) -> bool {
+        self.deferred.pending()
+    }
+
+    pub fn has_changes(&self) -> bool {
+        self.has_deferred() || self.changes.locked().pending()
+    }
+
+    #[cfg(test)]
+    pub fn saw(&self, path: &std::path::Path) -> bool {
+        self.changes.locked().paths.contains(path)
+    }
+
+    fn read_changes(&mut self) -> Changes {
         let mut changes = std::mem::take(&mut *self.changes.locked());
         // Root metadata changes need a fresh coverage scan, including
         // permissions changing while no transcript changed.

@@ -2,12 +2,10 @@
 //! <Event> [--harness NAME]`, the event's JSON on stdin), for Claude Code
 //! (the default), Codex, Gemini CLI and Hermes.
 //!
-//! Every event is appended as one line to the hook spool file of the calling
-//! harness process, with `O_APPEND` and synced to disk before the hook
-//! returns, naming the harness's origin and session and the harness
-//! process's identity (pid, start time and boot), which the live-state update uses
-//! as the session's root process; the daemon reads those files like any
-//! other growing file. Some events also ask the daemon for context:
+//! Each harness process writes one line per event to its hook spool segments
+//! and syncs the bytes before the hook returns. The record names the harness,
+//! session and process identity (pid, start time and boot), which the live-state
+//! update uses as its session's root process. Some events also ask for context:
 //!
 //! - the session's start (`SessionStart`; Hermes: `pre_llm_call` on its
 //!   first turn): the session-start brief. Removing the hooks is the only
@@ -22,6 +20,7 @@
 //! carries on. The original preparation is acknowledged only once it is confirmed.
 
 pub(crate) mod open_calls;
+mod spool;
 
 use crate::brief::{Ask, StartSource};
 use crate::config::Startup;
@@ -111,7 +110,7 @@ pub struct Inputs {
     pub kitty_window: Option<String>,
 }
 
-/// Appends one event line to the spool file of the harness process that
+/// Appends one event line to the spool of the harness process that
 /// called the hook (this process's parent), naming the session the event
 /// belongs to when the payload names one.
 pub fn append_to_spool(
@@ -147,8 +146,6 @@ fn append_record(
     session: Option<SessionId>,
     startup: &Startup,
 ) -> std::io::Result<String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::create_dir_all(dir)?;
     let caller = crate::client::this_process();
     let process = caller
         .harness_pid
@@ -197,17 +194,7 @@ fn append_record(
     }
     let mut line = serde_json::to_vec(&line)?;
     line.push(b'\n');
-    // One write call per line: with O_APPEND, lines from concurrent hooks
-    // of the same harness never interleave inside a line.
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(dir.join(format!("{process}.ndjson")))?;
-    f.write_all(&line)?;
-    // Hook-only facts exist nowhere else, so the line is on disk before the
-    // harness carries on.
-    f.sync_data()?;
+    spool::append(dir, process, &line)?;
     Ok(event_id)
 }
 

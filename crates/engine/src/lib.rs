@@ -571,16 +571,23 @@ pub struct ImportReport {
     /// When what the import stored can be read.
     #[serde(default)]
     pub readable: Readable,
-    /// The archive position after the import's commits: a reader that
-    /// waits for the index to follow it reads what the import stored.
+    /// Current readings with skipped or unreadable records. Known skips do not reduce readability.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_outcomes: Vec<ImportRecordOutcome>,
+    /// The archive position after the import's commits. `readable` describes
+    /// the accepted inputs as seen by a serving reader at or beyond this cut.
     #[serde(default)]
     pub position: polylogue_store::archive::writer::Position,
 }
 
-/// When an import's inputs can be read. An import parses and derives what
-/// it stored before it answers, so its rows are readable at once, except
-/// while an index is rebuilt with no installed index to parse them into:
-/// they are readable once the rebuild is installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ImportRecordOutcome {
+    pub path: PathBuf,
+    #[serde(flatten)]
+    pub records: polylogue_store::read::ImportRecordOutcomes,
+}
+
+/// Readability of the imported inputs that have parsers, in the serving index.
 #[derive(
     Debug, Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
@@ -590,6 +597,10 @@ pub enum Readable {
     Now,
     AfterBuild {
         build: polylogue_store::archive::index_build::IndexBuild,
+    },
+    Incomplete {
+        pending: Vec<PathBuf>,
+        failed: Vec<polylogue_model::Failure>,
     },
 }
 
@@ -655,10 +666,11 @@ pub struct Engine {
     pub archive: Archive,
     writer: Writer,
     reads: ReadPool,
+    import_reads: ReadPool,
     /// The existing archive scope that committed the cached confirmed state.
     read_scope: Option<polylogue_store::ReadScopeToken>,
     blobs: Arc<polylogue_store::blobs::Blobs>,
-    inputs: HashMap<PathBuf, InputState>,
+    inputs: BTreeMap<PathBuf, InputState>,
     /// Rejected writes awaiting checkpoint reload after their plans finish.
     /// Paths excluded from every nested live scan until their readings commit.
     reparsing: HashMap<PathBuf, usize>,
@@ -671,6 +683,8 @@ pub struct Engine {
     /// Rollout captures waiting for a parse worker, the live ones first
     /// ([`compressed::RolloutCapture`]).
     rollout_captures: std::collections::VecDeque<compressed::RolloutCapture>,
+    /// Sources that moved during a read and need their next observation.
+    source_retries: std::collections::BTreeSet<PathBuf>,
     /// The index build's current step and when it began ([`build_log`]).
     build_step: Option<(&'static str, Instant)>,
     /// What a build's storing turn found, and whether it walked the sources
@@ -680,7 +694,7 @@ pub struct Engine {
     wake: Option<crossbeam_channel::Sender<LoopMsg>>,
     watcher: Option<watch::Roots>,
     databases: BTreeMap<PathBuf, &'static OriginSpec>,
-    live_checked: Instant,
+    last_source_walk: Option<Instant>,
     pass_open: bool,
     collectors_at: Option<Instant>,
     capture_checked: Option<Instant>,
@@ -718,15 +732,17 @@ impl Engine {
     fn with_writer(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
         let reader_memory = config.reader_memory_per_connection()?;
         let reads = ReadPool::with_budget(&archive, 1, reader_memory)?;
+        let import_reads = ReadPool::serving(&archive, 1, reader_memory)?;
         let blobs = Arc::new(archive.blobs()?);
         Ok(Self {
             config,
             archive,
             writer,
             reads,
+            import_reads,
             read_scope: None,
             blobs,
-            inputs: HashMap::new(),
+            inputs: BTreeMap::new(),
             reparsing: HashMap::new(),
             watched_loaded: false,
             readings_pending: false,
@@ -734,12 +750,13 @@ impl Engine {
             recent_replay_pending: true,
             captures: Databases::default(),
             rollout_captures: Default::default(),
+            source_retries: Default::default(),
             build_step: None,
             found_before_build: None,
             wake: None,
             watcher: None,
             databases: BTreeMap::new(),
-            live_checked: Instant::now(),
+            last_source_walk: None,
             pass_open: false,
             collectors_at: None,
             capture_checked: None,

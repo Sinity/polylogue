@@ -25,6 +25,7 @@ pub struct Runtime {
     acts: Option<JoinHandle<()>>,
     scope: Option<crate::daemon::scope::ScopeWorker>,
     pub(super) engine: Option<JoinHandle<(std::io::Result<()>, Engine)>>,
+    storage: Option<(polylogue_store::cancellation::Cancellation, JoinHandle<()>)>,
     lock: Option<polylogue_store::ArchiveLock>,
     pub(super) worker_events: tokio::sync::watch::Sender<Option<&'static str>>,
     /// Set once by a loop run until idle, when it ends.
@@ -207,6 +208,14 @@ impl Runtime {
                 }
             }
         }
+        if let Some((stop, watcher)) = self.storage.take() {
+            // A write already handed over can fail its sync during the drain.
+            steps.next("storage watcher");
+            stop.cancel();
+            if watcher.join().is_err() {
+                failure.get_or_insert_with(|| std::io::Error::other("storage watcher panicked"));
+            }
+        }
         steps.finish();
         self.daemon.reads.close();
         self.lock.take();
@@ -382,6 +391,7 @@ pub fn start(
         acts: Some(acts_worker),
         scope: None,
         engine: None,
+        storage: None,
         lock: Some(lock),
         worker_events: tokio::sync::watch::channel(None).0,
         idle: Arc::new(tokio::sync::watch::channel(None).0),
@@ -394,7 +404,7 @@ pub fn start(
             .daemon
             .writes
             .as_ref()
-            .map(WriterSender::completion_commits),
+            .map(WriterSender::content_and_authored_commits),
         runtime.worker_events.clone(),
     )?);
     let Some(mut engine) = engine.take() else {
@@ -407,10 +417,14 @@ pub fn start(
     // A failed register sync stops the writer; the daemon then stops too,
     // with its storage exit code.
     let storage_events = runtime.worker_events.clone();
-    polylogue_model::spawn_named("polylogue-storage", move || {
-        polylogue_store::storage_failure::wait();
-        storage_events.send_replace(Some("the register failed a disk sync"));
+    let storage_stop = polylogue_store::cancellation::Cancellation::default();
+    let stopped = storage_stop.clone();
+    let storage = polylogue_model::spawn_named("polylogue-storage", move || {
+        if polylogue_store::storage_failure::wait(&stopped).is_some() {
+            storage_events.send_replace(Some("the register failed a disk sync"));
+        }
     })?;
+    runtime.storage = Some((storage_stop, storage));
     steps.next("starting the loop and watching its sources");
     let (ready, wait) = sync_channel(1);
     let worker_events = runtime.worker_events.clone();

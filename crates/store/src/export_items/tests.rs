@@ -122,13 +122,33 @@ fn a_keyed_entry_replaces_its_old_sort_position_bytes_and_source_range() {
 fn rejected_scan_groups_restore_prior_values_ranges_and_order() {
     let mut items = ExportItems::new().unwrap();
     items.push(1..4, vec![1], Some("a"), b"old").unwrap();
+    items.stage_metadata("span", &[1], b"old metadata").unwrap();
     items.begin_scan().unwrap();
     items.push(5..8, vec![0], Some("a"), b"bad").unwrap();
     items.push(10..13, vec![2], None, b"bad").unwrap();
+    items
+        .stage_metadata("span", &[0], b"rejected replacement")
+        .unwrap();
+    items.stage_metadata("new span", &[0], b"rejected").unwrap();
     items.rollback_scan().unwrap();
+    assert_eq!(
+        items.metadata("span").unwrap().as_deref(),
+        Some(b"old metadata".as_slice())
+    );
+    assert_eq!(items.metadata("new span").unwrap(), None);
     items.begin_scan().unwrap();
     items.push(20..24, vec![2], None, b"kept").unwrap();
+    items
+        .stage_metadata("span", &[2], b"lower priority")
+        .unwrap();
+    items
+        .stage_metadata("span", &[0], b"accepted replacement")
+        .unwrap();
     items.commit_scan().unwrap();
+    assert_eq!(
+        items.metadata("span").unwrap().as_deref(),
+        Some(b"accepted replacement".as_slice())
+    );
     for (range, expected) in [(1..4, "old"), (20..24, "kept")] {
         let item = items.next_item().unwrap().unwrap();
         assert_eq!(item.range, range);

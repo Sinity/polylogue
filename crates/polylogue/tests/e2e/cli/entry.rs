@@ -54,6 +54,20 @@ fn daemon_startup_io_failure_exits_4() {
 }
 
 #[test]
+fn an_empty_daemon_exits_successfully_after_its_idle_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = crate::command(dir.path())
+        .args(["--json", "daemon", "--until-idle", "--no-sources"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let summary: polylogue_engine::RunSummary = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(summary.work.errors.is_empty(), "{summary:?}");
+}
+
+#[test]
 fn hook_with_unusable_configuration_exits_0_after_valued_globals() {
     let dir = tempfile::tempdir().unwrap();
     let out = crate::command(dir.path())

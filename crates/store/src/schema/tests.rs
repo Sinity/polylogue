@@ -17,7 +17,7 @@ fn every_schema_applies_to_an_empty_database() {
 #[test]
 fn every_database_starts_at_its_current_version() {
     assert_eq!(ARCHIVE_VERSION, 10);
-    assert_eq!(INDEX_VERSION, 23);
+    assert_eq!(INDEX_VERSION, 24);
     for (create, expected) in [
         (
             ensure_archive as fn(&Connection) -> Result<()>,
@@ -138,6 +138,50 @@ fn comments_and_spacing_in_the_declarations_do_not_change_the_schema() {
     conn.pragma_update(None, "application_id", FORMAT_ID)
         .unwrap();
     ensure_archive(&conn).unwrap();
+}
+
+#[test]
+fn a_populated_archive_gains_replay_order_and_keeps_it_current() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(&ARCHIVE_FACTS).unwrap();
+    set_version(&conn, ARCHIVE_VERSION).unwrap();
+    conn.pragma_update(None, "application_id", FORMAT_ID)
+        .unwrap();
+    conn.execute_batch(
+        "INSERT INTO input VALUES ('import','fallback');
+         INSERT INTO revision(input,number,produced,chain,length,seen_at,mtime_ns,commit_seq)
+         VALUES ('import',1,'imported',1,10,100,NULL,1),
+                ('import',2,'rewritten',2,20,NULL,7000000,2);
+         INSERT INTO observation(id,input,machine,class,revision,path_bytes,details_json,polylogue_version,seen_at)
+         VALUES ('recorded','import','m','imported',2,X'61',
+                 '{\"import_format\":\"codex-rollout\"}','test',30);",
+    )
+    .unwrap();
+    ensure_archive(&conn).unwrap();
+    let replay_order = || {
+        conn.query_row(
+            "SELECT format,chain,observed_at FROM replay_order WHERE input='import'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    };
+    let expected = |chain: i64, observed: i64| ("codex-rollout".to_owned(), chain, observed);
+    assert_eq!(replay_order(), expected(2, 30));
+    conn.execute_batch(
+        "INSERT INTO revision(input,number,produced,chain,length,mtime_ns,commit_seq)
+         VALUES ('import',3,'rewritten',3,30,9000000,3);
+         UPDATE revision SET mtime_ns = 8000000 WHERE input = 'import' AND number = 3;",
+    )
+    .unwrap();
+    assert_eq!(replay_order(), expected(3, 8));
+    conn.execute_batch(
+        "INSERT INTO observation(id,input,machine,class,chain,path_bytes,polylogue_version,seen_at)
+         VALUES ('later','import','m','first',3,X'61','test',40);",
+    )
+    .unwrap();
+    ensure_archive(&conn).unwrap();
+    assert_eq!(replay_order(), expected(3, 40));
 }
 
 #[test]

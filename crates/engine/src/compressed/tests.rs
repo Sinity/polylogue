@@ -842,7 +842,7 @@ fn a_moving_rollout_retries_after_other_queued_rollouts() {
     first.answered();
     assert!(matches!(first.outcome, Ok(None)));
     // A second change while checking a live sample can also arrive as a
-    // source-changed error. Both forms yield to the next queued capture.
+    // source-changed error. Leave the changed path for the next pass.
     first.outcome = Err(
         std::io::Error::other(polylogue_store::StoreError::SourceChanged(
             "rollout changed during retry",
@@ -855,8 +855,9 @@ fn a_moving_rollout_retries_after_other_queued_rollouts() {
         .iter()
         .map(|capture| &capture.path)
         .collect::<Vec<_>>();
-    assert_eq!(paths, [&other.path, &moving.path]);
-    // Invalidate the retry again before running the queue.
+    assert_eq!(paths, [&other.path]);
+    assert!(pass.capture_pending);
+    // Change the file before retrying so the next pass must sample it again.
     std::fs::write(&moving.path, &moving_bytes).unwrap();
     engine.execute(vec![], &mut pass).unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
@@ -864,6 +865,14 @@ fn a_moving_rollout_retries_after_other_queued_rollouts() {
         captured(&engine, "codex:rollout:other@test-machine"),
         other_bytes.as_bytes()
     );
+    assert_eq!(
+        home.count(
+            "SELECT count(*) AS n FROM a.revision WHERE input='codex:rollout:moving@test-machine'"
+        ),
+        0
+    );
+    let next = engine.run_pass().unwrap();
+    assert!(next.errors.is_empty(), "{next:?}");
     assert_eq!(
         captured(&engine, "codex:rollout:moving@test-machine"),
         moving_bytes.as_bytes()

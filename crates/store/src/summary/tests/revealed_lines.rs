@@ -19,6 +19,7 @@ fn duplicate_write(
                 duplicates: vec![(message, duplicate.map(str::to_owned))],
                 ..Output::default()
             },
+            restart: None,
             folded: None,
         }],
         finish: false,

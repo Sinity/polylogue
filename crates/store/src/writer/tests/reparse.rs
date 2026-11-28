@@ -1109,8 +1109,31 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
     assert_totals_equal_a_recount(&w);
     // Re-parses retract each chain's rows and counts and write the new reading's.
     for mut b in fixture(true) {
+        if b.input.id == "a-main-file" {
+            let mut stale = Replacement::new().unwrap();
+            stale.push(&mut b.parse[0].clone()).unwrap();
+            assert!(matches!(
+                w.writer.replace_chain(b.input.clone(), 1, b.length, stale),
+                Err(crate::StoreError::SourceChanged(_))
+            ));
+            assert_totals_equal_a_recount(&w);
+            // The new parser reads the append too and does not retain its message.
+            let start = b.length;
+            b.length += SOURCE_RECORD.len() as u64;
+            b.parse[0].at_end = false;
+            let mut counts = RecordCounts {
+                records: 1,
+                ..Default::default()
+            };
+            counts.add("progress", &RecordOutcome::skipped("display only"));
+            let mut tail = ParsePart::new(Output::default(), counts, start..b.length, true);
+            tail.parse_version.clone_from(&b.parse[0].parse_version);
+            b.parse.push(tail);
+        }
         let mut reading = Replacement::new().unwrap();
-        reading.push(&mut b.parse[0]).unwrap();
+        for step in &mut b.parse {
+            reading.push(step).unwrap();
+        }
         w.writer
             .replace_chain(b.input, 1, b.length, reading)
             .unwrap();

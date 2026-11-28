@@ -163,7 +163,7 @@ from each:
 | the record ahead of the index: a chain stored further than its reading, or record rows the index has not taken in | reads on from where each reading ends; a reading is a function of the bytes, so the rows are those an uninterrupted run would have written |
 | sessions marked due for their derived values, texts waiting for their search entries | computes and writes them |
 | a source cursor behind its committed bytes | re-reads and finds the bytes already stored |
-| the files of an unfinished index rebuild, with its reason | discards them and rebuilds again from the stored bytes for the same reason |
+| an unfinished index rebuild with completed parse groups | checks the groups' archive cut and formats, then reuses the matching groups. When its sealed load also matches, keeps the loaded rows and resumes after the last committed assembly batch. Otherwise starts with an empty build database |
 | a finished rebuild not yet renamed over `index.db` | installs it |
 
 A blob is stored once: a resumed write finds the bytes it was storing.
@@ -194,27 +194,47 @@ it has taken in; or unusable, with why) and the rebuild (none; writing, with
 its reason; or ready). An index belongs to the archive it was built from: its
 meta holds `archive.db`'s identity and the record position it has taken in,
 and an index of another archive, or one past its archive's position (an
-`archive.db` put back from an older copy), is never read. The check uses
-those two values only, never a path or a file's identity, so an archive and
-its index moved or copied together stay paired.
+`archive.db` put back from an older copy), is never read. An archive and
+its index moved or copied together stay paired by identity and position.
+Startup also checks the installed index's full-text file set and positions.
+Missing or mismatched files make the index unusable and the daemon starts
+catch-up from the stored record. A temporary access failure leaves the
+installed index in place and returns the error.
 
-A rebuild writes private files in `index-rebuild/`: first `reason.json`, why
-it runs, before anything else changes, then `build.db`, written without syncs,
-and its sorted files in `sorted/`. When it ends `build.db` is synced, switched
-to WAL and renamed `ready.db`, and `ready.db` is renamed over `index.db`; the
-installed index stays `index.db` until that rename. A rebuild never changes
-the record or the stored bytes, so losing one costs the rebuild and nothing
-else: a start that finds a rebuild writing discards its files and rebuilds
-from the stored bytes for the reason on disk, and a rebuild that fails in a
-running daemon is started again the same way. A ready rebuild installs at
-start after its archive identity and position are checked. An install that
-fails in a running daemon leaves the rebuild ready and the index writer
-without an index connection. Index writes
-are refused with the install's error, `status` shows it, and the install is
-tried again when the writer next wakes for a commit or a message, and at the
-next start; nothing retries it on a timer. A usable installed index serves
+A private rebuild records its reason before creating `build.db` in
+`index-rebuild/`. Parsing fixes a cut at an acknowledged archive commit.
+Each group of complete chain readings or permanent parse failures is
+published in `parsed/` after its sorted files and outcomes reach disk.
+On restart, the rebuild keeps groups whose archive identity, input prefix,
+parser versions and formats match. It checks each group's manifest, chain
+lengths, sorted-file hashes, and decoded bytes. It parses a damaged group
+again from the original inputs. If several groups claim one chain, all
+those groups are parsed again. Ordinary catch-up reads changes after the cut
+once the index is installed. Once the parse tables are loaded, the builder
+seals the assembly and text-key streams together with the exact parse group
+results they came from. SQLite syncs each assembly transaction, including
+the last completed session and the events it left to place. A restart with
+the matching load skips its completed sessions. A restart before that load
+is sealed starts loading again from the retained parse groups. On a resumed
+load the builder replaces the partial full-text files and fills them from
+the final text membership. Original bytes, authored records and embeddings
+stay in their own stores.
+When the build ends, `build.db` and its full-text files are synced and switched
+to WAL. The builder renames the database to `ready.db`. Before replacement the writer
+checks its archive identity, position and schema, and verifies that each full-text
+file belongs to the named set and occupies its assigned position. It then
+checkpoints the installed index's write-ahead log. An invalid candidate is
+discarded when there is a readable incumbent. A busy database or temporary
+access failure leaves the candidate for retry and the incumbent readable.
+Readers already using the ready file can keep its old inode
+while a separate copy becomes `index.db`. If a later operation fails, the writer
+checks which index reached the installed path. It reopens a promoted index and its
+search files or retries an outstanding promotion. Index writes resume when the
+writer has reopened the expected generation. A usable installed index serves
 while a private bulk rebuild runs. With no usable index, daemon startup
 installs the empty current schema for [incremental catch-up](#one-path).
+If it also has saved private parse groups, it restores recent readings in a
+bounded batch while the private rebuild resumes from those groups.
 A read that has not started when an install renames the file starts on the
 installed index. A read already started keeps the file it opened.
 
@@ -414,6 +434,7 @@ usable index can keep serving it during a private bulk rebuild.
   capture, parsing, derivation or search work remains due. Discovery can
   report that watched files have not yet been processed before the record
   contains enough information to count them.
+- **A private rebuild finishes conversations before installation.** Workers compute the listing fields, branch selections, transcript lines and fold checkpoints while assembling each batch of conversations. They use the same calculations as the writer that updates an installed index. The builder resolves dependencies between conversations after all batches are present.
 - **A build reads the record as it stood at one position.** It is its own
   object with its own connection to its private file, on a thread of its
   own; the index writer never writes that file, and writes only the
@@ -436,7 +457,7 @@ usable index can keep serving it during a private bulk rebuild.
   build's later stages (load, assembly, indexes, full text) run on the
   build's own thread. An import's reply does not wait for a private build.
   The installed index follows the import through the ordinary writer. No
-  chain is read twice by the build.
+  chain with a compatible completed parse group is parsed again after restart.
 - **Live inputs go before bulk work.** A file being written now is read and
   committed ahead of stored chains waiting for a reading.
 - **Memory is bounded by streaming.** A build's memory does not grow with
@@ -477,11 +498,10 @@ another writer's lock.
 **Stopping.** A process has one stop request, carried by the archive it
 opened; the daemon makes it on `SIGTERM`. Each request's cancellation is a
 child of it. Every reader checks it and every blocking wait wakes on it. Work
-that can be done again from stored bytes (a build, a reading in progress,
-derivation) is dropped at the stop; a build starts again from the stored
-bytes, and the others resume from their last commit; captured
-bytes in hand and writes already handed to the writer commit. The next open
-resumes from committed positions ([operations](operations.md#the-daemon)).
+in progress stops at its next cancellation check. Captured bytes in hand and
+writes already handed to the writer commit. The next open resumes ordinary
+readings and derivation from their last commits, and a private rebuild
+resumes parsing from its completed groups ([operations](operations.md#the-daemon)).
 
 ### Targets
 

@@ -15,8 +15,9 @@ use crate::{Engine, EngineError, LoopMsg, Pass, has_reading, pool};
 use crossbeam_channel::{Receiver, Select, Sender, TryRecvError, TrySendError};
 use polylogue_model::{Cause, Caused as _, LockExt as _};
 use polylogue_store::archive::build_progress::{CountUnit, StepCount};
-use polylogue_store::archive::writer::Position;
-use polylogue_store::index::rebuild::{Rebuild, RebuildStage, RebuildWorker, StageRecord};
+use polylogue_store::index::rebuild::{
+    LocalFileScan, ParseCheckpoints, ParseGroup, Rebuild, RebuildStage, StageRecord,
+};
 use polylogue_store::parse::ParseSink as _;
 use polylogue_store::{Change, InputKey};
 use std::path::PathBuf;
@@ -35,6 +36,11 @@ const PREPARED_PER_INPUT_BYTE: u64 = 10;
 /// index built from the reproduction archive hold 1.7 GB of rows and keys
 /// for 11.5 GB of chains.
 const SCRATCH_DIVISOR: u64 = 6;
+
+/// Seal a group between chains once either bound is reached. One chain may
+/// be larger than the group target and still has one whole outcome.
+const GROUP_BYTES: u64 = 256 << 20;
+const GROUP_CHAINS: usize = 512;
 
 /// The memory the prepared readings in flight may take at once. A
 /// worker reads a chain one range at a time, so a chain holds at most a
@@ -108,8 +114,8 @@ struct Prepare {
     admission: Admission,
     /// The most input bytes one range of a chain reads.
     chunk: u64,
-    plans: Receiver<Plan>,
-    next_run: AtomicU64,
+    plans: Receiver<(Plan, Option<LocalFileScan>)>,
+    checkpoints: ParseCheckpoints,
     /// Each worker's own memory: its sort buffer and scratch cache.
     worker_memory: usize,
     chains: AtomicU64,
@@ -118,7 +124,8 @@ struct Prepare {
     bytes_read: AtomicU64,
     /// Bytes the parser read, summed over every chain.
     parsed: AtomicU64,
-    runs: Mutex<Vec<(u64, PathBuf)>>,
+    reused_chains: AtomicU64,
+    reused_bytes: AtomicU64,
     /// Chains whose bytes cannot be read under their reading version:
     /// recorded as their failed parse state once the index is installed.
     failed: Mutex<Vec<(Plan, polylogue_model::ChainFailure)>>,
@@ -186,10 +193,13 @@ impl Prepare {
     /// Takes chains until none is left, reading each into the worker's
     /// stream.
     fn work_until_done(&self) -> Result<(), EngineError> {
-        let mut run: Option<(u64, RebuildWorker)> = None;
+        let mut group: Option<ParseGroup> = None;
+        let (mut group_bytes, mut group_chains) = (0_u64, 0_usize);
         loop {
             let plan = self.plans.recv();
-            let Ok(mut plan) = plan else { break };
+            let Ok((mut plan, local_files)) = plan else {
+                break;
+            };
             if self.abandoned() {
                 return Err(EngineError::Stopped);
             }
@@ -203,58 +213,79 @@ impl Prepare {
                 length.min(self.chunk) * PREPARED_PER_INPUT_BYTE + length / SCRATCH_DIVISOR,
                 || self.abandoned(),
             )?;
-            if run.is_none() {
-                let number = self.next_run.fetch_add(1, Ordering::Relaxed);
-                run = Some((
-                    number,
-                    RebuildWorker::create(&self.archive, number, self.worker_memory)?,
-                ));
+            if group.is_none() {
+                group = Some(
+                    self.checkpoints
+                        .begin_group(&self.archive, self.worker_memory)?,
+                );
             }
-            let (_, worker) = run.as_mut().expect("a worker was opened");
             let mut read = 0;
-            // The chain's steps go into the worker's scratch index as they
-            // are parsed; an unfinished chain leaves nothing there.
-            let written = worker
-                .begin(&self.writer, &input, chain, length)
-                .map_err(EngineError::from)
-                .and_then(|mut open| {
-                    let complete = polylogue_model::caught(|| {
-                        pool::read_chain(
-                            &mut plan,
-                            &self.archive,
-                            &self.blobs,
-                            &self.settings,
-                            &mut read,
-                            &mut open,
-                            |open, batch| open.decoded(batch),
-                        )
-                    })
-                    .unwrap_or_else(|panic| {
-                        Err(polylogue_model::ChainFailure::from(panic).into())
-                    })?;
-                    if !complete {
-                        return Err(EngineError::Stopped);
+            let mut decoded = Vec::new();
+            let current_group = group.as_mut().expect("a parse group was opened");
+            let outcome = {
+                let reading = current_group
+                    .worker()
+                    .begin(&self.writer, &input, chain, length)
+                    .map_err(EngineError::from)
+                    .and_then(|mut open| {
+                        let complete = polylogue_model::caught(|| {
+                            pool::read_chain(
+                                &mut plan,
+                                &self.archive,
+                                &self.blobs,
+                                &self.settings,
+                                &mut read,
+                                &mut open,
+                                |open, batch| {
+                                    decoded.extend(
+                                        batch.batch.blobs.iter().flat_map(|blob| blob.parts()),
+                                    );
+                                    open.decoded(batch)
+                                },
+                            )
+                        })
+                        .unwrap_or_else(|panic| {
+                            Err(polylogue_model::ChainFailure::from(panic).into())
+                        })?;
+                        if !complete {
+                            return Err(EngineError::Stopped);
+                        }
+                        Ok(open)
+                    });
+                self.parsed.fetch_add(read, Ordering::Relaxed);
+                match reading {
+                    Ok(open) => {
+                        // Moving rows into the sorter is not transactional. A
+                        // failure here leaves this entire group unpublished.
+                        Box::new(open).end()?;
+                        Some(None)
                     }
-                    Box::new(open).end()?;
-                    Ok(())
-                });
+                    Err(EngineError::Chain(failure)) => {
+                        self.chain_failed(plan, EngineError::Chain(failure.clone()))?;
+                        Some(Some(failure))
+                    }
+                    Err(error) => {
+                        self.chain_failed(plan, error)?;
+                        None
+                    }
+                }
+            };
             drop(admitted);
-            self.parsed.fetch_add(read, Ordering::Relaxed);
-            match written {
-                Ok(()) => {}
-                Err(EngineError::Stopped) => return Err(EngineError::Stopped),
-                // A chain whose reading failed is left out of the build.
-                Err(error) => self.chain_failed(plan, error)?,
+            if let Some(failure) = outcome {
+                current_group.record(input.id, chain, length, failure, decoded, local_files);
+                group_bytes = group_bytes.saturating_add(length);
+                group_chains += 1;
+                if group_bytes >= GROUP_BYTES || group_chains >= GROUP_CHAINS {
+                    group.take().expect("a parse group was opened").seal()?;
+                    (group_bytes, group_chains) = (0, 0);
+                }
             }
             self.chains_read.fetch_add(1, Ordering::Relaxed);
             self.bytes_read.fetch_add(length, Ordering::Relaxed);
             self.progress();
         }
-        if let Some((number, run)) = run {
-            let paths = run.finish()?;
-            self.runs
-                .locked()
-                .extend(paths.into_iter().map(|path| (number, path)));
+        if let Some(group) = group {
+            group.seal()?;
         }
         Ok(())
     }
@@ -266,22 +297,36 @@ impl Engine {
     /// stages' records.
     pub(crate) fn build_index(&mut self) -> Result<(Pass, Vec<StageRecord>), EngineError> {
         let mut pass = Pass::default();
-        let mut rebuild = Rebuild::start(&self.archive, self.config.clock.clone())?;
-        let cut = rebuild.position();
+        let versions = crate::reading_contracts()
+            .into_iter()
+            .filter_map(|contract| match contract {
+                polylogue_store::ReadingContract::Expected { origin, version } => {
+                    Some((origin, version))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let writer = self.writer.sender();
+        let checkpoints = ParseCheckpoints::open(
+            &self.archive,
+            writer.archive().committed_position(),
+            &versions,
+        )?;
+        let mut rebuild =
+            Rebuild::start_checkpoint(&self.archive, self.config.clock.clone(), &checkpoints)?;
         // Messages that name an asset find it when they are assembled: the
         // asset lookup comes from stored observations and sidecars.
         self.refresh_import_assets(&mut pass, Some(&mut rebuild))?;
-        let through = self.reads.reader()?.last_input_id()?;
         let workers = self.config.workers.max(1);
         self.log_build_step(
             RebuildStage::Parsing.name(),
             format_args!("{workers} parse workers"),
         );
-        let (plans_tx, plans_rx) = crossbeam_channel::bounded::<Plan>(workers * 2);
+        let (plans_tx, plans_rx) = crossbeam_channel::bounded(workers * 2);
         let prepare = Prepare {
             archive: self.archive.clone(),
             blobs: Arc::clone(&self.blobs),
-            writer: self.writer.sender(),
+            writer,
             settings: pool::ChainSettings {
                 read_memory: self.config.reader_memory_per_connection()?,
                 yielding: Arc::new(AtomicBool::new(false)),
@@ -289,14 +334,15 @@ impl Engine {
             admission: Admission::new(self.archive.memory_budget().prepared_in_flight()),
             chunk: self.config.chunk.max(1),
             plans: plans_rx,
-            next_run: AtomicU64::new(0),
+            checkpoints,
             worker_memory: self.archive.memory_budget().build_worker_memory(workers),
             chains: AtomicU64::new(0),
             chains_read: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
             parsed: AtomicU64::new(0),
-            runs: Mutex::new(Vec::new()),
+            reused_chains: AtomicU64::new(0),
+            reused_bytes: AtomicU64::new(0),
             failed: Mutex::new(Vec::new()),
             left_out: Mutex::new(Vec::new()),
         };
@@ -318,7 +364,7 @@ impl Engine {
                 .collect::<std::io::Result<_>>()?;
             drop(running);
             let mut result = self
-                .plan_build(prepare, plans_tx, through, cut, &mut pass)
+                .plan_build(prepare, plans_tx, &versions, &mut pass)
                 .and_then(|()| {
                     self.receive_while_answering(&finished, &mut pass)
                         .map(|_| ())
@@ -343,18 +389,26 @@ impl Engine {
             result
         });
         prepared?;
-        let mut runs = polylogue_model::unpoisoned(prepare.runs.into_inner());
-        runs.sort();
         let failed = polylogue_model::unpoisoned(prepare.failed.into_inner());
-        pass.errors
-            .extend(polylogue_model::unpoisoned(prepare.left_out.into_inner()));
-        pass.bytes_read += prepare.parsed.load(Ordering::Relaxed);
-        let parsed = prepare.bytes_read.load(Ordering::Relaxed);
+        let left_out = polylogue_model::unpoisoned(prepare.left_out.into_inner());
+        let runs = if rebuild.prepared(&prepare.checkpoints, left_out.is_empty())? {
+            prepare.checkpoints.working_runs(&self.archive)?
+        } else {
+            Vec::new()
+        };
+        pass.errors.extend(left_out);
+        let parsed = prepare.parsed.load(Ordering::Relaxed);
+        pass.bytes_read += parsed;
+        polylogue_store::log!(
+            info,
+            "index: parsed {parsed} bytes this attempt; reused {} chains covering {} stored bytes",
+            prepare.reused_chains.load(Ordering::Relaxed),
+            prepare.reused_bytes.load(Ordering::Relaxed)
+        );
         // The rebuild's later stages run on a thread of their own; requests
         // are answered while they run.
         let (done, finished) = crossbeam_channel::bounded(1);
         let writer = self.writer.sender();
-        let runs = runs.into_iter().map(|(_, path)| path).collect();
         let stop = self.archive.stop().clone();
         let built = std::thread::scope(|scope| {
             // The worker must end before the engine can release the archive.
@@ -465,21 +519,12 @@ impl Engine {
     fn plan_build(
         &mut self,
         prepare: &Prepare,
-        plans: Sender<Plan>,
-        through: Option<String>,
-        cut: Position,
+        plans: Sender<(Plan, Option<LocalFileScan>)>,
+        versions: &[(String, String)],
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
-        let versions = crate::reading_contracts()
-            .into_iter()
-            .filter_map(|contract| match contract {
-                polylogue_store::ReadingContract::Expected { origin, version } => {
-                    Some((origin, version))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let Some(through) = through else {
+        let cut = prepare.checkpoints.position();
+        let Some(through) = prepare.checkpoints.last_input() else {
             return Ok(());
         };
         // The whole build's chains and bytes are counted before the first
@@ -488,7 +533,7 @@ impl Engine {
         let (chains, bytes) =
             self.reads
                 .reader()?
-                .count_chains_behind_index_at(&versions, &through, Some(cut))?;
+                .count_chains_behind_index_at(versions, through, Some(cut))?;
         prepare.chains.store(chains, Ordering::Relaxed);
         prepare.bytes.store(bytes, Ordering::Relaxed);
         prepare.progress();
@@ -506,11 +551,7 @@ impl Engine {
         loop {
             self.archive.stop().check()?;
             let reader = self.reads.reader()?;
-            let ids: Vec<String> = reader
-                .input_ids_after(after.as_deref(), PLANNED_INPUTS)?
-                .into_iter()
-                .filter(|input| *input <= through)
-                .collect();
+            let ids = reader.input_ids_after_at(after.as_deref(), PLANNED_INPUTS, cut)?;
             let Some(last) = ids.last().cloned() else {
                 prepare.chains.store(planned_chains, Ordering::Relaxed);
                 prepare.bytes.store(planned_bytes, Ordering::Relaxed);
@@ -518,7 +559,7 @@ impl Engine {
                 return Ok(());
             };
             let behind = reader.chains_behind_index_at(
-                &versions,
+                versions,
                 polylogue_store::read::RevisionChains::All,
                 Some(&ids),
                 Some(cut),
@@ -532,6 +573,7 @@ impl Engine {
                     .iter()
                     .any(|(origin, _)| *origin == c.source.format);
                 let length = c.stored;
+                let chain = c.chain;
                 let plan = self.build_plan(c)?;
                 if expected || plan.is_some() {
                     planned_chains += 1;
@@ -551,18 +593,32 @@ impl Engine {
                     }
                     continue;
                 };
+                let checkpoint = prepare.checkpoints.reading(&plan.input.id, chain, length)?;
                 // What upkeep does before it reads a stored chain: a bundle's
                 // authored records and a transcript's local files an
                 // interrupted capture left unstored are stored first.
-                if let Err(error) = self
+                let saved = prepare.checkpoints.local_files(&plan.input.id, chain);
+                let local_files = match self
                     .restore_captured_authored(&plan, pass)
-                    .and_then(|()| self.observe_local_references(&plan, pass))
+                    .and_then(|()| self.observe_local_references(&plan, pass, saved))
                 {
-                    prepare.chain_failed(plan, error)?;
+                    Ok(observed) => observed,
+                    Err(error) => {
+                        prepare.chain_failed(plan, error)?;
+                        done();
+                        continue;
+                    }
+                };
+                if let Some(outcome) = checkpoint {
+                    prepare.reused_chains.fetch_add(1, Ordering::Relaxed);
+                    prepare.reused_bytes.fetch_add(length, Ordering::Relaxed);
+                    if let Some(failure) = outcome {
+                        prepare.chain_failed(plan, EngineError::Chain(failure.clone()))?;
+                    }
                     done();
                     continue;
                 }
-                page.push(plan);
+                page.push((plan, local_files));
             }
             prepare.progress();
             for mut plan in page {

@@ -61,6 +61,11 @@ impl export::ItemSink for ItemWriter<'_> {
             .push(range, key, source_key, raw)
             .map_err(|e| e.to_string())
     }
+    fn stage_metadata(&mut self, key: &str, rank: &[u8], data: &[u8]) -> Result<(), String> {
+        self.0
+            .stage_metadata(key, rank, data)
+            .map_err(|e| e.to_string())
+    }
     fn begin(&mut self) -> Result<(), String> {
         self.0.begin_scan().map_err(|e| e.to_string())
     }
@@ -92,6 +97,15 @@ impl StateLookup<'_> {
     }
 }
 impl ExportState for StateLookup<'_> {
+    fn metadata(&mut self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let result = self.items.metadata(key);
+        self.note(result)
+    }
+    fn remember_metadata(&mut self, key: &str, data: &[u8]) -> Result<(), String> {
+        let result = self.items.remember_metadata(key, data);
+        self.note(result)
+    }
+
     fn claim_native_id(
         &mut self,
         native_id: &str,

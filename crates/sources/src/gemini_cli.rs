@@ -8,14 +8,14 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 parser_modules! {
     mod tool_output;
 }
 
 use crate::document::first_byte;
-use crate::document::{Sink, first_key, message_id, session_id, text_of, time_of};
+use crate::document::{Sink, first_key, message_id, session_id, time_of};
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
@@ -68,6 +68,7 @@ struct SessionState {
 static MESSAGE_FIELDS: Fields = Fields::new(
     "unlisted_message",
     &[
+        ("content[]", Rule::Read(T::StringOrObject)),
         ("content[].text", Rule::Read(T::String)),
         ("thoughts[].subject", Rule::Read(T::String)),
         ("thoughts[].description", Rule::Read(T::String)),
@@ -365,6 +366,20 @@ fn action(tool: &str) -> ToolAction {
     }
 }
 
+fn content_text(content: &Json) -> Option<String> {
+    let text = match content {
+        Json::String(text) => text.clone(),
+        Json::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.as_str().or_else(|| part.str("text")))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
 fn blocks(m: &Json) -> Vec<Block> {
     let mut out = Vec::new();
     for t in m.array("thoughts").into_iter().flatten() {
@@ -381,7 +396,7 @@ fn blocks(m: &Json) -> Vec<Block> {
             redacted: false,
         });
     }
-    if let Some(text) = text_of(m.get("content")) {
+    if let Some(text) = m.get("content").and_then(content_text) {
         out.push(Block::Text { text });
     }
     for call in m.array("toolCalls").into_iter().flatten() {

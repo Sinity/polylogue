@@ -14,6 +14,20 @@ pub(super) fn startup() -> Startup {
     Startup::for_test(engine, Path::new("/synthetic/archive"))
 }
 
+pub(super) fn spool_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "ndjson"))
+        .collect()
+}
+
+pub(super) fn one_spool_file(dir: &Path) -> PathBuf {
+    let files = spool_files(dir);
+    assert_eq!(files.len(), 1, "{files:?}");
+    files.into_iter().next().unwrap()
+}
+
 #[test]
 fn hook_spool_files_get_one_line_per_event() {
     let dir = tempfile::tempdir().unwrap();
@@ -35,9 +49,7 @@ fn hook_spool_files_get_one_line_per_event() {
         &startup(),
     )
     .unwrap();
-    let file = dir
-        .path()
-        .join(format!("{}.ndjson", std::os::unix::process::parent_id()));
+    let file = one_spool_file(dir.path());
     let text = std::fs::read_to_string(file).unwrap();
     let lines: Vec<Value> = text
         .lines()
@@ -53,6 +65,130 @@ fn hook_spool_files_get_one_line_per_event() {
     assert_eq!(lines[1]["event"], "SessionEnd");
     assert_eq!(lines[1]["provider"], "codex");
     assert_eq!(lines[1]["session_id"], "b");
+}
+
+#[test]
+fn the_next_hook_after_a_large_event_reads_only_its_new_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("archive");
+    let config = crate::test_daemon::engine_config(dir.path().join("home"));
+    let startup = Startup::for_test(config.clone(), &archive_path);
+    let spool = config.spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let (archive, _lock) = Archive::open_or_create(&archive_path).unwrap();
+    let mut engine = polylogue_engine::Engine::new(config, archive).unwrap();
+    let record = |payload: Value| {
+        append_to_spool(
+            &spool,
+            Harness::ClaudeCode,
+            "PreToolUse",
+            &payload,
+            &json!({}),
+            &startup,
+        )
+        .unwrap()
+    };
+    let first = record(json!({
+        "session_id": "capture",
+        "tool_use_id": "large",
+        "tool_input": "x".repeat(256 << 10),
+    }));
+    let original = one_spool_file(&spool);
+    let original_bytes = std::fs::read(&original).unwrap();
+    assert!(original_bytes.len() > spool::SEGMENT_BYTES as usize);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+
+    let next = record(json!({"session_id": "capture", "tool_use_id": "small"}));
+    let newer: Vec<_> = spool_files(&spool)
+        .into_iter()
+        .filter(|path| path != &original)
+        .collect();
+    assert_eq!(newer.len(), 1);
+    let new_bytes = std::fs::read(&newer[0]).unwrap();
+    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert_eq!(pass.bytes_read, new_bytes.len() as u64, "{pass:?}");
+
+    let reads = polylogue_store::ReadPool::open(&engine.archive).unwrap();
+    let reader = reads.reader().unwrap();
+    let mut event_ids = std::collections::BTreeSet::new();
+    reader
+        .visit_events_by_kind("hook_pre_tool_use", |event| {
+            if let Some(id) = event.data.str("event_id") {
+                event_ids.insert(id.to_owned());
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(event_ids, [first, next].into_iter().collect());
+}
+
+#[test]
+fn concurrent_hooks_rotate_without_splitting_or_reordering_each_writers_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let record_count = 12;
+    std::thread::scope(|scope| {
+        for writer in 0..4 {
+            let directory = dir.path();
+            scope.spawn(move || {
+                for sequence in 0..record_count {
+                    let line = format!(
+                        "{}\n",
+                        json!({"writer": writer, "sequence": sequence, "body": "x".repeat(4096)})
+                    );
+                    spool::append(directory, 42, line.as_bytes()).unwrap();
+                }
+            });
+        }
+    });
+    let mut files = spool_files(dir.path());
+    assert!(files.len() > 1);
+    files.sort();
+    let mut count = [0; 4];
+    for path in files {
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.len() <= spool::SEGMENT_BYTES as usize);
+        assert!(text.ends_with('\n'));
+        for line in text.lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let writer = event["writer"].as_u64().unwrap() as usize;
+            assert_eq!(event["body"].as_str().unwrap().len(), 4096);
+            assert_eq!(event["sequence"].as_u64(), Some(count[writer]));
+            count[writer] += 1;
+        }
+    }
+    assert_eq!(count, [record_count; 4]);
+}
+
+#[test]
+fn a_lost_writer_cursor_advances_past_retained_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let mut oversized = vec![b'x'; spool::SEGMENT_BYTES as usize];
+        oversized.push(b'\n');
+        spool::append(dir.path(), 42, &oversized).unwrap();
+    }
+    std::fs::remove_file(spool::path(dir.path(), 42, 0)).unwrap();
+    let retained = std::fs::read(spool::path(dir.path(), 42, 1)).unwrap();
+    let cursor = dir.path().join(".writers/42");
+    for (state, next) in [(Some("torn state"), 2), (None, 3)] {
+        if let Some(state) = state {
+            std::fs::write(&cursor, state).unwrap();
+        } else {
+            std::fs::remove_file(&cursor).unwrap();
+        }
+        spool::append(dir.path(), 42, b"new line\n").unwrap();
+        assert_eq!(spool::current(dir.path(), 42), Some(next));
+        assert_eq!(
+            std::fs::read(spool::path(dir.path(), 42, next)).unwrap(),
+            b"new line\n"
+        );
+    }
+    assert!(!spool::path(dir.path(), 42, 0).exists());
+    assert_eq!(
+        std::fs::read(spool::path(dir.path(), 42, 1)).unwrap(),
+        retained
+    );
 }
 
 #[test]
@@ -73,9 +209,7 @@ fn a_hermes_turn_keeps_its_event_without_the_conversation() {
         &startup(),
     )
     .unwrap();
-    let file = dir
-        .path()
-        .join(format!("{}.ndjson", std::os::unix::process::parent_id()));
+    let file = one_spool_file(dir.path());
     let line: Value = serde_json::from_str(std::fs::read_to_string(file).unwrap().trim()).unwrap();
     assert_eq!(line["provider"], "hermes");
     assert!(
@@ -594,12 +728,7 @@ fn context_output_records_a_parsable_emission() {
                 assert_eq!(harness, Harness::ClaudeCode);
                 assert_eq!(event, "SessionStart");
                 assert_eq!(text, "context text is not an attribution marker");
-                let path = std::fs::read_dir(dir.path())
-                    .unwrap()
-                    .next()
-                    .unwrap()
-                    .unwrap()
-                    .path();
+                let path = one_spool_file(dir.path());
                 assert_eq!(
                     std::fs::read_to_string(path).unwrap().lines().count(),
                     1,
@@ -609,12 +738,7 @@ fn context_output_records_a_parsable_emission() {
             },
         );
         assert_eq!(emitted, printed);
-        let path = std::fs::read_dir(dir.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+        let path = one_spool_file(dir.path());
         let bytes = std::fs::read(&path).unwrap();
         assert!(polylogue_sources::hook_spool::open(&path).is_some());
         let step = polylogue_sources::parse::run(
@@ -1099,6 +1223,20 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     use crate::daemon::{server::Server, service::ArchiveMode};
     let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
     let startup = Startup::for_test(archive.config(), &archive.root);
+    let spool = startup
+        .engine
+        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let previous = spool_files(&spool);
+    let new_spool = || {
+        let new: Vec<_> = spool_files(&spool)
+            .into_iter()
+            .filter(|path| !previous.contains(path))
+            .collect();
+        let [path] = new.as_slice() else {
+            panic!("expected one new hook segment, got {new:?}");
+        };
+        std::fs::read_to_string(path).unwrap()
+    };
     let session = polylogue_testkit::session(1);
     let payload =
         json!({"session_id":session.native(), "cwd":"/home/op/morrow", "source":"startup"});
@@ -1193,11 +1331,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
         text,
         "session claude-code:absent is not in the archive (yet)"
     );
-    let spool = startup
-        .engine
-        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
-    let path = spool.join(format!("{}.ndjson", std::os::unix::process::parent_id()));
-    let text = std::fs::read_to_string(path).unwrap();
+    let text = new_spool();
     let starts: Vec<Value> = text
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -1221,11 +1355,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
         ),
         None
     );
-    let spool = startup
-        .engine
-        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
-    let path = spool.join(format!("{}.ndjson", std::os::unix::process::parent_id()));
-    let text = std::fs::read_to_string(path).unwrap();
+    let text = new_spool();
     let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
     assert_eq!(last["event"], "SessionContext");
     assert_eq!(last["payload"]["outcome"], "not_given");
@@ -1338,7 +1468,7 @@ fn a_session_start_names_a_wrong_archive_path() {
     let spool = startup
         .engine
         .spool_dir(polylogue_sources::hook_spool::ORIGIN);
-    let path = spool.join(format!("{}.ndjson", std::os::unix::process::parent_id()));
+    let path = one_spool_file(&spool);
     let text = std::fs::read_to_string(path).unwrap();
     let record: Value = serde_json::from_str(text.trim()).unwrap();
     assert_eq!(record["event"], "SessionContext");

@@ -500,7 +500,10 @@ fn write_read_stream(
                 options.validate().map_err(|error| {
                     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
                 })?;
-                if !snapshot.freshness.up_to_date() || !snapshot.incomplete.is_empty() {
+                if !snapshot.incomplete.is_empty()
+                    || (!snapshot.freshness.up_to_date()
+                        && !snapshot.freshness.only_parsing_coverage_pending())
+                {
                     code = 5;
                 }
                 sink = Some(if directory {

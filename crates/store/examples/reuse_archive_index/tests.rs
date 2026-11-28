@@ -344,6 +344,39 @@ fn reuses_a_cut_after_the_writer_continues_its_last_revision() {
 
 #[test]
 fn continues_one_native_source_after_preparing_the_checked_cut() {
+    continue_native_source(true);
+}
+
+#[test]
+fn continues_a_source_without_replay_order_and_upgrades_only_the_candidate() {
+    continue_native_source(false);
+}
+
+fn remove_replay_order(root: &Path) {
+    Connection::open(root.join("archive.db"))
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER replay_order_revision;
+             DROP TRIGGER replay_order_mtime;
+             DROP TRIGGER replay_order_observation;
+             DROP INDEX replay_order_import_observations;
+             DROP TABLE replay_order;",
+        )
+        .unwrap();
+}
+
+fn has_replay_order(root: &Path) -> bool {
+    open_read(&root.join("archive.db"))
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'replay_order')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn continue_native_source(with_replay_order: bool) {
     let mut home = ClaudeHome::new();
     home.append("prior.jsonl", &claude_user("one", "prior", "checked cedar"));
     read_sources(&home, true);
@@ -352,6 +385,9 @@ fn continues_one_native_source_after_preparing_the_checked_cut() {
 
     home.append("warm.jsonl", &claude_user("two", "warm", "warm harbor"));
     read_sources(&home, true);
+    if !with_replay_order {
+        remove_replay_order(&home.root);
+    }
     let candidate = home.dir.path().join("candidate");
     // Use the same protocol on hosts whose test scratch supports reflinks.
     let probe = home.dir.path().join("probe.db");
@@ -366,10 +402,14 @@ fn continues_one_native_source_after_preparing_the_checked_cut() {
     };
     assert!(pending.checked_at > pending.index_at);
     assert!(!candidate.exists());
+    assert_eq!(has_replay_order(&home.root), with_replay_order);
 
     home.append("final.jsonl", &claude_user("three", "final", "final reef"));
     read_sources(&home, true);
     let manifest = original_bytes(&home.root);
+    if !with_replay_order {
+        remove_replay_order(&home.root);
+    }
     let (_, record_position) = open_archive(&Archive::at(&home.root)).unwrap();
     let archive = Archive::at(&home.root);
     let source_vectors = polylogue_store::vectors::Vectors::writer(&archive, 1024).unwrap();
@@ -388,6 +428,9 @@ fn continues_one_native_source_after_preparing_the_checked_cut() {
     assert!(home.root.join("embeddings.db-wal").is_file());
     let (from, to) = pending.finish().unwrap();
     assert_eq!(to, record_position);
+    let original = home.root.clone();
+    assert_eq!(has_replay_order(&original), with_replay_order);
+    assert_eq!(has_replay_order(&candidate), with_replay_order);
     let marker = "segments/current.hb.committed";
     assert_eq!(
         fs::read(candidate.join(marker)).unwrap(),
@@ -419,6 +462,8 @@ fn continues_one_native_source_after_preparing_the_checked_cut() {
     assert_eq!(search_hits(&home.root, "cedar"), 1);
     assert_eq!(search_hits(&home.root, "reef"), 0);
     catch_up(&home, from, to);
+    assert!(has_replay_order(&home.root));
+    assert_eq!(has_replay_order(&original), with_replay_order);
     assert_eq!(home.texts("warm"), ["warm harbor"]);
     assert_eq!(home.texts("final"), ["final reef"]);
     assert_eq!(search_hits(&home.root, "reef"), 1);

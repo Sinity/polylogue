@@ -1,8 +1,8 @@
 //! A rebuild's sessions assembled on several threads (docs/architecture.md,
 //! one path). The stream's reader groups whole sessions into batches; each
 //! assembler composes a batch with the composition an incremental update
-//! uses, into an index of its own held in memory (the sessions' summaries
-//! are computed once the rebuild is installed), and hands the batch's rows
+//! uses, into an index of its own held in memory. It computes the
+//! sessions' summaries there and hands the batch's rows
 //! back with keys that count from one. The rebuild only appends them, in
 //! stream order, adding to each key the keys its table already gave, and
 //! the assembler's index is rolled back for the next batch.
@@ -10,9 +10,9 @@ use super::Piece;
 use crate::change_summary::ChangeSummary;
 use crate::writer::shown::{Composer, Context};
 use crate::{Result, StoreError};
-use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension as _, Transaction};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use rusqlite::types::{ToSqlOutput, Value};
+use rusqlite::{Connection, Transaction};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -26,11 +26,9 @@ const NEWEST_READ_CHAIN: &str = "(SELECT max(p.chain) FROM parse_state p
 /// ends.
 pub(super) const BATCH_MESSAGES: usize = 1_000;
 
-/// Tables composition writes that are not taken from the composer: the
-/// build file's own triggers fill `session_cwd_member` when a session row
-/// is appended, and the build marks every session's summaries due once
-/// its sessions are written.
-const MADE_BY_TRIGGERS: &[&str] = &["summary_due", "session_cwd_member", "session_lineage"];
+/// The composer consumes due marks. The build's own triggers fill
+/// `session_cwd_member` from the completed session rows.
+const NOT_APPENDED: &[&str] = &["summary_due", "session_cwd_member"];
 
 /// Whole sessions of the stream, in stream order, numbered from zero.
 #[derive(Default)]
@@ -50,6 +48,7 @@ pub(super) struct Composed {
     pub rows: Vec<(usize, Vec<Vec<Value>>)>,
     pub late: Vec<(Option<String>, String)>,
     pub sessions: u64,
+    pub last_session: String,
 }
 
 /// What every composer starts from: the build file's inputs (each one's
@@ -59,12 +58,11 @@ pub(super) struct Shared {
     pub inputs: HashMap<String, (i64, Option<i64>)>,
     pub aliases: Arc<crate::writer::identity::Aliases>,
     pub shared_events: Arc<HashSet<String>>,
-    /// The build file, whose content groups composition reads.
+    /// The build file whose immutable rows the composers read.
     pub build: std::path::PathBuf,
     pub counter: i64,
-    /// The rows a session's links are read from (`link_statement`, `session_link`, `shared_prefix`),
-    /// as the build file holds them once links are composed.
-    pub links: Vec<(String, Vec<Vec<Value>>)>,
+    /// The build's links and repository lookups, loaded before composition.
+    records: Vec<(String, Vec<Vec<Value>>)>,
 }
 
 impl Shared {
@@ -87,8 +85,13 @@ impl Shared {
             ))?
             .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut links = Vec::new();
-        for table in ["link_statement", "session_link", "shared_prefix"] {
+        let mut records = Vec::new();
+        for table in [
+            "link_statement",
+            "session_link",
+            "shared_prefix",
+            "repo_lookup",
+        ] {
             let mut statement = index.prepare(&format!("SELECT * FROM {table}"))?;
             let columns = statement.column_count();
             let rows = statement
@@ -98,7 +101,7 @@ impl Shared {
                         .collect::<rusqlite::Result<Vec<_>>>()
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            links.push((table.to_owned(), rows));
+            records.push((table.to_owned(), rows));
         }
         Ok(Self {
             inputs,
@@ -106,7 +109,7 @@ impl Shared {
             shared_events,
             build,
             counter,
-            links,
+            records,
         })
     }
 
@@ -128,6 +131,8 @@ enum Key {
     Own,
     /// A key of the table at this place in [`Tables`].
     Of(usize),
+    /// A fold checkpoint contains references to messages and calls.
+    Resume { message: usize, call: usize },
 }
 
 /// One table the composers' rows are taken from.
@@ -154,7 +159,7 @@ impl Tables {
             )?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        names.retain(|name| !MADE_BY_TRIGGERS.contains(&name.as_str()));
+        names.retain(|name| !NOT_APPENDED.contains(&name.as_str()));
         let columns = |name: &str| -> Result<Vec<String>> {
             Ok(conn
                 .prepare(&format!(
@@ -182,6 +187,14 @@ impl Tables {
                 .map(|column| {
                     let of = match column.as_str() {
                         "pk" => return Ok(Key::Own),
+                        "state" if name == "summary_resume" => {
+                            return match (place("message"), place("tool_call")) {
+                                (Some(message), Some(call)) => Ok(Key::Resume { message, call }),
+                                _ => Err(StoreError::internal(
+                                    "a fold checkpoint names a table no composer fills",
+                                )),
+                            };
+                        }
                         "session_pk" => "session",
                         "message_pk" => "message",
                         "event_pk" => "event",
@@ -245,7 +258,7 @@ impl Composing {
         crate::schema::ensure_build_index(&conn)?;
         conn.pragma_update(None, "foreign_keys", false)?;
         crate::meta_set(&conn, "write_counter", shared.counter.to_string())?;
-        for (table, rows) in &shared.links {
+        for (table, rows) in &shared.records {
             let Some(first) = rows.first() else {
                 continue;
             };
@@ -276,6 +289,31 @@ impl Composing {
         })
     }
 
+    /// Copies the selected immutable rows into the batch. Each query holds
+    /// a read lock on the file only while transferring its rows.
+    fn copy_rows(
+        &self,
+        tx: &Transaction<'_>,
+        table: &str,
+        select: &str,
+        keys: &impl serde::Serialize,
+        stop: &crate::cancellation::Cancellation,
+    ) -> Result<()> {
+        let mut read = self.build.prepare_cached(select)?;
+        let width = read.column_count();
+        let marks = vec!["?"; width].join(",");
+        let mut write = tx.prepare_cached(&format!("INSERT INTO {table} VALUES ({marks})"))?;
+        let mut rows = read.query([serde_json::to_string(keys)?])?;
+        while let Some(row) = rows.next()? {
+            stop.check()?;
+            let values = (0..width)
+                .map(|n| row.get_ref(n).map(ToSqlOutput::Borrowed))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            write.execute(rusqlite::params_from_iter(values))?;
+        }
+        Ok(())
+    }
+
     /// Composes `batch` in one transaction it then rolls back, and takes
     /// its rows.
     fn compose(
@@ -285,40 +323,59 @@ impl Composing {
     ) -> Result<Composed> {
         let shared = Arc::clone(&self.shared);
         let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
-        // A session an event of which follows a message stated under another
-        // session is composed from the index (see `MARKS`).
-        // The content groups the batch's readings lie in, as the build file
-        // holds them: composition reads each reading's content.
-        let mut groups = std::collections::BTreeSet::new();
+        // Composition needs the message and event bodies. The summary pass
+        // then reads their provenance, session facts, and the shown text.
+        let mut groups = BTreeSet::new();
+        let mut inputs = BTreeSet::new();
+        let mut names = Vec::new();
         for piece in &batch.pieces {
             stop.check()?;
             match piece {
+                Piece::Facts { input, .. } => {
+                    inputs.insert(shared.input(input)?.0);
+                }
                 Piece::Message { readings, .. } => {
-                    groups.extend(readings.iter().map(|r| r.stored.group));
+                    for r in readings {
+                        groups.insert(r.stored.group);
+                        inputs.insert(shared.input(&r.input)?.0);
+                    }
                 }
                 Piece::Event(event) => {
                     groups.insert(event.piece.group);
+                    inputs.insert(shared.input(&event.input)?.0);
                 }
+                Piece::End(session) => names.push(session),
                 _ => {}
             }
         }
-        {
-            let mut read = self
-                .build
-                .prepare_cached("SELECT hash,body FROM content_group WHERE id=?1")?;
-            let mut copy =
-                tx.prepare_cached("INSERT INTO content_group(id,hash,body) VALUES (?1,?2,?3)")?;
-            for group in groups {
-                stop.check()?;
-                let (hash, body): (Vec<u8>, Vec<u8>) = read
-                    .query_row([group], |r| <(Vec<u8>, Vec<u8>)>::try_from(r))
-                    .optional()?
-                    .ok_or_else(|| {
-                        StoreError::Invalid("a reading names a group the build lacks".into())
-                    })?;
-                copy.execute(rusqlite::params![group, hash, body])?;
-            }
-        }
+        self.copy_rows(
+            &tx,
+            "content_group",
+            "SELECT g.* FROM json_each(?1) k CROSS JOIN content_group g ON g.id=k.value",
+            &groups,
+            stop,
+        )?;
+        self.copy_rows(
+            &tx,
+            "input_ref",
+            "SELECT i.* FROM json_each(?1) k CROSS JOIN input_ref i ON i.pk=k.value",
+            &inputs,
+            stop,
+        )?;
+        self.copy_rows(
+            &tx,
+            "session_parse",
+            "SELECT p.* FROM json_each(?1) k CROSS JOIN session_parse p ON p.session_id=k.value",
+            &names,
+            stop,
+        )?;
+        self.copy_rows(
+            &tx,
+            "message_parse",
+            "SELECT p.* FROM json_each(?1) k CROSS JOIN message_parse p ON p.session_id=k.value",
+            &names,
+            stop,
+        )?;
         let changes = ChangeSummary::start(&tx)?;
         let context = Context {
             tx: &tx,
@@ -332,6 +389,7 @@ impl Composing {
         )?;
         let mut kinds = HashMap::new();
         let mut sessions = 0;
+        let mut last_session = String::new();
         for piece in batch.pieces {
             stop.check()?;
             match piece {
@@ -365,12 +423,40 @@ impl Composing {
                 }
                 Piece::End(session) => {
                     composer.end(&session)?;
+                    last_session = session;
                     sessions += 1;
                 }
             }
         }
         let (_, late) = composer.finish();
         crate::writer::rows::finish_summaries(&tx, &changes, shared.counter)?;
+        let texts = tx
+            .prepare_cached(
+                "SELECT DISTINCT text_id FROM block WHERE text_id IS NOT NULL ORDER BY text_id",
+            )?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.copy_rows(
+            &tx,
+            "text",
+            "SELECT t.* FROM json_each(?1) k CROSS JOIN text t ON t.id=k.value",
+            &texts,
+            stop,
+        )?;
+        let text_groups = tx
+            .prepare_cached(
+                "SELECT group_id FROM text EXCEPT SELECT id FROM content_group ORDER BY 1",
+            )?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.copy_rows(
+            &tx,
+            "content_group",
+            "SELECT g.* FROM json_each(?1) k CROSS JOIN content_group g ON g.id=k.value",
+            &text_groups,
+            stop,
+        )?;
+        crate::summary::build_batch(&tx, shared.counter, stop)?;
         let mut rows = Vec::new();
         for (n, table) in self.tables.0.iter().enumerate() {
             let mut statement = tx.prepare_cached(&table.select)?;
@@ -395,6 +481,7 @@ impl Composing {
             rows,
             late,
             sessions,
+            last_session,
         })
     }
 }
@@ -526,15 +613,23 @@ impl Pool {
             let mut most = 0;
             for row in &mut rows {
                 for (value, key) in row.iter_mut().zip(&table.keys) {
-                    if let Value::Integer(local) = value {
-                        match key {
-                            Key::Own => {
-                                most = most.max(*local);
-                                *local += offsets[n];
-                            }
-                            Key::Of(of) => *local += offsets[*of],
-                            Key::Kept => {}
+                    match (value, key) {
+                        (Value::Integer(local), Key::Own) => {
+                            most = most.max(*local);
+                            *local += offsets[n];
                         }
+                        (Value::Integer(local), Key::Of(of)) => *local += offsets[*of],
+                        (Value::Blob(state), Key::Resume { message, call }) => {
+                            crate::summary::fold::offset_keys(
+                                state,
+                                offsets[*message],
+                                offsets[*call],
+                            )?;
+                        }
+                        (_, Key::Resume { .. }) => {
+                            return Err(StoreError::internal("a fold checkpoint has no state"));
+                        }
+                        _ => {}
                     }
                 }
                 insert.execute(rusqlite::params_from_iter(row.iter()))?;

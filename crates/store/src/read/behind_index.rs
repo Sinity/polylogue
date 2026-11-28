@@ -99,16 +99,13 @@ fn import_formats(observations: &str) -> String {
 fn chain_rows(recent: bool) -> String {
     let formats = import_formats("observations");
     let state = crate::parse_state::PLANNED_COLUMNS;
-    // A revision carries the observation clock for an in-place append too.
-    // A recorded file mtime is only a scheduling proxy when the observation
-    // clock is unavailable. Unknown times sort last; no time is invented.
-    let observed = if recent {
-        ", coalesce(l.seen_at,
-            (SELECT max(seen_at) FROM observations
-             WHERE input = c.input AND (revision = l.number OR chain = c.chain)),
-            l.mtime_ns / 1000000) AS observed_at"
+    let (observed, replay_order) = if recent {
+        (
+            ", ro.observed_at",
+            "JOIN source_replay_order ro ON ro.input = c.input",
+        )
     } else {
-        ""
+        ("", "")
     };
     format!(
         r#"first_paths AS MATERIALIZED (
@@ -123,6 +120,7 @@ fn chain_rows(recent: bool) -> String {
             FROM chains c JOIN source_input i ON i.id = c.input
             JOIN inputs s ON s.input = c.input
             JOIN revisions l ON l.input = c.input AND l.number = s.number
+            {replay_order}
             LEFT JOIN formats f ON f.input = c.input AND f.choice = 1
             LEFT JOIN first_paths fp ON fp.input = c.input
             LEFT JOIN observations o ON o.id = fp.observation
@@ -130,6 +128,25 @@ fn chain_rows(recent: bool) -> String {
             LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain
             WHERE c.length > 0
             "#
+    )
+}
+
+fn recent_candidate_sql() -> String {
+    let database = crate::source::database_original("r.input");
+    format!(
+        "SELECT r.input FROM source_replay_order r
+         WHERE r.format = ?1 AND r.input <= ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM input_ref i
+               JOIN parse_state p ON p.input_pk = i.pk AND p.chain = r.chain
+               WHERE i.id = r.input
+           )
+           AND EXISTS (
+               SELECT 1 FROM source_revision v
+               WHERE v.input = r.input AND v.chain = r.chain AND v.length > 0
+           )
+           AND NOT {database}
+         ORDER BY r.observed_at DESC, r.input LIMIT ?3"
     )
 }
 
@@ -241,6 +258,32 @@ impl Reader<'_> {
         Ok(ids)
     }
 
+    /// One page of the finite input population of a rebuild.
+    pub fn input_ids_after_at(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        cut: Position,
+    ) -> Result<Vec<String>> {
+        let token = self.scope_token();
+        let conn = self.conn()?;
+        let after_clause = if after.is_some() {
+            "i.id > ?1 AND "
+        } else {
+            ""
+        };
+        let mut query = conn.prepare_cached(&format!(
+            "SELECT i.id FROM source_input i WHERE {after_clause}EXISTS (
+                SELECT 1 FROM source_revision r WHERE r.input=i.id AND r.commit_seq<=?3
+             ) ORDER BY i.id LIMIT ?2",
+        ))?;
+        let ids = query
+            .query_map(params![after, limit as u64, cut.0], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        token.check()?;
+        Ok(ids)
+    }
+
     /// A page of inputs whose stored contents or observations changed in
     /// (after, through]. A continued read can change only the extents in
     /// this range. A database row stream's observation can also change
@@ -330,7 +373,7 @@ impl Reader<'_> {
         cut: Option<Position>,
     ) -> Result<(u64, u64)> {
         let (mut chains, mut bytes) = (0, 0);
-        self.visit_chain_rows(None, RevisionChains::All, cut, None, &mut |row| {
+        self.visit_chain_rows(None, RevisionChains::All, cut, false, &mut |row| {
             if row.input.as_str() <= through
                 && parser(versions, &row.source.format).is_some()
                 && row.due(versions) != Due::No
@@ -364,16 +407,16 @@ impl Reader<'_> {
         cut: Option<Position>,
     ) -> Result<Vec<BehindChain>> {
         let mut found = Vec::new();
-        self.visit_chain_rows(selected, chains, cut, None, &mut |row| {
+        self.visit_chain_rows(selected, chains, cut, false, &mut |row| {
             found.extend(row.into_behind(versions));
             Ok(std::ops::ControlFlow::Continue(()))
         })?;
         Ok(found)
     }
 
-    /// Select a bounded head start for current chains with no checkpoint.
-    /// Entries compete by observation time within a parser origin. Take
-    /// each origin's first entry before any origin's second entry.
+    /// Give recent current chains with no checkpoint a bounded head start.
+    /// Take each origin's first eligible chain before its second.
+    /// Checkpointed chains do not consume an origin's quota.
     /// Normal catch-up still reads every due chain, including partial reads.
     pub fn recent_unread_chains(
         &self,
@@ -381,25 +424,49 @@ impl Reader<'_> {
         through: &str,
         per_origin: usize,
     ) -> Result<Vec<BehindChain>> {
+        if per_origin == 0 || versions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = self.recent_candidates(versions, through, per_origin)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut counts = BTreeMap::new();
         let mut rounds: Vec<Vec<BehindChain>> = (0..per_origin).map(|_| Vec::new()).collect();
-        self.visit_chain_rows(
-            None,
-            RevisionChains::Newest,
-            None,
-            Some(through),
-            &mut |row| {
-                let round = counts.entry(row.source.format.clone()).or_insert(0);
-                if let Some(batch) = rounds.get_mut(*round)
-                    && let Some(chain) = row.into_behind(versions)
-                {
-                    batch.push(chain);
-                    *round += 1;
-                }
-                Ok(std::ops::ControlFlow::Continue(()))
-            },
-        )?;
+        self.visit_chain_rows(Some(&ids), RevisionChains::Newest, None, true, &mut |row| {
+            let round = counts.entry(row.source.format.clone()).or_insert(0);
+            if let Some(batch) = rounds.get_mut(*round)
+                && let Some(chain) = row.into_behind(versions)
+            {
+                batch.push(chain);
+                *round += 1;
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
         Ok(rounds.into_iter().flatten().collect())
+    }
+
+    fn recent_candidates(
+        &self,
+        versions: &[(String, String)],
+        through: &str,
+        per_origin: usize,
+    ) -> Result<Vec<String>> {
+        let conn = self.conn()?;
+        let token = self.scope_token();
+        let mut statement = conn.prepare_cached(&recent_candidate_sql())?;
+        let mut ids = Vec::new();
+        for (origin, _) in versions {
+            let rows = statement.query_map(params![origin, through, per_origin as u64], |row| {
+                row.get(0)
+            })?;
+            for id in rows {
+                token.check()?;
+                ids.push(id?);
+            }
+        }
+        token.check()?;
+        Ok(ids)
     }
 
     /// Every chain of the archive counted by origin and status, judged
@@ -473,13 +540,13 @@ impl Reader<'_> {
         selected: Option<&[String]>,
         chains: RevisionChains,
         cut: Option<Position>,
-        recent_through: Option<&str>,
+        recent: bool,
         visit: &mut dyn FnMut(ChainRow) -> Result<std::ops::ControlFlow<()>>,
     ) -> Result<()> {
         let token = self.scope_token();
         let selected_json = selected.map(serde_json::to_string).transpose()?;
         #[cfg(feature = "faults")]
-        if recent_through.is_none() {
+        if !recent {
             crate::fault::check(
                 "read.chains_behind_index",
                 &format!(
@@ -489,20 +556,18 @@ impl Reader<'_> {
             )?;
         }
         let connection = self.conn()?;
-        let sql = if recent_through.is_some() {
+        let sql = if recent {
             format!(
-                "{} AND p.input_pk IS NULL AND c.input <= ?2
-                    ORDER BY observed_at DESC, c.input",
-                behind_sql(false, RevisionChains::Newest, false, true)
+                "{} AND p.input_pk IS NULL ORDER BY observed_at DESC, c.input",
+                behind_sql(true, RevisionChains::Newest, false, true)
             )
         } else {
             planning_sql(selected.is_some(), chains, cut.is_some())
         };
         let mut statement = connection.prepare(&sql)?;
-        let mut rows = match (cut, recent_through) {
-            (_, Some(through)) => statement.query(params![selected_json, through])?,
-            (Some(cut), None) => statement.query(params![selected_json, cut.0])?,
-            (None, None) => statement.query(params![selected_json])?,
+        let mut rows = match cut {
+            Some(cut) => statement.query(params![selected_json, cut.0])?,
+            None => statement.query(params![selected_json])?,
         };
         while let Some(row) = rows.next()? {
             token.check()?;

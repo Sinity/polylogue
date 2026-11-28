@@ -128,7 +128,7 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
 }
 
 #[test]
-fn changed_import_waits_for_its_derivation() {
+fn changed_import_finishes_its_summaries_while_unrelated_derivation_is_held() {
     let home = ClaudeHome::new();
     let path = home.dir.path().join("selected.jsonl");
     let first = claude_user("one", "selected", "first");
@@ -142,7 +142,10 @@ fn changed_import_waits_for_its_derivation() {
     let (returned, held) = held_derivation(&engine);
     let changed = import(&mut engine, &path);
     let _ = returned.send(());
-    assert!(!held.join().unwrap(), "changed import skipped derivation");
+    assert!(
+        held.join().unwrap(),
+        "changed import waited for unrelated derivation"
+    );
     assert!(changed.pass.errors.is_empty(), "{changed:?}");
     assert_eq!(
         changed.pass.bytes_read,
@@ -150,9 +153,8 @@ fn changed_import_waits_for_its_derivation() {
         "{changed:?}"
     );
     assert_eq!(changed.pass.messages_written, 1, "{changed:?}");
-    assert!(changed.pass.sessions_derived > 0, "{changed:?}");
-    assert!(!changed.pass.derivation_pending, "{changed:?}");
+    assert_eq!(changed.pass.sessions_derived, 1, "{changed:?}");
+    assert!(changed.pass.derivation_pending, "{changed:?}");
+    assert_eq!(changed.readable, crate::Readable::Now);
     assert_eq!(home.texts("selected"), ["first", "second"]);
-    assert_eq!(derivation(&home), CompletenessDimension::Complete);
-    assert_eq!(home.count("SELECT COUNT(*) AS n FROM summary_due"), 0);
 }

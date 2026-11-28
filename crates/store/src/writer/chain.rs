@@ -422,7 +422,7 @@ impl ChainSteps {
 
 /// Writes a chain's reading, step by step from its first record, into the
 /// reading tables of `tx`'s index, recording what it states in `touched`.
-pub(crate) fn write_reading(
+fn write_reading(
     tx: &Transaction<'_>,
     w: ReadingWrite<'_>,
     input: &InputKey,
@@ -433,6 +433,13 @@ pub(crate) fn write_reading(
 ) -> Result<()> {
     let mut steps = ChainSteps::new(input, chain, length);
     let mut reader = BufReader::new(std::fs::File::open(&reading.path)?);
+    let mut replaced_events = None;
+    if let Some(first) = read_step(&mut reader)? {
+        if first.delivery.is_none() {
+            replaced_events = Some(readings::ReplacedEvents::load(tx, &input.id, chain)?);
+        }
+        steps.remember(&w, &first)?;
+    }
     while let Some(step) = read_step(&mut reader)? {
         steps.remember(&w, &step)?;
     }
@@ -440,5 +447,9 @@ pub(crate) fn write_reading(
     while let Some(mut step) = read_step(&mut reader)? {
         steps.write(tx, &w, &mut step, touched)?;
     }
-    steps.finish()
+    steps.finish()?;
+    if let Some(events) = replaced_events {
+        events.finish(tx, input, chain, touched)?;
+    }
+    Ok(())
 }

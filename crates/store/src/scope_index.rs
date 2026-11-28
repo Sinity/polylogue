@@ -282,7 +282,8 @@ impl ScopeIndex {
     pub fn is_newer_than(&self, changes: &ScopeChanges) -> bool {
         self.position.as_ref().is_some_and(|stored| {
             stored.index_instance == changes.position.index_instance
-                && stored.index > changes.position.index
+                && (stored.index > changes.position.index
+                    || stored.archive > changes.position.archive)
         })
     }
 

@@ -495,10 +495,9 @@ impl Reader<'_> {
     /// A session's lines, or `None` when the session is not stored. One
     /// range scan, after the session's summary when it is due.
     pub fn item_index(&self, id: &SessionId) -> Result<Option<StoredItems>> {
-        let Some(crate::row::SessionPk(pk)) = self.session_pk(id)? else {
+        let Some(pk) = self.summarized(id)? else {
             return Ok(None);
         };
-        self.summarized(pk)?;
         let Some(state) = crate::summary::lines::state(self.conn()?, pk)? else {
             return Err(StoreError::stored_data(format!(
                 "session {id} has no transcript lines"
@@ -517,10 +516,9 @@ impl Reader<'_> {
     /// lines, or `None` when the session is not stored: read after the
     /// session's summary when it is due.
     pub fn item_state(&self, id: &SessionId) -> Result<Option<ItemState>> {
-        let Some(crate::row::SessionPk(pk)) = self.session_pk(id)? else {
+        let Some(pk) = self.summarized(id)? else {
             return Ok(None);
         };
-        self.summarized(pk)?;
         let Some(state) = crate::summary::lines::state(self.conn()?, pk)? else {
             return Err(StoreError::stored_data(format!(
                 "session {id} has no transcript lines"
@@ -539,24 +537,29 @@ impl Reader<'_> {
     /// next access starts a read that sees what the summary wrote. Without
     /// a worker (no writer in this process, or a build in progress), the
     /// lines are read as stored. The wait ends with the reader's limit.
-    fn summarized(&self, session_pk: i64) -> Result<()> {
+    fn summarized(&self, session: &SessionId) -> Result<Option<i64>> {
         while self.restarts() < SUMMARY_WAITS {
+            let Some(crate::row::SessionPk(session_pk)) = self.session_pk(session)? else {
+                return Ok(None);
+            };
             let due: bool = self
                 .conn()?
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM summary_due WHERE session_pk = ?1)")?
                 .query_row([session_pk], |row| row.get(0))?;
             if !due {
-                return Ok(());
+                return Ok(Some(session_pk));
             }
-            let Some(answer) = self.archive().summaries.ask(session_pk) else {
-                return Ok(());
+            let Some(answer) = self.archive().summaries.ask(session.clone()) else {
+                return Ok(Some(session_pk));
             };
+            let index = self.index_identity()?;
             self.restart()?;
-            if !answer.wait(self.limit(), self.archive().stop())? {
-                return Ok(());
+            if !answer.wait(self.limit(), self.archive().stop())? && self.index_identity()? == index
+            {
+                break;
             }
         }
-        Ok(())
+        Ok(self.session_pk(session)?.map(|pk| pk.0))
     }
 
     /// Entries in `from..until`, forward from `from` or backward from

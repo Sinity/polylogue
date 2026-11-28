@@ -170,7 +170,6 @@ pub(crate) struct CapturedRollout {
     pub(crate) path: PathBuf,
     pub(crate) input: String,
     found_origin: &'static OriginSpec,
-    priority: pool::Priority,
     facts: FileFacts,
     storing_only: bool,
     /// None when the file changed before or while it was read: nothing was
@@ -223,8 +222,7 @@ impl RolloutCapture {
         read_memory: u64,
     ) -> CapturedRollout {
         let (path, input, facts) = (self.path.clone(), self.input.clone(), self.facts);
-        let (found_origin, priority, storing_only) =
-            (self.found_origin, self.priority, self.storing_only);
+        let (found_origin, storing_only) = (self.found_origin, self.storing_only);
         let stored = polylogue_store::timing::time(polylogue_store::timing::Stage::Store, || {
             let first = self.store(archive, blobs, writer, read_memory, None)?;
             if first.is_some() || self.found_origin.compressed_form_of.is_some() {
@@ -245,7 +243,6 @@ impl RolloutCapture {
             path,
             input,
             found_origin,
-            priority,
             facts,
             storing_only,
             outcome,
@@ -575,7 +572,6 @@ impl Engine {
             path,
             input: id,
             found_origin,
-            priority,
             facts,
             storing_only,
             outcome,
@@ -594,25 +590,8 @@ impl Engine {
             outcome => outcome,
         };
         let Some(captured) = outcome? else {
-            // Read again from what the file holds now; a file that went is
-            // left to the next scan.
-            let Ok(meta) = std::fs::metadata(&path) else {
-                return Ok(None);
-            };
-            let found = collect::Found {
-                path,
-                origin: found_origin,
-            };
-            match self.rollout_step(&found, FileFacts::of(&meta), priority)? {
-                RolloutStep::Planned(plan) => return Ok(plan.map(|plan| *plan)),
-                RolloutStep::Capture(mut capture) => {
-                    capture.storing_only = storing_only;
-                    // Give other eligible rollouts a turn before trying
-                    // this moving source again.
-                    self.rollout_captures.push_back(*capture);
-                    return Ok(None);
-                }
-            }
+            self.retry_source(path, pass);
+            return Ok(None);
         };
         pass.bytes_read += captured.read;
         pass.bytes_stored += captured.original_added + captured.added;

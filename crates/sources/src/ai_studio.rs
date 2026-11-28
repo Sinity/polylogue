@@ -13,7 +13,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 parser_modules! {}
 
@@ -219,6 +219,7 @@ static CHUNK_FIELDS: Fields = Fields::new(
         ("inlineFile.mimeType", Rule::Read(T::String)),
         ("inlineFile.name", Rule::Read(T::String)),
         ("youtubeVideo.id", Rule::Read(T::String)),
+        ("youtubeVideo.url", Rule::Read(T::String)),
         ("role", Rule::Read(T::String)),
         ("author", Rule::Read(T::String)),
         ("id", Rule::Read(T::String)),
@@ -278,12 +279,14 @@ static CHUNK_FIELDS: Fields = Fields::new(
             Rule::Kept("complete code result in tool block"),
         ),
         ("errorMessage", Rule::Read(T::String)),
+        ("citations", Rule::Kept("citations supplied by this chunk")),
         ("grounding", Rule::Kept("search grounding sources")),
         (
             "branchParent",
             Rule::Kept("AI Studio branch marker in message attributes"),
         ),
         ("branchParent.promptId", Rule::Read(T::String)),
+        ("branchParent.id", Rule::Read(T::String)),
         (
             "branchChildren",
             Rule::Kept("other prompts branched from here"),
@@ -446,7 +449,6 @@ impl ExportParser for AiStudio {
                         });
                         self.state.previous = Some(id);
                     }
-                    message.parent = self.state.previous.clone();
                     sink.records.record("prompt", &RecordOutcome::Used);
                     self.state.emitted = true;
                 }
@@ -460,6 +462,12 @@ impl ExportParser for AiStudio {
                     sink.out.sessions.push(session);
                     self.state.started = true;
                 }
+                message.parent = chunk
+                    .pointer("/branchParent/id")
+                    .and_then(Json::as_str)
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| message_id(ORIGIN, &message_key(&self.native, "id", id)))
+                    .or_else(|| self.state.previous.clone());
                 self.state.previous = Some(message.id.clone());
                 let offset = sink.position();
                 sink.out.messages.push(MessageRow {
@@ -657,7 +665,6 @@ impl AiStudio {
         for field in ["executableCode", "codeExecutionResult"] {
             message.attrs.remove(field);
         }
-        message.parent = self.state.previous.clone();
         let (at, accuracy) = crate::time::parts(chunk.get("createTime").and_then(time_of));
         message
             .set_time(at, accuracy)
@@ -901,12 +908,21 @@ fn media_blocks(chunk: &Json, role: Role, sink: &mut Sink<'_>) -> Vec<Block> {
             });
         }
     }
-    if let Some(id) = chunk.pointer("/youtubeVideo/id").and_then(Json::as_str) {
+    if let Some(video) = chunk.get("youtubeVideo") {
+        let id = video.str("id").filter(|id| !id.is_empty());
+        let url = video
+            .str("url")
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+            .or_else(|| id.map(|id| format!("https://www.youtube.com/watch?v={id}")));
+        if url.is_none() {
+            return blocks;
+        }
         blocks.push(Block::File(Attachment {
-            name: Some(format!("YouTube {id}")),
+            name: id.map(|id| format!("YouTube {id}")),
             media_type: Some("video/youtube".into()),
-            url: Some(format!("https://www.youtube.com/watch?v={id}")),
-            source_id: Some(id.to_owned()),
+            url,
+            source_id: id.map(str::to_owned),
             direction,
             ..Attachment::default()
         }));

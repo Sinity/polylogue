@@ -18,7 +18,7 @@
 use crate::document::first_byte;
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 parser_modules! {}
 
@@ -437,7 +437,7 @@ fn conversation_with_sessions(
         .str("current_node")
         .filter(|s| !s.is_empty())
         .and_then(|n| tree.nearest_message(n))
-        && let Some(id) = message_id(ORIGIN, &leaf)
+        && let Some(id) = message_id(ORIGIN, leaf)
     {
         sink.out.events.push({
             let (at, time_accuracy) = crate::time::parts(None);
@@ -460,11 +460,47 @@ fn conversation_with_sessions(
 /// The mapping as a tree of node IDs, for parents and the calls that tool results answer.
 struct Tree<'a> {
     nodes: &'a serde_json::Map<String, Json>,
+    repeated_names: HashMap<&'a str, String>,
 }
 
 impl<'a> Tree<'a> {
     fn new(nodes: &'a serde_json::Map<String, Json>) -> Self {
-        Self { nodes }
+        let mut counts = HashMap::<&str, usize>::new();
+        for (key, node) in nodes {
+            if let Some(native) = Self::source_message_name(key, node) {
+                *counts.entry(native).or_default() += 1;
+            }
+        }
+        let repeated_names = nodes
+            .iter()
+            .filter_map(|(key, node)| {
+                let native = Self::source_message_name(key, node)?;
+                if counts[native] == 1 {
+                    return None;
+                }
+                // The mapping key distinguishes occurrences even when a
+                // provider message ID is shared by both ends of a link.
+                let mut name = format!("node:{}:{native}:{key}", native.len());
+                while counts.contains_key(name.as_str()) {
+                    name.insert_str(0, "node:");
+                }
+                Some((key.as_str(), name))
+            })
+            .collect();
+        Self {
+            nodes,
+            repeated_names,
+        }
+    }
+
+    fn source_message_name(key: &'a str, node: &'a Json) -> Option<&'a str> {
+        let message = node.get("message").filter(|message| !message.is_null())?;
+        Some(
+            message
+                .str("id")
+                .filter(|name| !name.is_empty())
+                .unwrap_or(key),
+        )
     }
 
     fn parent(&self, node: &str) -> Option<&'a str> {
@@ -508,17 +544,13 @@ impl<'a> Tree<'a> {
         place
     }
 
-    /// The message ID a node's message has: its own `id`, else the node's.
-    fn message_native(&self, node: &str) -> Option<String> {
-        let n = self.nodes.get(node)?;
-        let msg = n.get("message").filter(|m| !m.is_null())?;
-        Some(
-            msg.str("id")
-                .filter(|s| !s.is_empty())
-                .or_else(|| n.str("id").filter(|s| !s.is_empty()))
-                .unwrap_or(node)
-                .to_owned(),
-        )
+    /// The same name for a node's message and every link to it.
+    fn message_native(&self, node: &str) -> Option<&str> {
+        if let Some(name) = self.repeated_names.get(node) {
+            return Some(name);
+        }
+        let (key, value) = self.nodes.get_key_value(node)?;
+        Self::source_message_name(key, value)
     }
 
     fn author_role(&self, node: &str) -> Option<&'a str> {
@@ -529,7 +561,7 @@ impl<'a> Tree<'a> {
     }
 
     /// The nearest node at or above `node` that holds a message.
-    fn nearest_message(&self, node: &str) -> Option<String> {
+    fn nearest_message(&self, node: &str) -> Option<&str> {
         let mut seen = HashSet::new();
         let mut at = Some(node);
         while let Some(n) = at {
@@ -545,22 +577,24 @@ impl<'a> Tree<'a> {
     }
 
     /// The message a node's parent link points at, skipping empty nodes.
-    fn parent_message(&self, node: &str) -> Option<String> {
+    fn parent_message(&self, node: &str) -> Option<&str> {
         self.nearest_message(self.parent(node)?)
     }
 
     /// The call a `role: tool` node answers: the first ancestor that is
     /// not itself a tool message. Several results of one call chain off
     /// each other, and all of them answer the same call.
-    fn answered_call(&self, node: &str) -> Option<String> {
+    fn answered_call(&self, node: &str) -> Option<&str> {
         let mut seen = HashSet::new();
         let mut at = self.parent(node);
         while let Some(n) = at {
             if !seen.insert(n) {
                 return None;
             }
-            if self.message_native(n).is_some() && self.author_role(n) != Some("tool") {
-                return self.message_native(n);
+            if self.author_role(n) != Some("tool")
+                && let Some(name) = self.message_native(n)
+            {
+                return Some(name);
             }
             at = self.parent(n);
         }
@@ -583,7 +617,9 @@ fn message(
         .pointer("/author/role")
         .and_then(Json::as_str)
         .ok_or_else(|| RecordOutcome::unreadable("no author role"))?;
-    let native = msg.str("id").filter(|s| !s.is_empty()).unwrap_or(node_id);
+    let native = tree
+        .message_native(node_id)
+        .ok_or_else(|| RecordOutcome::unreadable("no message ID"))?;
     let id = message_id(ORIGIN, native).ok_or_else(|| RecordOutcome::unreadable("unusable ID"))?;
     let meta = msg.get("metadata").unwrap_or(&Json::Null);
     let recipient = msg
@@ -618,7 +654,7 @@ fn message(
     };
 
     let mut blocks = if role_name == "tool" {
-        let call_id = tree.answered_call(node_id);
+        let call_id = tree.answered_call(node_id).map(str::to_owned);
         vec![tool_result(content, msg, meta, call_id, direction)]
     } else if let Some(tool) = recipient {
         vec![tool_call(native, tool, content)]
@@ -687,7 +723,7 @@ fn message(
             session: sid.clone(),
             parent: tree
                 .parent_message(node_id)
-                .and_then(|p| message_id(ORIGIN, &p)),
+                .and_then(|p| message_id(ORIGIN, p)),
             role,
             at,
             at_quality: time_accuracy.quality,

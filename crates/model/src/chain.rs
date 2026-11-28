@@ -23,7 +23,9 @@ pub struct ParserState(pub Option<Json>);
 
 /// How a chain's records ended so far: the three outcome counts, which sum
 /// to the records read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct Outcomes {
     pub used: u64,
     pub skipped: u64,

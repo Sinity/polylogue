@@ -18,10 +18,9 @@ fn mode(d: &Daemon) -> crate::protocol::status::Mode {
     }
 }
 
-/// What a status answer reads from the index: read after each commit by the
-/// worker that keeps the scope index ([`crate::daemon::scope`]), so that a
-/// status request reads only memory and never waits for a reader, the
-/// writer's lock or a query whose cost grows with the archive.
+/// What the scope worker reads from the index after content or authored
+/// changes. A status request reads only memory and never waits for a reader,
+/// the writer's lock or a query whose cost grows with the archive.
 struct Snapshot {
     scope: polylogue_store::ReadScopeToken,
     read_at: polylogue_model::Timestamp,
@@ -42,15 +41,14 @@ impl Snapshot {
     fn read(d: &Daemon, reader: &polylogue_store::Reader<'_>, commits_read: u64) -> Self {
         let read_at = d.clock.now();
         let now = read_at.as_millisecond();
-        let reading = reader.completeness(&polylogue_engine::reading_contracts());
+        let contracts = polylogue_engine::reading_contracts();
+        let reading = reader.completeness(&contracts);
         Self {
             scope: reader.scope_token(),
             read_at: read_at.into(),
             commits_read,
             missing_context: crate::hook::missing_context(reader).ok(),
-            store: reader
-                .status(&polylogue_engine::reading_contracts())
-                .map_err(|error| error.to_string()),
+            store: reader.status(&contracts).map_err(|error| error.to_string()),
             notices: serde_json::from_value(crate::signals::recent(reader, now))
                 .map_err(|problem| problem.to_string()),
             running: reader
@@ -74,7 +72,7 @@ enum Latest {
     NotRead(crate::protocol::status::NotReadSince),
 }
 
-/// The latest snapshot, replaced whole after each commit.
+/// The latest snapshot, replaced whole after content or authored changes.
 pub(crate) struct StatusSnapshot(std::sync::Mutex<Latest>);
 
 impl Default for StatusSnapshot {

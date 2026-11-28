@@ -176,9 +176,7 @@ impl Task {
         match self {
             Self::Range(job) => job.priority,
             Self::Chain { plan, .. } => plan.priority,
-            // Storing goes ahead of parsing; the feeder bounds how many
-            // captures are in flight.
-            Self::Capture(_) => Priority::Live,
+            Self::Capture(capture) => capture.priority,
         }
     }
 }
@@ -186,6 +184,7 @@ impl Task {
 struct Queue {
     live: VecDeque<Task>,
     bulk: VecDeque<Task>,
+    live_streak: usize,
     chains_running: usize,
     in_flight: u64,
     closed: bool,
@@ -234,6 +233,7 @@ impl Pool {
             queue: Mutex::new(Queue {
                 live: VecDeque::new(),
                 bulk: VecDeque::new(),
+                live_streak: 0,
                 in_flight: 0,
                 chains_running: 0,
                 closed: false,
@@ -608,13 +608,26 @@ impl Queue {
     fn take(&mut self, chain_limit: usize) -> Option<Task> {
         let chains_allowed = self.chains_running < chain_limit;
         let eligible = |task: &Task| matches!(task, Task::Range(_)) || chains_allowed;
-        let task = if let Some(index) = self.live.iter().position(eligible) {
-            self.live.remove(index)
-        } else {
-            self.bulk
-                .iter()
-                .position(eligible)
-                .and_then(|index| self.bulk.remove(index))
+        let bulk = self.bulk.iter().position(eligible);
+        let live = self.live.iter().position(eligible);
+        let task = match (bulk, live) {
+            (Some(index), _) if self.live_streak >= super::pass::LIVE_BURST => {
+                self.live_streak = 0;
+                self.bulk.remove(index)
+            }
+            (bulk, Some(index)) => {
+                self.live_streak = if bulk.is_some() {
+                    self.live_streak + 1
+                } else {
+                    0
+                };
+                self.live.remove(index)
+            }
+            (Some(index), None) => {
+                self.live_streak = 0;
+                self.bulk.remove(index)
+            }
+            (None, None) => None,
         }?;
         if matches!(task, Task::Chain { .. }) {
             self.chains_running += 1;

@@ -7,6 +7,126 @@ fn message_parses(w: &ClaudeHome) -> Vec<polylogue_model::Json> {
 }
 
 #[test]
+fn repeated_chatgpt_native_id_keeps_both_mapping_nodes_in_the_archive() {
+    use polylogue_model::{AttachmentDirection, Block, Role, SessionId};
+
+    let home = ClaudeHome::new();
+    let path = home.dir.path().join("conversations.json");
+    let bytes = include_bytes!(
+        "../../../../../examples/sources/chatgpt/python-duplicate-attachments/input.json"
+    );
+    std::fs::write(&path, bytes).unwrap();
+    let (mut engine, lock) = engine(&home, 1024);
+    let report = engine.import(std::slice::from_ref(&path)).unwrap();
+    assert!(report.pass.errors.is_empty(), "{report:?}");
+    let session = SessionId::parse("chatgpt:native-occurrences").unwrap();
+    let before = home.read(|reader| reader.messages(&session, false));
+    let [user, assistant] = before.as_slice() else {
+        panic!("expected one user and one assistant node, got {before:?}");
+    };
+    assert_eq!(user.id.to_string(), "chatgpt:node:9:duplicate:user-node");
+    assert_eq!(
+        assistant.id.to_string(),
+        "chatgpt:node:9:duplicate:assistant-node"
+    );
+    assert_eq!(user.role, Role::User);
+    assert_eq!(assistant.role, Role::Assistant);
+    assert_eq!(user.parent, None);
+    assert_eq!(assistant.parent.as_ref(), Some(&user.id));
+    for (message, direction) in [
+        (user, AttachmentDirection::Input),
+        (assistant, AttachmentDirection::Output),
+    ] {
+        let [Block::Text { .. }, Block::Image(attachment)] = message.blocks.as_slice() else {
+            panic!("unexpected blocks: {:?}", message.blocks);
+        };
+        assert_eq!(attachment.direction, direction);
+    }
+    drop(engine);
+    drop(lock);
+    std::fs::remove_file(path).unwrap();
+    delete_index(&home.root);
+    let (mut engine, _lock) = super::engine(&home, 1024);
+    let report = engine.run_pass().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(home.read(|reader| reader.messages(&session, false)), before);
+}
+
+#[test]
+fn first_claude_code_native_statement_survives_appending_and_rebuilding() {
+    use polylogue_model::SessionId;
+
+    let bytes = include_str!(
+        "../../../../../examples/sources/claude-code/python-normalization-main/input.jsonl"
+    );
+    let split = bytes.match_indices('\n').nth(4).unwrap().0 + 1;
+    let session = SessionId::parse("claude-code:claude-normalization-main").unwrap();
+    for append_separately in [false, true] {
+        let home = ClaudeHome::new();
+        if append_separately {
+            home.append("normalization.jsonl", &bytes[..split]);
+            let (mut engine, _lock) = engine(&home, 1 << 20);
+            let report = engine.run_pass().unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+            home.append("normalization.jsonl", &bytes[split..]);
+        } else {
+            home.append("normalization.jsonl", bytes);
+        }
+        let (mut engine, lock) = engine(&home, 1 << 20);
+        let report = engine.run_pass().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        let before = home.read(|reader| reader.messages(&session, false));
+        let first: Vec<_> = before
+            .iter()
+            .filter(|message| message.id.native().as_str() == "main-u1")
+            .map(polylogue_model::Message::text)
+            .collect();
+        assert_eq!(first, ["Review the parser."]);
+        drop(engine);
+        drop(lock);
+        std::fs::remove_file(home.file("normalization.jsonl")).unwrap();
+        delete_index(&home.root);
+        let (mut engine, _lock) = super::engine(&home, 1 << 20);
+        let report = engine.run_pass().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(home.read(|reader| reader.messages(&session, false)), before);
+    }
+}
+
+#[test]
+fn conflicting_claude_ai_native_statement_keeps_first_array_message_on_rebuild() {
+    use polylogue_model::SessionId;
+    let home = ClaudeHome::new();
+    let path = home.dir.path().join("conversations.json");
+    let bytes = include_bytes!(
+        "../../../../../examples/sources/claude-ai/python-event-occurrences/input.json"
+    );
+    std::fs::write(&path, bytes).unwrap();
+    let (mut engine, lock) = engine(&home, 1024);
+    let report = engine.import(std::slice::from_ref(&path)).unwrap();
+    assert!(report.pass.errors.is_empty(), "{report:?}");
+    let session = SessionId::parse("claude-ai:event-occurrences").unwrap();
+    let before = home.read(|reader| reader.messages(&session, false));
+    let messages: Vec<_> = before
+        .iter()
+        .filter(|message| message.id.native().as_str() == "repeated")
+        .map(|message| (message.text(), message.model.as_deref()))
+        .collect();
+    assert_eq!(
+        messages,
+        [("first occurrence".to_owned(), Some("synthetic-first"))]
+    );
+    drop(engine);
+    drop(lock);
+    std::fs::remove_file(path).unwrap();
+    delete_index(&home.root);
+    let (mut engine, _lock) = super::engine(&home, 1024);
+    let report = engine.run_pass().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(home.read(|reader| reader.messages(&session, false)), before);
+}
+
+#[test]
 fn immutable_imports_sharing_a_path_rebuild_every_source_and_never_become_watchers() {
     let w = ClaudeHome::new();
     let path = w.dir.path().join("same.jsonl");

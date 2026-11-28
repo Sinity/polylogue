@@ -359,6 +359,11 @@ pub trait ItemSink {
         source_key: Option<&str>,
         raw: &[u8],
     ) -> Result<(), String>;
+    /// Stages a lookup beside the source records in the current scan group.
+    /// Of the values for a key, retain the one with the lowest rank.
+    fn stage_metadata(&mut self, _key: &str, _rank: &[u8], _data: &[u8]) -> Result<(), String> {
+        Err("this export sink cannot stage metadata".into())
+    }
     fn begin(&mut self) -> Result<(), String> {
         Err("this export sink cannot begin a scan group".into())
     }
@@ -449,6 +454,13 @@ pub trait ExportParser: Send {
 /// first used it. Previous-message links are
 /// stored separately so chronological records can interleave conversations.
 pub trait ExportState {
+    /// Look up metadata accepted by the scan or remembered during reading.
+    fn metadata(&mut self, _key: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("this export state cannot read metadata".into())
+    }
+    fn remember_metadata(&mut self, _key: &str, _data: &[u8]) -> Result<(), String> {
+        Err("this export state cannot keep metadata".into())
+    }
     fn claim_native_id(
         &mut self,
         native: &str,

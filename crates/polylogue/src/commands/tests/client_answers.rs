@@ -231,7 +231,7 @@ fn http_answer(
 // channel. Expectations come from those boundaries, never from an answer.
 fn socket_authorship() -> Authorship {
     let (_client, server) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (details, via) = crate::daemon::server::peer(&server, &Default::default()).unwrap();
+    let (details, via, _) = crate::daemon::server::peer(&server, &Default::default()).unwrap();
     assert_eq!(via, command_surface::Via::Cli);
     command_surface::author_of(&details, via, None).into()
 }

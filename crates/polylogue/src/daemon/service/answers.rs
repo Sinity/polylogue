@@ -85,7 +85,7 @@ pub(crate) fn import_answer(
             format!("{label} {}: {}", r.path.display(), r.reason)
         }));
         missing.extend(report.pass.errors.iter().map(ToString::to_string));
-        if report.imported.is_empty() {
+        if report.imported.is_empty() && report.already_stored.is_empty() {
             let problem = missing.join("\n");
             if let Some(failure) = report.pass.errors.iter().find(|failure| {
                 failure.code == Code::NotFound
@@ -107,8 +107,46 @@ pub(crate) fn import_answer(
     if report.user_state.pending > 0 {
         missing.push(crate::protocol::AWAITING_CONFIRMATION.into());
     }
-    if let polylogue_engine::Readable::AfterBuild { build } = &report.readable {
-        missing.push(format!("stored, not yet readable: {build}"));
+    match &report.readable {
+        polylogue_engine::Readable::Now => {}
+        polylogue_engine::Readable::AfterBuild { build } => {
+            missing.push(format!("stored, not yet readable: {build}"));
+        }
+        polylogue_engine::Readable::Incomplete { pending, failed } => {
+            missing.extend(
+                pending
+                    .iter()
+                    .map(|path| format!("stored, not yet readable: {}", path.display())),
+            );
+            for failure in failed {
+                let reason = failure.to_string();
+                if !missing.contains(&reason) {
+                    missing.push(reason);
+                }
+            }
+        }
+    }
+    for outcome in &report.record_outcomes {
+        let unreadable = outcome.records.counts.unreadable;
+        if unreadable == 0 {
+            continue;
+        }
+        let mut note = format!(
+            "{}: {unreadable} unreadable {}",
+            outcome.path.display(),
+            if unreadable == 1 { "record" } else { "records" },
+        );
+        if !outcome.records.unreadable_reasons.is_empty() {
+            use std::fmt::Write as _;
+            let reasons = outcome
+                .records
+                .unreadable_reasons
+                .iter()
+                .map(|(reason, count)| format!("{count} {reason}"))
+                .collect::<Vec<_>>();
+            let _ = write!(note, " ({})", reasons.join(", "));
+        }
+        missing.push(note);
     }
     let already_stored = report.imported.is_empty() && !report.already_stored.is_empty();
     let mut answer = if missing.is_empty() {

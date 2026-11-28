@@ -55,6 +55,32 @@ fn an_installed_index_is_current_beside_its_archive() {
     );
 }
 
+#[test]
+fn a_removed_index_can_be_rebuilt_with_its_old_wal_present() {
+    let dir = tempfile::tempdir().unwrap();
+    built(dir.path());
+    let paths = Paths::of(dir.path());
+    let writer = crate::archive::open_runtime_writer(&paths.index, cache::SETUP).unwrap();
+    crate::meta_set(&writer, "only_in_the_old_index", "old").unwrap();
+    drop(writer);
+    let old_wal = with_suffix(&paths.index, "-wal");
+    assert!(std::fs::metadata(&old_wal).unwrap().len() > 0);
+    std::fs::remove_file(&paths.index).unwrap();
+
+    built(dir.path());
+
+    let current = open_read(&paths.index).unwrap();
+    assert!(
+        crate::meta_get(&current, "only_in_the_old_index")
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        IndexFiles::read(dir.path()).unwrap().installed,
+        Installed::Current { .. }
+    ));
+}
+
 /// An index is tied to its archive by the identity in both files' meta,
 /// never by where the directory is: a copy built elsewhere and moved into
 /// place is the installed index.
@@ -159,6 +185,207 @@ fn serving_open_does_not_install_a_ready_index_from_another_archive() {
     assert!(!paths.dir.exists());
     let reads = ReadPool::serving(&archive, 1, 8 << 20).unwrap();
     reads.reader().unwrap().status(&[]).unwrap();
+}
+
+#[test]
+fn serving_open_keeps_the_incumbent_if_the_ready_index_cannot_be_used() {
+    for variant in ["valid", "missing", "swapped", "foreign", "busy"] {
+        let dir = tempfile::tempdir().unwrap();
+        built(dir.path());
+        let paths = Paths::of(dir.path());
+        let incumbent = open_read(&paths.index).unwrap();
+        let incumbent_generation = index_generation(&incumbent).unwrap();
+        let original_search = crate::search::files::paths(&incumbent).unwrap().unwrap();
+        drop(incumbent);
+        std::fs::create_dir(&paths.dir).unwrap();
+        std::fs::copy(&paths.index, &paths.ready).unwrap();
+        let ready_generation = uuid::Uuid::now_v7().to_string();
+        let directory = format!("search-{}", uuid::Uuid::now_v7().simple());
+        {
+            let ready = Connection::open(&paths.ready).unwrap();
+            crate::meta_set(&ready, "index_instance", &ready_generation).unwrap();
+            crate::meta_set(&ready, "search_files", &directory).unwrap();
+        }
+        let search = dir.path().join(directory);
+        std::fs::create_dir(&search).unwrap();
+        for (number, original) in original_search.iter().enumerate() {
+            std::fs::copy(original, search.join(format!("{number}.db"))).unwrap();
+        }
+        let mut locked = None;
+        match variant {
+            "missing" => std::fs::remove_file(search.join("0.db")).unwrap(),
+            "swapped" => {
+                std::fs::rename(search.join("0.db"), search.join("swap")).unwrap();
+                std::fs::rename(search.join("1.db"), search.join("0.db")).unwrap();
+                std::fs::rename(search.join("swap"), search.join("1.db")).unwrap();
+            }
+            "foreign" => {
+                let other = tempfile::tempdir().unwrap();
+                built(other.path());
+                let index = open_read(&Paths::of(other.path()).index).unwrap();
+                let files = crate::search::files::paths(&index).unwrap().unwrap();
+                std::fs::copy(&files[0], search.join("0.db")).unwrap();
+            }
+            "busy" => {
+                let lock = Connection::open(&paths.ready).unwrap();
+                lock.pragma_update(None, "locking_mode", "exclusive")
+                    .unwrap();
+                lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+                locked = Some(lock);
+            }
+            "valid" => {}
+            _ => unreachable!(),
+        }
+
+        let (archive, _lock) = Archive::open_for_serving(dir.path()).unwrap();
+        let reads = ReadPool::serving(&archive, 1, 8 << 20).unwrap();
+        let reader = reads.reader().unwrap();
+        let expected = if variant == "valid" {
+            &ready_generation
+        } else {
+            &incumbent_generation
+        };
+        assert_eq!(
+            &reader.change_position().unwrap().index_instance,
+            expected,
+            "{variant}"
+        );
+        drop(reader);
+        if let Some(locked) = locked {
+            assert!(paths.ready.exists());
+            assert!(archive.index_status().unwrap().install_failure.is_some());
+            let pipeline = ReadPool::open(&archive).unwrap();
+            assert_eq!(
+                pipeline
+                    .reader()
+                    .unwrap()
+                    .change_position()
+                    .unwrap()
+                    .index_instance,
+                incumbent_generation,
+            );
+            drop(pipeline);
+            drop(locked);
+            let writer = Writer::start(&archive).unwrap();
+            writer.sender().install().unwrap();
+            assert_eq!(
+                reads
+                    .reader()
+                    .unwrap()
+                    .change_position()
+                    .unwrap()
+                    .index_instance,
+                ready_generation,
+            );
+            assert!(archive.index_status().unwrap().install_failure.is_none());
+        }
+        assert!(!paths.dir.exists(), "{variant}");
+        assert_eq!(search.exists(), matches!(variant, "valid" | "busy"));
+    }
+}
+
+#[test]
+fn serving_open_replaces_an_index_with_invalid_search_files() {
+    for variant in ["missing", "swapped", "unidentified", "old format"] {
+        let dir = tempfile::tempdir().unwrap();
+        built(dir.path());
+        let archive_identity = archive_id(dir.path());
+        let paths = Paths::of(dir.path());
+        let index = open_read(&paths.index).unwrap();
+        let previous = index_generation(&index).unwrap();
+        let search = crate::search::files::paths(&index).unwrap().unwrap();
+        drop(index);
+
+        let reason = match variant {
+            "missing" => {
+                std::fs::remove_file(&search[0]).unwrap();
+                RebuildReason::InvalidSearchFiles
+            }
+            "swapped" => {
+                let scratch = search[0].with_extension("swap");
+                std::fs::rename(&search[0], &scratch).unwrap();
+                std::fs::rename(&search[1], &search[0]).unwrap();
+                std::fs::rename(&scratch, &search[1]).unwrap();
+                RebuildReason::InvalidSearchFiles
+            }
+            "unidentified" | "old format" => {
+                let index = Connection::open(&paths.index).unwrap();
+                index
+                    .execute("DELETE FROM meta WHERE key='search_set'", [])
+                    .unwrap();
+                if variant == "old format" {
+                    let found = schema::INDEX_VERSION - 1;
+                    index.pragma_update(None, "user_version", found).unwrap();
+                    RebuildReason::FormatVersion {
+                        found,
+                        wanted: schema::INDEX_VERSION,
+                    }
+                } else {
+                    RebuildReason::InvalidSearchFiles
+                }
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            IndexFiles::read(dir.path()).unwrap(),
+            IndexFiles {
+                installed: Installed::Unusable {
+                    why: reason.clone()
+                },
+                rebuilding: Rebuilding::No,
+            },
+            "{variant}",
+        );
+
+        let (archive, _lock) = Archive::open_for_serving(dir.path()).unwrap();
+        assert!(archive.index_files().unwrap().serves(), "{variant}");
+        assert_eq!(archive_id(dir.path()), archive_identity, "{variant}");
+        let index = open_read(&paths.index).unwrap();
+        assert_ne!(index_generation(&index).unwrap(), previous, "{variant}");
+        assert_eq!(
+            IndexRebuild::recorded(&index).unwrap().unwrap().reason,
+            reason,
+            "{variant}"
+        );
+        crate::search::files::verify_identity(&index).unwrap();
+    }
+}
+
+#[test]
+fn serving_open_leaves_an_index_with_a_busy_search_file_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    built(dir.path());
+    let paths = Paths::of(dir.path());
+    let index = open_read(&paths.index).unwrap();
+    let previous = index_generation(&index).unwrap();
+    let search = crate::search::files::paths(&index).unwrap().unwrap();
+    drop(index);
+    let locked = Connection::open(&search[0]).unwrap();
+    locked
+        .pragma_update(None, "locking_mode", "exclusive")
+        .unwrap();
+    locked.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+    let error = Archive::open_for_serving(dir.path()).expect_err("search file is locked");
+    assert!(matches!(
+        error,
+        StoreError::Sqlite(error) if matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    ));
+    assert!(!paths.catch_up.exists());
+    assert!(!paths.dir.exists());
+
+    drop(locked);
+    let (archive, _lock) = Archive::open_for_serving(dir.path()).unwrap();
+    assert!(archive.index_files().unwrap().serves());
+    let index = open_read(&paths.index).unwrap();
+    assert_eq!(index_generation(&index).unwrap(), previous);
+    assert_eq!(
+        crate::search::files::paths(&index).unwrap().unwrap(),
+        search
+    );
 }
 
 #[test]

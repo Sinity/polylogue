@@ -7,7 +7,7 @@
 //! rebuild loads and assembles them in ([`super::load`], [`super::assemble`]).
 use crate::index::file::Paths;
 use crate::parse::{ParsePart, ParseSink};
-use crate::sorted_runs::Sorter;
+use crate::sorted_runs::{RunChecksum, Sorter};
 use crate::writer::{InputKey, WriterSender};
 use crate::{Archive, Result, StoreError};
 use rusqlite::types::{Value, ValueRef};
@@ -115,7 +115,7 @@ pub(super) fn provisional(worker: u32, seq: u64) -> i64 {
 }
 
 /// The keys the load gave the workers' content groups.
-#[derive(Default)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 pub(super) struct GroupKeys {
     /// Each worker's first group's key, less its number for that group.
     pub(super) bases: std::collections::HashMap<u32, i64>,
@@ -440,6 +440,26 @@ impl RebuildWorker {
     /// `memory` bytes in its content-group file's cache and its sort
     /// buffer.
     pub fn create(archive: &Archive, number: u64, memory: usize) -> Result<Self> {
+        let paths = Paths::of(&archive.root);
+        Self::create_in(archive, &paths.sorted, number, memory, false)
+    }
+
+    pub(super) fn create_for_checkpoint(
+        archive: &Archive,
+        directory: &Path,
+        number: u64,
+        memory: usize,
+    ) -> Result<Self> {
+        Self::create_in(archive, directory, number, memory, true)
+    }
+
+    fn create_in(
+        archive: &Archive,
+        directory: &Path,
+        number: u64,
+        memory: usize,
+        checksums: bool,
+    ) -> Result<Self> {
         if !archive.index_build.building() {
             return Err(StoreError::Invalid(
                 "a build worker belongs to a build in progress".into(),
@@ -447,28 +467,30 @@ impl RebuildWorker {
         }
         let number = u32::try_from(number)
             .map_err(|_| StoreError::Invalid("too many build workers".into()))?;
-        let paths = Paths::of(&archive.root);
-        std::fs::create_dir_all(&paths.sorted)?;
-        let scratch = paths.sorted.join(format!("scratch-{number:06}.db"));
+        std::fs::create_dir_all(directory)?;
+        let scratch = directory.join(format!("scratch-{number:06}.db"));
         let cache = SCRATCH_CACHE.min(memory / 2).max(16 << 20);
         let archive_db = archive.archive_db();
         let (conn, tables) = open_scratch(&scratch, &archive_db, cache)?;
         let register = crate::archive::open_read(&archive_db)?;
+        let sort_memory = memory.saturating_sub(cache).max(16 << 20);
+        let name = format!("w{number:06}");
+        let sorter = if checksums {
+            Sorter::with_checksums(directory, name, sort_memory)
+        } else {
+            Sorter::new(directory, name, sort_memory)
+        };
         Ok(Self {
             conn,
             register,
             tables,
-            sorter: Sorter::new(
-                &paths.sorted,
-                format!("w{number:06}"),
-                memory.saturating_sub(cache).max(16 << 20),
-            ),
+            sorter,
             number,
             groups: 0,
             scratch,
             archive_db,
             cache,
-            value_memory: memory.saturating_sub(cache).max(16 << 20) / 4,
+            value_memory: sort_memory / 4,
         })
     }
 
@@ -517,6 +539,14 @@ impl RebuildWorker {
 
     /// Ends the worker; its runs, for the writer to load.
     pub fn finish(self) -> Result<Vec<PathBuf>> {
+        Ok(self.close()?.finish()?)
+    }
+
+    pub(super) fn finish_with_checksums(self) -> Result<Vec<(PathBuf, RunChecksum)>> {
+        Ok(self.close()?.finish_with_checksums()?)
+    }
+
+    fn close(self) -> Result<Sorter> {
         let Self {
             conn,
             sorter,
@@ -525,7 +555,7 @@ impl RebuildWorker {
         } = self;
         conn.close().map_err(|(_, error)| error)?;
         crate::archive::index_build::remove_run(&scratch)?;
-        Ok(sorter.finish()?)
+        Ok(sorter)
     }
 }
 

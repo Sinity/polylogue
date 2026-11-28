@@ -3,7 +3,7 @@
 //! lost: while a ready rebuild is installed, and after an install failed.
 //! Absent, every index write is refused with `index_building` and the
 //! rebuild's progress; lost, with the failure that left it so, and the
-//! install is tried again at the next commit event
+//! rebuild is installed or reopened at the next commit event
 //! ([`super::Inner::retry_lost_index`]) and by the next start. An index
 //! write is never run against another database.
 
@@ -15,18 +15,7 @@ pub(super) enum IndexConnection {
     Open(Connection),
     /// No index this build reads is installed.
     Absent(Archive),
-    Lost(Lost),
-}
-
-/// Why the writer has no index connection, and what brings one back.
-pub(super) struct Lost {
-    pub failure: polylogue_model::Failure,
-    pub retry: Retry,
-}
-
-pub(super) enum Retry {
-    /// Install the ready rebuild, then open `index.db`.
-    Install,
+    Lost(polylogue_model::Failure),
 }
 
 impl IndexConnection {
@@ -34,7 +23,7 @@ impl IndexConnection {
         match self {
             Self::Open(conn) => Ok(conn),
             Self::Absent(archive) => Err(absent(archive)),
-            Self::Lost(lost) => Err(StoreError::Failed(lost.failure.clone())),
+            Self::Lost(failure) => Err(StoreError::Failed(failure.clone())),
         }
     }
 
@@ -42,15 +31,15 @@ impl IndexConnection {
         match self {
             Self::Open(conn) => Ok(conn),
             Self::Absent(archive) => Err(absent(archive)),
-            Self::Lost(lost) => Err(StoreError::Failed(lost.failure.clone())),
+            Self::Lost(failure) => Err(StoreError::Failed(failure.clone())),
         }
     }
 
-    /// Closes the connection for `retry`, leaving the writer without one
+    /// Closes the connection for the install, leaving the writer without one
     /// until the caller opens the next. A close that fails still gives the
     /// connection up: SQLite closes it when it is dropped. A connection
     /// absent or already lost stays as it is.
-    pub(super) fn close(&mut self, retry: Retry) -> Result<()> {
+    pub(super) fn close(&mut self) -> Result<()> {
         let Self::Open(_) = self else {
             return Ok(());
         };
@@ -58,19 +47,11 @@ impl IndexConnection {
             "closing the index connection",
             &StoreError::internal("the index connection is closed while this step runs"),
         );
-        let Self::Open(conn) = std::mem::replace(self, Self::Lost(Lost { failure, retry })) else {
+        let Self::Open(conn) = std::mem::replace(self, Self::Lost(failure)) else {
             unreachable!("matched as open above");
         };
         conn.flush_prepared_statement_cache();
         conn.close().map_err(|(_, error)| StoreError::from(error))
-    }
-
-    /// The step a lost connection waits for, if any.
-    pub(super) fn retry(&self) -> Option<&Retry> {
-        match self {
-            Self::Open(_) | Self::Absent(_) => None,
-            Self::Lost(lost) => Some(&lost.retry),
-        }
     }
 }
 

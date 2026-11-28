@@ -161,6 +161,36 @@ fn a_repeated_uuid_keeps_the_first_record() {
 }
 
 #[test]
+fn a_response_accepts_distinct_uuids_and_discards_conflicting_repeats() {
+    let records = [
+        assistant("a1", "msg_1", json!({"type":"text","text":"first"})),
+        assistant("a2", "msg_1", json!({"type":"text","text":"second"})),
+        assistant(
+            "a1",
+            "msg_1",
+            json!({"type":"text","text":"replaced first"}),
+        ),
+        assistant(
+            "a2",
+            "msg_1",
+            json!({"type":"text","text":"replaced second"}),
+        ),
+    ];
+    for split in [0, 2, records.len()] {
+        let parser = main_file("s1");
+        let mut state = ParserState::default();
+        let prefix = jsonl(&records[..split]);
+        let suffix = jsonl(&records[split..]);
+        let first = run(&parser, &mut state, &prefix, 0).unwrap();
+        let next = run(&parser, &mut state, &suffix, prefix.len() as u64).unwrap();
+        let messages = final_messages(&[first, next]);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id.native().as_str(), "a1");
+        assert_eq!(messages[0].text(), "first\n\nsecond");
+    }
+}
+
+#[test]
 fn copied_history_stays_in_its_original_session() {
     let records = vec![
         json!({"type":"user","uuid":"old","sessionId":"s1","message":{"role":"user","content":"earlier"}}),

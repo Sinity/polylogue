@@ -81,7 +81,8 @@ impl ExportItems {
             CREATE INDEX IF NOT EXISTS item_order ON item(sort,ordinal);
             CREATE INDEX IF NOT EXISTS item_alternate_order ON item(alternate_sort,ordinal);
             CREATE TABLE IF NOT EXISTS message_first_session(message TEXT PRIMARY KEY,session TEXT NOT NULL) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS previous(session TEXT PRIMARY KEY,message TEXT NOT NULL) WITHOUT ROWID; BEGIN;")?;
+            CREATE TABLE IF NOT EXISTS previous(session TEXT PRIMARY KEY,message TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,rank BLOB NOT NULL,data BLOB NOT NULL) WITHOUT ROWID; BEGIN;")?;
         let ordinal = db.scalar("SELECT COALESCE(MAX(ordinal)+1,0) FROM item", [])?;
         Ok(Self {
             db,
@@ -259,6 +260,32 @@ impl ExportItems {
         self.payload.seek(SeekFrom::Start(at))?;
         self.ordinal = ordinal;
         self.scan_group = None;
+        Ok(())
+    }
+
+    pub fn stage_metadata(&mut self, key: &str, rank: &[u8], data: &[u8]) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO metadata VALUES (?1,?2,?3)
+             ON CONFLICT(key) DO UPDATE SET rank=excluded.rank,data=excluded.data
+             WHERE excluded.rank < metadata.rank",
+            )?
+            .execute(params![key, rank, data])?;
+        Ok(())
+    }
+
+    pub fn metadata(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.db
+            .scalar_optional("SELECT data FROM metadata WHERE key=?1", [key])
+    }
+
+    pub fn remember_metadata(&mut self, key: &str, data: &[u8]) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO metadata VALUES (?1,x'',?2)
+             ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+            )?
+            .execute(params![key, data])?;
         Ok(())
     }
 

@@ -3,12 +3,12 @@
 //! […]}`, optionally with `id`, `model` and `title`), as many tools and
 //! scripts save them. One file is one session.
 //!
-//! Messages carry no IDs, so each keeps its identity by its place. The
-//! session is the object's `id` when it has one, else the file name.
+//! A session takes the document's provider ID, or the input's content
+//! address. Messages without a provider ID are named by content.
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 parser_modules! {}
 
@@ -38,27 +38,23 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
     )
 }
 
-pub fn open(path: &Path) -> Option<Parse> {
-    let name = path.file_name()?.to_str()?;
-    let stem = name.strip_suffix(".json").unwrap_or(name).to_owned();
+pub fn open(_path: &Path) -> Option<Parse> {
     Some(Parse::Export(Box::new(OpenAiChat {
-        file: stem,
         state: ChatState::default(),
     })))
 }
 
 pub struct OpenAiChat {
-    file: String,
     state: ChatState,
 }
 
 #[derive(Default)]
 struct ChatState {
-    metadata: Option<Json>,
+    metadata: Option<(String, Json)>,
     session: Option<polylogue_model::SessionId>,
     model: Option<String>,
     previous: Option<polylogue_model::MessageId>,
-    position: usize,
+    position: u64,
 }
 
 static DOCUMENT_FIELDS: Fields = Fields::new(
@@ -74,6 +70,7 @@ static DOCUMENT_FIELDS: Fields = Fields::new(
 static MESSAGE_FIELDS: Fields = Fields::new(
     "message",
     &[
+        ("id", Rule::Read(T::String)),
         ("tool_calls[].id", Rule::Read(T::String)),
         ("tool_calls[].type", Rule::Read(T::String)),
         ("tool_calls[].function.name", Rule::Read(T::String)),
@@ -107,7 +104,7 @@ static MESSAGE_FIELDS: Fields = Fields::new(
 impl ExportParser for OpenAiChat {
     fn scan(
         &mut self,
-        _input: &str,
+        input: &str,
         reader: &mut dyn crate::export::Input,
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
@@ -116,7 +113,7 @@ impl ExportParser for OpenAiChat {
             crate::export::scan_array_or_nested(reader, &["messages"], |range, raw| {
                 item.push(range, Vec::new(), None, raw.get().as_bytes())
             })?;
-        self.state.metadata = Some(metadata);
+        self.state.metadata = Some((format!("~{input}"), metadata));
         Ok(stats)
     }
     fn begin(
@@ -124,14 +121,14 @@ impl ExportParser for OpenAiChat {
         length: u64,
         _first: Option<&[u8]>,
     ) -> Result<Option<crate::parse::Step>, String> {
-        let doc = self
+        let (fallback, doc) = self
             .state
             .metadata
             .take()
             .ok_or("chat metadata not scanned")?;
         let mut output = Output::default();
         let mut records = Records::default();
-        self.start_session(&doc, &mut Sink::new(&mut output, &mut records));
+        self.start_session(&doc, &fallback, &mut Sink::new(&mut output, &mut records));
         Ok(Some(crate::parse::Step {
             output,
             counts: records.finish().map_err(|e| e.to_string())?,
@@ -151,7 +148,6 @@ impl ExportParser for OpenAiChat {
         let Some(sid) = self.state.session.clone() else {
             return Ok(());
         };
-        let native = sid.native().as_str();
         let i = self.state.position;
         self.state.position += 1;
         let kind = m
@@ -160,11 +156,6 @@ impl ExportParser for OpenAiChat {
             .unwrap_or("?")
             .to_owned();
         sink.records.fields(&kind, m, &MESSAGE_FIELDS);
-        let Some(id) = message_id(ORIGIN, &format!("{native}#{i}")) else {
-            sink.records
-                .record(&kind, &RecordOutcome::unreadable("unusable message ID"));
-            return Ok(());
-        };
         let role = match kind.as_str() {
             "user" => Role::User,
             "assistant" => Role::Assistant,
@@ -179,12 +170,24 @@ impl ExportParser for OpenAiChat {
                 return Ok(());
             }
         };
-        let blocks = blocks(m, role);
+        let mut blocks = blocks(m, role);
         if blocks.is_empty() {
             sink.records
                 .record(&kind, &RecordOutcome::skipped("a message with no content"));
             return Ok(());
         }
+        let (id, id_kind) = match m.str("id").filter(|s| !s.is_empty()) {
+            Some(native) => (message_id(ORIGIN, native), polylogue_model::IdKind::Native),
+            None => (
+                crate::content_ids::named_blocks(&sid, role, &mut blocks, i),
+                polylogue_model::IdKind::Content,
+            ),
+        };
+        let Some(id) = id else {
+            sink.records
+                .record(&kind, &RecordOutcome::unreadable("unusable message ID"));
+            return Ok(());
+        };
         let harness = matches!(kind.as_str(), "tool" | "function");
         let message = {
             let (at, time_accuracy) = crate::time::parts(None);
@@ -218,7 +221,7 @@ impl ExportParser for OpenAiChat {
         sink.out.messages.push(MessageRow {
             response: None,
             page_text: false,
-            id_kind: polylogue_model::IdKind::Native,
+            id_kind,
             offset,
             end: offset + 1,
             message,
@@ -229,7 +232,7 @@ impl ExportParser for OpenAiChat {
 }
 
 impl OpenAiChat {
-    fn start_session(&mut self, doc: &Json, sink: &mut Sink<'_>) {
+    fn start_session(&mut self, doc: &Json, fallback: &str, sink: &mut Sink<'_>) {
         let header = match doc {
             Json::Array(_) => None,
             Json::Object(_) => match doc.array("messages") {
@@ -251,9 +254,8 @@ impl OpenAiChat {
         }
         let native = header
             .and_then(|h| h.str("id").filter(|s| !s.is_empty()))
-            .unwrap_or(&self.file)
-            .to_owned();
-        let Some(sid) = session_id(ORIGIN, &native) else {
+            .unwrap_or(fallback);
+        let Some(sid) = session_id(ORIGIN, native) else {
             return sink
                 .records
                 .record("chat", &RecordOutcome::unreadable("unusable session name"));

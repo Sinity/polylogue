@@ -50,6 +50,11 @@ pub(crate) fn write_step(
         .prepare_cached("SELECT pk FROM input_ref WHERE id=?1")?
         .query_row([&b.input.id], |row| row.get(0))?;
     let previous = crate::parse_state::state(tx, input_pk, chain)?;
+    if w.replacement && previous.seen_to() > b.length {
+        return Err(StoreError::SourceChanged(
+            "a longer reading of this chain committed before its replacement",
+        ));
+    }
     state::check_start(&b.input.id, chain, &previous, p)?;
     if let Some(update) = &p.comparison {
         update.write(tx, input_pk)?;
@@ -57,7 +62,7 @@ pub(crate) fn write_step(
     let source_commit = w.source_commit;
     let next = state::next(&previous, p, b.length)?;
     if p.reset {
-        readings::delete(tx, w.changes, input_pk, chain, touched)?;
+        readings::delete(tx, w.changes, input_pk, chain, w.replacement, touched)?;
     }
     let committed = Some(source_commit.sequence).filter(|n| *n > 0);
     readings::write(
@@ -161,6 +166,7 @@ pub(crate) fn finish(
         touched,
     )?;
     finish_summaries(tx, changes, counter)?;
+    crate::meta_set(tx, "parsing_position", counter)?;
     Ok(written)
 }
 

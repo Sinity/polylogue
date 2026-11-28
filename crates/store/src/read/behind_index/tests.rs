@@ -618,30 +618,56 @@ fn first_replay_round_represents_each_origin_and_skips_committed_readings() {
         .execute_batch(
             "INSERT INTO input VALUES
                 ('aaa-old','claude-code'),('bbb-proxy','claude-code'),
-                ('ccc-new','claude-code'),('ddd-done','claude-code'),
+                ('ccc-new','claude-code'),
                 ('eee-unknown','codex'),('fff-observed','codex');
              INSERT INTO revision(input,number,produced,chain,length,seen_at,mtime_ns,commit_seq)
              VALUES
                 ('aaa-old',1,'first',1,10,10,100000000,1),
                 ('bbb-proxy',1,'first',1,10,NULL,20000000,2),
                 ('ccc-new',1,'first',1,10,30,1000000,3),
-                ('ddd-done',1,'first',1,10,100,NULL,4),
                 ('eee-unknown',1,'first',1,10,NULL,NULL,5),
                 ('fff-observed',1,'first',1,10,NULL,NULL,6);
              INSERT INTO observation(id,input,machine,class,revision,path_bytes,polylogue_version,seen_at)
-             VALUES ('obs','fff-observed','m','first',1,X'61','test',5);",
+             VALUES ('obs','fff-observed','m','first',1,X'61','test',5);
+             WITH RECURSIVE recent(number) AS (
+                 VALUES (1) UNION ALL SELECT number + 1 FROM recent WHERE number < 257
+             )
+             INSERT INTO input(id,origin)
+             SELECT printf('done-%04d',number),'claude-code' FROM recent;
+             INSERT INTO revision(input,number,produced,chain,length,seen_at,commit_seq)
+             SELECT id,1,'first',1,10,100,7 FROM input WHERE id LIKE 'done-%';",
         )
         .unwrap();
     let index = Connection::open(fixture.archive.index_db()).unwrap();
     index
         .execute_batch(
-            "INSERT INTO input_ref(id) VALUES ('ddd-done');
+            "WITH RECURSIVE recent(number) AS (
+                 VALUES (1) UNION ALL SELECT number + 1 FROM recent WHERE number < 257
+             )
+             INSERT INTO input_ref(id) SELECT printf('done-%04d',number) FROM recent;
              INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_to,waiting)
-             SELECT pk,1,'parsed','v',10,0 FROM input_ref WHERE id='ddd-done';",
+             SELECT pk,1,'parsed','v',10,0 FROM input_ref WHERE id LIKE 'done-%';",
         )
         .unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    let access = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", recent_candidate_sql()))
+        .unwrap()
+        .query_map(params!["claude-code", "z", 2], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        access
+            .iter()
+            .any(|line| line.contains("replay_order_by_origin"))
+            && !access.iter().any(|line| line.contains("TEMP B-TREE")),
+        "{access:?}"
+    );
     let recent = reader
         .recent_unread_chains(&versions(&["claude-code", "codex"]), "z", 2)
         .unwrap();

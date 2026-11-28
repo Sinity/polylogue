@@ -180,29 +180,36 @@ fn uploads_keep_name_size_and_extracted_text() {
 }
 
 #[test]
-fn a_message_without_a_uuid_keeps_its_identity_by_position() {
-    let at = |text: &str| {
-        let mut x = m("", "human", ROOT_PARENT, "2026-01-01T00:00:00Z", json!([]));
+fn messages_without_uuids_keep_content_ids_and_source_order() {
+    let at = |text: &str, time: &str| {
+        let mut x = m("", "human", ROOT_PARENT, time, json!([]));
         x.as_object_mut().unwrap().remove("uuid");
         x["text"] = json!(text);
         x
     };
-    let before = run(vec![conv(vec![at("draft"), at("second")])]);
-    let after = run(vec![conv(vec![at("edited draft"), at("second")])]);
-    let ids = |s: &crate::parse::Step| -> Vec<String> {
-        s.output
-            .messages
-            .iter()
-            .map(|r| r.message.id.to_string())
-            .collect()
-    };
-    assert_eq!(ids(&before), ["claude-ai:c1#0", "claude-ai:c1#1"]);
-    assert_eq!(
-        ids(&after),
-        ids(&before),
-        "an edit is a new version, not a new message"
-    );
-    assert_eq!(after.output.messages[0].message.text(), "edited draft");
+    let later = "2026-01-01T00:01:00Z";
+    let earlier = "2026-01-01T00:00:00Z";
+    let before = run(vec![conv(vec![at("draft", later), at("repeat", earlier)])]);
+    let after = run(vec![conv(vec![
+        at("edited draft", later),
+        at("repeat", earlier),
+        at("repeat", later),
+    ])]);
+    let before = before.output.messages;
+    let after = after.output.messages;
+    assert_eq!(before[0].message.text(), "draft");
+    assert_eq!(before[1].message.text(), "repeat");
+    assert_ne!(before[0].message.id, after[0].message.id);
+    assert_eq!(before[1].message.id, after[1].message.id);
+    let first = after[1]
+        .message
+        .id
+        .native()
+        .as_str()
+        .strip_suffix("-0")
+        .unwrap();
+    assert_eq!(after[2].message.id.native().as_str(), format!("{first}-1"));
+    assert!(after.iter().all(|row| row.id_kind == IdKind::Content));
 }
 
 #[test]

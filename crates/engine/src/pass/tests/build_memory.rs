@@ -518,6 +518,88 @@ fn a_first_pass_over_a_new_archive_parses_each_file_once_in_the_rebuild() {
 }
 
 #[test]
+fn serving_restart_reads_recent_sessions_while_resuming_a_private_build() {
+    let home = ClaudeHome::new();
+    let config = || Config {
+        home: home.home.clone(),
+        machine: "test-machine".into(),
+        host: "test".into(),
+        workers: 1,
+        chunk: 1 << 20,
+        ..crate::test_config()
+    };
+    for (session, observed) in [
+        ("older", "2026-10-06T10:00:00Z"),
+        ("recent", "2026-10-06T12:00:00Z"),
+    ] {
+        let name = format!("{session}.jsonl");
+        home.append(&name, &claude_user(session, session, session));
+        let (archive, _lock) = polylogue_store::Archive::open_for_serving(&home.root).unwrap();
+        let mut config = config();
+        config.clock = polylogue_model::WallClock::fixed(observed.parse().unwrap());
+        let mut engine = Engine::new(config, archive).unwrap();
+        assert!(engine.run_pass().unwrap().errors.is_empty());
+    }
+    polylogue_testkit::delete_index(&home.root);
+    fault::clear();
+    {
+        let (mut engine, _lock) = home.engine(1 << 20);
+        engine.config.workers = 1;
+        engine.config.reads_sources = false;
+        fault::arm("index.build.loading", "", Action::Fail, 0, 1);
+        assert!(engine.run_pass().is_err());
+        fault::clear();
+    }
+    assert!(!home.root.join("index.db").exists());
+    let manifest = home
+        .root
+        .join("index-rebuild/parsed/group-00000000/group.json");
+    let saved = std::fs::read(&manifest).unwrap();
+    let (archive, lock) = polylogue_store::Archive::open_for_serving(&home.root).unwrap();
+    assert!(archive.index_build().is_some());
+    assert!(archive.index_files().unwrap().serves());
+    let mut config = config();
+    config.reads_sources = false;
+    let mut engine = Engine::new(config, archive.clone()).unwrap();
+    fault::arm("index.build.loading", "", Action::Hold, 0, 1);
+    fault::arm("parse", "", Action::Record, 0, 10);
+    let running = std::thread::spawn(move || {
+        let result = engine.run_pass();
+        drop(engine);
+        drop(lock);
+        result
+    });
+    let held = fault::wait_held_within(Duration::from_secs(30));
+    let visible = (|| -> polylogue_store::Result<_> {
+        let reads = polylogue_store::ReadPool::serving(&archive, 1, 8 << 20)?;
+        let reader = reads.reader()?;
+        let recent = polylogue_model::SessionId::parse("claude-code:recent").unwrap();
+        let older = polylogue_model::SessionId::parse("claude-code:older").unwrap();
+        Ok((
+            reader.messages(&recent, false)?,
+            reader.messages(&older, false)?,
+        ))
+    })();
+    let reused = std::fs::read(&manifest);
+    let parses = fault::recorded("parse");
+    fault::release();
+    let pass = running.join().unwrap().unwrap();
+    fault::clear();
+
+    assert!(held, "the restarted private load reached its hold");
+    assert_eq!(reused.unwrap(), saved);
+    assert_eq!(parses.len(), 1, "{parses:?}");
+    assert!(parses[0].0.ends_with("recent.jsonl"), "{parses:?}");
+    let (recent, older) = visible.unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].text(), "recent");
+    assert!(older.is_empty());
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert_eq!(home.texts("older"), ["older"]);
+    assert_eq!(home.texts("recent"), ["recent"]);
+}
+
+#[test]
 fn a_live_spool_found_before_index_install_is_planned_for_capture_only() {
     let home = ClaudeHome::new();
     let (archive, _lock) = polylogue_store::Archive::open_or_create(&home.root).unwrap();
@@ -538,7 +620,11 @@ fn a_live_spool_found_before_index_install_is_planned_for_capture_only() {
     )
     .unwrap();
     let plans = engine
-        .live_plans(&std::collections::HashSet::new(), &mut Pass::default())
+        .plan_live_paths(
+            &[path.clone()].into_iter().collect(),
+            &std::collections::HashSet::new(),
+            &mut Pass::default(),
+        )
         .unwrap();
     let [plan] = plans.as_slice() else {
         panic!("expected one new spool path, got {}", plans.len());

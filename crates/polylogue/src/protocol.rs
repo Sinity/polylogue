@@ -71,6 +71,42 @@ pub mod import {
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct StatusArguments {
+        /// BLAKE3 addresses of the imported inputs to check
+        #[schemars(extend("argument_form" = "words"))]
+        pub inputs: Vec<polylogue_model::BlobHash>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    pub struct Status {
+        pub position: polylogue_model::ChangePosition,
+        pub inputs: Vec<InputStatus>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    pub struct InputStatus {
+        pub input: polylogue_model::BlobHash,
+        /// Absent when the archive has no imported revision of this input.
+        pub stored: Option<StoredInputStatus>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    pub struct StoredInputStatus {
+        pub origin: String,
+        pub chain: i64,
+        pub bytes: u64,
+        /// The parser version this daemon expects, when the origin has a parser.
+        pub parser_version: Option<String>,
+        pub checkpoint_version: Option<String>,
+        pub state: polylogue_model::chain::ChainStatusName,
+        /// What the checkpoint read, skipped or could not read.
+        pub records: polylogue_store::read::ImportRecordOutcomes,
+        /// The parser read the stored bytes without unreadable records and their transcript summaries are ready.
+        pub readable: bool,
+    }
+
     #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Arguments {
@@ -459,10 +495,15 @@ pub fn written<T>(value: T, pending: bool) -> Answer<T> {
 
 pub const AWAITING_CONFIRMATION: &str = "accepted locally; awaiting Sinex confirmation";
 
-/// A read over an index that is not current keeps its value and says why.
+/// A read with a known gap keeps its value and says why. An outstanding
+/// parsing count is a note alongside a completed delivery.
 pub fn read<T>(value: T, freshness: &polylogue_model::freshness::ReadFreshness) -> Answer<T> {
     if freshness.up_to_date() {
         Answer::ok(value)
+    } else if freshness.only_parsing_coverage_pending() {
+        let mut answer = Answer::ok(value);
+        answer.envelope.notes = freshness.notes();
+        answer
     } else {
         command_surface::Answer {
             outcome: command_surface::Outcome::Degraded {

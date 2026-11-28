@@ -10,7 +10,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 parser_modules! {
     mod fields;
@@ -25,9 +25,10 @@ use crate::fields::{Fields, Rule};
 use crate::parse::{DocumentParser, ExtractedBlob, MessageRow, Output, Parse};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
-    Attachment, AttachmentDirection, BlobHash, Block, Event, Json, Message, MessageId, PromptKind,
-    Role, Session, SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome,
+    Attachment, AttachmentDirection, BlobHash, Block, Event, IdKind, Json, Message, MessageId,
+    PromptKind, Role, Session, SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome,
 };
+use std::collections::HashSet;
 use std::path::Path;
 
 pub const ORIGIN: &str = "claude-ai";
@@ -193,7 +194,7 @@ static MESSAGE_FIELDS: Fields = Fields::new(
         ("text", Rule::Read(T::String)),
         ("content", Rule::Read(T::StringOrArray)),
         ("sender", Rule::Read(T::String)),
-        ("index", Rule::Read(T::Number)),
+        ("index", Rule::Kept("the provider's message index")),
         ("created_at", Rule::Read(T::StringOrNumber)),
         (
             "updated_at",
@@ -333,16 +334,19 @@ pub fn conversation(conv: &Json, sink: &mut Sink<'_>) {
         .str("model")
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let mut rows = Vec::new();
+    let mut stated_messages = HashSet::new();
     for (i, m) in messages.iter().enumerate() {
+        // A compaction summary occupies the place immediately before its
+        // message. They can have the same content and need distinct positions.
+        let position = i as u64 * 2;
         let kind = m
             .str("sender")
             .filter(|s| !s.is_empty())
             .unwrap_or("?")
             .to_owned();
         sink.records.fields(&kind, m, &MESSAGE_FIELDS);
-        match message(&sid, native, i, m, model.as_deref()) {
-            Ok(msg) => {
+        match message(&sid, position + 1, m, model.as_deref()) {
+            Ok((msg, id_kind)) => {
                 // Summaries are readable messages; the boundary names that
                 // message and preserves the provider's replacement context.
                 if let Some(summary) = m
@@ -365,7 +369,7 @@ pub fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                                 &sid,
                                 Role::User,
                                 &mut blocks,
-                                i as u64,
+                                position,
                             )
                         })
                         .flatten();
@@ -384,15 +388,15 @@ pub fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                                 .attrs
                                 .insert("content".into(), Json::Array(details));
                         }
-                        let index = m.i64("index").unwrap_or(i as i64);
-                        rows.push((
-                            msg.at.map(|at| at.unix_ms()),
-                            index,
-                            i,
-                            0,
-                            polylogue_model::IdKind::Content,
-                            summary_message,
-                        ));
+                        let offset = sink.position();
+                        sink.out.messages.push(MessageRow {
+                            response: None,
+                            page_text: false,
+                            id_kind: IdKind::Content,
+                            offset,
+                            end: offset + 1,
+                            message: summary_message,
+                        });
                         let time_accuracy = msg.time_accuracy();
                         sink.out.events.push(Event {
                             session: Some(sid.clone()),
@@ -427,36 +431,24 @@ pub fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                         });
                     }
                 }
-                collect_inline(m, &mut sink.out.blobs);
-                let at = msg.at.map(|t| t.unix_ms());
-                let index = m.i64("index").unwrap_or(i as i64);
-                rows.push((at, index, i, 1, polylogue_model::IdKind::Native, msg));
+                // Compaction boundaries are separate observations. Each
+                // native message takes its first array statement.
+                if id_kind == IdKind::Content || stated_messages.insert(msg.id.clone()) {
+                    collect_inline(m, &mut sink.out.blobs);
+                    let offset = sink.position();
+                    sink.out.messages.push(MessageRow {
+                        response: None,
+                        page_text: false,
+                        id_kind,
+                        offset,
+                        end: offset + 1,
+                        message: msg,
+                    });
+                }
                 sink.records.record(&kind, &RecordOutcome::Used);
             }
             Err(d) => sink.records.record(&kind, &d),
         }
-    }
-    // A message without a time stays right after the message before it
-    // (docs/sessions.md, Order), so it takes that message's time as its key.
-    let mut last = None;
-    for row in &mut rows {
-        if row.0.is_some() {
-            last = row.0;
-        } else {
-            row.0 = last;
-        }
-    }
-    rows.sort_by_key(|r| (r.0, r.1, r.2, r.3));
-    for (_, _, _, _, id_kind, message) in rows {
-        let offset = sink.position();
-        sink.out.messages.push(MessageRow {
-            response: None,
-            page_text: false,
-            id_kind,
-            offset,
-            end: offset + 1,
-            message,
-        });
     }
     if let Some(leaf) = conv
         .str("current_leaf_message_uuid")
@@ -482,23 +474,10 @@ pub fn conversation(conv: &Json, sink: &mut Sink<'_>) {
 
 fn message(
     sid: &SessionId,
-    conversation: &str,
-    position: usize,
+    position: u64,
     m: &Json,
     model: Option<&str>,
-) -> Result<Message, RecordOutcome> {
-    // A message the export wrote without a uuid keeps its identity by its
-    // place in the conversation: the same place is the
-    // same message, and changed text there is a new version of it.
-    let native = match m.str("uuid").filter(|s| !s.is_empty()) {
-        Some(u) => u.to_owned(),
-        None => {
-            let place = m.u64("index").unwrap_or(position as u64);
-            format!("{conversation}#{place}")
-        }
-    };
-    let id =
-        message_id(ORIGIN, &native).ok_or_else(|| RecordOutcome::unreadable("unusable uuid"))?;
+) -> Result<(Message, IdKind), RecordOutcome> {
     let (role, prompt_kind, direction) = match m.str("sender").filter(|s| !s.is_empty()) {
         Some("human") => (
             Role::User,
@@ -532,6 +511,14 @@ fn message(
         blocks.push(Block::Text { text });
     }
     blocks.extend(attachments(m, direction));
+    let (id, id_kind) = match m.str("uuid").filter(|s| !s.is_empty()) {
+        Some(uuid) => (message_id(ORIGIN, uuid), IdKind::Native),
+        None => (
+            crate::content_ids::named_blocks(sid, role, &mut blocks, position),
+            IdKind::Content,
+        ),
+    };
+    let id = id.ok_or_else(|| RecordOutcome::unreadable("unusable uuid"))?;
     let parent = m
         .str("parent_message_uuid")
         .filter(|s| !s.is_empty())
@@ -539,7 +526,7 @@ fn message(
         .and_then(|p| message_id(ORIGIN, p));
     Ok({
         let (at, time_accuracy) = crate::time::parts(m.get("created_at").and_then(time_of));
-        Message {
+        let message = Message {
             id,
             session: sid.clone(),
             parent,
@@ -567,7 +554,8 @@ fn message(
             duration_ms: None,
             attrs: content_attrs(m),
             production: Default::default(),
-        }
+        };
+        (message, id_kind)
     })
 }
 

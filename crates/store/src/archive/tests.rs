@@ -664,6 +664,9 @@ fn private_index_readers_recover_journals_without_accepting_writes() {
             );
         }
     }
+    let build = index_build::open_writer(&archive).unwrap();
+    build.execute_batch("DROP TABLE recovery_probe").unwrap();
+    drop(build);
     crate::fixture::install_empty_rebuild(
         &archive,
         &crate::Writer::start(&archive).unwrap().sender(),
