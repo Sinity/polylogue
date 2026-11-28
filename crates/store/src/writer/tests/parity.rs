@@ -633,6 +633,45 @@ fn built_then_upkeep(inputs: &[Input], cuts: &[bool], picks: &[u32], built: usiz
     replies(&w)
 }
 
+#[test]
+fn a_missing_event_anchor_does_not_change_transcript_order() {
+    // The event follows m2, which neither input contains. Composing each
+    // step must place it the same way as composing the whole record.
+    let inputs = [
+        Input {
+            route: Route::Live,
+            records: vec![
+                Row::Copy { n: 1, version: 0 },
+                Row::Event {
+                    session: 1,
+                    after: 2,
+                    version: 0,
+                },
+                Row::Records { session: 1 },
+            ],
+            rewrite: None,
+        },
+        Input {
+            route: Route::Capture,
+            records: vec![
+                Row::Copy { n: 0, version: 0 },
+                Row::Message {
+                    n: 1,
+                    version: 1,
+                    parent: None,
+                },
+            ],
+            rewrite: None,
+        },
+    ];
+    let cuts = [true, false, false, false, false, false, false, false];
+    let picks = [39417992, 0, 0, 0, 88, 3298710589];
+    assert_eq!(
+        upkeep(&inputs, &cuts, &picks),
+        reference(&inputs, &cuts, &picks)
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 48,
