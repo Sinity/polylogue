@@ -779,13 +779,15 @@ fn the_hook_spools_in_the_captured_xdg_state_directory() {
     let spool = elsewhere.join("polylogue/hooks");
     let spool_files: Vec<_> = std::fs::read_dir(&spool)
         .unwrap_or_else(|e| panic!("{}: {e}", spool.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "ndjson"))
         .collect();
     assert_eq!(spool_files.len(), 1);
     assert!(
         !home.join(".local/state/polylogue/hooks").exists(),
         "captured XDG state must not spill into the HOME default"
     );
-    let record = std::fs::read_to_string(spool_files[0].as_ref().unwrap().path()).unwrap();
+    let record = std::fs::read_to_string(&spool_files[0]).unwrap();
     let record: serde_json::Value = serde_json::from_str(record.trim()).unwrap();
     assert_eq!(record["session_id"], "s1");
     assert_eq!(record["event"], "Stop");
@@ -840,6 +842,8 @@ mod entry;
 #[cfg(target_os = "linux")]
 #[test]
 fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let archive = dir.path().join("archive");
@@ -849,7 +853,23 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
     // The record names no working directory.
     std::fs::write(project.join("s1.jsonl"), line("u1", "s1", "no directory")).unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\n: > \"${0%/*}/called\"\nprintf '2.1.0\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut daemon = env.command();
+    daemon.env("PATH", &path);
+    let _daemon = start_daemon_with(&env, daemon);
     wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(1));
 
     use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
@@ -860,6 +880,7 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
     let terminal = std::fs::File::from(ioctl_tiocgptpeer(&master, flags).unwrap());
     let out = env
         .command()
+        .env("PATH", path)
         .args(["session:claude-code:s1", "resume"])
         .stdin(terminal.try_clone().unwrap())
         .stdout(terminal)
@@ -871,6 +892,10 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "{stderr}");
     assert!(stderr.contains("directory_unknown"), "{stderr}");
+    assert!(
+        !bin.join("called").exists(),
+        "a refused resume ran the harness"
+    );
     let fallback = stderr
         .lines()
         .find_map(|line| {
@@ -1706,15 +1731,19 @@ fn saved_query_retry_and_printed_undo_keep_immutable_results() {
 #[test]
 fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
     let sources = home.join(".claude/projects/-resume");
-    let here = dir.path().join("work");
-    let elsewhere = dir.path().join("elsewhere");
+    let here = root.join("work");
+    let logical_here = root.join("logical-work");
+    let elsewhere = root.join("elsewhere");
     for path in [&sources, &here, &elsewhere] {
         std::fs::create_dir_all(path).unwrap();
     }
+    std::os::unix::fs::symlink(&here, &logical_here).unwrap();
     for (id, cwd, closed) in [
-        ("open", &here, false),
+        ("open", &logical_here, false),
+        ("open-physical", &here, false),
         ("closed", &here, true),
         ("elsewhere", &elsewhere, false),
     ] {
@@ -1734,16 +1763,13 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
         }
         std::fs::write(sources.join(format!("{id}.jsonl")), input).unwrap();
     }
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"));
     let _daemon = start_daemon(&env);
-    wait_status(&env, |status| status["store"]["messages"] == 4);
+    wait_status(&env, |status| status["store"]["messages"] == 5);
     let run = |args: &[&str]| {
         command(&env)
             .current_dir(&here)
+            .env("PWD", &logical_here)
             .args(args)
             .output()
             .unwrap()
@@ -1754,9 +1780,23 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
     let would = automatic["reply"]["steps"][0]["outcome"]["would"]
         .as_str()
         .unwrap();
-    assert!(would.contains("claude-code:open"), "{automatic}");
+    assert!(would.contains("claude-code:open  "), "{automatic}");
+    assert!(would.contains("claude-code:open-physical  "), "{automatic}");
     assert!(!would.contains("claude-code:closed"), "{automatic}");
     assert!(!would.contains("claude-code:elsewhere"), "{automatic}");
+    let stale_pwd = command(&env)
+        .current_dir(&here)
+        .env("PWD", &elsewhere)
+        .args(["--json", "--dry-run", "resume"])
+        .output()
+        .unwrap();
+    assert!(stale_pwd.status.success(), "{stale_pwd:?}");
+    let stale_pwd = json(&stale_pwd);
+    let would = stale_pwd["reply"]["steps"][0]["outcome"]["would"]
+        .as_str()
+        .unwrap();
+    assert!(would.contains("claude-code:open-physical  "), "{stale_pwd}");
+    assert!(!would.contains("claude-code:elsewhere"), "{stale_pwd}");
     let explicit = run(&[
         "--json",
         "--dry-run",

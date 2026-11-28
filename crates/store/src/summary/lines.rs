@@ -9,7 +9,7 @@
 //! before it, and the session's [`LineState`]. A run finds the earliest
 //! line a change at or after the due key can reach, and rebuilds the
 //! session's units (message versions and events, in reading order) from the
-//! last timed message at or before it; lines before that message are not
+//! last message at or before it; lines before that message are not
 //! read. Of the rebuilt units, those equal to the ones already written keep
 //! their lines; a message whose content is unchanged takes its lines from
 //! the stored ones, so only new or changed messages are read from their
@@ -18,11 +18,10 @@
 //! that compose the session changed, `rewrite_version` moves and
 //! outstanding cursors go stale.
 //!
-//! An event that names no message but has a time goes after the last
-//! message at or before its time. To place such events from a suffix alone,
-//! each message's first line keeps the latest message time up to it
-//! (`time_bound`): the events placed at or after a timed message are exactly
-//! those whose time is at least its bound.
+//! An event that names no message goes before the first message after the
+//! first whose clock is greater than the event's, or at the end. Each
+//! message's first line keeps the greatest clock so far, excluding the
+//! first message (`time_bound`), to locate that boundary from the lines.
 
 use super::fold::Key;
 use crate::encoding::Columns;
@@ -250,7 +249,7 @@ struct StartPoint {
     time_bound: Option<i64>,
 }
 
-/// The last timed message line a change at or after `from` cannot reach,
+/// The last message line a change at or after `from` cannot reach,
 /// which the run starts from; `end` is the session's line count.
 fn start(conn: &Connection, session_pk: i64, from: &Key, end: i64) -> Result<Start> {
     // A cause outside the session's rows reached none of them.
@@ -336,7 +335,6 @@ fn start(conn: &Connection, session_pk: i64, from: &Key, end: i64) -> Result<Sta
             "SELECT i.position, i.message_pk, i.time_bound FROM transcript_line i
              JOIN message m ON m.pk = i.message_pk
              WHERE i.session_pk = ?1 AND i.position <= ?2 AND i.message_pk IS NOT NULL
-               AND m.at IS NOT NULL
              ORDER BY i.position DESC LIMIT 1",
         )?
         .query_row(params![session_pk, limit], |r| {
@@ -360,15 +358,16 @@ fn header(conn: &Connection, session_pk: i64, message_pk: i64) -> Result<Option<
         .optional()?)
 }
 
-/// The line of the last timed message an event at `at` that names no
-/// message cannot precede: the last one whose bound is at most `at`.
+/// The line before the first later-timed message that places this event.
+/// The first message has no bound, since it has no predecessor at which
+/// a time can place an event.
 fn timed_place(conn: &Connection, session_pk: i64, at: i64) -> Result<i64> {
     Ok(conn
         .prepare_cached(
-            "SELECT i.position FROM transcript_line i JOIN message m ON m.pk = i.message_pk
-             WHERE i.session_pk = ?1 AND i.message_pk IS NOT NULL AND m.at IS NOT NULL
-               AND (i.time_bound IS NULL OR i.time_bound <= ?2)
-             ORDER BY i.position DESC LIMIT 1",
+            "SELECT position FROM transcript_line
+             WHERE session_pk = ?1 AND message_pk IS NOT NULL
+               AND (time_bound IS NULL OR time_bound <= ?2)
+             ORDER BY position DESC LIMIT 1",
         )?
         .query_row(params![session_pk, at], |r| r.get(0))
         .optional()?
@@ -720,16 +719,14 @@ fn units_from(
                     orphaned.push(event.unit());
                 }
             }
-            (None, Some(at)) => {
-                if point.is_none_or(|point| point.time_bound.is_none_or(|bound| at >= bound)) {
-                    timed.push((at, event.unit()));
-                }
-            }
+            // Written events ahead of the start stay there. Any changed
+            // event whose new time reaches back moves the start with it.
+            (None, Some(at)) => timed.push((at, event.unit())),
             (None, None) => unplaced.push(event.unit()),
         }
     }
-    // An event that names no message (a hook line) goes after the last
-    // message at or before its time, so a later message still appends.
+    // Place timed events that name no message before the next message
+    // with a clock greater than the event's.
     timed.sort_by_key(|(at, _)| *at);
     let mut timed = timed.into_iter().peekable();
     // The time of the next message that has one, for each message.

@@ -588,7 +588,7 @@ const CLAUDE_CODE: OriginSpec = OriginSpec {
     import: Import::LAYOUT,
     compressed_form_of: None,
     local_references: None,
-    name: "claude-code",
+    name: crate::claude_code::ORIGIN,
     modules: modules!(crate::claude_code, crate::inline_bytes),
     support: Support::Parsed,
     arrival: Arrival::Live,

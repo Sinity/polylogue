@@ -6,6 +6,7 @@
 //! writer refuses to start once one is recorded, and the daemon stops with
 //! its storage exit code and remembers the boot (docs/operations.md,
 //! storage failure).
+use crate::cancellation::Cancellation;
 use polylogue_model::LockExt;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
@@ -73,12 +74,20 @@ pub fn recorded() -> Option<StorageFailure> {
     FAILED.locked().clone()
 }
 
-/// Waits until this process records a failure.
-pub fn wait() -> StorageFailure {
+/// Waits for a recorded failure or the end of this observer. A failure
+/// recorded before the observer ends still takes precedence.
+pub fn wait(stop: &Cancellation) -> Option<StorageFailure> {
+    let _wake = stop.on_cancel(|| {
+        let _state = FAILED.locked();
+        RECORDED.notify_all();
+    });
     let mut failed = FAILED.locked();
     loop {
         if let Some(failure) = failed.as_ref() {
-            return failure.clone();
+            return Some(failure.clone());
+        }
+        if stop.is_cancelled() {
+            return None;
         }
         failed = polylogue_model::unpoisoned(RECORDED.wait(failed));
     }

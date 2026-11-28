@@ -320,12 +320,15 @@ impl ReadCompleteness {
             .into_iter()
             .all(CompletenessDimension::current)
     }
-    /// Whether work the daemon finishes by itself, without its loop, is
-    /// still to come: derived figures, search text. Parse states the loop
-    /// cannot finish (no parser, a failed or refused parse) are not such
-    /// work.
+    /// Whether the daemon still has parsing, derivation or search work it
+    /// can finish. A missing declaration and a failed or refused parse
+    /// require a change to the inputs or their reader.
     pub fn background_work_pending(&self) -> bool {
-        self.derivation != CompletenessDimension::Complete
+        self.parsing
+            .reasons()
+            .iter()
+            .any(|reason| reason.waiting_ends)
+            || self.derivation != CompletenessDimension::Complete
             || self
                 .search
                 .reasons()
@@ -346,6 +349,20 @@ impl ReadFreshness {
     pub fn up_to_date(&self) -> bool {
         self.local.caught_up() && !self.sinex.degraded()
     }
+
+    /// No gap is known, but this read's parsing counts have not been measured.
+    pub fn only_parsing_coverage_pending(&self) -> bool {
+        matches!(
+            &self.local.parsing,
+            CompletenessDimension::Unknown(reasons)
+                if matches!(reasons.as_slice(), [reason]
+                    if reason.reason == CompletenessReason::ParsingCoveragePending)
+        ) && self.local.derivation.current()
+            && self.local.search.current()
+            && self.local.confirmed_stream.current()
+            && !self.sinex.degraded()
+    }
+
     /// Whether the index is catching up, so that waiting brings it up to
     /// date: it is behind, and only for reasons the daemon ends by itself.
     pub fn catching_up(&self) -> bool {

@@ -131,6 +131,7 @@ pub(crate) fn delete(
     changes: &crate::change_summary::ChangeSummary,
     input_pk: i64,
     chain: i64,
+    compare_events: bool,
     touched: &mut Touched,
 ) -> Result<()> {
     let key = params![input_pk, chain];
@@ -142,8 +143,7 @@ pub(crate) fn delete(
     };
     for session in strings(
         "SELECT session_id FROM session_parse WHERE input_pk=?1 AND chain=?2
-         UNION SELECT session_id FROM message_parse WHERE input_pk=?1 AND chain=?2
-         UNION SELECT session_id FROM event_parse WHERE input_pk=?1 AND chain=?2 AND session_id IS NOT NULL",
+         UNION SELECT session_id FROM message_parse WHERE input_pk=?1 AND chain=?2",
     )? {
         touched.whole.insert(session);
     }
@@ -158,13 +158,17 @@ pub(crate) fn delete(
     {
         touched.messages.insert(row?);
     }
-    for row in tx
-        .prepare_cached(
-            "SELECT session_id,event_id FROM event_parse WHERE input_pk=?1 AND chain=?2",
-        )?
-        .query_map(key, |row| <(Option<String>, String)>::try_from(row))?
-    {
-        touched.events.insert(row?);
+    if !compare_events {
+        for row in tx
+            .prepare_cached(
+                "SELECT session_id,event_id FROM event_parse WHERE input_pk=?1 AND chain=?2",
+            )?
+            .query_map(key, |row| <(Option<String>, String)>::try_from(row))?
+        {
+            let (session, id) = row?;
+            touched.whole.extend(session.iter().cloned());
+            touched.events.insert((session, id));
+        }
     }
     for row in tx
         .prepare_cached("SELECT statement FROM link_parse WHERE input_pk=?1 AND chain=?2")?
@@ -214,6 +218,171 @@ pub(crate) fn delete(
             "DELETE FROM {table} WHERE input_pk=?1 AND chain=?2"
         ))?
         .execute(key)?;
+    }
+    Ok(())
+}
+
+/// The event readings before a chain is replaced. Compare them with the
+/// final readings so intermediate statements of the same event cannot
+/// invalidate its shown row or summaries.
+pub(crate) struct ReplacedEvents {
+    format: Option<String>,
+    events: BTreeMap<String, EventFacts>,
+}
+
+#[derive(PartialEq)]
+struct EventFacts {
+    session: Option<String>,
+    after: Option<String>,
+    route: String,
+    position: i64,
+    start: Option<i64>,
+    length: Option<i64>,
+    hash: Vec<u8>,
+    imported: String,
+    content: crate::content::Piece,
+}
+
+impl ReplacedEvents {
+    pub(crate) fn load(tx: &Connection, input: &str, chain: i64) -> Result<Self> {
+        let Some((input_pk, format)) = tx
+            .prepare_cached("SELECT pk,origin FROM input_ref WHERE id=?1")?
+            .query_row([input], |row| <(i64, String)>::try_from(row))
+            .optional()?
+        else {
+            return Ok(Self {
+                format: None,
+                events: BTreeMap::new(),
+            });
+        };
+        Ok(Self {
+            format: Some(format),
+            events: event_facts(tx, input_pk, chain)?,
+        })
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        tx: &Connection,
+        input: &InputKey,
+        chain: i64,
+        touched: &mut Touched,
+    ) -> Result<()> {
+        let input_pk: i64 = tx.scalar("SELECT pk FROM input_ref WHERE id=?1", [&input.id])?;
+        let same_format = self.format.as_deref() == Some(input.format.as_str());
+        let mut reader = crate::content::Reader::default();
+        let mut identities = super::identity::Identities::new(tx);
+        // This replacement's other facts still use their normal composition.
+        touched.events.clear();
+        for (id, mut after) in event_facts(tx, input_pk, chain)? {
+            if let Some(before) = self.events.remove(&id) {
+                if before.content != after.content
+                    && same_event_content(tx, &mut reader, before.content, after.content)?
+                {
+                    // Keep the piece the shown row already names even when
+                    // the new reading packed the same event in another group.
+                    tx.prepare_cached(
+                        "UPDATE event_parse SET content_group=?4,content_start=?5
+                         WHERE input_pk=?1 AND chain=?2 AND event_id=?3",
+                    )?
+                    .execute(params![
+                        input_pk,
+                        chain,
+                        id,
+                        before.content.group,
+                        before.content.start
+                    ])?;
+                    touched.released_groups.insert(after.content.group);
+                    after.content = before.content;
+                }
+                if same_format && before == after {
+                    continue;
+                }
+                touch_event(tx, &mut reader, &mut identities, &id, &before, touched)?;
+            }
+            touch_event(tx, &mut reader, &mut identities, &id, &after, touched)?;
+        }
+        for (id, before) in self.events {
+            touch_event(tx, &mut reader, &mut identities, &id, &before, touched)?;
+        }
+        Ok(())
+    }
+}
+
+fn event_facts(tx: &Connection, input_pk: i64, chain: i64) -> Result<BTreeMap<String, EventFacts>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT event_id,session_id,after_message_id,route,position,source_start,source_length,hash,imported_sources,
+                 content_group,content_start,content_length,data_length
+             FROM event_parse WHERE input_pk=?1 AND chain=?2",
+        )?
+        .query_map(params![input_pk, chain], |row| {
+            Ok((
+                row.get(0)?,
+                EventFacts {
+                    session: row.get(1)?,
+                    after: row.get(2)?,
+                    route: row.get(3)?,
+                    position: row.get(4)?,
+                    start: row.get(5)?,
+                    length: row.get(6)?,
+                    hash: row.get(7)?,
+                    imported: row.get(8)?,
+                    content: crate::content::Piece::of(row, 9)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn same_event_content(
+    tx: &Connection,
+    reader: &mut crate::content::Reader,
+    before: crate::content::Piece,
+    after: crate::content::Piece,
+) -> Result<bool> {
+    if (before.length, before.data_length) != (after.length, after.data_length) {
+        return Ok(false);
+    }
+    let whole = |piece: crate::content::Piece| crate::content::Stretch {
+        group: piece.group,
+        start: piece.start,
+        length: piece.length + piece.data_length.unwrap_or(0),
+    };
+    let before = reader.bytes(tx, whole(before))?.to_vec();
+    Ok(before == reader.bytes(tx, whole(after))?)
+}
+
+fn touch_event(
+    tx: &Connection,
+    reader: &mut crate::content::Reader,
+    identities: &mut super::identity::Identities<'_>,
+    id: &str,
+    facts: &EventFacts,
+    touched: &mut Touched,
+) -> Result<()> {
+    touched
+        .events
+        .insert((facts.session.clone(), id.to_owned()));
+    if let Some(session) = &facts.session {
+        let shown_session = identities.session(session)?;
+        let renamed = shown_session != *session
+            || match &facts.after {
+                Some(after) => identities.message(after)? != *after,
+                None => false,
+            };
+        if renamed {
+            // An old shown ID still needs composing after its reading leaves.
+            let event = read_event(tx, reader, facts.content)?;
+            let (_, shown_id) = identities.event(&event, id)?;
+            touched
+                .events
+                .insert((Some(shown_session.clone()), shown_id));
+        }
+        if renamed || !identities.copies(&shown_session)?.is_empty() {
+            // Different stated IDs can name one shown event through copies.
+            touched.whole.insert(shown_session);
+        }
     }
     Ok(())
 }

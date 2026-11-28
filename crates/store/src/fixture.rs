@@ -1070,7 +1070,8 @@ pub fn older_reading(archive: &Archive, origin: &str) -> Result<(u64, u64)> {
         FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk WHERE i.origin=?1",[origin],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64)))?;
     let tx = conn.unchecked_transaction()?;
     tx.execute("UPDATE parse_state SET parser_version='older reading' WHERE input_pk IN (SELECT pk FROM input_ref WHERE origin=?1)",[origin])?;
-    crate::archive::bump_counter(&tx)?;
+    let counter = crate::archive::bump_counter(&tx)?;
+    crate::meta_set(&tx, "parsing_position", counter)?;
     tx.commit()?;
     Ok(size)
 }

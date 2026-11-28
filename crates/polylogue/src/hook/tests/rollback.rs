@@ -93,8 +93,8 @@ fn the_hook_writes_exactly_the_line_shapes_the_rollback_fixture_holds() {
     assert!(recorder.emit(&["rollback-delivery".into()], "context", |_, _, _| true));
 
     let mut written = Vec::new();
-    for file in std::fs::read_dir(dir.path()).unwrap() {
-        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+    for file in spool_files(dir.path()) {
+        let text = std::fs::read_to_string(file).unwrap();
         written.extend(text.lines().map(str::to_owned));
     }
     let expected: Vec<Value> = LINES

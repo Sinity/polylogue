@@ -101,14 +101,7 @@ fn lock(root: &Path) -> Result<File, Error> {
 
 fn open_archive(archive: &Archive) -> Result<(Connection, u64), Error> {
     let conn = open_read(&archive.archive_db())?;
-    if schema::version(&conn)? != schema::ARCHIVE_VERSION {
-        return Err(format!(
-            "{} needs the current archive format",
-            archive.archive_db().display()
-        )
-        .into());
-    }
-    schema::ensure_archive(&conn)?;
+    schema::check_archive(&conn)?;
     let position = meta_get(&conn, "write_counter")?
         .unwrap_or_else(|| "0".into())
         .parse()?;

@@ -29,8 +29,8 @@ fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
         [json!({"sum_messages": 70, "unknown_messages": 0, "pending_messages": 0})]
     );
 
-    let pause = engine.writer().pause_derive_for_test();
     std::thread::scope(|scope| {
+        let pause = engine.writer().pause_requested_summary_for_test();
         let import = scope.spawn(|| morrow.import_exports(&mut engine));
         pause.wait().expect("the import's summaries are computed");
         // #8's 4 messages and all 8 of #7's: which of them are on the

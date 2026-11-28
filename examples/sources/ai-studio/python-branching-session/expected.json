@@ -21,7 +21,24 @@
         "kind": "run_settings",
         "range": [
           0,
-          1177
+          1552
+        ],
+        "session": "ai-studio:branching_session",
+        "at_quality": "unknown"
+      },
+      {
+        "data": {
+          "citations": [
+            {
+              "uri": "https://example.invalid/prompt-reference",
+              "title": "Prompt reference"
+            }
+          ]
+        },
+        "kind": "prompt_metadata",
+        "range": [
+          0,
+          1552
         ],
         "session": "ai-studio:branching_session",
         "at_quality": "unknown"
@@ -49,7 +66,7 @@
         "offset": 39
       },
       {
-        "end": 463,
+        "end": 593,
         "message": {
           "at": "2025-02-01T13:00:08Z",
           "blocks": [
@@ -71,7 +88,13 @@
             ],
             "branchParent": {
               "id": "chunk-user-1"
-            }
+            },
+            "citations": [
+              {
+                "uri": "https://example.invalid/first-answer",
+                "title": "First answer source"
+              }
+            ]
           },
           "at_quality": "intrinsic",
           "at_precision": "second"
@@ -79,7 +102,7 @@
         "offset": 170
       },
       {
-        "end": 840,
+        "end": 1102,
         "message": {
           "at": "2025-02-01T13:00:12Z",
           "blocks": [
@@ -89,7 +112,7 @@
             }
           ],
           "id": "ai-studio:17:branching_session#id:18:chunk-model-edit-2",
-          "parent": "ai-studio:17:branching_session#id:18:chunk-model-edit-1",
+          "parent": "ai-studio:17:branching_session#id:12:chunk-user-1",
           "role": "assistant",
           "session": "ai-studio:branching_session",
           "attrs": {
@@ -105,15 +128,21 @@
             },
             "branchParent": {
               "id": "chunk-user-1"
-            }
+            },
+            "citations": [
+              {
+                "uri": "https://example.invalid/second-answer",
+                "title": "Second answer source"
+              }
+            ]
           },
           "at_quality": "intrinsic",
           "at_precision": "second"
         },
-        "offset": 468
+        "offset": 598
       },
       {
-        "end": 1168,
+        "end": 1430,
         "message": {
           "at": "2025-02-01T13:00:30Z",
           "blocks": [
@@ -135,7 +164,7 @@
           "at_quality": "intrinsic",
           "at_precision": "second"
         },
-        "offset": 961
+        "offset": 1223
       }
     ],
     "sessions": [

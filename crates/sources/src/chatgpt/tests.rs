@@ -86,6 +86,50 @@ fn every_branch_is_kept_and_the_active_leaf_is_marked() {
 }
 
 #[test]
+fn tool_results_and_active_leaf_use_the_names_of_repeated_id_nodes() {
+    let mut call = msg("shared", "assistant", 1.0, text(&["call"]));
+    call["recipient"] = json!("python");
+    let step = export(&[conv(
+        "repeated",
+        "result",
+        vec![
+            node("call", None, call),
+            node(
+                "result",
+                Some("call"),
+                msg("shared", "tool", 2.0, text(&["result"])),
+            ),
+        ],
+    )]);
+    let [call, result] = step.output.messages.as_slice() else {
+        panic!("expected both nodes");
+    };
+    assert_eq!(call.message.id.native().as_str(), "node:6:shared:call");
+    assert_eq!(result.message.id.native().as_str(), "node:6:shared:result");
+    assert_eq!(result.message.parent.as_ref(), Some(&call.message.id));
+    let [Block::ToolCall { call_id: name, .. }] = call.message.blocks.as_slice() else {
+        panic!("expected a tool call");
+    };
+    let [
+        Block::ToolResult {
+            call_id: answered, ..
+        },
+    ] = result.message.blocks.as_slice()
+    else {
+        panic!("expected a tool result");
+    };
+    assert_eq!(name.as_deref(), Some("node:6:shared:call"));
+    assert_eq!(answered, name);
+    let leaf = step
+        .output
+        .events
+        .iter()
+        .find(|e| e.kind == "active_leaf")
+        .unwrap();
+    assert_eq!(leaf.after.as_ref(), Some(&result.message.id));
+}
+
+#[test]
 fn every_result_of_a_tool_call_points_at_the_call() {
     let mut call = msg(
         "call",

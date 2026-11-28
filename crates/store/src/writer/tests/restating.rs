@@ -40,6 +40,104 @@ fn active(w: &TestArchive) -> Vec<Json> {
         .unwrap()
 }
 
+#[test]
+fn event_replacement_recomputes_path_only_when_its_inputs_change() {
+    let w = test_archive();
+    let mut messages = restating("messages", 0, &[("a", "A"), ("b", "B"), ("c", "C")]);
+    messages.parse[0].output.messages[1].message.parent =
+        Some(MessageId::parse("claude-code:a").unwrap());
+    let stored_messages = w
+        .store_reading(messages.clone(), Some(&SOURCE_RECORD))
+        .unwrap();
+
+    let mut hooks = batch("hooks", Route::Recorded, 0, vec![], &[]);
+    hooks.input.format = "hook-spool".into();
+    let stored_hooks = w
+        .store_reading(hooks.clone(), Some(&SOURCE_RECORD))
+        .unwrap();
+    let event = |kind: &str, after: Option<&str>, at| polylogue_model::Event {
+        at_quality: polylogue_model::TimeQuality::Intrinsic,
+        at_precision: Some(polylogue_model::Precision::Instant),
+        at_until: None,
+        session: Some(sid("s")),
+        kind: kind.into(),
+        at: Timestamp::from_unix_ms(at),
+        after: after.map(|id| MessageId::parse(id).unwrap()),
+        range: Some((0, 100)),
+        data: Json::Null,
+    };
+    let marker = event("active_leaf", Some("claude-code:b"), 1);
+    let replace = |batch: &Batch, chain| {
+        let mut reading = Replacement::new().unwrap();
+        reading.push(&mut batch.parse[0].clone()).unwrap();
+        w.writer
+            .replace_chain(batch.input.clone(), chain, batch.length, reading)
+            .unwrap();
+        w.writer.derive().unwrap();
+    };
+    hooks.parse[0].output.events = vec![marker.clone(), event("hook_run", None, 2)];
+    replace(&hooks, stored_hooks.chain);
+
+    let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    let path = || {
+        conn.prepare("SELECT on_active_path FROM message ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, Option<i64>>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(path(), [Some(1), Some(1), Some(0)]);
+    conn.execute_batch(
+        "CREATE TABLE recomputed_marks(name TEXT NOT NULL);
+         CREATE TRIGGER inserted_mark AFTER INSERT ON summary_state
+         WHEN new.name IN ('duplicates','active_path') BEGIN
+           INSERT INTO recomputed_marks(name) VALUES (new.name);
+         END;
+         CREATE TRIGGER updated_mark AFTER UPDATE OF version ON summary_state
+         WHEN new.name IN ('duplicates','active_path') BEGIN
+           INSERT INTO recomputed_marks(name) VALUES (new.name);
+         END;",
+    )
+    .unwrap();
+
+    hooks.parse[0].output.events[1] = event("hook_run", None, 3);
+    replace(&hooks, stored_hooks.chain);
+    assert_eq!(
+        conn.query_row("SELECT at FROM event WHERE kind='hook_run'", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        3
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM recomputed_marks", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(path(), [Some(1), Some(1), Some(0)]);
+
+    hooks.parse[0].output.events.remove(0);
+    replace(&hooks, stored_hooks.chain);
+    assert_eq!(path(), [None, None, None]);
+    assert_eq!(
+        conn.query_row("SELECT name FROM recomputed_marks", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "active_path"
+    );
+
+    hooks.parse[0].output.events.push(marker);
+    replace(&hooks, stored_hooks.chain);
+    assert_eq!(path(), [Some(1), Some(1), Some(0)]);
+    messages.parse[0].output.messages[0].message.parent =
+        Some(MessageId::parse("claude-code:c").unwrap());
+    replace(&messages, stored_messages.chain);
+    assert_eq!(path(), [Some(1), Some(1), Some(1)]);
+}
+
 // A complete reparse orders its collected observations by their source records.
 fn replace_observations(w: &TestArchive, observations: &std::collections::BTreeMap<u64, Batch>) {
     let mut reading = Replacement::new().unwrap();

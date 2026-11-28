@@ -125,7 +125,7 @@ pub const HARNESSES: &[Harness] = &[
         mail_events: &["PostToolUse", "UserPromptSubmit"],
         permission_hook: Some("PermissionRequest"),
         program: "claude",
-        headless_resume: Some(&["--resume", "{id}", "-p", "{text}"]),
+        headless_resume: Some(&["--resume", "{id}", "-p", "--", "{text}"]),
         host: Some(HostProtocol::ClaudeStreamJson),
         // Permission prompts go to the host process.
         host_arguments: Some(&[
@@ -147,7 +147,7 @@ pub const HARNESSES: &[Harness] = &[
         mail_events: &["PostToolUse", "UserPromptSubmit"],
         permission_hook: None,
         program: "codex",
-        headless_resume: Some(&["exec", "resume", "{id}", "{text}"]),
+        headless_resume: Some(&["exec", "resume", "{id}", "--", "{text}"]),
         host: Some(HostProtocol::CodexAppServer),
         host_arguments: None,
     },

@@ -31,7 +31,11 @@ pub fn parse_input(parser: &mut Parse, input: &str, bytes: &[u8]) -> Result<Step
     }
     let mut items: Vec<_> = sink.rows.into_iter().flatten().collect();
     items.sort_by(|a, b| a.1.cmp(&b.1));
-    let mut first_sessions = polylogue_sources::export::MemoryState::default();
+    let metadata = sink
+        .metadata
+        .into_iter()
+        .map(|(key, (_, data))| (key, data));
+    let mut first_sessions = polylogue_sources::export::MemoryState::with_staged_metadata(metadata);
     let mut output = polylogue_sources::Output::default();
     let mut counts = polylogue_model::RecordCounts::default();
     let first = items.first().map(|(_, _, bytes)| bytes.as_slice());
@@ -142,11 +146,17 @@ fn append_output(output: &mut polylogue_sources::Output, next: polylogue_sources
 }
 
 type Row = (std::ops::Range<u64>, Vec<u8>, Vec<u8>);
-type Checkpoint = (Vec<Option<Row>>, std::collections::BTreeMap<String, usize>);
+type Metadata = std::collections::BTreeMap<String, (Vec<u8>, Vec<u8>)>;
+type Checkpoint = (
+    Vec<Option<Row>>,
+    std::collections::BTreeMap<String, usize>,
+    Metadata,
+);
 #[derive(Default)]
 struct Items {
     rows: Vec<Option<Row>>,
     keys: std::collections::BTreeMap<String, usize>,
+    metadata: Metadata,
     checkpoint: Option<Checkpoint>,
 }
 impl polylogue_sources::export::ItemSink for Items {
@@ -165,11 +175,22 @@ impl polylogue_sources::export::ItemSink for Items {
         self.rows.push(Some((range, key, raw.to_vec())));
         Ok(())
     }
+    fn stage_metadata(&mut self, key: &str, rank: &[u8], data: &[u8]) -> Result<(), String> {
+        if self
+            .metadata
+            .get(key)
+            .is_none_or(|(best, _)| rank < best.as_slice())
+        {
+            self.metadata
+                .insert(key.to_owned(), (rank.to_vec(), data.to_vec()));
+        }
+        Ok(())
+    }
     fn begin(&mut self) -> Result<(), String> {
         if self.checkpoint.is_some() {
             return Err("nested fixture scan group".into());
         }
-        self.checkpoint = Some((self.rows.clone(), self.keys.clone()));
+        self.checkpoint = Some((self.rows.clone(), self.keys.clone(), self.metadata.clone()));
         Ok(())
     }
     fn commit(&mut self) -> Result<(), String> {
@@ -177,9 +198,10 @@ impl polylogue_sources::export::ItemSink for Items {
         Ok(())
     }
     fn rollback(&mut self) -> Result<(), String> {
-        let (rows, keys) = self.checkpoint.take().ok_or("no fixture scan group")?;
+        let (rows, keys, metadata) = self.checkpoint.take().ok_or("no fixture scan group")?;
         self.rows = rows;
         self.keys = keys;
+        self.metadata = metadata;
         Ok(())
     }
 }

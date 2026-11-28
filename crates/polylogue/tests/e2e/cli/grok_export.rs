@@ -146,7 +146,30 @@ fn grok_native_ids_blank_content_and_unknown_shapes_are_visible() {
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     std::fs::write(&source, serde_json::to_vec(&value).unwrap()).unwrap();
     let imported = cli(&env, &["--json", "import", source.to_str().unwrap()]);
-    let _ = import_report(&imported);
+    assert_eq!(imported.status.code(), Some(5), "{imported:?}");
+    let report = json(&imported);
+    assert_eq!(report["imported"], json!([source]));
+    assert_eq!(report["packages"][0]["sessions"], 1);
+    assert_eq!(report["refused"], json!([]));
+    assert_eq!(report["pass"]["errors"], json!([]));
+    assert_eq!(
+        report["readable"],
+        json!({"when":"incomplete", "pending":[], "failed":[]})
+    );
+    assert_eq!(
+        report["record_outcomes"],
+        json!([{
+            "path": source,
+            "used": 6,
+            "skipped": 1,
+            "unreadable": 2,
+            "skipped_reasons": {"response: unrecognized Grok sender; authorship was not assigned": 1},
+            "unreadable_reasons": {
+                "response: Grok message is not a supplied string": 1,
+                "response: Grok response is not an object": 1,
+            },
+        }])
+    );
     let messages = messages(&env, "grok:native-account");
     assert_eq!(messages.len(), 4);
     assert_eq!(messages[0]["id"], "grok:native-user");

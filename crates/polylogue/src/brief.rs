@@ -1991,7 +1991,7 @@ fn search_brief(
         if !similarity && similarity_failed.is_none() {
             let _ = writeln!(
                 out,
-                "No exact matches; semantic search is not enabled, so related work under other wording may exist."
+                "semantic search is off, so related work under other wording may exist"
             );
         }
     }

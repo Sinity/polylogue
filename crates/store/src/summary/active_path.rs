@@ -20,9 +20,16 @@ pub(super) const SUMMARY: Summary = Summary {
             out.active_path = compute(conn, pk)?;
             Ok(())
         },
-        when: When::RowsReached,
+        when: When::WholeSession,
     },
 };
+
+pub(crate) fn is_marker(kind: &str) -> bool {
+    matches!(
+        kind,
+        "active_leaf" | "active_path_empty" | "active_path_unknown"
+    )
+}
 
 /// The session's messages whose place on the path changes, with their new
 /// place. A session with no path marker and no message placed by one, as

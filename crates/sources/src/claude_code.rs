@@ -16,7 +16,8 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
+pub const ORIGIN: &str = "claude-code";
 
 parser_modules! {
     mod blocks;
@@ -213,7 +214,7 @@ impl ParserState {
 }
 
 fn origin() -> Origin {
-    Origin::new("claude-code").expect("constant origin")
+    Origin::new(ORIGIN).expect("constant origin")
 }
 
 fn session_id(native: &str) -> Option<SessionId> {

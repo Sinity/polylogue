@@ -358,6 +358,149 @@ fn a_stopped_build_starts_again_from_the_stored_bytes() {
     assert_eq!(messages(&serving(&archive)), 1);
 }
 
+#[test]
+fn a_damaged_parse_group_is_read_again_and_an_intact_group_survives() {
+    for damage in [
+        GroupDamage::RunBytes,
+        GroupDamage::Manifest,
+        GroupDamage::WrongLength,
+        GroupDamage::DuplicateChain,
+    ] {
+        check_parse_group_recovery(damage);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GroupDamage {
+    RunBytes,
+    Manifest,
+    WrongLength,
+    DuplicateChain,
+}
+
+fn check_parse_group_recovery(damage: GroupDamage) {
+    use crate::index::rebuild::{ParseCheckpoints, Rebuild};
+
+    fn seal(
+        checkpoints: &ParseCheckpoints,
+        archive: &Archive,
+        writer: &Writer,
+        input: &str,
+        chain: i64,
+        wrong_length: bool,
+    ) -> u64 {
+        let mut group = checkpoints.begin_group(archive, 32 << 20).unwrap();
+        let mut batch = one_message(input, &format!("{input}-m"), &format!("{input} text"));
+        let sender = writer.sender();
+        let mut open = group
+            .worker()
+            .begin(&sender, &batch.input, chain, batch.length)
+            .unwrap();
+        for step in std::mem::take(&mut batch.parse) {
+            crate::parse::ParseSink::part(&mut open, step).unwrap();
+        }
+        crate::parse::ParseSink::end(Box::new(open)).unwrap();
+        group.record(
+            input.to_owned(),
+            chain,
+            batch.length + wrong_length as u64,
+            None,
+            Vec::new(),
+            None,
+        );
+        group.seal().unwrap();
+        batch.length
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = ["damaged", "intact"];
+    let chains = due_a_build(dir.path(), &inputs);
+    let versions = [("claude-code".to_owned(), "synthetic=1".to_owned())];
+    let lengths = {
+        let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+        let writer = Writer::start(&archive).unwrap();
+        let cut = writer.sender().archive().committed_position();
+        let checkpoints = ParseCheckpoints::open(&archive, cut, &versions).unwrap();
+        let first = seal(
+            &checkpoints,
+            &archive,
+            &writer,
+            inputs[0],
+            chains[0],
+            matches!(damage, GroupDamage::WrongLength),
+        );
+        let second = seal(&checkpoints, &archive, &writer, inputs[1], chains[1], false);
+        if matches!(damage, GroupDamage::DuplicateChain) {
+            seal(&checkpoints, &archive, &writer, inputs[0], chains[0], false);
+        }
+        [first, second]
+    };
+    let parsed = Paths::of(dir.path()).dir.join("parsed");
+    let damaged = parsed.join("group-00000000");
+    let intact = parsed.join("group-00000001/w000001-00000.run");
+    let intact_bytes = std::fs::read(&intact).unwrap();
+    match damage {
+        GroupDamage::RunBytes => {
+            let run = damaged.join("w000000-00000.run");
+            let mut bytes = std::fs::read(&run).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(&run, &bytes).unwrap();
+            assert_eq!(std::fs::metadata(run).unwrap().len(), bytes.len() as u64);
+        }
+        GroupDamage::Manifest => {
+            let path = damaged.join("group.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            // The manifest still claims an actual input of the same length.
+            // A syntactic check alone would accept it.
+            manifest["group"]["readings"][0]["input"] = serde_json::json!(inputs[1]);
+            std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        }
+        GroupDamage::WrongLength | GroupDamage::DuplicateChain => {}
+    }
+    assert!(ParseCheckpoints::has_saved_groups(dir.path()).unwrap());
+
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let writer = Writer::start(&archive).unwrap();
+    let cut = writer.sender().archive().committed_position();
+    let checkpoints = ParseCheckpoints::open(&archive, cut, &versions).unwrap();
+    assert_eq!(
+        checkpoints
+            .reading(inputs[0], chains[0], lengths[0])
+            .unwrap(),
+        None,
+        "{damage:?}"
+    );
+    assert_eq!(
+        checkpoints
+            .reading(inputs[1], chains[1], lengths[1])
+            .unwrap(),
+        Some(&None),
+        "{damage:?}"
+    );
+    seal(&checkpoints, &archive, &writer, inputs[0], chains[0], false);
+    assert_eq!(std::fs::read(&intact).unwrap(), intact_bytes);
+
+    let rebuild = Rebuild::start_at(
+        &archive,
+        polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
+        checkpoints.position(),
+    )
+    .unwrap();
+    let runs = checkpoints.working_runs(&archive).unwrap();
+    assert_eq!(runs.len(), 2);
+    rebuild
+        .finish(runs, lengths.iter().sum(), 1, &writer.sender())
+        .unwrap();
+    let pool = serving(&archive);
+    let reader = pool.reader().unwrap();
+    for input in inputs {
+        let found = reader.messages(&sid(input), false).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text(), format!("{input} text"));
+    }
+}
+
 /// A round that fails, before composing or after composition and the
 /// search triggers, leaves the build file as the next open would after a
 /// crash: empty, so a pool reading it finds no chain read. The next round
@@ -502,6 +645,36 @@ fn private_build_crash_child() {
         ""
     };
     crate::fault::arm(&point, subject, crate::fault::Action::StopProcess, 0, 1);
+    if matches!(
+        point.as_str(),
+        "index.build.after_load" | "index.build.after_assembly_batch"
+    ) {
+        let checkpoints = late_checkpoints(&archive, &writer);
+        let mut group = checkpoints.begin_group(&archive, 32 << 20).unwrap();
+        let sender = writer.sender();
+        for (input, chain) in inputs.into_iter().zip(chains) {
+            let mut batch = one_message(input, &format!("{input}-m"), &format!("{input} text"));
+            let mut open = group
+                .worker()
+                .begin(&sender, &batch.input, chain, batch.length)
+                .unwrap();
+            for step in std::mem::take(&mut batch.parse) {
+                crate::parse::ParseSink::part(&mut open, step).unwrap();
+            }
+            crate::parse::ParseSink::end(Box::new(open)).unwrap();
+            group.record(
+                input.to_owned(),
+                chain,
+                batch.length,
+                None,
+                Vec::new(),
+                None,
+            );
+        }
+        group.seal().unwrap();
+        finish_late_checkpoint(&archive, &writer, &checkpoints).unwrap();
+        panic!("the configured durability boundary was not reached");
+    }
     let mut runs = runs(&archive, &writer, &inputs[..1], &chains[..1]);
     let mut second = crate::index::rebuild::RebuildWorker::create(&archive, 1, 32 << 20).unwrap();
     let mut batch = one_message("second", "second-m", "second text");
@@ -564,6 +737,71 @@ fn wait_stopped(pid: libc::pid_t) -> i32 {
             std::io::ErrorKind::Interrupted,
             "waitpid: {error}"
         );
+    }
+}
+
+#[cfg(feature = "faults")]
+fn late_checkpoints(archive: &Archive, writer: &Writer) -> crate::index::rebuild::ParseCheckpoints {
+    crate::index::rebuild::ParseCheckpoints::open(
+        archive,
+        writer.sender().archive().committed_position(),
+        &[("claude-code".to_owned(), "synthetic=1".to_owned())],
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "faults")]
+fn finish_late_checkpoint(
+    archive: &Archive,
+    writer: &Writer,
+    checkpoints: &crate::index::rebuild::ParseCheckpoints,
+) -> crate::Result<Vec<crate::index::rebuild::StageRecord>> {
+    let mut rebuild = crate::index::rebuild::Rebuild::start_checkpoint(
+        archive,
+        polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
+        checkpoints,
+    )?;
+    let runs = if rebuild.prepared(checkpoints, true)? {
+        checkpoints.working_runs(archive)?
+    } else {
+        Vec::new()
+    };
+    rebuild.finish(runs, 0, 1, &writer.sender())
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn a_kill_after_load_or_append_reuses_the_committed_work() {
+    for point in ["index.build.after_load", "index.build.after_assembly_batch"] {
+        let directory = crash_at(point);
+        let paths = Paths::of(directory.path());
+        assert!(paths.loaded.is_dir(), "{point}");
+        assert!(!paths.index.exists(), "{point}");
+        let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+        let writer = Writer::start(&archive).unwrap();
+        let checkpoints = late_checkpoints(&archive, &writer);
+        crate::fault::arm("index.build.loading", "", crate::fault::Action::Fail, 0, 1);
+        if point == "index.build.after_assembly_batch" {
+            // The two sessions fit one batch; neither should be assembled again.
+            crate::fault::arm(
+                "index.build.after_assembly_batch",
+                "",
+                crate::fault::Action::Fail,
+                0,
+                1,
+            );
+        }
+        let resumed = finish_late_checkpoint(&archive, &writer, &checkpoints);
+        crate::fault::clear();
+        resumed.unwrap();
+        let pool = serving(&archive);
+        let reader = pool.reader().unwrap();
+        for input in ["crashed", "second"] {
+            let found = reader.messages(&sid(input), false).unwrap();
+            assert_eq!(found.len(), 1, "{point}");
+            assert_eq!(found[0].text(), format!("{input} text"), "{point}");
+        }
+        assert!(!paths.dir.exists(), "{point}");
     }
 }
 

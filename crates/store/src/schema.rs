@@ -1,7 +1,8 @@
 //! Table declarations. Each database has one current format: an empty file
 //! is created at the current version with exactly the tables declared here,
-//! and a file at that version with these tables opens. Any other file is
-//! refused unchanged; nothing converts it. An index refused this way is
+//! and a file at that version with these tables opens. An archive with the
+//! current source tables gains its replay-order index from stored observations.
+//! Other archive formats are refused unchanged. An index refused this way is
 //! replaced by the archive's open, since it is derived from stored bytes.
 //! `embeddings.db` holds paid vectors and is never replaced: a file written by
 //! an earlier build gains the tables added since ([`ensure_embeddings`]).
@@ -11,7 +12,54 @@ use rusqlite::{Connection, fallible_iterator::FallibleIterator as _};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-pub static ARCHIVE: LazyLock<String> = LazyLock::new(|| {
+/// A projection of original rows for startup replay. Both backfill and the
+/// write triggers use the same SELECT.
+static REPLAY_ORDER: LazyLock<String> = LazyLock::new(|| {
+    let mut sql = include_str!("schema/replay_order.sql").to_owned();
+    let rows = replay_order_rows("WHERE i.id = NEW.input");
+    for (name, event, condition) in [
+        ("revision", "INSERT ON revision", ""),
+        (
+            "mtime",
+            "UPDATE OF mtime_ns ON revision",
+            "WHEN NEW.seen_at IS NULL AND NEW.mtime_ns IS NOT OLD.mtime_ns",
+        ),
+        (
+            "observation",
+            "INSERT ON observation",
+            "WHEN NEW.revision IS NOT NULL OR NEW.chain IS NOT NULL OR NEW.class = 'imported'",
+        ),
+    ] {
+        sql.push_str(&format!(
+            "CREATE TRIGGER replay_order_{name} AFTER {event} {condition} BEGIN
+                INSERT INTO replay_order(input, format, chain, observed_at) {rows}
+                ON CONFLICT(input) DO UPDATE SET format = excluded.format,
+                    chain = excluded.chain, observed_at = excluded.observed_at
+                WHERE format IS NOT excluded.format OR chain IS NOT excluded.chain
+                    OR observed_at IS NOT excluded.observed_at;
+             END;\n"
+        ));
+    }
+    sql
+});
+
+fn replay_order_rows(condition: &str) -> String {
+    let format = crate::source::parse_format_from("observation", "i.id", "i.origin");
+    // A file mtime is a scheduling proxy when no observation clock was
+    // recorded. Leave genuinely untimed revisions NULL so they sort last.
+    format!(
+        "SELECT i.id, {format}, r.chain,
+             coalesce(r.seen_at,
+                 (SELECT max(o.seen_at) FROM observation o
+                  WHERE o.input = i.id AND (o.revision = r.number OR o.chain = r.chain)),
+                 r.mtime_ns / 1000000)
+         FROM input i JOIN revision r ON r.input = i.id
+           AND r.number = (SELECT max(v.number) FROM revision v WHERE v.input = i.id)
+         {condition}"
+    )
+}
+
+static ARCHIVE_FACTS: LazyLock<String> = LazyLock::new(|| {
     with_names(concat!(
         include_str!("schema/archive.sql"),
         "\n",
@@ -30,6 +78,8 @@ pub static ARCHIVE: LazyLock<String> = LazyLock::new(|| {
         include_str!("schema/signals.sql")
     ))
 });
+pub static ARCHIVE: LazyLock<String> =
+    LazyLock::new(|| format!("{}\n{}", ARCHIVE_FACTS.as_str(), REPLAY_ORDER.as_str()));
 pub static INDEX: LazyLock<String> = LazyLock::new(|| {
     with_names(concat!(
         include_str!("schema/index.sql"),
@@ -150,7 +200,7 @@ pub(crate) fn with_names(sql: &str) -> String {
 /// once its composition and search entries are written.
 pub(crate) const SEARCH_TRIGGERS: &str = include_str!("schema/search_triggers.sql");
 
-fn search_trigger_names() -> impl Iterator<Item = &'static str> {
+pub(crate) fn search_trigger_names() -> impl Iterator<Item = &'static str> {
     SEARCH_TRIGGERS
         .lines()
         .filter_map(|line| line.strip_prefix("CREATE TRIGGER "))
@@ -166,7 +216,6 @@ pub(crate) const BUILT_AT_END: &[&str] = &[
     "text_normalized",
     "message_time",
     "message_period",
-    "message_marked",
     "tool_call_time",
     "event_time",
     "document_time",
@@ -209,7 +258,7 @@ const EMBEDDINGS_ADDITIONS: &[&str] = &[
 pub const ARCHIVE_VERSION: u32 = 10;
 
 /// The index schema and row encoding version. Reading versions are independent.
-pub const INDEX_VERSION: u32 = 23;
+pub const INDEX_VERSION: u32 = 24;
 
 /// The SQLite `application_id` of an `archive.db` or `index.db` written at or
 /// after the baseline ("PLG1"). A versioned file without it was written by an
@@ -422,9 +471,7 @@ pub(crate) fn build_index_identity() -> Result<String> {
     index_identity(&expected)
 }
 
-/// Creates the register in an empty file, or opens one at this version with
-/// the declared tables. Any other register is refused unchanged.
-pub fn ensure_archive(conn: &Connection) -> Result<()> {
+fn archive_version(conn: &Connection) -> Result<u32> {
     crate::sql_functions::register(conn)?;
     check_format(conn, "archive")?;
     let found = version(conn)?;
@@ -435,6 +482,31 @@ pub fn ensure_archive(conn: &Connection) -> Result<()> {
             current: ARCHIVE_VERSION,
         });
     }
+    Ok(found)
+}
+
+/// Checks the register for a native archive copy without changing it. The
+/// replay-order projection may be missing because the source's writer has
+/// not added it. Its original records still have the current schema.
+pub fn check_archive(conn: &Connection) -> Result<()> {
+    let found = archive_version(conn)?;
+    if found == ARCHIVE_VERSION
+        && (same_schema(conn, &[&ARCHIVE])? || same_schema(conn, &[&ARCHIVE_FACTS])?)
+    {
+        return Ok(());
+    }
+    Err(StoreError::OtherFormat {
+        database: "archive",
+        found,
+    })
+}
+
+/// Creates the register in an empty file, or opens one at this version with
+/// the declared tables. An archive gains a missing replay-order projection
+/// from its stored revisions and observations on writable open.
+/// Any other register is refused unchanged.
+pub fn ensure_archive(conn: &Connection) -> Result<()> {
+    let found = archive_version(conn)?;
     if found == 0 {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
@@ -445,12 +517,28 @@ pub fn ensure_archive(conn: &Connection) -> Result<()> {
         tx.commit()?;
         return Ok(());
     }
-    if found != ARCHIVE_VERSION || !same_schema(conn, &[&ARCHIVE])? {
+    if found != ARCHIVE_VERSION {
         return Err(StoreError::OtherFormat {
             database: "archive",
             found,
         });
     }
+    if same_schema(conn, &[&ARCHIVE])? {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !same_schema(&tx, &[&ARCHIVE_FACTS])? {
+        return Err(StoreError::OtherFormat {
+            database: "archive",
+            found,
+        });
+    }
+    tx.execute_batch(&REPLAY_ORDER)?;
+    let rows = replay_order_rows("");
+    tx.execute_batch(&format!(
+        "INSERT INTO replay_order(input, format, chain, observed_at) {rows}"
+    ))?;
+    tx.commit()?;
     Ok(())
 }
 

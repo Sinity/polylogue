@@ -52,14 +52,15 @@ The daemon keeps derived state warm so the classes hold. Each item is keyed by w
 | Warm item | Serves | Keyed by | Refreshed |
 |---|---|---|---|
 | sorted session index with titles, last activity, origin, repository, first prompt, shortest unique prefixes | short IDs, prefixes, `latest`, the picker | write position | batch delta |
-| status snapshot | bare `polylogue`, `status`, `status --line` | write position and live-state change | after each commit (each batch and each hook event); a reply reads the latest snapshot and never waits for the next |
+| status snapshot | bare `polylogue`, `status`, `status --line` | index generation and content or authored commits | follows commits affecting the displayed state; a reply reads the latest snapshot and never waits for the next |
+| parsing coverage | read replies and status | index generation, captured inputs, parse checkpoints and parser contracts | computed by the status worker; ordinary replies include matching coverage when available |
 | compiled plans, the shipped saved queries' precompiled | every query | normal form, definitions and options | on definition change |
 | first pages, next pages and counts | repeated listings, page turns, footers, the count preview, `--dry-run` counts | question hash and read position | evicted on write; a live page cell's result stays until the change feed touches one of its sources ([pages.md](pages.md#queries-on-pages)) |
 | saved-query names and kept-result shapes | compiling | write position | on user write |
 | loaded vectors (int8 in memory, f32 on disk) | `similar:` | model and snapshot revision | when a request needs that revision |
 | query vectors | `similar:TEXT` | model and NFC text | on first use |
 | search vocabulary | fuzzy matching in the brief of a search | write position | batch delta |
-| scope index and session summaries | `brief` | write position and live-state change | batch delta and each hook event |
+| scope index and session summaries | `brief` | index generation and changes to sessions or authored titles | batch delta and each hook event |
 | rendered overviews of recent sessions | the picker preview | session, read position, width | evicted on write to that session |
 
 A request needing vectors extends the newest held set to its snapshot revision itself, reading appended rows or loading the whole set after a replacement or metadata change. Loading and quantization do not hold the cache mutex. Requests for the same model and revision share that load and its result or failure; each waiting request observes its own deadline and cancellation, including daemon stop. The cache holds the two newest sets; older snapshots load their own without replacing them. Clearing warm state disconnects loads already in progress from the cache, while their requesting callers still receive their results. Query vectors keep the 256 most recently used texts.

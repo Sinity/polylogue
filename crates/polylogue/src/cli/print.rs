@@ -511,6 +511,7 @@ pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
                     match report.readable {
                         polylogue_engine::Readable::Now => "stored",
                         polylogue_engine::Readable::AfterBuild { .. } => "stored, not yet readable",
+                        polylogue_engine::Readable::Incomplete { .. } => "stored",
                     },
                 ),
                 (&report.already_stored, "already stored"),

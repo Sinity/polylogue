@@ -4,8 +4,8 @@
 //! marked due for its summaries from the earliest row key its changes
 //! reached ([`ChangeSummary::mark_due`]). A summary lives for one
 //! transaction and is never stored; nothing here is a value of a session.
-use crate::Result;
 use crate::summary::Key;
+use crate::{ConnExt as _, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +21,28 @@ struct Before {
     key: Key,
 }
 
+struct EventPosition {
+    session: i64,
+    key: Key,
+    path_marker: bool,
+}
+
+fn event_position(conn: &Connection, pk: i64) -> Result<Option<EventPosition>> {
+    Ok(conn
+        .prepare_cached("SELECT session_pk, session_order, id, kind FROM event WHERE pk = ?1")?
+        .query_row([pk], |row| {
+            <(Option<i64>, Option<Vec<u8>>, String, String)>::try_from(row)
+        })
+        .optional()?
+        .and_then(|(session, order, id, kind)| {
+            Some(EventPosition {
+                session: session?,
+                key: Key::event(order.as_deref()?, &id),
+                path_marker: crate::summary::is_path_marker(&kind),
+            })
+        }))
+}
+
 #[derive(Default)]
 struct Changed {
     /// Messages whose row, blocks, place, readings or visibility changed,
@@ -29,7 +51,7 @@ struct Changed {
     messages: BTreeMap<i64, Option<Before>>,
     /// Events whose row changed, with the session and row key each had
     /// before.
-    events: BTreeMap<i64, Option<(i64, Key)>>,
+    events: BTreeMap<i64, Option<EventPosition>>,
     /// Sessions whose rows or readings the transaction touched.
     sessions: BTreeSet<i64>,
     /// Sessions whose links as a child changed, by session ID.
@@ -37,6 +59,8 @@ struct Changed {
     /// Sessions due from their first row: a change the writer does not
     /// describe row by row.
     whole: BTreeSet<i64>,
+    transcripts_changed: bool,
+    linked_sessions_changed: bool,
 }
 
 impl ChangeSummary {
@@ -89,15 +113,9 @@ impl ChangeSummary {
         if self.changed.borrow().events.contains_key(&pk) {
             return Ok(());
         }
-        let before = conn
-            .prepare_cached("SELECT session_pk, session_order, id FROM event WHERE pk = ?1")?
-            .query_row([pk], |row| {
-                <(Option<i64>, Option<Vec<u8>>, String)>::try_from(row)
-            })
-            .optional()?
-            .and_then(|(session, order, id)| Some((session?, Key::event(order.as_deref()?, &id))));
-        if let Some((session, _)) = &before {
-            self.session(*session);
+        let before = event_position(conn, pk)?;
+        if let Some(before) = &before {
+            self.session(before.session);
         }
         self.changed.borrow_mut().events.insert(pk, before);
         Ok(())
@@ -155,6 +173,27 @@ impl ChangeSummary {
         self.changed.borrow_mut().sessions.insert(pk);
     }
 
+    /// The session joined or left the transcript population. This affects
+    /// logical grouping only if it is an endpoint of a structural link.
+    pub(crate) fn transcript_membership_changed(&self, conn: &Connection, id: &str) -> Result<()> {
+        let kinds = crate::query::fields::STRUCTURAL_KINDS;
+        let linked = conn.exists(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM session_link WHERE child_id=?1 AND kind IN ({kinds}))
+                     OR EXISTS(SELECT 1 FROM session_link WHERE parent_id=?1 AND kind IN ({kinds}))"
+            ),
+            [id],
+        )?;
+        let mut changed = self.changed.borrow_mut();
+        changed.transcripts_changed = true;
+        changed.linked_sessions_changed |= linked;
+        Ok(())
+    }
+
+    pub(crate) fn linked_sessions_changed(&self) {
+        self.changed.borrow_mut().linked_sessions_changed = true;
+    }
+
     /// A result can change the count of a call in a different message: the
     /// messages holding the calls named `id` in `session` are recorded.
     pub(crate) fn call_result(&self, conn: &Connection, session: i64, id: &str) -> Result<()> {
@@ -180,7 +219,23 @@ impl ChangeSummary {
     /// has more than one reply or the reply existed before.
     pub(crate) fn mark_due(&self, conn: &Connection, counter: i64) -> Result<()> {
         let changed = self.changed.borrow();
+        for (changed, key) in [
+            (
+                changed.transcripts_changed,
+                crate::read::session_counts::TRANSCRIPTS_REVISION,
+            ),
+            (
+                changed.linked_sessions_changed,
+                crate::read::session_counts::LINKS_REVISION,
+            ),
+        ] {
+            if changed {
+                crate::meta_set(conn, key, counter.to_string())?;
+            }
+        }
         let mut reach: BTreeMap<i64, Key> = BTreeMap::new();
+        let mut duplicates = BTreeSet::new();
+        let mut active_path = BTreeSet::new();
         let mut lower = |session: i64, key: Key| {
             let held = reach.entry(session).or_insert_with(Key::past_every_row);
             if key < *held {
@@ -213,7 +268,20 @@ impl ChangeSummary {
                 .map(|(order, id, _)| Key::message(&order, &id)))
         };
         for (&pk, before) in &changed.messages {
+            let after = message_now
+                .query_row([pk], |row| {
+                    <(i64, Vec<u8>, String, Option<String>)>::try_from(row)
+                })
+                .optional()?;
+            let old_parent = before.as_ref().map(|b| (b.session, b.parent.as_deref()));
+            let new_parent = after
+                .as_ref()
+                .map(|(session, _, _, parent)| (*session, parent.as_deref()));
+            if old_parent != new_parent {
+                active_path.extend(old_parent.into_iter().chain(new_parent).map(|(pk, _)| pk));
+            }
             if let Some(before) = before {
+                duplicates.insert(before.session);
                 lower(before.session, before.key.clone());
                 if let Some(id) = &before.parent
                     && let Some(key) = parent_of(before.session, id, true)?
@@ -221,12 +289,8 @@ impl ChangeSummary {
                     lower(before.session, key);
                 }
             }
-            if let Some((session, order, id, parent)) = message_now
-                .query_row([pk], |row| {
-                    <(i64, Vec<u8>, String, Option<String>)>::try_from(row)
-                })
-                .optional()?
-            {
+            if let Some((session, order, id, parent)) = after {
+                duplicates.insert(session);
                 lower(session, Key::message(&order, &id));
                 if let Some(parent) = parent
                     && let Some(key) = parent_of(session, &parent, before.is_some())?
@@ -235,19 +299,13 @@ impl ChangeSummary {
                 }
             }
         }
-        let mut event_now =
-            conn.prepare_cached("SELECT session_pk, session_order, id FROM event WHERE pk = ?1")?;
         for (&pk, before) in &changed.events {
-            if let Some((session, key)) = before {
-                lower(*session, key.clone());
-            }
-            if let Some((Some(session), Some(order), id)) = event_now
-                .query_row([pk], |row| {
-                    <(Option<i64>, Option<Vec<u8>>, String)>::try_from(row)
-                })
-                .optional()?
-            {
-                lower(session, Key::event(&order, &id));
+            let after = event_position(conn, pk)?;
+            for position in before.iter().chain(&after) {
+                lower(position.session, position.key.clone());
+                if position.path_marker {
+                    active_path.insert(position.session);
+                }
             }
         }
         let mut exists =
@@ -258,6 +316,11 @@ impl ChangeSummary {
                 continue;
             }
             stamp.execute(params![session, counter])?;
+            let duplicates = duplicates.contains(&session);
+            let active_path = active_path.contains(&session);
+            if !from.is_start() && (duplicates || active_path) {
+                crate::summary::invalidate_marks(conn, session, duplicates, active_path)?;
+            }
             crate::summary::mark(conn, session, &from)?;
         }
         Ok(())

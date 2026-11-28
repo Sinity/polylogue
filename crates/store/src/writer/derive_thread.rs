@@ -124,8 +124,8 @@ struct Worker {
     queue: WriterQueue,
     stopping: crate::cancellation::Cancellation,
     interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>>,
-    /// Opened at the first pass: a first build's index has one connection.
-    conn: Option<Connection>,
+    /// The connection and the generation its calculations belong to.
+    conn: Option<(Connection, String)>,
     /// Failures of passes nobody waited for, reported with the next flush.
     unreported: Unreported,
 }
@@ -259,12 +259,19 @@ impl Worker {
                 return;
             }
         };
-        let conn = self.conn.as_ref().expect("opened above");
+        let (conn, generation) = self.conn.as_ref().expect("opened above");
         let queue = &self.queue;
         let stopping = &self.stopping;
         let result = pass.answer(
             conn,
-            &mut |write| queue.ask(|reply| Msg::DeriveWrite(Box::new(write), reply)),
+            &mut |write| {
+                #[cfg(any(test, feature = "fixture"))]
+                queue
+                    .archive
+                    .dispatch()
+                    .reach(REQUESTED_SUMMARY_COMPUTED, DispatchPhase::Owned)?;
+                queue.ask(|reply| Msg::DeriveWrite(generation.clone(), Box::new(write), reply))
+            },
             &|| stopping.is_cancelled(),
             asked,
         );
@@ -275,21 +282,30 @@ impl Worker {
     }
 
     fn open(&mut self) -> Result<()> {
-        if self.conn.is_none() {
-            let conn = crate::archive::open_read(&self.index_db)?;
+        if self
+            .conn
+            .as_ref()
+            .is_none_or(|(_, generation)| !self.queue.published.is_generation(generation))
+        {
+            self.conn.take();
+            let conn = self.queue.location.open_index_connection(
+                &self.index_db,
+                crate::archive::index_build::Reads::Serving,
+            )?;
+            let generation = index_generation(&conn)?;
             conn.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
             let stopping = self.stopping.clone();
             conn.progress_handler(10_000, Some(move || stopping.is_cancelled()))?;
             *self.interrupt.lock().map_err(|_| StoreError::WriterGone)? =
                 Some(conn.get_interrupt_handle());
-            self.conn = Some(conn);
+            self.conn = Some((conn, generation));
         }
         Ok(())
     }
 
     fn pass(&mut self, asked: &dyn Fn() -> Vec<crate::summary::ask::Asked>) -> Result<u64> {
         self.open()?;
-        let conn = self.conn.as_ref().expect("opened above");
+        let (conn, generation) = self.conn.as_ref().expect("opened above");
         let pass = crate::summary::Pass::builtin()?;
         let queue = &self.queue;
         let stopping = &self.stopping;
@@ -301,7 +317,7 @@ impl Worker {
                     .archive
                     .dispatch()
                     .reach(DERIVE_COMPUTED, DispatchPhase::Owned)?;
-                queue.ask(|reply| Msg::DeriveWrite(Box::new(write), reply))
+                queue.ask(|reply| Msg::DeriveWrite(generation.clone(), Box::new(write), reply))
             },
             &|| stopping.is_cancelled(),
             asked,
@@ -325,6 +341,9 @@ impl Worker {
 pub(super) const DERIVE_COMPUTED: &str = "derive: computed";
 
 #[cfg(any(test, feature = "fixture"))]
+const REQUESTED_SUMMARY_COMPUTED: &str = "requested summary: computed";
+
+#[cfg(any(test, feature = "fixture"))]
 impl WriterSender {
     /// Holds the derive thread once it computed its next wave, before the
     /// writer is sent anything, until the pause is released.
@@ -333,6 +352,13 @@ impl WriterSender {
         self.0
             .archive
             .pause_user_dispatch_for_test(DERIVE_COMPUTED, DispatchPhase::Owned)
+    }
+
+    /// Holds the wave computed for a summary request before it is applied.
+    pub fn pause_requested_summary_for_test(&self) -> DispatchPause {
+        self.0
+            .archive
+            .pause_user_dispatch_for_test(REQUESTED_SUMMARY_COMPUTED, DispatchPhase::Owned)
     }
 
     /// Holds the archive writer at `phase` of the user write `id`.

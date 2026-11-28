@@ -19,7 +19,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 pub mod limit;
@@ -37,7 +37,7 @@ pub use cursor_index_instance::{authenticate as authenticate_cursor, open_cursor
 mod chain_state;
 mod hook_fields;
 mod import_counts;
-pub use import_counts::ImportCounts;
+pub use import_counts::{ImportCounts, ImportRecordOutcomes};
 mod parents;
 mod revisions;
 mod trace;
@@ -51,6 +51,7 @@ mod order;
 mod record_seek;
 pub use record_seek::PhysicalRecordCounts;
 mod rows;
+pub(crate) mod session_counts;
 mod signals;
 mod source_commit;
 mod span;
@@ -313,12 +314,6 @@ row! {
     }
 }
 
-type CensusAt = (
-    polylogue_model::ChangePosition,
-    Vec<ReadingContract>,
-    Arc<ChainCensus>,
-);
-
 /// Read-only connections to one archive, reused across requests.
 /// `max_readers` connections serve every read; one more is kept for the
 /// [`Lane::Interactive`] checkouts, so status, completion and brief answers
@@ -332,11 +327,11 @@ pub struct ReadPool {
     max_readers: usize,
     cache_kib: i64,
     counts: Mutex<crate::query::execute::CountCache>,
-    /// The chain census of the last read position it was computed at.
-    census: Mutex<Option<CensusAt>>,
-    /// Capture counts from the last read position they were read at:
-    /// they change only when a chain is parsed.
-    capture_counts: Mutex<Option<(polylogue_model::ChangePosition, Arc<CaptureCounts>)>>,
+    /// Parsing coverage shared by pools serving the same archive.
+    census: Arc<completeness::CensusCache>,
+    /// Capture counts change only when a chain is parsed.
+    capture_counts: Mutex<Option<(completeness::ParsingPosition, Arc<CaptureCounts>)>>,
+    session_counts: Mutex<Option<session_counts::CachedCounts>>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
     /// A pipeline pool closes its idle connections before a build file is
@@ -391,6 +386,7 @@ pub struct Reader<'a> {
     holder: ThreadId,
     background: bool,
     limit: Option<limit::ReadLimit>,
+    after: Option<(WriterSender, Position)>,
     scope: scope::ReadScopeToken,
     // Counting holders by ThreadId detects self-exhaustion only if live readers stay
     // on their checkout thread. The marker makes that invariant enforceable.
@@ -636,8 +632,9 @@ impl ReadPool {
             max_readers,
             cache_kib,
             counts: Mutex::default(),
-            census: Mutex::default(),
+            census: completeness::CensusCache::for_archive(&archive.root),
             capture_counts: Mutex::default(),
+            session_counts: Mutex::default(),
             _scope_wake: scope_wake,
             #[cfg(test)]
             changed: Condvar::new(),
@@ -744,7 +741,8 @@ impl ReadPool {
         self.acquire(lane, Some(limit.clone()))
     }
 
-    /// Waits for the index before taking a connection or opening a snapshot.
+    /// Waits before taking a connection, then checks that the snapshot
+    /// belongs to an index that has followed the required archive commit.
     pub fn checkout_after(
         &self,
         writer: &WriterSender,
@@ -752,12 +750,18 @@ impl ReadPool {
         lane: Lane,
         limit: &limit::ReadLimit,
     ) -> Result<Reader<'_>> {
-        if writer.followed_position() < position {
-            self.index_path()?;
-            limit::ReadLimit::set_stage("waiting for the index");
-            writer.followed(position, Some(limit))?;
+        loop {
+            if writer.followed_position() < position {
+                self.index_path()?;
+                limit::ReadLimit::set_stage("waiting for the index");
+                writer.followed(position, Some(limit))?;
+            }
+            let mut reader = self.checkout(lane, limit)?;
+            if crate::index::file::index_position(reader.conn()?)? >= position {
+                reader.after = Some((writer.clone(), position));
+                return Ok(reader);
+            }
         }
-        self.checkout(lane, limit)
     }
 
     /// A reader for work outside a request (the loop, workers): the ordinary
@@ -857,6 +861,7 @@ impl ReadPool {
             holder,
             background,
             limit,
+            after: None,
             scope,
             thread_bound: std::marker::PhantomData,
             vectors: std::cell::RefCell::new(None),
@@ -1230,28 +1235,48 @@ impl Reader<'_> {
         {
             return Ok(false);
         }
-        // One statement starts the read on `index.db` (`main`), then on
-        // the register (`a`). The shared lock keeps register commits
-        // out of the gap between the two, so they see a committed pair.
-        let started = conn.query_row(
-            "SELECT (SELECT count(*) FROM main.meta), (SELECT count(*) FROM source_meta)",
-            [],
-            |_| Ok(()),
-        );
-        // A rebuild installed between the check and this start
-        // (`crate::archive::index_build`) changes the path identity. An
-        // already-started read keeps its open file and snapshot.
-        match started {
-            Ok(()) => Ok(true),
-            Err(_)
-                if identity.is_some_and(|identity| {
-                    self.pool.index_identity().ok().as_ref() != Some(identity)
-                }) =>
+        // Start all installed or ready databases under one lock, so search
+        // can still read its generation after publication removes its paths.
+        const START: &str =
+            "SELECT (SELECT count(*) FROM main.meta), (SELECT count(*) FROM source_meta)";
+        static WITH_SEARCH: OnceLock<String> = OnceLock::new();
+        let sql = if identity
+            .is_some_and(|(path, _, _)| path.file_name().is_some_and(|name| name != "build.db"))
+            && crate::search::files::attached(conn)?
+        {
+            WITH_SEARCH.get_or_init(|| {
+                let mut sql = START.to_owned();
+                for n in 0..crate::search::files::FILES {
+                    let schema = crate::search::files::schema(n);
+                    sql.push_str(&format!(", (SELECT name FROM {schema}.totals LIMIT 1)"));
+                }
+                sql
+            })
+        } else {
+            START
+        };
+        let started = conn
+            .prepare_cached(sql)
+            .and_then(|mut read| read.query_row([], |_| Ok(())));
+        if let Err(error) = started {
+            // Finishing a private build can also move build.db to ready.db.
+            if identity
+                .is_some_and(|identity| self.pool.index_identity().ok().as_ref() != Some(identity))
             {
-                Ok(false)
+                return Ok(false);
             }
-            Err(error) => Err(error.into()),
+            return Err(error.into());
         }
+        if let Some((writer, position)) = &self.after
+            && crate::index::file::index_position(conn)? < *position
+        {
+            conn.execute_batch("ROLLBACK; BEGIN")?;
+            drop(_shared);
+            limit::ReadLimit::set_stage("waiting for the index");
+            writer.followed(*position, self.limit.as_ref())?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// How many times this reader ended its read so that the next access
@@ -1634,8 +1659,10 @@ impl Reader<'_> {
 
     /// Capture counts, read once for each read position.
     fn capture_counts_at_position(&self) -> Result<Arc<CaptureCounts>> {
-        let position = self.change_position()?;
-        if let Some((at, counts)) = self.pool.capture_counts.locked().as_ref()
+        let position = self.parsing_position()?;
+        let cache = !self.pool.reads_build();
+        if cache
+            && let Some((at, counts)) = self.pool.capture_counts.locked().as_ref()
             && *at == position
         {
             return Ok(counts.clone());
@@ -1682,7 +1709,9 @@ impl Reader<'_> {
             )
             .collect();
         let counts = Arc::new(counts);
-        *self.pool.capture_counts.locked() = Some((position, counts.clone()));
+        if cache {
+            *self.pool.capture_counts.locked() = Some((position, counts.clone()));
+        }
         Ok(counts)
     }
 
@@ -1702,15 +1731,7 @@ impl Reader<'_> {
                       - (SELECT coalesce(sum({column}), 0) FROM main.session WHERE id IN ({hidden}))"
             ))
         };
-        let listed = |logical: bool| -> Result<u64> {
-            count(&format!(
-                "SELECT count(*) FROM main.session s WHERE {}",
-                crate::query::units::listed_sessions(
-                    &crate::query::fields::Aliases::plain(),
-                    logical
-                )
-            ))
-        };
+        let (sessions, sessions_physical) = self.session_counts()?;
         let capture = self.capture_counts_at_position()?;
         let (search_pending, search_pending_is_minimum) = search_pending(c, SEARCH_PENDING_BOUND)?;
         Ok(Status {
@@ -1718,8 +1739,8 @@ impl Reader<'_> {
             // counted; messages and tool calls
             // are summed from the visible sessions' count summaries, which
             // follow the index by the summary worker.
-            sessions: listed(true)?,
-            sessions_physical: listed(false)?,
+            sessions,
+            sessions_physical,
             messages: visible("message_count")?,
             documents: count("SELECT count(*) FROM main.document")?,
             tool_calls: visible("tool_call_count")?,

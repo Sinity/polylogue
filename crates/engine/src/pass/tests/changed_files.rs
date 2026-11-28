@@ -240,3 +240,29 @@ fn a_device_number_change_reuses_only_compared_bytes() {
     assert_eq!(engine.inputs[&path].chain, Some(1));
     assert_eq!(home.texts("remount"), ["before remount", "after remount"]);
 }
+
+#[test]
+fn a_silent_watch_loss_is_recovered_on_the_next_periodic_walk() {
+    let home = ClaudeHome::new();
+    home.append("silent.jsonl", &claude_user("one", "silent", "first"));
+    let (mut engine, _lock) = open_engine(&home);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(
+        engine.watcher.is_none(),
+        "there is no notification to deliver"
+    );
+    home.append("silent.jsonl", &claude_user("two", "silent", "second"));
+    let paths = Default::default();
+    let (without_event, _) = engine.one_pass(false, &paths).unwrap();
+    assert_eq!(without_event.full_scans, 0);
+    assert_eq!(home.texts("silent"), ["first"]);
+
+    engine.last_source_walk = Some(Instant::now() - SOURCE_RECONCILE_EVERY);
+    let discover = engine.source_reconciliation_due();
+    assert!(discover);
+    let (reconciled, _) = engine.one_pass(discover, &paths).unwrap();
+    assert!(reconciled.errors.is_empty(), "{reconciled:?}");
+    assert_eq!(reconciled.full_scans, 1);
+    assert!(!engine.source_reconciliation_due());
+    assert_eq!(home.texts("silent"), ["first", "second"]);
+}

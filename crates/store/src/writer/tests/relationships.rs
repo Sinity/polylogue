@@ -77,6 +77,116 @@ fn child_relations(w: &TestArchive, parent: &str) -> Vec<crate::lineage::Session
 }
 
 #[test]
+fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
+    use polylogue_model::{
+        Author, Reference,
+        annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink},
+        authorship::{Authorship, Channel},
+        user::{UserRequest, UserWrite},
+    };
+
+    let w = test_archive();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let totals = |reader: &crate::Reader<'_>| {
+        let status = reader.status(&[]).unwrap();
+        (status.sessions, status.sessions_physical)
+    };
+    let current = || totals(&pool.reader().unwrap());
+    let revision = || {
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        (
+            crate::meta_get(conn, crate::read::session_counts::TRANSCRIPTS_REVISION).unwrap(),
+            crate::meta_get(conn, crate::read::session_counts::LINKS_REVISION).unwrap(),
+        )
+    };
+    assert_eq!(current(), (0, 0));
+
+    let mut source = batch("lineage", Route::Live, 0, vec![], &["child"]);
+    source.parse[0]
+        .output
+        .links
+        .push(relation("parent", "child"));
+    let stored = w
+        .store_reading(source.clone(), Some(&SOURCE_RECORD))
+        .unwrap();
+    w.writer.flush().unwrap();
+    let pinned = pool.reader().unwrap();
+    assert_eq!(totals(&pinned), (1, 1));
+    let before = revision();
+
+    let mut event = batch("hooks", Route::Recorded, 0, vec![], &[]);
+    event.input.format = "hook-spool".into();
+    event.parse[0].output.events.push(polylogue_model::Event {
+        session: Some(sid("parent")),
+        kind: "hook_run".into(),
+        at: None,
+        at_quality: polylogue_model::TimeQuality::Unknown,
+        at_until: None,
+        at_precision: None,
+        after: None,
+        range: Some((0, 100)),
+        data: Json::Null,
+    });
+    w.store_reading(event, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.flush().unwrap();
+    assert_eq!(revision(), before, "an event-only session is still a stub");
+    assert_eq!(current(), (1, 1));
+
+    let parent = batch("parent", Route::Live, 0, vec![], &["parent"]);
+    w.store_reading(parent, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.flush().unwrap();
+    assert_ne!(revision().0, before.0);
+    assert_ne!(revision().1, before.1);
+    assert_eq!(current(), (1, 2));
+    assert_eq!(totals(&pinned), (1, 1), "the older read stays pinned");
+    drop(pinned);
+
+    source.parse[0].output.links.clear();
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(&mut source.parse[0]).unwrap();
+    w.writer
+        .replace_chain(source.input, stored.chain, source.length, replacement)
+        .unwrap();
+    assert_eq!(current(), (2, 2));
+
+    let before = revision();
+    w.writer
+        .archive()
+        .user(UserRequest {
+            id: "hide-parent".into(),
+            machine: "test-host".into(),
+            at: Timestamp::from_unix_ms(1).unwrap(),
+            authorship: Authorship {
+                author: Author::Operator,
+                via: Channel::Cli,
+            },
+            write: UserWrite::Assert {
+                annotations: vec![NewAnnotation {
+                    kind: AnnotationKind::Hidden,
+                    key: None,
+                    value: None,
+                    valid_until: None,
+                    links: vec![NewAnnotationLink {
+                        role: LinkRole::About,
+                        reference: Reference::parse("session:claude-code:parent").unwrap(),
+                    }],
+                }],
+            },
+        })
+        .unwrap();
+    assert_eq!(revision(), before, "visibility is read from authored rows");
+    assert_eq!(current(), (1, 1));
+
+    let unlinked = batch("unlinked", Route::Live, 0, vec![], &["unlinked"]);
+    w.store_reading(unlinked, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.flush().unwrap();
+    assert_ne!(revision().0, before.0);
+    assert_eq!(revision().1, before.1);
+    assert_eq!(current(), (2, 2));
+}
+
+#[test]
 fn copied_prefix_enrichment_changes_visible_relations_and_the_cursor_version() {
     let w = test_archive();
     let mut original = batch("edge", Route::Live, 0, vec![], &["parent", "child"]);

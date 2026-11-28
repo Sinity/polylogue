@@ -215,17 +215,13 @@ fn main_and_attached_cache_targets_leave_room_for_the_optional_vectors_share() {
 
 #[test]
 fn nested_readers_keep_distinct_consistent_reads_when_connections_are_reused() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    use crate::fixture::writer::{WriterArchive, prose};
+
+    let mut fixture = WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 2, 8 << 20).unwrap();
     let first = pool.reader().unwrap();
     assert_eq!(first.status(&[]).unwrap().sessions, 0);
-    fixture
-        .session(crate::fixture::SessionFacts {
-            id: "test:new",
-            ..Default::default()
-        })
-        .unwrap();
+    fixture.write("new", prose("new", 1, 1_000, "new session"));
     let second = pool.reader().unwrap();
     assert_eq!(second.status(&[]).unwrap().sessions, 1);
     assert_eq!(first.status(&[]).unwrap().sessions, 0);

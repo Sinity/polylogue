@@ -543,6 +543,13 @@ pub static COMMANDS: &[Command] = &[
         ..CLI
     },
     Command {
+        name: "dev import-status",
+        help: "Check recorded inputs by their BLAKE3 addresses and report their parser and readability state from the serving index",
+        reason: "Recover the current state of an import after a lost reply without importing its bytes again",
+        run: Run::Daemon(daemon::<H::ImportStatus>()),
+        ..CLI
+    },
+    Command {
         name: "dev sql",
         examples: &["polylogue dev sql 'SELECT id FROM v1_sessions'"],
         help: "Read-only SQL. Programs read the views v1_sessions, v1_messages, v1_tool_calls, v1_links and v1_annotations, whose names and columns stay; the tables change with the index format",

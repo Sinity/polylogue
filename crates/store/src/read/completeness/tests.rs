@@ -4,14 +4,14 @@ use crate::fixture::{
     writer::{WriterArchive, prose, step},
 };
 
-/// Runs `sql` on `database` in one transaction that advances its write
-/// counter, as every writer transaction does: a read position names what
-/// it reads.
-fn edit(database: &std::path::Path, sql: &str) {
+/// Installs synthetic source or parser facts in one transaction, advancing
+/// the same position that a production write of those facts advances.
+fn edit(database: &std::path::Path, position: &str, sql: &str) {
     let mut conn = Connection::open(database).unwrap();
     let tx = conn.transaction().unwrap();
     tx.execute_batch(sql).unwrap();
-    crate::archive::bump_counter(&tx).unwrap();
+    let commit = crate::archive::bump_counter(&tx).unwrap();
+    crate::meta_set(&tx, position, commit).unwrap();
     tx.commit().unwrap();
 }
 
@@ -60,7 +60,7 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
     );
     raw.parse.clear();
     let body = stored.archive.prepare_bytes(&b"r\n"[..]).unwrap();
-    stored.writer.store_bytes(body, raw).unwrap();
+    let appended = stored.writer.store_bytes(body, raw).unwrap();
     assert!(pinned.completeness(&contracts).unwrap().caught_up());
     drop(pinned);
     let fresh = pool.reader().unwrap();
@@ -81,6 +81,38 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
             1
         )])
     );
+
+    // Replacing the reading writes no source bytes. A new reader must stop
+    // using the census for the previous parser state once the parse commits.
+    let capture = fresh.change_position().unwrap().archive;
+    drop(fresh);
+    let mut replacement = step(
+        "input-current",
+        "claude-code",
+        "/p/current",
+        Default::default(),
+        0,
+        appended.length - 1,
+    );
+    replacement.change = crate::Change::Reparse {
+        chain: appended.chain,
+    };
+    replacement.observation = None;
+    stored.writer.send(replacement).unwrap();
+    assert!(stored.writer.flush().unwrap().errors.is_empty());
+    let fresh = pool.reader().unwrap();
+    assert_eq!(fresh.change_position().unwrap().archive, capture);
+    assert_eq!(
+        fresh
+            .completeness_during_catch_up(&contracts)
+            .unwrap()
+            .parsing,
+        pending
+    );
+    assert_eq!(
+        fresh.completeness(&contracts).unwrap().parsing,
+        CompletenessDimension::Complete
+    );
 }
 
 #[test]
@@ -89,11 +121,13 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
     let fixture = Fixture::new(root.path()).unwrap();
     edit(
         &fixture.archive.archive_db(),
+        "capture_position",
         "INSERT INTO input VALUES('waiting','synthetic');
         INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES('waiting',1,'first',1,10,1);",
     );
     edit(
         &fixture.archive.index_db(),
+        "parsing_position",
         "INSERT INTO input_ref(id,origin) VALUES('waiting','synthetic');
         INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_to,waiting)
         SELECT pk,1,'v1','parsed',4,6 FROM input_ref WHERE id='waiting';",
@@ -120,6 +154,7 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
     // The parser saw 9 bytes of the 10 stored.
     edit(
         &fixture.archive.index_db(),
+        "parsing_position",
         "UPDATE parse_state SET waiting=5 WHERE parser_version='v1'",
     );
     let behind = pool
@@ -141,6 +176,7 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
     // the failure is counted by origin for status.
     edit(
         &fixture.archive.index_db(),
+        "parsing_position",
         "UPDATE parse_state SET state='failed',waiting=6,failure_kind='refused',failure_detail='not a synthetic file'",
     );
     let refused = pool
@@ -160,6 +196,7 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
     );
     edit(
         &fixture.archive.index_db(),
+        "parsing_position",
         "UPDATE parse_state SET failure_kind='malformed'",
     );
     let failed = pool
@@ -186,12 +223,14 @@ fn status_names_failed_and_refused_parses_and_not_lag() {
     let fixture = Fixture::new(root.path()).unwrap();
     edit(
         &fixture.archive.archive_db(),
+        "capture_position",
         "INSERT INTO input VALUES('broken','synthetic'),('foreign','synthetic');
         INSERT INTO revision(input,number,produced,chain,length,commit_seq)
         VALUES('broken',1,'first',1,10,1),('foreign',1,'first',1,7,1);",
     );
     edit(
         &fixture.archive.index_db(),
+        "parsing_position",
         "INSERT INTO input_ref(id,origin) VALUES('broken','synthetic'),('foreign','synthetic');
         INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_to,waiting,failure_kind,failure_detail)
         SELECT pk,1,'v1','failed',0,10,'malformed','not a record' FROM input_ref WHERE id='broken';
@@ -222,19 +261,15 @@ fn status_names_failed_and_refused_parses_and_not_lag() {
 
 #[test]
 fn bytes_only_declaration_needs_no_parser_or_parsed_coverage() {
-    let root = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(root.path()).unwrap();
+    let stored = WriterArchive::new();
     let contracts = [ReadingContract::RawOnly {
         origin: "unparsed-provider".into(),
     }];
-    let pool = fixture.reads().unwrap();
+    let pool = ReadPool::open(&stored.archive).unwrap();
     let empty = pool.reader().unwrap().completeness(&contracts).unwrap();
     assert_eq!(empty.parsing, CompletenessDimension::Complete);
     assert_eq!(empty.raw_only_chains, Some(0));
-    edit(
-        &fixture.archive.archive_db(),
-        "INSERT INTO input VALUES('raw-input','unparsed-provider'); INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES('raw-input',1,'first',1,12,1);",
-    );
+    import(&stored, b"raw provider bytes", "unparsed-provider");
     // Bytes kept with no parser are counted and leave the index complete.
     let present = pool.reader().unwrap().completeness(&contracts).unwrap();
     assert_eq!(present.parsing, CompletenessDimension::Complete);
@@ -530,6 +565,7 @@ fn an_empty_chain_is_done_without_a_parse_state() {
     let fixture = Fixture::new(root.path()).unwrap();
     edit(
         &fixture.archive.archive_db(),
+        "capture_position",
         "INSERT INTO input VALUES('empty','synthetic');
         INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES('empty',1,'first',1,0,1);",
     );

@@ -23,6 +23,19 @@ pub(crate) struct Value {
     first_prompt: Option<i64>,
 }
 
+impl Value {
+    pub(super) fn offset_key(&mut self, offset: i64) -> bool {
+        if let Some(pk) = &mut self.first_prompt
+            && offset != 0
+        {
+            *pk += offset;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 impl Fold for Values {
     type State = Value;
     const NAME: &'static str = "values";

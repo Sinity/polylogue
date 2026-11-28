@@ -603,6 +603,14 @@ impl<'c> Work<'_, 'c> {
                         "a session without readings still shows rows".into(),
                     ));
                 }
+                if self
+                    .tx()
+                    .scalar::<bool>("SELECT has_transcript FROM session WHERE pk=?1", [pk])?
+                {
+                    self.context
+                        .changes
+                        .transcript_membership_changed(self.tx(), session)?;
+                }
                 crate::session_row::remove(self.tx(), pk, session, self.context.counter)?;
                 self.sessions.remove(session);
                 crate::lineage::mark_due(self.tx(), session)
@@ -625,6 +633,9 @@ impl<'c> Work<'_, 'c> {
             )?
             .execute(params![pk, has_transcript])?;
         if changed > 0 {
+            self.context
+                .changes
+                .transcript_membership_changed(self.tx(), session)?;
             crate::lineage::mark_due(self.tx(), session)?;
         }
         Ok(())
@@ -897,6 +908,24 @@ impl<'c> Work<'_, 'c> {
                     if before[CONTENT_COLUMNS..] != row[CONTENT_COLUMNS..] {
                         self.update_message(pk, &row)?;
                         self.events_after(shown, false)?;
+                        // The first suffix column is session_order. A moved
+                        // result can change which block answers a call.
+                        if before[CONTENT_COLUMNS] != row[CONTENT_COLUMNS] {
+                            let calls: Vec<String> = self
+                                .tx()
+                                .prepare_cached(
+                                    "SELECT DISTINCT call_id FROM block
+                                     WHERE message_pk = ?1 AND kind = 'tool_result' AND call_id IS NOT NULL",
+                                )?
+                                .query_map([pk], |row| row.get(0))?
+                                .collect::<rusqlite::Result<_>>()?;
+                            for call in calls {
+                                self.context
+                                    .changes
+                                    .call_result(self.tx(), session_pk, &call)?;
+                                self.calls.insert((session_pk, call));
+                            }
+                        }
                     }
                     self.context.changes.session(session_pk);
                     return Ok(Some(session));
@@ -1895,6 +1924,9 @@ impl<'c> Work<'_, 'c> {
             .collect::<rusqlite::Result<_>>()?;
         if stored == resolved {
             return Ok(());
+        }
+        if crate::lineage::is_lineage(&kind) && stored.is_empty() != resolved.is_empty() {
+            self.context.changes.linked_sessions_changed();
         }
         self.context.changes.link_child(self.tx(), &child)?;
         self.tx()

@@ -2,18 +2,17 @@
 //! (`{"resourceSpans": …}`, one document or one per line as the file
 //! exporter writes them), following the GenAI semantic conventions.
 //!
-//! A conversation is `gen_ai.conversation.id`, else the trace. Each model
-//! call's `gen_ai.input.messages` repeats the history so far, so a message
-//! keeps its identity by its place in the conversation
-//! and is written the first time that place appears; the call's
-//! `gen_ai.output.messages` follow it, with the call's token usage. Spans
-//! that are not GenAI spans are counted and set aside.
+//! A conversation is a span's `gen_ai.conversation.id`, its recorded
+//! parent's conversation, or its trace. Model calls can repeat their input
+//! history across spans. Tool executions contribute a call and its result.
+//! Spans that are not GenAI spans are counted and set aside.
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 parser_modules! {
+    mod spans;
     mod stream;
 }
 
@@ -69,6 +68,14 @@ static SPAN_FIELDS: crate::fields::Fields = crate::fields::Fields::new(
             crate::fields::Rule::Read(crate::fields::ExpectedType::String),
         ),
         (
+            "spanId",
+            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
+        ),
+        (
+            "parentSpanId",
+            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
+        ),
+        (
             "startTimeUnixNano",
             crate::fields::Rule::Read(crate::fields::ExpectedType::StringOrNumber),
         ),
@@ -78,7 +85,7 @@ static SPAN_FIELDS: crate::fields::Fields = crate::fields::Fields::new(
         ),
         (
             "status.code",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::Number),
+            crate::fields::Rule::Read(crate::fields::ExpectedType::StringOrNumber),
         ),
     ],
 );
@@ -90,7 +97,6 @@ struct Span<'a> {
     end_ns: Option<u64>,
     start_ns: Option<u64>,
     attrs: BTreeMap<String, Json>,
-    status_error: bool,
     raw: &'a Json,
 }
 
@@ -111,14 +117,22 @@ fn span(raw: &Json) -> Span<'_> {
         start_ns,
         end_ns: nanos(raw, "endTimeUnixNano"),
         attrs: attributes(raw.get("attributes")),
-        status_error: raw
-            .pointer("/status/code")
-            .is_some_and(|c| c.as_i64() == Some(2) || c.as_str() == Some("STATUS_CODE_ERROR")),
         raw,
     }
 }
 
 impl Span<'_> {
+    fn explicit_conversation(&self) -> Option<&str> {
+        self.attrs
+            .get("gen_ai.conversation.id")
+            .and_then(Json::as_str)
+            .filter(|id| !id.is_empty())
+    }
+
+    fn is_genai(&self) -> bool {
+        self.attrs.keys().any(|k| k.starts_with("gen_ai."))
+    }
+
     fn interval(&self) -> Option<crate::time::SourceTime> {
         let start = self.start?;
         Some(
@@ -172,17 +186,18 @@ impl ExportParser for OtelGenAi {
             .attrs
             .get("gen_ai.operation.name")
             .and_then(Json::as_str);
-        if op.is_none() && !span.attrs.keys().any(|k| k.starts_with("gen_ai.")) {
+        if !span.is_genai() {
             static UNUSED: crate::fields::Fields = crate::fields::Fields::new("unused", &[]);
             sink.records.fields("span", value, &UNUSED);
             sink.records
                 .record("span", &RecordOutcome::skipped("not a GenAI span"));
             return Ok(());
         }
-        let conversation = span
-            .attrs
-            .get("gen_ai.conversation.id")
-            .and_then(Json::as_str)
+        let selected = spans::selected(first_sessions, value)?;
+        let conversation = selected
+            .as_ref()
+            .map(|(conversation, _)| conversation.as_str())
+            .or_else(|| span.explicit_conversation())
             .unwrap_or(span.trace);
         let Some(sid) = session_id(ORIGIN, conversation) else {
             sink.records.record(
@@ -191,6 +206,32 @@ impl ExportParser for OtelGenAi {
             );
             return Ok(());
         };
+        let kind = op.unwrap_or("gen_ai");
+        sink.records.fields(kind, value, &SPAN_FIELDS);
+        if let Some((_, winner)) = &selected {
+            let id = value.str("spanId").expect("selected span has an ID");
+            let hash = spans::digest(value, bytes);
+            let key = format!("span\0{}\0{id}\0{hash}", span.trace);
+            if first_sessions.claim_native_id(&key, &sid)?.is_some() {
+                sink.records
+                    .record(kind, &RecordOutcome::skipped("repeated OpenTelemetry span"));
+                return Ok(());
+            }
+            if hash.to_hex().as_str() != winner.as_str() {
+                let mut evidence = span_event(&span, &sid);
+                evidence.kind = "otel_conflicting_span_id".into();
+                evidence.data = serde_json::json!({
+                    "reason": "different spans share the trace and span IDs",
+                    "span": span.raw,
+                });
+                sink.out.events.push(evidence);
+                sink.records.record(
+                    kind,
+                    &RecordOutcome::unreadable("conflicting OpenTelemetry span ID"),
+                );
+                return Ok(());
+            }
+        }
         if first_sessions
             .claim_native_id(&format!("session\0{conversation}"), &sid)?
             .is_none()
@@ -202,28 +243,12 @@ impl ExportParser for OtelGenAi {
             }
             sink.out.sessions.push(s);
         }
-        sink.out.events.push({
-            let (at, time_accuracy) = crate::time::parts(span.interval());
-            Event {
-                session: Some(sid.clone()),
-                kind: "otel_span".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: None,
-                data: span.raw.clone(),
-            }
-        });
-        sink.records
-            .fields(op.unwrap_or("gen_ai"), value, &SPAN_FIELDS);
+        sink.out.events.push(span_event(&span, &sid));
         match op {
             Some("execute_tool") => tool_span(&span, &sid, sink),
-            _ => model_span(&span, conversation, &sid, first_sessions, sink)?,
+            _ => model_span(&span, &sid, first_sessions, sink)?,
         }
-        sink.records
-            .record(op.unwrap_or("gen_ai"), &RecordOutcome::Used);
+        sink.records.record(kind, &RecordOutcome::Used);
         Ok(())
     }
 }
@@ -278,7 +303,6 @@ fn messages_attr(span: &Span, key: &str) -> Vec<Json> {
 
 fn model_span(
     span: &Span,
-    conversation: &str,
     sid: &polylogue_model::SessionId,
     first_sessions: &mut dyn ExportState,
     sink: &mut Sink<'_>,
@@ -300,17 +324,13 @@ fn model_span(
         ..Usage::default()
     };
     let n = inputs.len();
+    // Number equal messages in the supplied history so copies keep their
+    // IDs. Outputs belong to this call even when the span did not include
+    // an earlier equal output in its history.
+    let mut occurrences = std::collections::HashMap::<String, u64>::new();
+    let mut previous = None;
     for (place, m) in inputs.iter().chain(outputs.iter()).enumerate() {
-        if first_sessions
-            .claim_native_id(&format!("message\0{conversation}#{place}"), sid)?
-            .is_some()
-        {
-            continue;
-        }
         let is_output = place >= n;
-        let Some(id) = message_id(ORIGIN, &format!("{conversation}#{place}")) else {
-            continue;
-        };
         let role = match m.str("role") {
             Some("user") => Role::User,
             Some("system") => Role::System,
@@ -321,9 +341,45 @@ fn model_span(
         if blocks.is_empty() {
             continue;
         }
-        let parent = place
-            .checked_sub(1)
-            .and_then(|p| message_id(ORIGIN, &format!("{conversation}#{p}")));
+        let mut next_to_store = None;
+        let (id, id_kind) = match m.str("id").filter(|s| !s.is_empty()) {
+            Some(native) => (message_id(ORIGIN, native), polylogue_model::IdKind::Native),
+            None => {
+                let Some(name) = crate::content_ids::content_name(sid, role, &blocks) else {
+                    continue;
+                };
+                let occurrence = occurrences.entry(name.clone()).or_default();
+                let mut number = *occurrence;
+                *occurrence += 1;
+                let key = format!("message-occurrence\0{name}");
+                if is_output && let Some(next) = first_sessions.metadata(&key)? {
+                    let next = u64::from_le_bytes(
+                        next.as_slice()
+                            .try_into()
+                            .map_err(|_| "invalid OpenTelemetry message occurrence")?,
+                    );
+                    number = number.max(next);
+                }
+                next_to_store = Some((key, number + 1));
+                let id = crate::content_ids::numbered(ORIGIN, &name, number);
+                (id, polylogue_model::IdKind::Content)
+            }
+        };
+        let Some(id) = id else {
+            continue;
+        };
+        let parent = previous.replace(id.clone());
+        if first_sessions
+            .claim_native_id(&format!("message\0{id}"), sid)?
+            .is_some()
+        {
+            continue;
+        }
+        if let Some((key, next)) = next_to_store {
+            // A newly claimed input extends the sequence: all earlier
+            // occurrences of the same content were visited before it.
+            first_sessions.remember_metadata(&key, &next.to_le_bytes())?;
+        }
         let message = {
             let (at, time_accuracy) = crate::time::parts(if is_output { span.start } else { None });
             Message {
@@ -368,7 +424,7 @@ fn model_span(
         sink.out.messages.push(MessageRow {
             response: None,
             page_text: false,
-            id_kind: polylogue_model::IdKind::Native,
+            id_kind,
             offset,
             end: offset + 1,
             message,
@@ -377,29 +433,134 @@ fn model_span(
     Ok(())
 }
 
-/// An `execute_tool` span: its call and result, when no model message
-/// carried them, as an event on the conversation.
-fn tool_span(span: &Span, sid: &polylogue_model::SessionId, sink: &mut Sink<'_>) {
-    sink.out.events.push({
-        let (at, time_accuracy) = crate::time::parts(span.interval());
-        Event {
-            session: Some(sid.clone()),
-            kind: "tool_execution".into(),
-            at,
-            at_quality: time_accuracy.quality,
-            at_precision: time_accuracy.precision,
-            at_until: time_accuracy.until,
-            after: None,
-            range: None,
-            data: serde_json::json!({
-                "call_id": span.attrs.get("gen_ai.tool.call.id"),
-                "tool": span.attrs.get("gen_ai.tool.name"),
-                "arguments": span.attrs.get("gen_ai.tool.call.arguments"),
-                "result": span.attrs.get("gen_ai.tool.call.result"),
-                "error": span.status_error,
-            }),
+fn span_event(span: &Span<'_>, sid: &polylogue_model::SessionId) -> Event {
+    let (at, time_accuracy) = crate::time::parts(span.interval());
+    Event {
+        session: Some(sid.clone()),
+        kind: "otel_span".into(),
+        at,
+        at_quality: time_accuracy.quality,
+        at_precision: time_accuracy.precision,
+        at_until: time_accuracy.until,
+        after: None,
+        range: None,
+        data: span.raw.clone(),
+    }
+}
+
+fn tool_outcome(status: Option<&Json>) -> ToolOutcome {
+    match (status.and_then(Json::as_u64), status.and_then(Json::as_str)) {
+        (Some(1), _) | (_, Some("1" | "STATUS_CODE_OK")) => ToolOutcome::Ok,
+        (Some(2), _) | (_, Some("2" | "STATUS_CODE_ERROR")) => ToolOutcome::Error { reason: None },
+        _ => ToolOutcome::Unknown {
+            reason: polylogue_model::UnknownReason::StatusFieldUnreadable,
+        },
+    }
+}
+
+fn tool_span(span: &Span<'_>, sid: &polylogue_model::SessionId, sink: &mut Sink<'_>) {
+    let coordinate = match span.raw.str("spanId").filter(|id| !id.is_empty()) {
+        Some(id) if !span.trace.is_empty() => format!("{}:{id}", span.trace),
+        _ => format!("span:{}", blake3::hash(span.raw.to_string().as_bytes())),
+    };
+    let call_id = span
+        .attrs
+        .get("gen_ai.tool.call.id")
+        .and_then(Json::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(&coordinate)
+        .to_owned();
+    let call = message_id(ORIGIN, &format!("{coordinate}:tool-call")).unwrap();
+    let result = message_id(ORIGIN, &format!("{coordinate}:tool-result")).unwrap();
+    let tool = span
+        .attrs
+        .get("gen_ai.tool.name")
+        .and_then(Json::as_str)
+        .map(str::to_owned);
+    let arguments = span.attrs.get("gen_ai.tool.call.arguments");
+    let input = match arguments {
+        Some(Json::String(text)) => {
+            serde_json::from_str(text).unwrap_or_else(|_| Json::String(text.clone()))
         }
-    });
+        Some(raw) => raw.clone(),
+        None => Json::Null,
+    };
+    let offset = sink.position();
+    let mut emit = |id, parent, role, block, time| {
+        let (at, accuracy) = crate::time::parts(time);
+        let is_result = role == Role::User;
+        sink.out.messages.push(MessageRow {
+            response: None,
+            page_text: false,
+            id_kind: polylogue_model::IdKind::Native,
+            offset,
+            end: offset + 1,
+            message: Message {
+                id,
+                session: sid.clone(),
+                parent,
+                role,
+                at,
+                at_quality: accuracy.quality,
+                at_precision: accuracy.precision,
+                at_until: accuracy.until,
+                model: None,
+                prompt_kind: is_result.then_some(PromptKind::Harness),
+                blocks: vec![block],
+                usage: Usage::default(),
+                stop_reason: None,
+                reported_cost_usd: None,
+                duration_ms: None,
+                production: polylogue_model::Production {
+                    response_boundary_unknown: (!is_result).then_some(true),
+                    ..Default::default()
+                },
+                attrs: Default::default(),
+            },
+        });
+    };
+    emit(
+        call.clone(),
+        None,
+        Role::Assistant,
+        Block::ToolCall {
+            call_id: Some(call_id.clone()),
+            tool,
+            action: ToolAction::Other,
+            input,
+            written_text: None,
+            command: None,
+            path: None,
+            run_by_script: false,
+        },
+        span.start,
+    );
+
+    let output = span.attrs.get("gen_ai.tool.call.result");
+    let status = span.raw.pointer("/status/code");
+    if output.is_some() || status.is_some() || span.end_ns.is_some() {
+        let ended = span
+            .raw
+            .get("endTimeUnixNano")
+            .and_then(crate::time::epoch_nanos);
+        emit(
+            result,
+            Some(call),
+            Role::User,
+            Block::ToolResult {
+                reported_duration_ms: None,
+                call_id: Some(call_id),
+                outcome: tool_outcome(status),
+                output: output.map(|value| match value {
+                    Json::String(s) => s.clone(),
+                    other => other.to_string(),
+                }),
+                data: None,
+                attachments: Vec::new(),
+            },
+            ended,
+        );
+    }
 }
 
 /// The conventions' message parts: text, reasoning, tool calls and tool

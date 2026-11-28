@@ -236,10 +236,27 @@ fn streamed_line_with_failed_delivery_exits_nonzero() {
 /// when the line's final answer is ok.
 #[test]
 fn write_out_keeps_the_earlier_failure_status() {
-    let root = tempfile::tempdir().unwrap();
-    let destination = root.path().join("reading.jsonl");
     let mut header = begin();
     header["snapshot"]["incomplete"] = serde_json::json!(["synthetic missing index"]);
+    assert_eq!(write_with_snapshot(header), 5);
+}
+
+#[test]
+fn write_out_installs_a_completed_read_while_parsing_counts_are_pending() {
+    use polylogue_model::freshness::{CompletenessDimension, CompletenessReason, CountedReason};
+
+    let mut header = begin();
+    header["snapshot"]["freshness"]["local"]["parsing"] =
+        serde_json::to_value(CompletenessDimension::Unknown(vec![CountedReason::new(
+            CompletenessReason::ParsingCoveragePending,
+        )]))
+        .unwrap();
+    assert_eq!(write_with_snapshot(header), 0);
+}
+
+fn write_with_snapshot(header: serde_json::Value) -> u8 {
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("reading.jsonl");
     let complete = ReadFooter {
         counts: Counts {
             sessions: 1,
@@ -281,8 +298,8 @@ fn write_out_keeps_the_earlier_failure_status() {
         ],
     )
     .unwrap();
-    assert_eq!(code, 5);
     assert!(destination.is_file());
+    code
 }
 
 #[test]

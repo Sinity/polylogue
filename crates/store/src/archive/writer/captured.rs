@@ -211,6 +211,9 @@ impl Inner {
             });
         }
         crate::fault::check("write.archive_commit", "")?;
+        // The parsing census reads these input facts, independently of later
+        // commits that only add history or authored records.
+        crate::meta_set(&tx, "capture_position", seq)?;
         let position = self.commit(tx, seq, crate::completion::Committed::CONTENT)?;
         self.shared.report.locked().batches +=
             batches.iter().filter(|b| b.parse.is_empty()).count() as u64;

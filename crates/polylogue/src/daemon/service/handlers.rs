@@ -46,6 +46,74 @@ impl Operation for Sql {
     }
 }
 
+pub(crate) struct ImportStatus;
+impl Operation for ImportStatus {
+    type Arguments = protocol::import::StatusArguments;
+    type Reply = protocol::import::Status;
+
+    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
+        Ok(Policy::READ)
+    }
+
+    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
+        use polylogue_model::chain::{ChainFacts, ChainStatus, status};
+        use polylogue_store::ReadingContract;
+
+        if arguments.inputs.is_empty() {
+            return Err(Failure::bad_request("name at least one imported input"));
+        }
+        let reader = call.reader()?;
+        let position = reader.change_position()?;
+        let input_names = arguments
+            .inputs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let summaries_due = reader.import_inputs_with_pending_summaries(&input_names)?;
+        let contracts = polylogue_engine::reading_contracts();
+        let mut inputs = Vec::with_capacity(input_names.len());
+        for (input, name) in arguments.inputs.into_iter().zip(input_names) {
+            let stored = if let Some((origin, chain)) = reader.imported_input(&name)? {
+                let parser_version = contracts.iter().find_map(|contract| match contract {
+                    ReadingContract::Expected {
+                        origin: expected,
+                        version,
+                    } if origin == *expected => Some(version.clone()),
+                    _ => None,
+                });
+                let state = status(
+                    &chain.state,
+                    &ChainFacts {
+                        stored: chain.stored,
+                        repeated_by: None,
+                        own_from: 0,
+                        parser: parser_version.clone(),
+                        finished: true,
+                    },
+                );
+                let counts = chain.state.counts();
+                let records = reader.import_record_outcomes(&name, chain.chain, counts)?;
+                Some(protocol::import::StoredInputStatus {
+                    origin,
+                    chain: chain.chain,
+                    bytes: chain.stored,
+                    parser_version,
+                    checkpoint_version: chain.state.version().map(str::to_owned),
+                    readable: state == ChainStatus::Done
+                        && counts.unreadable == 0
+                        && !summaries_due.contains(&name),
+                    state: state.name(),
+                    records,
+                })
+            } else {
+                None
+            };
+            inputs.push(protocol::import::InputStatus { input, stored });
+        }
+        Ok(Answer::ok(protocol::import::Status { position, inputs }))
+    }
+}
+
 /// Completions at a UTF-8 byte offset in the full query text, with the
 /// archive's values; or a setting's keys or values.
 pub(crate) struct Complete;

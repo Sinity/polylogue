@@ -203,27 +203,6 @@
         "at_until": "2025-01-01T00:00:02.1Z"
       },
       {
-        "at": "2025-01-01T00:00:02Z",
-        "data": {
-          "arguments": {
-            "query": "rain forecast"
-          },
-          "call_id": "call-search-1",
-          "error": false,
-          "result": "Rain expected tomorrow.",
-          "tool": "search"
-        },
-        "kind": "tool_execution",
-        "range": [
-          395,
-          1557
-        ],
-        "session": "otel-genai:conversation-demo-7",
-        "at_quality": "intrinsic",
-        "at_precision": "bounded",
-        "at_until": "2025-01-01T00:00:02.1Z"
-      },
-      {
         "at": "2025-01-01T00:00:04Z",
         "data": {
           "attributes": [
@@ -277,24 +256,6 @@
         "session": "otel-genai:conversation-demo-7",
         "at_quality": "intrinsic",
         "at_precision": "instant"
-      },
-      {
-        "at": "2025-01-01T00:00:04Z",
-        "data": {
-          "arguments": null,
-          "call_id": "call-fail-1",
-          "error": true,
-          "result": "Permission denied.",
-          "tool": "failing-tool"
-        },
-        "kind": "tool_execution",
-        "range": [
-          3279,
-          4165
-        ],
-        "session": "otel-genai:conversation-demo-7",
-        "at_quality": "intrinsic",
-        "at_precision": "instant"
       }
     ],
     "links": [],
@@ -308,13 +269,14 @@
               "type": "text"
             }
           ],
-          "id": "otel-genai:conversation-demo-7#0",
+          "id": "otel-genai:conversation-demo-7~user-1dd929dfacbcec6c-0",
           "prompt_kind": "prose",
           "role": "user",
           "session": "otel-genai:conversation-demo-7",
           "at_quality": "unknown"
         },
-        "offset": 1571
+        "offset": 1571,
+        "id_kind": "content"
       },
       {
         "end": 3265,
@@ -327,9 +289,9 @@
             }
           ],
           "duration_ms": 2000,
-          "id": "otel-genai:conversation-demo-7#1",
+          "id": "otel-genai:conversation-demo-7~assistant-815289812707f03d-0",
           "model": "gpt-4.1-mini",
-          "parent": "otel-genai:conversation-demo-7#0",
+          "parent": "otel-genai:conversation-demo-7~user-1dd929dfacbcec6c-0",
           "role": "assistant",
           "session": "otel-genai:conversation-demo-7",
           "usage": {
@@ -344,12 +306,110 @@
           "attrs": {
             "otel_span_clock": {
               "basis": "call_start",
-              "startTimeUnixNano": "1735689601000000000",
-              "endTimeUnixNano": "1735689603000000000"
+              "endTimeUnixNano": "1735689603000000000",
+              "startTimeUnixNano": "1735689601000000000"
             }
           }
         },
-        "offset": 1571
+        "offset": 1571,
+        "id_kind": "content"
+      },
+      {
+        "end": 1557,
+        "message": {
+          "at": "2025-01-01T00:00:02Z",
+          "at_precision": "instant",
+          "at_quality": "intrinsic",
+          "blocks": [
+            {
+              "action": "other",
+              "call_id": "call-search-1",
+              "input": {
+                "query": "rain forecast"
+              },
+              "tool": "search",
+              "type": "tool_call"
+            }
+          ],
+          "id": "otel-genai:4bf92f3577b34da6a3ce929d0e0e4736:00f067aa0ba902b7:tool-call",
+          "production": {
+            "response_boundary_unknown": true
+          },
+          "role": "assistant",
+          "session": "otel-genai:conversation-demo-7"
+        },
+        "offset": 395
+      },
+      {
+        "end": 1557,
+        "message": {
+          "at": "2025-01-01T00:00:02.1Z",
+          "at_precision": "instant",
+          "at_quality": "intrinsic",
+          "blocks": [
+            {
+              "call_id": "call-search-1",
+              "outcome": {
+                "kind": "unknown",
+                "reason": "status_field_unreadable"
+              },
+              "output": "Rain expected tomorrow.",
+              "type": "tool_result"
+            }
+          ],
+          "id": "otel-genai:4bf92f3577b34da6a3ce929d0e0e4736:00f067aa0ba902b7:tool-result",
+          "parent": "otel-genai:4bf92f3577b34da6a3ce929d0e0e4736:00f067aa0ba902b7:tool-call",
+          "prompt_kind": "harness",
+          "role": "user",
+          "session": "otel-genai:conversation-demo-7"
+        },
+        "offset": 395
+      },
+      {
+        "end": 4165,
+        "message": {
+          "at": "2025-01-01T00:00:04Z",
+          "at_precision": "instant",
+          "at_quality": "intrinsic",
+          "blocks": [
+            {
+              "action": "other",
+              "call_id": "call-fail-1",
+              "input": null,
+              "tool": "failing-tool",
+              "type": "tool_call"
+            }
+          ],
+          "id": "otel-genai:4bf92f3577b34da6a3ce929d0e0e4736:b7ad6b7169203332:tool-call",
+          "production": {
+            "response_boundary_unknown": true
+          },
+          "role": "assistant",
+          "session": "otel-genai:conversation-demo-7"
+        },
+        "offset": 3279
+      },
+      {
+        "end": 4165,
+        "message": {
+          "at_quality": "unknown",
+          "blocks": [
+            {
+              "call_id": "call-fail-1",
+              "outcome": {
+                "kind": "error"
+              },
+              "output": "Permission denied.",
+              "type": "tool_result"
+            }
+          ],
+          "id": "otel-genai:4bf92f3577b34da6a3ce929d0e0e4736:b7ad6b7169203332:tool-result",
+          "parent": "otel-genai:4bf92f3577b34da6a3ce929d0e0e4736:b7ad6b7169203332:tool-call",
+          "prompt_kind": "harness",
+          "role": "user",
+          "session": "otel-genai:conversation-demo-7"
+        },
+        "offset": 3279
       }
     ],
     "sessions": [

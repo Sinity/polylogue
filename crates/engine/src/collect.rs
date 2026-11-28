@@ -93,7 +93,10 @@ pub fn scan_paths(
     config: &Config,
     paths: &std::collections::BTreeSet<PathBuf>,
 ) -> (Vec<Found>, Vec<PathBuf>) {
-    let mut found = Vec::new();
+    if paths.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut found = std::collections::BTreeMap::new();
     let mut unreadable = Vec::new();
     for origin in collected() {
         let root = config.root(origin.root);
@@ -101,15 +104,14 @@ pub fn scan_paths(
             let segs: Vec<_> = pattern.split('/').filter(|s| !s.is_empty()).collect();
             let mut matched = Vec::new();
             walk_paths(&root, &segs, paths, &mut matched, &mut unreadable);
-            found.extend(
-                matched
-                    .into_iter()
-                    .filter(|path| {
-                        path.strip_prefix(&root)
-                            .is_ok_and(|relative| matches_location(relative, pattern))
-                    })
-                    .map(|path| Found { path, origin }),
-            );
+            for path in matched {
+                if path
+                    .strip_prefix(&root)
+                    .is_ok_and(|relative| matches_location(relative, pattern))
+                {
+                    found.entry(path).or_insert(origin);
+                }
+            }
         }
     }
     for tool in polylogue_sources::locations::TOOLS {
@@ -131,16 +133,17 @@ pub fn scan_paths(
                     {
                         continue;
                     }
-                    let origin = context_origin(tool, &path);
-                    if !found.iter().any(|f| f.path == path) {
-                        found.push(Found { path, origin });
-                    }
+                    found
+                        .entry(path)
+                        .or_insert_with_key(|path| context_origin(tool, path));
                 }
             }
         }
     }
-    found.sort_by(|a, b| a.path.cmp(&b.path));
-    found.dedup_by(|a, b| a.path == b.path);
+    let found = found
+        .into_iter()
+        .map(|(path, origin)| Found { path, origin })
+        .collect();
     (found, unreadable)
 }
 
@@ -254,28 +257,6 @@ pub(crate) fn database_path(config: &Config, path: &Path) -> Option<PathBuf> {
                 .any(|pattern| ends_in(relative, pattern))
                 .then(|| db.clone())
         })
-}
-
-/// Every file in Polylogue's own spools (hook events, browser captures,
-/// collectors' output): small directories, read again while a long pass
-/// runs so what arrives there is not left behind it.
-pub fn scan_spools(config: &Config) -> Vec<Found> {
-    let mut found = Vec::new();
-    let mut unreadable = Vec::new();
-    for origin in collected().filter(|o| o.arrival == Arrival::Spool) {
-        for pattern in origin.locations {
-            let segs: Vec<_> = pattern.split('/').collect();
-            let mut paths = Vec::new();
-            walk(
-                &config.root(origin.root),
-                &segs,
-                &mut paths,
-                &mut unreadable,
-            );
-            found.extend(paths.into_iter().map(|path| Found { path, origin }));
-        }
-    }
-    found
 }
 
 /// The directories a tool's locations are matched under: its root and, for

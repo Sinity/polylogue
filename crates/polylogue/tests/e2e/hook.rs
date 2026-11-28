@@ -35,6 +35,7 @@ fn hook_with_lone_surrogate_payload_keeps_its_bytes() {
         let paths: Vec<_> = std::fs::read_dir(state.join("polylogue/hooks"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "ndjson"))
             .collect();
         let [path] = &paths[..] else {
             panic!("unexpected spool files: {paths:?}")

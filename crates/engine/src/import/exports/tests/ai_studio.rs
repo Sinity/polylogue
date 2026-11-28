@@ -1,6 +1,112 @@
 use super::*;
 
 #[test]
+fn imported_ai_studio_branches_and_video_survive_index_rebuild() {
+    const BRANCHES: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/sources/ai-studio/python-branching-session/input.json"
+    ));
+    const CURRENT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/sources/ai-studio/python-current-export/input.json"
+    ));
+    for (name, source) in [("branches", BRANCHES), ("current", CURRENT)] {
+        let w = ClaudeHome::new();
+        let path = w.dir.path().join(format!("{name}.json"));
+        let reordered;
+        let source = if name == "branches" {
+            let mut prompt: serde_json::Value = serde_json::from_slice(source).unwrap();
+            prompt["chunkedPrompt"]["chunks"]
+                .as_array_mut()
+                .unwrap()
+                .swap(1, 2);
+            reordered = serde_json::to_vec(&prompt).unwrap();
+            reordered.as_slice()
+        } else {
+            source
+        };
+        fs::write(&path, source).unwrap();
+
+        for rebuild in [false, true] {
+            if rebuild {
+                polylogue_testkit::delete_index(&w.root);
+            }
+            let (mut e, _lock) = engine(&w, 8);
+            if rebuild {
+                let pass = e.run_pass().unwrap();
+                assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+            } else {
+                let report = e.import(std::slice::from_ref(&path)).unwrap();
+                assert_eq!(report.imported.as_slice(), std::slice::from_ref(&path));
+                assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+                fs::remove_file(&path).unwrap();
+            }
+            let reader = e.reads.reader().unwrap();
+            let sessions = reader
+                .query("SELECT id FROM session ORDER BY id", &[])
+                .unwrap();
+            assert_eq!(sessions.len(), 1);
+            let sid =
+                polylogue_model::SessionId::parse(sessions[0]["id"].as_str().unwrap()).unwrap();
+            let messages = reader.messages(&sid, false).unwrap();
+            let metadata = reader
+                .events(&sid)
+                .unwrap()
+                .into_iter()
+                .find(|event| event.kind == "prompt_metadata")
+                .unwrap();
+            if name == "branches" {
+                let by_id = |id: &str| {
+                    messages
+                        .iter()
+                        .find(|message| message.id.native().as_str().ends_with(id))
+                        .unwrap()
+                };
+                let parent = &by_id(":chunk-user-1").id;
+                for (id, url, title) in [
+                    (
+                        ":chunk-model-edit-1",
+                        "https://example.invalid/first-answer",
+                        "First answer source",
+                    ),
+                    (
+                        ":chunk-model-edit-2",
+                        "https://example.invalid/second-answer",
+                        "Second answer source",
+                    ),
+                ] {
+                    let answer = by_id(id);
+                    assert_eq!(answer.parent.as_ref(), Some(parent));
+                    assert_eq!(answer.attrs["branchParent"], json!({"id":"chunk-user-1"}));
+                    assert_eq!(
+                        answer.attrs["citations"],
+                        json!([{"uri":url,"title":title}])
+                    );
+                }
+                assert_eq!(
+                    metadata.data["citations"],
+                    json!([{"uri":"https://example.invalid/prompt-reference","title":"Prompt reference"}]),
+                );
+            } else {
+                assert_eq!(messages.len(), 16);
+                let video = messages
+                    .iter()
+                    .find(|message| {
+                        matches!(&message.blocks[..], [polylogue_model::Block::File(attachment)]
+                            if attachment.url.as_deref() == Some("https://example.invalid/synthetic"))
+                    })
+                    .unwrap();
+                assert_eq!(video.attrs["videoMetadata"], json!({"startOffset":"0s"}));
+                assert_eq!(
+                    metadata.data["citations"],
+                    json!([{"uri":"https://example.invalid/synthetic-citation"}]),
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn stored_ai_studio_chunks_survive_source_deletion_and_index_rebuild() {
     let w = ClaudeHome::new();
     let path = w.dir.path().join("Electrons.json");

@@ -8,6 +8,7 @@
 //! ([`crate::writer::shown`]).
 use super::Rebuild;
 use super::load::Loaded;
+use super::progress::{self, Assembly};
 use super::worker::{
     COMPOSE, EVENT, FACTS, GroupKeys, MESSAGE, OUTCOME, SESSIONS_PER_TRANSACTION, decode_row,
     split_id,
@@ -32,6 +33,7 @@ impl Rebuild {
         loaded: Loaded,
         after_stream: Vec<String>,
         assemblers: usize,
+        assembly: &mut Assembly,
     ) -> Result<()> {
         let Loaded {
             merged,
@@ -90,22 +92,27 @@ impl Rebuild {
             fallback.len(),
         );
         self.total(in_stream + fallback.len() as u64);
+        self.count(assembly.streamed + assembly.fallback as u64);
+        progress::open_events(&self.conn)?;
         // Links and documents first, from the build file.
-        let mut touched = Touched::default();
-        touched.links.extend(
-            self.conn
-                .prepare("SELECT DISTINCT statement FROM link_parse")?
-                .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-        );
-        touched.documents.extend(
-            self.conn
-                .prepare("SELECT DISTINCT document_id FROM document_parse")?
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-        );
-        self.compose_from_index(touched)?;
-        let deferred = self.assemble_stream(
+        if !assembly.links_and_documents {
+            let mut touched = Touched::default();
+            touched.links.extend(
+                self.conn
+                    .prepare("SELECT DISTINCT statement FROM link_parse")?
+                    .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+            touched.documents.extend(
+                self.conn
+                    .prepare("SELECT DISTINCT document_id FROM document_parse")?
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+            assembly.links_and_documents = true;
+            self.compose_from_index(touched, assembly)?;
+        }
+        self.assemble_stream(
             merged,
             texts,
             &fallback,
@@ -114,6 +121,7 @@ impl Rebuild {
             groups,
             composing / 3,
             assemblers,
+            assembly,
         )?;
         // The stream's reader has ended with its runs.
         self.size_cache(0, true)?;
@@ -126,8 +134,15 @@ impl Rebuild {
         // sessions' parses, a transaction's share at a time; with the first
         // share, the events no session holds and those that follow another
         // session's message.
-        let mut deferred = Some(deferred);
-        for (n, chunk) in fallback.chunks(SESSIONS_PER_TRANSACTION).enumerate() {
+        let mut deferred = if assembly.fallback == 0 {
+            Some(progress::deferred_events(&self.conn)?)
+        } else {
+            None
+        };
+        let remaining = fallback.get(assembly.fallback..).ok_or_else(|| {
+            StoreError::stored_data("the rebuild's fallback position exceeds its planned sessions")
+        })?;
+        for chunk in remaining.chunks(SESSIONS_PER_TRANSACTION) {
             let mut touched = Touched::default();
             for session in chunk {
                 touched.whole.insert(session.clone());
@@ -142,30 +157,19 @@ impl Rebuild {
                     touched.calls.insert(row?);
                 }
             }
-            if n == 0 {
-                self.events_from_index(&mut touched, deferred.take().unwrap_or_default())?;
+            if let Some(events) = deferred.take() {
+                self.events_from_index(&mut touched, events)?;
             }
-            self.compose_from_index(touched)?;
+            assembly.fallback += chunk.len();
+            self.compose_from_index(touched, assembly)?;
             self.count(chunk.len() as u64);
         }
+        assembly.finished = true;
+        let mut touched = Touched::default();
         if let Some(deferred) = deferred {
-            let mut touched = Touched::default();
             self.events_from_index(&mut touched, deferred)?;
-            self.compose_from_index(touched)?;
         }
-        // Every session's lineage is computed once the rebuild's sessions
-        // and links are all written.
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO summary_due(session_pk,from_order,lineage)
-             SELECT pk,X'FF',1 FROM session WHERE true
-             ON CONFLICT(session_pk) DO UPDATE SET lineage=1,marked=marked+1",
-            [],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.compose_from_index(touched, assembly)
     }
 
     /// What no session holds, input events, and the events `deferred` names.
@@ -186,8 +190,7 @@ impl Rebuild {
     }
 
     /// Assembles every session of the session records on the pool and
-    /// appends each composed batch in a transaction. Returns the events the
-    /// pool left for the build file.
+    /// commits each batch, its deferred events and its resume position.
     #[allow(clippy::too_many_arguments)]
     fn assemble_stream(
         &mut self,
@@ -199,7 +202,8 @@ impl Rebuild {
         groups: GroupKeys,
         ahead: usize,
         assemblers: usize,
-    ) -> Result<Vec<(Option<String>, String)>> {
+        assembly: &mut Assembly,
+    ) -> Result<()> {
         crate::fault::check("index.build.composing", "")?;
         // Every batch is assembled under one write counter.
         let tx = self
@@ -218,6 +222,7 @@ impl Rebuild {
         let stop = self.archive.stop().child();
         // A session from the stream refers only to rows the rebuild wrote.
         self.conn.pragma_update(None, "foreign_keys", false)?;
+        let last_session = assembly.last_session.clone();
         let result = std::thread::scope(|scope| {
             // Any exit wakes the stream and interrupts the workers before
             // the scope joins them and gives the build file back.
@@ -234,6 +239,7 @@ impl Rebuild {
                 merged,
                 texts,
                 skipped,
+                last_session,
                 aliases,
                 Arc::new(groups),
                 ahead,
@@ -243,7 +249,6 @@ impl Rebuild {
             )?;
             let mut pool =
                 pool::Pool::start(scope, assemblers, shared, batches, &self.conn, &stop)?;
-            let mut deferred = Vec::new();
             while let Some(composed) = pool.next()? {
                 stop.check()?;
                 // Composers read the build file. Wait for their result
@@ -253,12 +258,16 @@ impl Rebuild {
                     .transaction_with_behavior(TransactionBehavior::Immediate)?;
                 bump_counter(&tx)?;
                 pool.append(&tx, composed.rows)?;
+                progress::defer_events(&tx, &composed.late)?;
+                assembly.last_session = Some(composed.last_session);
+                assembly.streamed += composed.sessions;
+                assembly.record(&tx)?;
                 tx.commit()?;
+                crate::fault::check("index.build.after_assembly_batch", "")?;
                 gate.release(composed.bytes);
-                deferred.extend(composed.late);
                 self.count(composed.sessions);
             }
-            Ok(deferred)
+            Ok(())
         });
         self.conn.pragma_update(None, "foreign_keys", true)?;
         result
@@ -266,7 +275,7 @@ impl Rebuild {
 
     /// Assembles what `touched` names from the parses in the build file, as
     /// an incremental update does, in one transaction.
-    fn compose_from_index(&mut self, touched: Touched) -> Result<()> {
+    fn compose_from_index(&mut self, touched: Touched, assembly: &Assembly) -> Result<()> {
         self.archive.stop().check()?;
         let tx = self
             .conn
@@ -274,6 +283,10 @@ impl Rebuild {
         let counter = bump_counter(&tx)?;
         let changes = crate::change_summary::ChangeSummary::start(&tx)?;
         crate::writer::rows::finish(&tx, touched, &changes, counter)?;
+        if assembly.finished {
+            progress::clear_events(&tx)?;
+        }
+        assembly.record(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -364,6 +377,7 @@ fn read_stream<'scope>(
     mut merged: Merger,
     mut texts: Merger,
     skipped: BTreeSet<String>,
+    last_session: Option<String>,
     aliases: Arc<crate::writer::identity::Aliases>,
     groups: Arc<GroupKeys>,
     ahead: usize,
@@ -394,7 +408,12 @@ fn read_stream<'scope>(
                         ));
                     }
                     let session = split_id(&key[1..])?.0.to_owned();
-                    if skipped.contains(&session) || aliases.involve(&session) {
+                    if last_session
+                        .as_ref()
+                        .is_some_and(|last| session.as_str() <= last.as_str())
+                        || skipped.contains(&session)
+                        || aliases.involve(&session)
+                    {
                         while merged
                             .peek()?
                             .is_some_and(|(key, _)| of_session(key, &session))

@@ -17,7 +17,7 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
     std::fs::create_dir_all(&project).unwrap();
     let first = project.join("first.jsonl");
     std::fs::write(&first, line("u1", "first", "the first import")).unwrap();
-    let _daemon = start_daemon(&env);
+    let daemon = start_daemon(&env);
 
     let first_path = first.to_str().unwrap();
     let out = cli(&env, &["--json", "import", first_path]);
@@ -29,6 +29,19 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
     };
     assert_eq!(report.imported.as_slice(), std::slice::from_ref(&first));
     assert_eq!(report.readable, polylogue_engine::Readable::Now);
+    let digest = report.packages[0]
+        .original
+        .expect("original bytes")
+        .to_string();
+    let out = cli(&env, &["--json", "dev", "import-status", &digest]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let reading = json(&out);
+    assert_eq!(reading["inputs"][0]["input"], digest);
+    let stored = &reading["inputs"][0]["stored"];
+    assert_eq!(stored["state"], "done");
+    assert_eq!(stored["readable"], true);
+    assert!(stored["parser_version"].is_string());
+    assert_eq!(stored["parser_version"], stored["checkpoint_version"]);
 
     let out = cli(&env, &["--json", "import", first_path]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -60,11 +73,32 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
     let Outcome::Degraded { value, missing } = answer.outcome else {
         panic!("{answer:?}");
     };
-    assert_eq!(value.imported, [second]);
+    assert_eq!(value.imported.as_slice(), std::slice::from_ref(&second));
     assert_eq!(value.refused.len(), 1);
     assert_eq!(value.refused[0].path, unknown);
     assert_eq!(value.refused[0].reason, "no declared structure matched");
     assert_eq!(missing.as_slice(), std::slice::from_ref(&refusal));
+
+    let retry = || {
+        let out = cli(&env, &["--json", "import", export.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(5), "{out:?}");
+        let answer: Answer<polylogue_engine::ImportReport> =
+            serde_json::from_slice(&out.stdout).unwrap();
+        let Outcome::Degraded { value, missing } = answer.outcome else {
+            panic!("{answer:?}");
+        };
+        assert!(value.imported.is_empty(), "{value:?}");
+        assert_eq!(
+            value.already_stored.as_slice(),
+            std::slice::from_ref(&second)
+        );
+        assert_eq!(value.refused.len(), 1);
+        assert_eq!(value.refused[0].path, unknown);
+        assert_eq!(value.pass.bytes_stored, 0);
+        assert_eq!(value.readable, polylogue_engine::Readable::Now);
+        assert_eq!(missing.as_slice(), std::slice::from_ref(&refusal));
+    };
+    retry();
 
     let third = project.join("third.jsonl");
     std::fs::write(&third, line("u3", "third", "the third import")).unwrap();
@@ -135,12 +169,95 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
         [
             ("warning", format!("import incomplete: {refusal}").as_str()),
             ("warning", format!("import incomplete: {refusal}").as_str()),
+            ("warning", format!("import incomplete: {refusal}").as_str()),
             (
                 "error",
                 format!("import failed (bad_value): no files were stored | {refusal}").as_str()
             ),
             ("error", format!("import failed (io): {cause}").as_str()),
         ]
+    );
+    // Only the original directory members belong to the repeated request.
+    std::fs::remove_file(third).unwrap();
+    drop(daemon);
+    let _daemon = start_daemon(&env);
+    retry();
+}
+
+#[test]
+fn eof_with_unreadable_import_records_is_partial_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &home,
+        &dir.path().join("config"),
+    );
+    let partial = dir.path().join("conversations-partial.json");
+    let skipped = dir.path().join("conversations-skipped.json");
+    let partial_bytes = br#"[{"conversation_id":"good","current_node":null,"mapping":{}},{},{"conversation_id":"broken"}]"#;
+    let skipped_bytes = br#"[{"conversation_id":"other","current_node":null,"mapping":{}},{}]"#;
+    std::fs::write(&partial, partial_bytes).unwrap();
+    std::fs::write(&skipped, skipped_bytes).unwrap();
+    let daemon = start_daemon(&env);
+
+    let import = |path: &Path, exit_code| {
+        let out = cli(&env, &["--json", "import", path.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(exit_code), "{out:?}");
+        json(&out)
+    };
+    let first = import(&partial, 5);
+    let counts = serde_json::json!({
+        "used": 1,
+        "skipped": 1,
+        "unreadable": 1,
+        "skipped_reasons": {"conversation: empty object in the export": 1},
+        "unreadable_reasons": {"conversation: no mapping": 1},
+    });
+    let mut immediate_counts = counts.clone();
+    immediate_counts["path"] = serde_json::json!(partial);
+    assert_eq!(first["readable"]["when"], "incomplete");
+    assert_eq!(
+        first["record_outcomes"],
+        serde_json::json!([immediate_counts])
+    );
+    assert_eq!(first["packages"][0]["sessions"], 1);
+
+    let known = import(&skipped, 0);
+    assert_eq!(known["readable"]["when"], "now");
+    assert_eq!(known["record_outcomes"][0]["skipped"], 1);
+    assert_eq!(known["record_outcomes"][0]["unreadable"], 0);
+
+    drop(daemon);
+    let _daemon = start_daemon(&env);
+    let out = cli(
+        &env,
+        &[
+            "--json",
+            "dev",
+            "import-status",
+            first["packages"][0]["original"].as_str().unwrap(),
+            known["packages"][0]["original"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let recovered = json(&out);
+    let first = &recovered["inputs"][0]["stored"];
+    let known = &recovered["inputs"][1]["stored"];
+    assert_eq!(first["state"], "done");
+    assert_eq!(first["parser_version"], first["checkpoint_version"]);
+    assert_eq!(first["records"], counts);
+    assert_eq!(first["readable"], false);
+    assert_eq!(known["records"]["skipped"], 1);
+    assert_eq!(known["readable"], true);
+
+    let repeat = import(&partial, 5);
+    assert_eq!(repeat["pass"]["bytes_stored"], 0);
+    assert_eq!(repeat["readable"]["when"], "incomplete");
+    assert_eq!(
+        repeat["record_outcomes"],
+        serde_json::json!([immediate_counts])
     );
 }
 

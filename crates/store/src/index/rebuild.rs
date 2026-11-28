@@ -6,13 +6,12 @@
 //! only for the install.
 //!
 //! A rebuild runs its stages in order ([`RebuildStage`]). The engine parses
-//! every stored chain on several workers ([`RebuildWorker`]), each into
-//! sorted files of its own; [`Rebuild::finish`] then keys the texts, loads
+//! stored chains on several workers ([`RebuildWorker`]), sealing the sorted
+//! files in [`ParseCheckpoints`]. [`Rebuild::finish`] then keys the texts, loads
 //! the parse tables, assembles every session, makes the indexes, settles
 //! full text and installs the file. Each stage leaves a [`StageRecord`] in
-//! the log and in `status`. A rebuild that fails is discarded and starts
-//! again from the stored bytes; one that is stopped is started again by the
-//! next open ([`crate::index::file`]).
+//! the log and in `status`. On reopen, a build can reuse its sealed parse
+//! groups, its completed load, and committed assembly batches.
 use crate::archive::Archive;
 use crate::archive::build_progress::{CountUnit, StepCount};
 use crate::archive::writer::Position;
@@ -24,8 +23,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 mod assemble;
+mod checkpoint;
 mod load;
+pub(crate) mod progress;
 mod worker;
+pub use checkpoint::{LocalFileScan, ParseCheckpoints, ParseGroup};
 pub use worker::{OpenChain, RebuildWorker};
 
 /// A stage of a rebuild, in the order the stages run.
@@ -140,6 +142,8 @@ pub struct Rebuild {
     archive: Archive,
     conn: Connection,
     position: Position,
+    cut: Option<String>,
+    sealed: Option<progress::SealedLoad>,
     stages: Stages,
 }
 
@@ -156,13 +160,94 @@ impl Rebuild {
     /// (`Rebuilding::Writing`), at the archive's present record position,
     /// with its first stage, parsing, running.
     pub fn start(archive: &Archive, clock: polylogue_model::WallClock) -> Result<Self> {
-        if !archive.index_build.building() {
-            return Err(StoreError::internal("no index rebuild is being written"));
-        }
         let (_, position) = crate::index::file::archive_identity(&crate::archive::open_read(
             &archive.archive_db(),
         )?)?;
-        let conn = crate::archive::index_build::open_writer(archive)?;
+        Self::start_at(archive, clock, position)
+    }
+
+    /// Starts a private build at the given archive position.
+    pub fn start_at(
+        archive: &Archive,
+        clock: polylogue_model::WallClock,
+        position: Position,
+    ) -> Result<Self> {
+        Self::open_at(archive, clock, position, None)
+    }
+
+    /// Resumes reusable bulk output only after the parse cut was validated.
+    pub fn start_checkpoint(
+        archive: &Archive,
+        clock: polylogue_model::WallClock,
+        checkpoints: &ParseCheckpoints,
+    ) -> Result<Self> {
+        let identity = checkpoints.results_identity()?;
+        Self::open_at(archive, clock, checkpoints.position(), Some(&identity))
+    }
+
+    /// Binds the sealed load to all the outcomes of the finished parse plan.
+    /// Reusing a load requires those exact results to still be present.
+    pub fn prepared(&mut self, checkpoints: &ParseCheckpoints, complete: bool) -> Result<bool> {
+        let identity = complete
+            .then(|| checkpoints.results_identity())
+            .transpose()?;
+        if self.sealed.is_some() && self.cut != identity {
+            return Err(StoreError::internal(
+                "the retained build's parse outcomes changed while preparing it",
+            ));
+        }
+        self.cut = identity;
+        Ok(self.sealed.is_none())
+    }
+
+    fn open_at(
+        archive: &Archive,
+        clock: polylogue_model::WallClock,
+        position: Position,
+        cut: Option<&str>,
+    ) -> Result<Self> {
+        if !archive.index_build.building() {
+            return Err(StoreError::internal("no index rebuild is being written"));
+        }
+        let paths = Paths::of(&archive.root);
+        let (conn, sealed) = if paths.loaded.is_dir() {
+            let found = match cut {
+                Some(cut) => {
+                    crate::archive::index_build::open_writer(archive).and_then(|index| {
+                        Ok(progress::SealedLoad::reopen(
+                            &index,
+                            &paths,
+                            position,
+                            cut,
+                            archive.stop(),
+                        )?
+                        .map(|sealed| (index, sealed)))
+                    })
+                }
+                None => Ok(None),
+            };
+            match found {
+                Ok(Some((mut index, sealed))) => {
+                    // The old full-text files were written with syncs off.
+                    let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    crate::search::files::create(&tx, true)?;
+                    tx.commit()?;
+                    crate::search::files::sweep(&archive.root)?;
+                    (index, Some(sealed))
+                }
+                Ok(None) => {
+                    crate::archive::index_build::restart(archive, "the saved load did not match")?;
+                    (crate::archive::index_build::open_writer(archive)?, None)
+                }
+                Err(error) if crate::index::file::invalid_index_data(&error) => {
+                    crate::archive::index_build::restart(archive, &error.to_string())?;
+                    (crate::archive::index_build::open_writer(archive)?, None)
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            (crate::archive::index_build::open_writer(archive)?, None)
+        };
         let uri = format!("file:{}?mode=ro", archive.archive_db().display());
         conn.execute("ATTACH DATABASE ?1 AS a", [uri])?;
         crate::source::views(&conn)?;
@@ -172,6 +257,8 @@ impl Rebuild {
             archive: archive.clone(),
             conn,
             position,
+            cut: cut.map(str::to_owned),
+            sealed,
             stages: Stages {
                 archive: archive.clone(),
                 clock,
@@ -209,9 +296,8 @@ impl Rebuild {
     /// `runs` (`parsed` bytes of stored chains read), assembling on `assemblers`
     /// threads, and installs the rebuilt index through `writer`. Returns
     /// every stage's record. A rebuild that fails before its file is ready
-    /// is discarded and started again, empty, for the same reason; one that
-    /// fails while it is installed stays ready, for the index writer's next
-    /// commit event or the next start to install.
+    /// can be reopened after a stop from its last completed boundary.
+    /// Once ready the index writer owns installation and its retries.
     pub fn finish(
         mut self,
         runs: Vec<PathBuf>,
@@ -259,27 +345,67 @@ impl Rebuild {
         assemblers: usize,
         search: &mut Option<crate::text_rows::SearchFill>,
     ) -> Result<()> {
-        self.stage(RebuildStage::KeyingTexts);
-        let (indexes, after_stream) = self.prepare_indexes()?;
+        let sealed = self.sealed.take();
+        let (indexes, after_stream) = self.prepare_indexes(sealed.is_none())?;
         *search = Some(crate::text_rows::SearchFill::start(
             &self.conn,
             self.archive.memory_budget().search_fill_memory(),
         )?);
-        let loaded = self.load(runs)?;
-        self.stage(RebuildStage::BuildingParseIndexes);
-        self.total(indexes.len() as u64);
-        self.conn.pragma_update(None, "foreign_keys", true)?;
-        self.size_cache(
-            (loaded.merged.memory() + loaded.texts.memory()) as u64,
-            true,
-        )?;
-        for sql in &indexes {
-            self.archive.stop().check()?;
-            self.conn.execute(sql, [])?;
-            self.count(1);
+        let mut assembly = if sealed.is_some() {
+            progress::Assembly::read(&self.conn)?
+        } else {
+            progress::Assembly::default()
+        };
+        if !assembly.finished {
+            let memory = self.archive.memory_budget().side_merge_memory();
+            let loaded = match sealed {
+                Some(sealed) => {
+                    crate::log!(
+                        info,
+                        "index: resumed loaded parses after {} assembled sessions",
+                        assembly.streamed
+                    );
+                    sealed.into_streams(memory)?
+                }
+                None => {
+                    self.stage(RebuildStage::KeyingTexts);
+                    let loaded = self.load(runs)?;
+                    if let Some(cut) = &self.cut {
+                        progress::SealedLoad::seal(
+                            &self.conn,
+                            &Paths::of(&self.archive.root),
+                            loaded,
+                            self.position,
+                            cut,
+                            self.archive.stop(),
+                        )
+                        .and_then(|sealed| {
+                            crate::fault::check("index.build.after_load", "")?;
+                            sealed.into_streams(memory)
+                        })?
+                    } else {
+                        loaded
+                    }
+                }
+            };
+            self.stage(RebuildStage::BuildingParseIndexes);
+            self.total(indexes.len() as u64);
+            self.conn.pragma_update(None, "foreign_keys", true)?;
+            self.size_cache(
+                (loaded.merged.memory() + loaded.texts.memory()) as u64,
+                true,
+            )?;
+            for sql in &indexes {
+                self.archive.stop().check()?;
+                self.conn.execute(sql, [])?;
+                self.count(1);
+            }
+            self.stage(RebuildStage::Assembling);
+            crate::summary::mark_moved_versions(&mut self.conn)?;
+            self.assemble(loaded, after_stream, assemblers, &mut assembly)?;
+        } else {
+            crate::log!(info, "index: resumed after assembly");
         }
-        self.stage(RebuildStage::Assembling);
-        self.assemble(loaded, after_stream, assemblers)?;
         crate::archive::index_build::remove_runs(&Paths::of(&self.archive.root))?;
         self.stage(RebuildStage::Indexing);
         // The runs are read: what is left of the rebuild is its file's
@@ -294,10 +420,10 @@ impl Rebuild {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             crate::writer::shown::mark_searched_texts(&tx)?;
+            for name in crate::schema::search_trigger_names() {
+                tx.execute(&format!("DROP TRIGGER IF EXISTS \"{name}\""), [])?;
+            }
             tx.execute_batch(crate::schema::SEARCH_TRIGGERS)?;
-            // Sessions were assembled without their summaries: each is
-            // summarized from its first row once the file is installed.
-            crate::summary::mark_every_session(&tx)?;
             tx.commit()?;
         }
         search
@@ -317,6 +443,7 @@ impl Rebuild {
             crate::timing::add(crate::timing::Stage::SecondaryIndexes, started.elapsed());
             crate::fault::check("index.deferred", &self.archive.root.to_string_lossy())?;
         }
+        self.finish_summaries()?;
         self.take_in_archive()?;
         self.stage(RebuildStage::FullText);
         let search = search
@@ -332,7 +459,7 @@ impl Rebuild {
     /// order, and returns the statements that make them again: those made
     /// after the load, and those on assembled tables made after the
     /// sessions are appended (see [`worker::SHOWN_TABLES`]).
-    fn prepare_indexes(&mut self) -> Result<(Vec<String>, Vec<String>)> {
+    fn prepare_indexes(&mut self, fresh: bool) -> Result<(Vec<String>, Vec<String>)> {
         use worker::{
             COMPOSED_IN_ORDER, SHOWN_TABLES, declared_load_indexes, index_target,
             kept_while_composing, kept_while_loading, load_indexes,
@@ -340,9 +467,11 @@ impl Rebuild {
         let (mut indexes, mut after_stream) = (Vec::new(), Vec::new());
         // A load drops every index but the one that makes an equal group one
         // row and those it fills in key order.
-        for (name, sql, _) in load_indexes(&self.conn)? {
-            if !kept_while_loading(&sql) {
-                self.conn.execute(&format!("DROP INDEX \"{name}\""), [])?;
+        if fresh {
+            for (name, sql, _) in load_indexes(&self.conn)? {
+                if !kept_while_loading(&sql) {
+                    self.conn.execute(&format!("DROP INDEX \"{name}\""), [])?;
+                }
             }
         }
         let kept = load_indexes(&self.conn)?;
@@ -368,6 +497,42 @@ impl Rebuild {
             }
         }
         Ok((indexes, after_stream))
+    }
+
+    /// Settles fallback sessions and the summaries whose inputs reach
+    /// across the composer batches, while the file is still private.
+    fn finish_summaries(&mut self) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            &format!(
+                "INSERT INTO summary_due(session_pk,from_order,lineage)
+                 SELECT DISTINCT s.pk,X'FF',1 FROM session_link l JOIN session s ON s.id=l.child_id
+                 WHERE l.kind IN ({})
+                 ON CONFLICT(session_pk) DO UPDATE SET lineage=1,marked=marked+1",
+                crate::query::fields::STRUCTURAL_KINDS,
+            ),
+            [],
+        )?;
+        // An active path can cross a session boundary through a marker's
+        // target or a message's parent. A batch may not have those rows.
+        tx.execute(
+            "INSERT INTO summary_due(session_pk,from_order)
+             SELECT DISTINCT e.session_pk,X'' FROM event e
+             JOIN message p ON p.id=e.after_message_id AND p.session_pk<>e.session_pk
+             WHERE e.kind IN ('active_leaf','active_path_empty','active_path_unknown')
+             UNION
+             SELECT DISTINCT e.session_pk,X'' FROM event e
+             JOIN message m ON m.session_pk=e.session_pk
+             JOIN message p ON p.id=m.parent_id AND p.session_pk<>e.session_pk
+             WHERE e.kind='active_leaf'
+             ON CONFLICT(session_pk) DO UPDATE SET from_order=X'',marked=marked+1",
+            [],
+        )?;
+        tx.commit()?;
+        self.size_cache(0, false)?;
+        crate::summary::finish_build(&self.conn, self.archive.stop())
     }
 
     /// Takes in what the archive committed up to the rebuild's position

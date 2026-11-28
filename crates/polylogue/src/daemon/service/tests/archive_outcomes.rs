@@ -148,6 +148,47 @@ fn a_reply_while_the_index_catches_up_is_degraded_with_the_count_and_origin() {
 }
 
 #[test]
+fn import_status_requires_the_serving_daemons_current_parser() {
+    let mut d = test_daemon::start_over_morrow(&|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("accepted.jsonl");
+    let text = polylogue_testkit::claude_user("one", "accepted", "kept original");
+    std::fs::write(&path, &text).unwrap();
+    let receipt =
+        Call::new("import", json!({"paths":[path], "origin":"claude-code"})).answer(&d.daemon);
+    let receipt = test_answers::ok(receipt);
+    let input = &receipt["packages"][0]["original"];
+    let read = |d: &TestDaemon| {
+        test_answers::ok(
+            Call::new("dev import-status", json!({"inputs":[input]})).answer(&d.daemon),
+        )
+    };
+    let current = read(&d);
+    assert_eq!(current["inputs"][0]["stored"]["readable"], true);
+
+    let archive = d.daemon.archive.clone();
+    d.restart_after_stop(|| {
+        polylogue_store::fixture::older_reading(&archive, "claude-code").unwrap();
+        fault::arm("parse", "", Action::Hold, 0, u32::MAX);
+    });
+    fault::wait_held();
+    let stale = read(&d);
+    fault::release();
+    let stored = &stale["inputs"][0]["stored"];
+    assert_eq!(stored["state"], "parsing");
+    assert_eq!(stored["readable"], false);
+    assert_eq!(stored["bytes"], text.len());
+    assert_eq!(stored["checkpoint_version"], "older reading");
+    assert_eq!(
+        stored["parser_version"],
+        current["inputs"][0]["stored"]["parser_version"]
+    );
+    d.wait_for(|status| status["caught_up"] == true);
+    assert_eq!(read(&d)["inputs"][0]["stored"]["readable"], true);
+    fault::clear();
+}
+
+#[test]
 fn a_waiting_listing_keeps_its_deadline_while_the_index_catches_up() {
     use polylogue_store::read::limit::ReadLimit;
     use std::time::{Duration, Instant};

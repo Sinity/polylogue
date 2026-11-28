@@ -343,6 +343,35 @@ fn an_ambiguous_reference_names_every_candidate() {
 }
 
 #[test]
+fn pending_parsing_count_is_a_note_on_a_completed_read() {
+    use polylogue_model::freshness::{
+        CompletenessDimension, CompletenessReason, CountedReason, IndexFreshness, ReadCompleteness,
+        ReadFreshness,
+    };
+
+    let pending = "parsing coverage is still being counted";
+    let mut freshness = ReadFreshness {
+        local: ReadCompleteness::empty(),
+        sinex: IndexFreshness::Standalone,
+    };
+    freshness.local.parsing = CompletenessDimension::Unknown(vec![CountedReason::new(
+        CompletenessReason::ParsingCoveragePending,
+    )]);
+    let answer = read("delivered text", &freshness);
+    assert_eq!(answer.value(), Some(&"delivered text"));
+    assert_eq!(answer.exit_code(), 0);
+    assert_eq!(answer.envelope.notes, [pending]);
+
+    freshness.local.search = CompletenessDimension::Incomplete(vec![CountedReason::new(
+        CompletenessReason::SearchPending,
+    )]);
+    let answer = read("delivered text", &freshness);
+    assert_eq!(answer.value(), Some(&"delivered text"));
+    assert_eq!(answer.exit_code(), 5);
+    assert!(crate::protocol::notes(&answer).any(|note| note == pending));
+}
+
+#[test]
 fn noncurrent_primary_reads_keep_their_data_and_say_why() {
     use polylogue_model::freshness::IndexFreshness;
     for (freshness, reason) in [

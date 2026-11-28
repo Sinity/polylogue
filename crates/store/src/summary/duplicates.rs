@@ -28,7 +28,7 @@ pub(super) const SUMMARY: Summary = Summary {
             out.duplicates = compute(conn, pk)?;
             Ok(())
         },
-        when: When::RowsReached,
+        when: When::WholeSession,
     },
 };
 
