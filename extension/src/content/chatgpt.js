@@ -184,6 +184,10 @@
   const MESSAGE = `${MESSAGE_BODY}, [${SEARCH_MESSAGE_IDS}]`;
   const MESSAGE_IN_MAIN = `main :is(${MESSAGE})`;
 
+  function messageId(message) {
+    return MESSAGE_ATTRIBUTES.map((attribute) => message.getAttribute(attribute)).find(Boolean);
+  }
+
   function shownMessages() {
     const shown = [];
     for (const message of document.querySelectorAll(MESSAGE_IN_MAIN)) {
@@ -191,10 +195,29 @@
       // text and its controls, so use the marked message body inside it.
       if (message.parentElement.closest(MESSAGE_BODY)) continue;
       if (!message.matches(MESSAGE_BODY) && message.querySelector(MESSAGE_BODY)) continue;
-      const id = MESSAGE_ATTRIBUTES.map((attribute) => message.getAttribute(attribute)).find(Boolean);
-      shown.push([id, message.innerText ?? message.textContent]);
+      shown.push([messageId(message), message.innerText ?? message.textContent]);
     }
     return shown;
+  }
+
+  function messageAt(node) {
+    const element = node?.nodeType === 1 ? node : node?.parentElement;
+    let body = element?.closest(MESSAGE_BODY);
+    if (body) {
+      const id = messageId(body);
+      if (!id) return null;
+      // The answer's selection and text wrappers can name the same message.
+      let parent = body.parentElement?.closest(MESSAGE_BODY);
+      while (parent && messageId(parent) === id) {
+        body = parent;
+        parent = body.parentElement?.closest(MESSAGE_BODY);
+      }
+      return { element: body, id };
+    }
+    const bubble = element?.closest("[data-user-message-bubble]");
+    const id = bubble?.closest(`[${SEARCH_MESSAGE_IDS}]`)?.getAttribute(SEARCH_MESSAGE_IDS);
+    // Search wrappers can also name a group. Only a single ID is evidence.
+    return id && /^[\w-]+$/.test(id) ? { element: bubble, id } : null;
   }
 
   function messageChanged({ target, addedNodes, removedNodes, type }) {
@@ -207,6 +230,6 @@
 
   globalThis.polylogueProvider = {
     name: "chatgpt", conversationId, temporary, currentConversation, fetchConversation, list, fetchFile, generating,
-    shownMessages, messageChanged, messageAttributes: MESSAGE_ATTRIBUTES,
+    shownMessages, messageAt, messageChanged, messageAttributes: MESSAGE_ATTRIBUTES,
   };
 })();

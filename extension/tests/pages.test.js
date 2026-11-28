@@ -355,10 +355,17 @@ describe("the shared page script", () => {
 });
 
 describe("the in-page panel", () => {
-  const html = "<body><div data-message-id='m1'><p id='a'>first part</p><p id='b'>second part</p></div><div data-message-id='m2'><p id='c'>other</p></div></body>";
+  const layouts = {
+    "message IDs": "<div data-message-id='m1'><p id='a'>first part</p><p id='b'>second part</p></div><div data-message-id='m2'><p id='c'>other answer</p><p id='d'>ending</p></div>",
+    "search and selection markers": `<div data-chatgpt-search-message-ids="m1"><div data-user-message-bubble="true"><p id="a">first part</p><p id="b">second part</p></div></div>
+      <div data-chatgpt-search-message-ids="reasoning,m2"><div data-chatgpt-selection-message-id="m2">
+        <p id="c">other answer</p><div data-dil-message-id="m2"><p id="d">ending</p></div></div><p id="controls">menu controls</p></div>`,
+  };
 
-  it("makes a note from a selection inside one message", () => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "capture_state.js", "wording.js", "content/panel.js"], { html });
+  it.each(Object.entries(layouts))("keeps a selection note on one message with %s", (_layout, messages) => {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "capture_state.js", "wording.js", "content/panel.js"], {
+      html: `<main>${messages}</main>`,
+    });
     const { selectionNote } = window.polylogueTestHooks.panel;
     const select = (from, to) => {
       const range = window.document.createRange();
@@ -372,8 +379,41 @@ describe("the in-page panel", () => {
     const note = selectionNote(select("a", "b"), window.location.href, window.polylogueProvider);
     expect(note.source).toMatchObject({ provider: "chatgpt", conversation_id: "c1", message_id: "m1" });
     expect(note.quote).toContain("first part");
+    expect(selectionNote(select("c", "d"), window.location.href, window.polylogueProvider).source.message_id).toBe("m2");
     expect(selectionNote(select("a", "c"), window.location.href, window.polylogueProvider)).toBeNull();
+    if (window.document.getElementById("controls")) {
+      expect(selectionNote(select("controls", "controls"), window.location.href, window.polylogueProvider)).toBeNull();
+    }
+    window.close();
   });
+});
+
+it.each(["message IDs", "search wrappers"])("confirms a new ChatGPT turn through the DOM with %s", async (layout) => {
+  const prompt = (id) => layout === "message IDs"
+    ? `<div data-message-author-role="user" data-message-id="${id}">Same text</div>`
+    : `<div data-chatgpt-search-message-ids="${id}"><div data-user-message-bubble="true">Same text</div></div>`;
+  const { window, fetched } = page("https://chatgpt.com/c/c1", [], {
+    html: `<main><div id="messages">${prompt("old")}</div><div contenteditable="true" id="prompt-textarea"></div>
+      <button class="composer-submit-button-color">Send</button></main>`,
+  });
+  window.document.execCommand = (_method, _show, value) => {
+    window.document.getElementById("prompt-textarea").textContent = value;
+    return true;
+  };
+  let sends = 0;
+  window.document.querySelector("button").addEventListener("click", () => {
+    sends++;
+    window.document.getElementById("messages").insertAdjacentHTML("beforeend",
+      `<div data-message-author-role="assistant" data-message-id="echo" data-chatgpt-search-message-ids="echo">Same text</div>${prompt("new")}`);
+  });
+  try {
+    const execute = window.eval(`(${chatActionInPage.toString()})`);
+    const result = await execute({ provider: "chatgpt", conversation: "c1", text: "Same text", submit: true }, "run");
+    expect(result).toMatchObject({ ok: true, outcome: "submitted", provider_turn_id: "new",
+      provider_evidence: { receipt_source: "provider_dom", conversation_read_status: 404 } });
+    expect(sends).toBe(1);
+    expect(fetched.map(({ href }) => href)).toEqual(Array(2).fill("https://chatgpt.com/backend-api/conversation/c1"));
+  } finally { window.close(); }
 });
 
 it("stops a MAIN-world action immediately on a retryable provider failure", async () => {
