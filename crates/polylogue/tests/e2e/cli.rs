@@ -1684,10 +1684,8 @@ fn every_shipped_query_runs_on_the_demo_archive() {
     assert_eq!(units, documented_units);
 }
 
-#[test]
-fn saved_query_retry_and_printed_undo_keep_immutable_results() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
+fn saved_query_fixture(root: &Path) -> crate::Fixture {
+    let home = root.join("home");
     let project = home.join(".claude/projects/-saved");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(
@@ -1695,11 +1693,13 @@ fn saved_query_retry_and_printed_undo_keep_immutable_results() {
         line("u1", "s1", "a saved selection"),
     )
     .unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    crate::Fixture::new(&root.join("archive"), &home, &root.join("config"))
+}
+
+#[test]
+fn saved_query_retry_and_printed_undo_keep_immutable_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = saved_query_fixture(dir.path());
     let _daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     let args = [
@@ -1775,7 +1775,68 @@ fn saved_query_retry_and_printed_undo_keep_immutable_results() {
     ] {
         let out = cli(&env, &["--json", reference]);
         assert!(out.status.success(), "{out:?}");
-        assert_eq!(json(&out)["reply"]["count"], 1, "{out:?}");
+        let reply = listing(json(&out));
+        assert_eq!(reply["count"], 1, "{out:?}");
+        if reference == "result:my-history" {
+            assert_eq!(
+                reply["definitions"],
+                serde_json::json!([{"name":"result:my-history","revision":"result:save-plain-1"}])
+            );
+        }
+    }
+}
+
+#[test]
+fn a_name_taken_by_a_command_refuses_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = saved_query_fixture(dir.path());
+    let _daemon = start_daemon(&env);
+    let output = cli(&env, &["--json", "sessions", "save", "status"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let answer = serde_json::from_slice(&output.stdout).unwrap();
+    let error = read_failure(&answer);
+    assert_eq!(error.code.as_deref(), Some("bad_value"));
+    assert!(error.message.contains("status"), "{error:?}");
+    let output = cli(&env, &["--json", "annotations where kind:saved_query"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(listing(json(&output))["count"], 0);
+}
+
+#[test]
+fn resaving_a_query_keeps_each_numbered_revision_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = saved_query_fixture(dir.path());
+    let _daemon = start_daemon(&env);
+    for (selection, request, number) in [("sessions", "first", 1), ("messages", "second", 2)] {
+        let output = cli(
+            &env,
+            &[
+                "--json",
+                "--request-id",
+                request,
+                selection,
+                "save",
+                "history",
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let reply = json(&output);
+        assert_eq!(
+            reply["reply"]["steps"][0]["outcome"]["reply"]["reply"]["saved"]["revision"],
+            number
+        );
+    }
+    for (selection, unit, revision) in [
+        ("query:history@1", "sessions", "first-1"),
+        ("query:history@2", "messages", "second-1"),
+        ("query:history", "messages", "second-1"),
+    ] {
+        let output = cli(&env, &["--json", selection]);
+        assert!(output.status.success(), "{output:?}");
+        let reply = listing(json(&output));
+        assert_eq!(reply["unit"], unit);
+        assert_eq!(reply["count"], 1);
+        assert_eq!(reply["definitions"][0]["revision"], revision);
     }
 }
 
