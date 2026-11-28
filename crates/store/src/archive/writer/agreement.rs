@@ -41,6 +41,36 @@ impl Agreement {
 pub struct Chains(pub BTreeMap<i64, Agreement>);
 
 impl Chains {
+    /// The chains connected to `chain` by agreements that reach `end`.
+    /// Each edge proves the bytes from zero through that bound are alike.
+    pub(crate) fn matching_through(&self, chain: i64, end: u64) -> std::collections::BTreeSet<i64> {
+        use std::collections::BTreeSet;
+
+        let mut children = BTreeMap::<_, Vec<_>>::new();
+        for (&child, agreement) in &self.0 {
+            if let Some(parent) = agreement.begins_like.filter(|_| agreement.agrees_to >= end) {
+                children.entry(parent).or_default().push(child);
+            }
+        }
+        let mut pending = vec![chain];
+        let mut matching = BTreeSet::new();
+        while let Some(current) = pending.pop() {
+            if !matching.insert(current) {
+                continue;
+            }
+            if let Some(children) = children.get(&current) {
+                pending.extend(children);
+            }
+            if let Some(agreement) = self.0.get(&current)
+                && let Some(parent) = agreement.begins_like.filter(|_| agreement.agrees_to >= end)
+            {
+                pending.push(parent);
+            }
+        }
+        matching.remove(&chain);
+        matching
+    }
+
     /// How far chains `a` and `b` are known to agree: the smallest
     /// agreement on the path between them; `None` when either is unknown.
     pub fn known(&self, a: i64, b: i64) -> Option<u64> {
