@@ -98,21 +98,41 @@ fn rebuilding_an_aliased_session_keeps_unchanged_and_rewritten_event_ids() {
     let w = test_archive();
     let copy = SessionId::parse("ai-studio:content-copy").unwrap();
     let known = SessionId::parse("ai-studio:drive-file").unwrap();
-    let mut source = batch("copied", Route::Capture, 0, vec![], &[]);
+    let prompt = |session: &SessionId, id: &str, text: &str| {
+        let mut message = text_message("prompt", "prompt", Role::User, text, None);
+        message.id = MessageId::parse(id).unwrap();
+        message.session = session.clone();
+        message
+    };
+    let copied_prompt = prompt(&copy, "ai-studio:content-copy~prompt", "copied prompt");
+    let mut copied = copied_event(&copy);
+    copied.after = Some(copied_prompt.id.clone());
+    let mut source = batch(
+        "copied",
+        Route::Capture,
+        0,
+        vec![row(1, copied_prompt)],
+        &[],
+    );
     source.parse[0]
         .output
         .sessions
         .push(Session::new(copy.clone(), SessionKind::Main));
-    let copied = copied_event(&copy);
     source.parse[0].output.events.push(copied.clone());
 
-    let mut native = batch("native", Route::Live, 0, vec![], &[]);
+    let native_prompt = prompt(
+        &known,
+        "ai-studio:drive-file~native-prompt",
+        "native prompt",
+    );
+    let mut unchanged = copied_event(&known);
+    unchanged.after = Some(native_prompt.id.clone());
+    unchanged.range = Some((12, 13));
+    unchanged.data = serde_json::json!({"mode":"default"});
+    let mut native = batch("native", Route::Live, 0, vec![row(2, native_prompt)], &[]);
     let mut facts = Session::new(known.clone(), SessionKind::Main);
     facts.aliases.push(copy.clone());
     native.parse[0].output.sessions.push(facts);
-    let mut unchanged = copied_event(&known);
-    unchanged.range = Some((12, 13));
-    unchanged.data = serde_json::json!({"mode":"default"});
     native.parse[0].output.events.push(unchanged.clone());
     let inputs = [source, native].map(|batch| {
         let chain = w
@@ -127,6 +147,7 @@ fn rebuilding_an_aliased_session_keeps_unchanged_and_rewritten_event_ids() {
     assert!(before[0].1.is_empty());
     let mut rewritten = copied;
     rewritten.session = Some(known);
+    rewritten.after = Some(MessageId::parse("ai-studio:drive-file~prompt").unwrap());
     assert_eq!(
         before[1]
             .1
