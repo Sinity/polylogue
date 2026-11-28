@@ -350,6 +350,7 @@ impl Rebuild {
         *search = Some(crate::text_rows::SearchFill::start(
             &self.conn,
             self.archive.memory_budget().search_fill_memory(),
+            self.archive.stop(),
         )?);
         let mut assembly = if sealed.is_some() {
             progress::Assembly::read(&self.conn)?
@@ -449,10 +450,7 @@ impl Rebuild {
         let search = search
             .as_mut()
             .ok_or_else(|| StoreError::internal("a rebuild has no full-text fill"))?;
-        while !search.wait(std::time::Duration::from_millis(250))? {
-            self.archive.stop().check()?;
-        }
-        Ok(())
+        search.wait()
     }
 
     /// Drops the build file's indexes the load would have to keep in no
@@ -502,6 +500,9 @@ impl Rebuild {
     /// Settles fallback sessions and the summaries whose inputs reach
     /// across the composer batches, while the file is still private.
     fn finish_summaries(&mut self) -> Result<()> {
+        // An interrupted rebuild may carry summaries written by older rules,
+        // even when assembly itself has already finished.
+        crate::summary::mark_moved_versions(&mut self.conn)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

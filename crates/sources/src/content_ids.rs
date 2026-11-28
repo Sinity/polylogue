@@ -98,13 +98,6 @@ pub fn as_written(id: &MessageId) -> Option<(&str, u64)> {
     is_content_name(name).then_some((name, position))
 }
 
-/// The content name of a settled content ID (`<name>-<number>`).
-pub fn settled_name(native: &str) -> Option<&str> {
-    let (name, number) = native.rsplit_once('-')?;
-    (number.bytes().all(|b| b.is_ascii_digit()) && !number.is_empty() && is_content_name(name))
-        .then_some(name)
-}
-
 /// The settled ID: the content name and how many earlier messages of the
 /// chain have it.
 pub fn numbered(origin: &str, name: &str, number: u64) -> Option<MessageId> {

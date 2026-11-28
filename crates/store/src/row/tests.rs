@@ -55,6 +55,9 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
     crate::session_bundle::declared_rows(&mut check);
     crate::verify::declared_rows(&mut check);
     crate::assets::declared_rows(&mut check);
+    crate::annotations::declared_rows(&mut check);
+    crate::authored_records::declared_rows(&mut check);
+    crate::import_jobs::declared_rows(&mut check);
     crate::tool_databases::declared_rows(&mut check);
 
     let embeddings = rusqlite::Connection::open_in_memory().unwrap();

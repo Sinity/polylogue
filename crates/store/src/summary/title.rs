@@ -17,15 +17,19 @@ const LENGTH: usize = 80;
 /// The first text block a person typed as prose, in session order, once
 /// one was folded: its title, if it has one.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct State(Option<Option<String>>);
+pub(crate) enum State {
+    #[default]
+    Unseen,
+    Seen(Option<String>),
+}
 
 impl Fold for Title {
     type State = State;
     const NAME: &'static str = "title";
-    const VERSION: i64 = 7;
+    const VERSION: i64 = 8;
 
     fn step(state: &mut State, row: &SessionRow, cx: &Context<'_>, _: &mut Output) -> Result<Flow> {
-        if state.0.is_some() {
+        if matches!(state, State::Seen(_)) {
             return Ok(Flow::Continue);
         }
         let SessionRow::Message(m) = row else {
@@ -41,7 +45,7 @@ impl Fold for Title {
             return Ok(Flow::Continue);
         };
         let prompt = crate::ordered_blocks::one(cx.conn, block.pk)?;
-        state.0 = Some(match prompt.text() {
+        *state = State::Seen(match prompt.text() {
             Some(text) if !is_fork_instructions(text) => title_of(text),
             _ => None,
         });
@@ -49,7 +53,10 @@ impl Fold for Title {
     }
 
     fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {
-        out.title = Some(state.0.clone().flatten());
+        out.title = Some(match state {
+            State::Unseen => None,
+            State::Seen(title) => title.clone(),
+        });
         Ok(())
     }
 }

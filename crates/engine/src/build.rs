@@ -15,6 +15,7 @@ use crate::{Engine, EngineError, LoopMsg, Pass, has_reading, pool};
 use crossbeam_channel::{Receiver, Select, Sender, TryRecvError, TrySendError};
 use polylogue_model::{Cause, Caused as _, LockExt as _};
 use polylogue_store::archive::build_progress::{CountUnit, StepCount};
+use polylogue_store::cancellation::{Cancellation, CancellationWake};
 use polylogue_store::index::rebuild::{
     LocalFileScan, ParseCheckpoints, ParseGroup, Rebuild, RebuildStage, StageRecord,
 };
@@ -59,31 +60,34 @@ pub(crate) struct Admitted<'a> {
 }
 
 impl Admission {
-    pub(crate) fn new(limit: u64) -> Self {
-        Self {
+    fn new(limit: u64) -> Arc<Self> {
+        Arc::new(Self {
             held: Mutex::new(0),
             room: Condvar::new(),
             limit: limit.max(1),
-        }
+        })
     }
 
-    /// Waits until `bytes` fit beside what is held, or until `stopped`.
-    pub(crate) fn admit(
-        &self,
-        bytes: u64,
-        stopped: impl Fn() -> bool,
-    ) -> Result<Admitted<'_>, EngineError> {
+    fn wake_on_stop(self: &Arc<Self>, stop: &Cancellation) -> CancellationWake {
+        let admission = Arc::clone(self);
+        stop.on_cancel(move || {
+            let _held = admission.held.locked();
+            admission.room.notify_all();
+        })
+    }
+
+    /// Waits until `bytes` fit beside what is held, or until `stop`.
+    fn admit(&self, bytes: u64, stop: &Cancellation) -> Result<Admitted<'_>, EngineError> {
         let bytes = bytes.clamp(1, self.limit);
         let mut held = self.held.locked();
-        while *held + bytes > self.limit {
-            if stopped() {
+        while bytes > self.limit - *held {
+            if stop.is_cancelled() {
                 return Err(EngineError::Stopped);
             }
-            held = polylogue_model::unpoisoned(
-                self.room
-                    .wait_timeout(held, std::time::Duration::from_millis(100)),
-            )
-            .0;
+            held = polylogue_model::unpoisoned(self.room.wait(held));
+        }
+        if stop.is_cancelled() {
+            return Err(EngineError::Stopped);
         }
         *held += bytes;
         Ok(Admitted {
@@ -117,7 +121,8 @@ struct Prepare {
     writer: polylogue_store::WriterSender,
     /// Its flag ends the build's reads when the build is abandoned.
     settings: pool::ChainSettings,
-    admission: Admission,
+    admission: Arc<Admission>,
+    stop: Cancellation,
     /// The most input bytes one range of a chain reads.
     chunk: u64,
     plans: Receiver<ReadingPlans>,
@@ -208,7 +213,7 @@ impl Prepare {
             let part_memory = length.min(self.chunk) * PREPARED_PER_INPUT_BYTE;
             let _admitted = self.admission.admit(
                 part_memory + length / SCRATCH_DIVISOR + if retain_parts { part_memory } else { 0 },
-                || self.abandoned(),
+                &self.stop,
             )?;
             let mut equivalent = None;
             for (mut plan, local_files) in plans {
@@ -296,7 +301,7 @@ impl Prepare {
         if let Some(parts) = equivalent {
             polylogue_store::fault::check("reparse.prepare", &plan.input.id)?;
             for part in parts {
-                self.archive.stop().check()?;
+                self.stop.check()?;
                 open.part(part.clone())?;
             }
             self.equivalent_bytes
@@ -367,6 +372,7 @@ impl Engine {
             format_args!("{workers} parse workers"),
         );
         let (plans_tx, plans_rx) = crossbeam_channel::bounded(workers * 2);
+        let stop = self.archive.stop().child();
         let prepare = Prepare {
             archive: self.archive.clone(),
             blobs: Arc::clone(&self.blobs),
@@ -376,6 +382,7 @@ impl Engine {
                 yielding: Arc::new(AtomicBool::new(false)),
             },
             admission: Admission::new(self.archive.memory_budget().prepared_in_flight()),
+            stop,
             chunk: self.config.chunk.max(1),
             plans: plans_rx,
             checkpoints,
@@ -391,6 +398,7 @@ impl Engine {
             failed: Mutex::new(Vec::new()),
             left_out: Mutex::new(Vec::new()),
         };
+        let _wake_admission = prepare.admission.wake_on_stop(&prepare.stop);
         let prepared = std::thread::scope(|scope| {
             // Each worker holds a sender it never sends on: the channel
             // disconnects when the last worker ends.
@@ -416,6 +424,7 @@ impl Engine {
                 });
             if result.is_err() {
                 prepare.settings.yielding.store(true, Ordering::Release);
+                prepare.stop.cancel();
             }
             for handle in handles {
                 // A worker catches its own panics; a join failure is one

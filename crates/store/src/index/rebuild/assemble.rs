@@ -220,20 +220,14 @@ impl Rebuild {
         let skipped: BTreeSet<String> = fallback.iter().cloned().collect();
         let gate = Gate::new();
         let stop = self.archive.stop().child();
+        let _wake_stream = gate.wake_on_stop(&stop);
         // A session from the stream refers only to rows the rebuild wrote.
         self.conn.pragma_update(None, "foreign_keys", false)?;
         let last_session = assembly.last_session.clone();
         let result = std::thread::scope(|scope| {
             // Any exit wakes the stream and interrupts the workers before
             // the scope joins them and gives the build file back.
-            struct Closing(Arc<Gate>, crate::cancellation::Cancellation);
-            impl Drop for Closing {
-                fn drop(&mut self) {
-                    self.1.cancel();
-                    self.0.close();
-                }
-            }
-            let _closing = Closing(Arc::clone(&gate), stop.clone());
+            let _closing = crate::cancellation::CancelOnDrop::new(stop.clone());
             let batches = read_stream(
                 scope,
                 merged,
@@ -267,7 +261,7 @@ impl Rebuild {
                 gate.release(composed.bytes);
                 self.count(composed.sessions);
             }
-            Ok(())
+            stop.check()
         });
         self.conn.pragma_update(None, "foreign_keys", true)?;
         result
@@ -330,19 +324,30 @@ impl Gate {
         })
     }
 
+    fn wake_on_stop(
+        self: &Arc<Self>,
+        stop: &crate::cancellation::Cancellation,
+    ) -> crate::cancellation::CancellationWake {
+        let gate = Arc::clone(self);
+        stop.on_cancel(move || gate.close())
+    }
+
     /// Waits until `bytes` more fit in `ahead`; false once closed.
     fn take(&self, bytes: usize, ahead: usize) -> bool {
         let Ok(mut held) = self.held.lock() else {
             return false;
         };
-        while !held.1 && held.0 > 0 && held.0 + bytes > ahead {
+        while !held.1 && held.0 > 0 && held.0.saturating_add(bytes) > ahead {
             match self.room.wait(held) {
                 Ok(guard) => held = guard,
                 Err(_) => return false,
             }
         }
+        if held.1 {
+            return false;
+        }
         held.0 += bytes;
-        !held.1
+        true
     }
 
     fn release(&self, bytes: usize) {
@@ -358,6 +363,27 @@ impl Gate {
         }
         self.room.notify_all();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stopping_wakes_a_full_composition_stream() {
+    let parent = crate::cancellation::Cancellation::default();
+    let stop = parent.child();
+    let gate = Gate::new();
+    let _wake = gate.wake_on_stop(&stop);
+    assert!(gate.take(10, 10));
+    std::thread::scope(|scope| {
+        let (result, done) = std::sync::mpsc::sync_channel(1);
+        let gate = &gate;
+        scope.spawn(move || result.send(gate.take(1, 10)).unwrap());
+        parent.cancel();
+        assert!(
+            !done
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+        );
+    });
 }
 
 /// About what a decoded piece holds, from the bytes it was decoded from: a

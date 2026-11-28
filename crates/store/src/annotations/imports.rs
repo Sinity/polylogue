@@ -1,5 +1,6 @@
 //! How an import arrived is kept separate from an annotation's immutable authorship.
 use super::*;
+use crate::encoding::Columns as _;
 use polylogue_model::authored::ImportAttribution;
 
 pub(crate) fn contains(conn: &Connection, id: &str, ingress: &ImportAttribution) -> Result<bool> {

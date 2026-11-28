@@ -78,6 +78,68 @@ fn a_session_without_a_title_is_named_by_its_first_prompt() {
 }
 
 #[test]
+fn the_first_prompt_still_decides_the_title_after_a_checkpoint() {
+    for first in [
+        None,
+        Some("<fork-boilerplate>Continue the work</fork-boilerplate>"),
+    ] {
+        let mut before = bash("a", 1, 1_000, "true", true, "");
+        if let Some(first) = first {
+            before.extend(prose("a", 2, 2_000, first));
+        }
+        let after = prose("a", 3, 3_000, "The next prompt");
+        let mut resumed = WriterArchive::new();
+        resumed.write("a", before.clone());
+        assert!(!resumed.rows("SELECT rows FROM summary_resume").is_empty());
+        resumed.restart();
+        resumed.write("a", after.clone());
+
+        let mut uninterrupted = WriterArchive::new();
+        before.extend(after);
+        uninterrupted.write("a", before);
+        let expected = if first.is_none() {
+            json!({"prompt_title": "The next prompt"})
+        } else {
+            json!({"prompt_title": null})
+        };
+        assert_eq!(
+            one(&uninterrupted, "SELECT prompt_title FROM session"),
+            expected
+        );
+        assert_eq!(one(&resumed, "SELECT prompt_title FROM session"), expected);
+    }
+}
+
+#[test]
+fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
+    let mut w = WriterArchive::new();
+    w.write(
+        "a",
+        prose("a", 1, 1_000, "<fork-boilerplate>Resume</fork-boilerplate>"),
+    );
+    w.write("a", prose("a", 2, 2_000, "A later prompt"));
+    let conn =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    // A version-seven fold could forget the untitled prompt at a checkpoint.
+    conn.execute_batch(
+        "UPDATE summary_resume SET state=CAST(json_set(CAST(state AS TEXT),'$.title',NULL) AS BLOB);
+         UPDATE summary_state SET version='7' WHERE name='title';
+         UPDATE meta SET value=json_set(value,'$.title','7') WHERE key='summary_versions';
+         UPDATE session SET prompt_title='A later prompt';",
+    )
+    .unwrap();
+    drop(conn);
+
+    w.restart();
+    assert_eq!(w.writer.derive().unwrap(), 1);
+    assert_eq!(
+        one(&w, "SELECT prompt_title FROM session"),
+        json!({"prompt_title": null})
+    );
+    assert_eq!(w.writer.derive().unwrap(), 0);
+}
+
+#[test]
 fn a_session_takes_its_repository_from_the_nearest_lookup() {
     let mut w = WriterArchive::new();
     let mut s = Session::new(sid("a"), SessionKind::Main);

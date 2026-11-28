@@ -5,6 +5,9 @@
 //! The generator writes main session files, some of which resume an earlier
 //! session and so begin with a byte-identical copy of its first records.
 
+mod generate;
+mod oracle;
+
 use polylogue_model::{SessionId, bundle::Record};
 use polylogue_store::{Archive, Reader};
 use polylogue_testkit::{
