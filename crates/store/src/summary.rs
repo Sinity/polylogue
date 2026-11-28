@@ -622,6 +622,11 @@ impl<'a> Pass<'a> {
                      WHERE t.result_message_id = ?1 AND t.session_pk = ?2
                      ORDER BY m.session_order, m.id LIMIT 1",
                 )?;
+                let mut event = snapshot.prepare_cached(
+                    "SELECT session_order, id
+                     FROM event WHERE after_message_id = ?1 AND session_pk = ?2
+                     ORDER BY session_order, id LIMIT 1",
+                )?;
                 let marked = output
                     .duplicates
                     .iter()
@@ -637,6 +642,14 @@ impl<'a> Pass<'a> {
                         // A repeated reply changes whether its parent is a branch point.
                         if repeat && let (Some(order), Some(id)) = (parent_order, parent) {
                             from = from.min(Key::message(&order, &id));
+                        }
+                        // A hidden or revealed anchor changes where its events go.
+                        if repeat
+                            && let Some((order, id)) = event
+                                .query_row(params![id, pk], |r| <(Vec<u8>, String)>::try_from(r))
+                                .optional()?
+                        {
+                            from = from.min(Key::event(&order, &id));
                         }
                         // A call's fold reads whether its result is on the active path.
                         if let Some((order, id)) = call

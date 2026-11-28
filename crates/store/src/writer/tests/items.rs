@@ -703,6 +703,123 @@ fn hook_event(at: i64, range: (u64, u64)) -> polylogue_model::Event {
 }
 
 #[test]
+fn transcript_uses_event_time_until_its_anchor_is_shown() {
+    use polylogue_model::read::EntryKey;
+
+    let w = test_archive();
+    let timed_message = |id, session, at| {
+        let mut m = text_message(id, session, Role::User, id, None);
+        m.at = Timestamp::from_unix_ms(at);
+        m
+    };
+    let open = batch(
+        "messages",
+        Route::Live,
+        0,
+        vec![
+            row(10, timed_message("first", "s", 10_000)),
+            row(20, timed_message("second", "s", 20_000)),
+            row(30, timed_message("foreign", "other", 30_000)),
+        ],
+        &["s", "other"],
+    );
+    w.store_reading(open, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+
+    let mut early = hook_event(5_000, (1, 2));
+    early.after = Some(MessageId::parse("claude-code:late").unwrap());
+    let mut foreign = hook_event(15_000, (2, 3));
+    foreign.after = Some(MessageId::parse("claude-code:foreign").unwrap());
+    let mut unknown = hook_event(0, (3, 4));
+    unknown.at = None;
+    unknown.at_quality = polylogue_model::TimeQuality::Unknown;
+    unknown.after = Some(MessageId::parse("claude-code:missing").unwrap());
+    let mut events = batch("events", Route::Live, 0, Vec::new(), &["s"]);
+    events.parse[0].output.events = vec![early, foreign, unknown];
+    for (n, id) in ["early-event", "foreign-event", "unknown-event"]
+        .into_iter()
+        .enumerate()
+    {
+        events.parse[0].output.event_ids.insert(n, id.into());
+    }
+    w.store_reading(events, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+
+    let units = || {
+        stored(&w, "s")
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry.key {
+                EntryKey::Message {
+                    message,
+                    block: None,
+                } => Some(message.native().to_string()),
+                EntryKey::Message { .. } => None,
+                EntryKey::Event { event } => Some(event),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        units(),
+        [
+            "early-event",
+            "first",
+            "foreign-event",
+            "second",
+            "unknown-event"
+        ]
+    );
+
+    let mut reveal = batch(
+        "capture",
+        Route::Capture,
+        0,
+        vec![row(10, timed_message("late", "s", 30_000))],
+        &["s"],
+    );
+    reveal.input.format = "browser-capture".into();
+    w.store_reading(reveal, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    assert_eq!(
+        units(),
+        [
+            "first",
+            "foreign-event",
+            "second",
+            "late",
+            "early-event",
+            "unknown-event"
+        ]
+    );
+
+    let mut exported = timed_message("exported", "s", 40_000);
+    exported.blocks = vec![Block::Text {
+        text: "late".into(),
+    }];
+    let export = batch(
+        "messages",
+        Route::Live,
+        100,
+        vec![row(110, exported)],
+        &["s"],
+    );
+    w.store_reading(export, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    // The archive now shows the other reading of the same turn.
+    assert_eq!(
+        units(),
+        [
+            "early-event",
+            "first",
+            "foreign-event",
+            "second",
+            "exported",
+            "unknown-event"
+        ]
+    );
+}
+
+#[test]
 fn long_session_append_visits_only_suffix() {
     let w = test_archive();
     // 300 timed messages, with hook lines between them, in one reading.

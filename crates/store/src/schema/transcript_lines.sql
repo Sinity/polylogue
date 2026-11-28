@@ -9,8 +9,8 @@ CREATE TABLE transcript_line (
   source_key        BLOB,                   -- on the first line of a message version or an event: its identity
   message_pk        INTEGER,                -- on a message version's first line: the message
   event_pk          INTEGER,                -- on an event's line: the event
-  time_bound        INTEGER,                -- on a message version's first line: the latest message time up to it,
-                                            --   the session's first message aside; places events that name no message
+  time_bound        INTEGER,                -- on a message version's first line: the latest message time up to it;
+                                            --   places events without a displayed anchor
   row_key           BLOB,                   -- on a unit's first line: its row's key in session order (summary/fold.rs,
                                             --   `Key`) when the line was written; a change at or before it reaches the unit
   body              BLOB NOT NULL,          -- the model IndexEntry, compact and without what the row,
