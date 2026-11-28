@@ -206,6 +206,50 @@ proptest! {
     }
 }
 
+#[test]
+fn repeated_content_keeps_its_occurrence_at_each_line_boundary() {
+    let cases: [(&str, &str, &[u8], &[&str]); 3] = [
+        (
+            "claude-code",
+            ".claude/projects/p/s5.jsonl",
+            include_bytes!("fixtures/claude-code.jsonl"),
+            &["0", "1", "2"],
+        ),
+        (
+            "codex",
+            ".codex/sessions/2026/03/02/rollout-2026-03-02T10-00-00-019a0000-0000-7000-8000-000000000060.jsonl",
+            include_bytes!("fixtures/codex.jsonl"),
+            &["0", "0", "1", "1", "2"],
+        ),
+        (
+            "grok-cli",
+            ".grok/sessions/%2Fwork%2Fproject/repeat/chat_history.jsonl",
+            include_bytes!("fixtures/grok-cli.jsonl"),
+            &["0", "0", "1", "1", "2"],
+        ),
+    ];
+    for (origin, path, bytes, expected_occurrences) in cases {
+        let parser = open(origin, Path::new(path));
+        let steps = settled(&parse_in_steps(&parser, bytes, &[]));
+        let occurrences = steps
+            .iter()
+            .flat_map(|step| &step.output.messages)
+            .filter(|row| row.id_kind == polylogue_model::IdKind::Content)
+            .map(|row| row.message.id.native().as_str().rsplit_once('-').unwrap().1)
+            .collect::<Vec<_>>();
+        assert_eq!(occurrences, expected_occurrences, "{origin}");
+
+        let whole = reading(&steps);
+        let ends: Vec<usize> = (1..bytes.len())
+            .filter(|&i| bytes[i - 1] == b'\n')
+            .collect();
+        for cuts in ends.iter().map(|&end| vec![end]).chain([ends.clone()]) {
+            let divided = reading(&settled(&parse_in_steps(&parser, bytes, &cuts)));
+            assert_eq!(divided, whole, "{origin} cut at {cuts:?}");
+        }
+    }
+}
+
 /// The rows a step holds that end within `end`, as values.
 fn ranged_rows(step: &Step, end: u64) -> Vec<Json> {
     let out = &step.output;
