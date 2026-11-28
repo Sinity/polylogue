@@ -177,24 +177,36 @@
 
   // Message identity catches branch changes even when the rendered text is
   // identical. The surrounding page, including its menus, is not a message.
-  const MESSAGE = "[data-message-id]";
+  const MESSAGE_ID_ATTRIBUTES = ["data-message-id", "data-chatgpt-selection-message-id", "data-dil-message-id"];
+  const SEARCH_MESSAGE_IDS = "data-chatgpt-search-message-ids";
+  const MESSAGE_ATTRIBUTES = [...MESSAGE_ID_ATTRIBUTES, SEARCH_MESSAGE_IDS];
+  const MESSAGE_BODY = MESSAGE_ID_ATTRIBUTES.map((attribute) => `[${attribute}]`).join(", ");
+  const MESSAGE = `${MESSAGE_BODY}, [${SEARCH_MESSAGE_IDS}]`;
+  const MESSAGE_IN_MAIN = `main :is(${MESSAGE})`;
 
   function shownMessages() {
-    return Array.from(document.querySelectorAll(`main ${MESSAGE}`), (message) => [
-      message.getAttribute("data-message-id"), message.innerText ?? message.textContent,
-    ]);
+    const shown = [];
+    for (const message of document.querySelectorAll(MESSAGE_IN_MAIN)) {
+      // The search wrapper identifies prompts. For answers it can wrap the
+      // text and its controls, so use the marked message body inside it.
+      if (message.parentElement.closest(MESSAGE_BODY)) continue;
+      if (!message.matches(MESSAGE_BODY) && message.querySelector(MESSAGE_BODY)) continue;
+      const id = MESSAGE_ATTRIBUTES.map((attribute) => message.getAttribute(attribute)).find(Boolean);
+      shown.push([id, message.innerText ?? message.textContent]);
+    }
+    return shown;
   }
 
   function messageChanged({ target, addedNodes, removedNodes, type }) {
     if (type === "attributes") return Boolean(target.closest("main"));
     const element = target instanceof Element ? target : target.parentElement;
-    return Boolean(element?.closest(`main ${MESSAGE}`)) ||
+    return Boolean(element?.closest(MESSAGE_IN_MAIN)) ||
       [...addedNodes, ...removedNodes].some((node) =>
         node instanceof Element && (node.matches(MESSAGE) || node.querySelector(MESSAGE)));
   }
 
   globalThis.polylogueProvider = {
     name: "chatgpt", conversationId, temporary, currentConversation, fetchConversation, list, fetchFile, generating,
-    shownMessages, messageChanged, messageAttributes: ["data-message-id"],
+    shownMessages, messageChanged, messageAttributes: MESSAGE_ATTRIBUTES,
   };
 })();
