@@ -276,7 +276,7 @@ describe("the shared page script", () => {
     expect(sent[1].reason).toBe("changed");
   }, 20_000);
 
-  it("captures an early same-length edit once and ignores an unrelated menu", async () => {
+  it.each(["message IDs", "search and selection markers"])("captures a same-length ChatGPT edit with %s", async (layout) => {
     const url = "https://chatgpt.com/c/c1";
     const tab = { id: 1, url };
     const nativeUrl = "https://chatgpt.com/backend-api/conversation/c1";
@@ -286,10 +286,18 @@ describe("the shared page script", () => {
       second: { message: { id: "m2", author: { role: "assistant" }, content: { parts: [tail] } } },
     } });
     const routes = Object.fromEntries([chatgptSession, [nativeUrl, [200, snapshot("first")]]]);
+    const menu = '<div role="menu" id="menu"></div>';
+    const messages = layout === "message IDs"
+      ? `<p id="early" data-message-id="m1">first</p><p data-message-id="m2">${tail}</p>${menu}`
+      : `<div data-chatgpt-search-message-ids="m1"><div data-user-message-bubble="true"><p id="early">first</p></div></div>
+         <div data-chatgpt-search-message-ids="reasoning,m2">
+           <div data-chatgpt-selection-message-id="m2"><div data-dil-message-id="m2"><p>${tail}</p></div></div>${menu}
+         </div>`;
     const { window, sent, fetched } = page(url, ["content/chatgpt.js"], {
       routes,
-      html: `<main><p data-message-id="m1">first</p><p data-message-id="m2">${tail}</p><div role="menu" id="menu"></div></main>`,
+      html: `<main>${messages}</main>`,
     });
+    expect(window.polylogueProvider.shownMessages()).toEqual([["m1", "first"], ["m2", tail]]);
     const stored = [];
     const chrome = fakeChrome({ tabs: [tab], operations: {
       capture: (bytes) => { stored.push(json(bytes)); return { json: { new: true } }; },
@@ -326,7 +334,7 @@ describe("the shared page script", () => {
       const original = (await chrome.storage.local.get(shown))[shown];
 
       routes[nativeUrl][1] = snapshot("other");
-      window.document.querySelector('[data-message-id="m1"]').firstChild.data = "other";
+      window.document.getElementById("early").firstChild.data = "other";
       await settle();
       expect(sent.filter((message) => message.type === "polylogue.changed").map((message) => message.reason)).toEqual(["opened", "changed"]);
       await until(() => stored.length === 2, "both native snapshots to be archived");
