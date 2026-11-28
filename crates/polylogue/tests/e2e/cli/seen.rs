@@ -227,12 +227,11 @@ fn raw_bundle_after_seen_exports_matching_source_records() {
         ],
     );
     assert!(exported.status.success(), "{exported:?}");
-    let records = std::fs::read_to_string(Path::new(&destination).join("records.jsonl")).unwrap();
-    let mut records = records
-        .lines()
-        .map(|line| serde_json::from_str::<Record>(line).unwrap());
-    let Some(Record::Manifest(manifest)) = records.next() else {
-        panic!("manifest leads the export");
+    let destination = Path::new(&destination);
+    let Record::Manifest(manifest) =
+        serde_json::from_slice(&std::fs::read(destination.join("manifest.json")).unwrap()).unwrap()
+    else {
+        panic!("the directory bundle has its own manifest");
     };
     manifest.validate().unwrap();
     assert_eq!((manifest.counts.messages, manifest.counts.events), (1, 1));
@@ -240,7 +239,10 @@ fn raw_bundle_after_seen_exports_matching_source_records() {
         manifest.read_position.index_instance,
         position.index_instance
     );
+    let records = std::fs::read_to_string(destination.join("records.jsonl")).unwrap();
     let source: Vec<_> = records
+        .lines()
+        .map(|line| serde_json::from_str::<Record>(line).unwrap())
         .filter(|record| matches!(record, Record::Message(_) | Record::Event(_)))
         .collect();
     assert_eq!(
