@@ -103,7 +103,12 @@
       {
         "end": 875,
         "message": {
-          "at": "2026-01-01T01:00:02Z",
+          "attrs": {
+          "code_languages": [
+            {"block": 0, "language": "python"}
+          ]
+        },
+        "at": "2026-01-01T01:00:02Z",
           "blocks": [
             {
               "text": "print(1)",

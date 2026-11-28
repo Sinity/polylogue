@@ -527,6 +527,8 @@ fn a_subagents_copied_history_is_stored_once_in_the_parent() {
     ];
     let mut parser_state = ParserState::default();
     let step = run(&rollout(), &mut parser_state, &jsonl(&records), 0).unwrap();
+    let settled = crate::chain_names::tests::settled(&[step]);
+    let step = &settled[0];
     assert_eq!(
         step.output.prefix_copies,
         [polylogue_model::PrefixCopy {
@@ -535,10 +537,11 @@ fn a_subagents_copied_history_is_stored_once_in_the_parent() {
             explicit_members: false,
         }]
     );
-    let msgs = final_messages(std::slice::from_ref(&step));
-    let placed: Vec<_> = msgs
+    let placed: Vec<_> = step
+        .output
+        .messages
         .iter()
-        .map(|message| (message.text(), message.session.native().as_str()))
+        .map(|row| (row.message.text(), row.message.session.native().as_str()))
         .collect();
     assert_eq!(
         placed,

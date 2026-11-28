@@ -712,6 +712,27 @@ impl Rollout {
                 },
             );
         }
+        let mut attrs = BTreeMap::new();
+        if ty == "message" {
+            let code_languages: Vec<_> = item
+                .array("content")
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(block, part)| {
+                    if part.str("type") != Some("code") || part.str("code").is_none() {
+                        return None;
+                    }
+                    let language = part
+                        .str("language")
+                        .filter(|language| !language.is_empty())?;
+                    Some(serde_json::json!({"block": block, "language": language}))
+                })
+                .collect();
+            if !code_languages.is_empty() {
+                attrs.insert("code_languages".into(), Json::Array(code_languages));
+            }
+        }
         let message = {
             let (at, time_accuracy) = crate::time::parts(at);
             Message {
@@ -732,7 +753,7 @@ impl Rollout {
                 stop_reason: None,
                 reported_cost_usd: None,
                 duration_ms: None,
-                attrs: Default::default(),
+                attrs,
                 production: Production {
                     phase: item
                         .str("phase")
