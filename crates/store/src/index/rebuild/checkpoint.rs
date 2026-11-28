@@ -234,6 +234,16 @@ impl ParseCheckpoints {
         self.last_input.as_deref()
     }
 
+    /// The number and stored bytes of the validated chain outcomes.
+    pub fn reading_totals(&self) -> (u64, u64) {
+        self.by_input
+            .values()
+            .flat_map(HashMap::values)
+            .fold((0, 0), |(chains, bytes), reading| {
+                (chains + 1, bytes + reading.length)
+            })
+    }
+
     /// A sealed reading or its permanent failure. No entry leaves it due.
     pub fn reading(
         &self,

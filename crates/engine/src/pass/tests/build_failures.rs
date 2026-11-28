@@ -104,3 +104,110 @@ fn a_parser_panic_in_the_build_fails_the_chain_with_its_message() {
     );
     assert_eq!(pass.errors[0].message, reason);
 }
+
+/// Stops the engine while its loaded rows and assembly streams are sealed.
+fn stop_after_load(home: &ClaudeHome) -> polylogue_store::archive::writer::Position {
+    let (mut engine, lock) = home.engine(1 << 20);
+    engine.config.workers = 1;
+    engine.config.reads_sources = false;
+    let archive = engine.archive.clone();
+    let position = engine.writer().archive().committed_position();
+    fault::arm("index.build.after_load", "", Action::Hold, 0, 1);
+    let build = std::thread::spawn(move || {
+        let result = engine.build_index();
+        drop(engine);
+        drop(lock);
+        result
+    });
+    let sealed = fault::wait_held_within(Duration::from_secs(30));
+    archive.stop().cancel();
+    fault::release();
+    let stopped = build.join().unwrap();
+    fault::clear();
+    assert!(sealed, "{stopped:?}");
+    assert!(matches!(
+        stopped,
+        Err(EngineError::Store(polylogue_store::StoreError::Stopped))
+    ));
+    position
+}
+
+#[test]
+fn a_sealed_load_skips_planning_while_new_commits_wait_for_the_installed_index() {
+    let home = stored_and_unbuilt("retained");
+    let cut = stop_after_load(&home);
+    let (mut engine, _lock) = home.engine(1 << 20);
+    engine.config.reads_sources = false;
+    let late = home.file("late.jsonl");
+    std::fs::write(&late, claude_user("late", "late", "after the cut")).unwrap();
+    let import = engine
+        .import_with_options(
+            &[late],
+            &crate::ImportOptions {
+                origin: Some("claude-code".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(import.position > cut);
+    assert!(matches!(
+        import.readable,
+        crate::Readable::AfterBuild { .. }
+    ));
+
+    fault::arm("read.chains_behind_index", "All:[", Action::Fail, 0, 1);
+    fault::arm("index.build.loading", "", Action::Fail, 0, 1);
+    fault::arm("parse", "", Action::Fail, 0, 1);
+    let resumed = engine.build_index();
+    fault::clear();
+    let (pass, _) = resumed.unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert_eq!(pass.bytes_read, 0);
+    assert_eq!(home.texts("retained"), ["first body"]);
+    assert!(home.texts("late").is_empty());
+    let caught_up = engine.run_pass().unwrap();
+    assert!(caught_up.errors.is_empty(), "{caught_up:?}");
+    assert_eq!(home.texts("late"), ["after the cut"]);
+}
+
+#[test]
+fn a_damaged_parse_group_revokes_the_load_and_returns_to_planning() {
+    let home = stored_and_unbuilt("damaged");
+    stop_after_load(&home);
+    let group = home
+        .root
+        .join("index-rebuild/parsed/group-00000000/group.json");
+    std::fs::write(group, b"{}").unwrap();
+    let (mut engine, _lock) = home.engine(1 << 20);
+    engine.config.reads_sources = false;
+    fault::arm("read.chains_behind_index", "All:[", Action::Record, 0, 10);
+    let resumed = engine.build_index();
+    let pages = fault::recorded("read.chains_behind_index");
+    fault::clear();
+    let (pass, _) = resumed.unwrap();
+    assert_eq!(pages.len(), 1, "{pages:?}");
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert!(pass.bytes_read > 0);
+    assert_eq!(home.texts("damaged"), ["first body"]);
+}
+
+#[test]
+fn a_sealed_load_with_an_outstanding_failure_still_records_its_receipt() {
+    let home = stored_and_unbuilt("failed");
+    fault::arm("parse", "failed.jsonl", Action::Panic, 0, 1);
+    stop_after_load(&home);
+    let (mut engine, _lock) = home.engine(1 << 20);
+    engine.config.reads_sources = false;
+    fault::arm("index.build.loading", "", Action::Fail, 0, 1);
+    let resumed = engine.build_index();
+    fault::clear();
+    let (pass, _) = resumed.unwrap();
+    let reason = format!(
+        "panicked: injected panic at parse ({})",
+        home.file("failed.jsonl").display()
+    );
+    assert_eq!(pass.errors.len(), 1, "{pass:?}");
+    assert_eq!(pass.errors[0].message, reason);
+    assert_eq!(pass.bytes_read, 0);
+    assert_eq!(standing(&engine), [("failed".to_owned(), Some(reason))]);
+}
