@@ -232,14 +232,7 @@ impl Rebuild {
                 None => Ok(None),
             };
             match found {
-                Ok(Some((mut index, sealed))) => {
-                    // The old full-text files were written with syncs off.
-                    let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    crate::search::files::create(&tx, true)?;
-                    tx.commit()?;
-                    crate::search::files::sweep(&archive.root)?;
-                    (index, Some(sealed))
-                }
+                Ok(Some((index, sealed))) => (index, Some(sealed)),
                 Ok(None) => {
                     crate::archive::index_build::restart(archive, "the saved load did not match")?;
                     (crate::archive::index_build::open_writer(archive)?, None)
@@ -352,11 +345,23 @@ impl Rebuild {
     ) -> Result<()> {
         let sealed = self.sealed.take();
         let (indexes, after_stream) = self.prepare_indexes(sealed.is_none())?;
-        *search = Some(crate::text_rows::SearchFill::start(
-            &self.conn,
-            self.archive.memory_budget().search_fill_memory(),
-            self.archive.stop(),
-        )?);
+        let search_memory = self.archive.memory_budget().search_fill_memory();
+        *search = Some(if sealed.is_some() {
+            // The load is the only writer of these holder rows. Their
+            // maximum key was allocated before any assembly snapshot;
+            // AUTOINCREMENT gives later texts keys above it.
+            let text_through = self
+                .conn
+                .scalar("SELECT coalesce(max(text_id),0) FROM parse_text", [])?;
+            crate::text_rows::SearchFill::resume(
+                &mut self.conn,
+                search_memory,
+                self.archive.stop(),
+                text_through,
+            )?
+        } else {
+            crate::text_rows::SearchFill::start(&self.conn, search_memory, self.archive.stop())?
+        });
         let mut assembly = if sealed.is_some() {
             progress::Assembly::read(&self.conn)?
         } else {
@@ -413,6 +418,24 @@ impl Rebuild {
             crate::log!(info, "index: resumed after assembly");
         }
         crate::archive::index_build::remove_runs(&Paths::of(&self.archive.root))?;
+        let search = search
+            .as_mut()
+            .ok_or_else(|| StoreError::internal("a rebuild has no full-text fill"))?;
+        if assembly.finalized {
+            crate::log!(info, "index: resumed after finalizing the main index");
+            search.settle(&self.conn)?;
+        } else {
+            self.finish_index(&mut assembly, search)?;
+        }
+        self.stage(RebuildStage::FullText);
+        search.wait()
+    }
+
+    fn finish_index(
+        &mut self,
+        assembly: &mut progress::Assembly,
+        search: &mut crate::text_rows::SearchFill,
+    ) -> Result<()> {
         self.stage(RebuildStage::Indexing);
         // The runs are read: what is left of the rebuild is its file's
         // indexes and full text.
@@ -432,10 +455,7 @@ impl Rebuild {
             tx.execute_batch(crate::schema::SEARCH_TRIGGERS)?;
             tx.commit()?;
         }
-        search
-            .as_mut()
-            .ok_or_else(|| StoreError::internal("a rebuild has no full-text fill"))?
-            .settle(&self.conn)?;
+        search.settle(&self.conn)?;
         let started = Instant::now();
         self.conn.execute(
             "INSERT INTO tool_call_trigram(tool_call_trigram) VALUES ('rebuild')",
@@ -450,12 +470,8 @@ impl Rebuild {
             crate::fault::check("index.deferred", &self.archive.root.to_string_lossy())?;
         }
         self.finish_summaries()?;
-        self.take_in_archive()?;
-        self.stage(RebuildStage::FullText);
-        let search = search
-            .as_mut()
-            .ok_or_else(|| StoreError::internal("a rebuild has no full-text fill"))?;
-        search.wait()
+        self.take_in_archive(assembly)?;
+        crate::fault::check("index.build.after_finalization", "")
     }
 
     /// Drops the build file's indexes the load would have to keep in no
@@ -544,7 +560,7 @@ impl Rebuild {
     /// Takes in what the archive committed up to the rebuild's position
     /// that is not a chain's bytes: the text of alternates. The index writer
     /// follows the archive from that position once the file is installed.
-    fn take_in_archive(&mut self) -> Result<()> {
+    fn take_in_archive(&mut self, assembly: &mut progress::Assembly) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -554,6 +570,8 @@ impl Rebuild {
             crate::index::file::ARCHIVE_POSITION,
             self.position.0.to_string(),
         )?;
+        assembly.finalized = true;
+        assembly.record(&tx)?;
         tx.commit()?;
         Ok(())
     }

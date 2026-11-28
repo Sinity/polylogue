@@ -176,40 +176,43 @@ impl SearchFill {
     /// writer's connection to it), following the blocks it inserts, holding
     /// at most about `memory` bytes of texts at once.
     pub(crate) fn start(index: &Connection, memory: usize, parent: &Cancellation) -> Result<Self> {
+        let stop = parent.child();
+        let (files, entered) = read_files(index, None, &stop)?;
+        Self::start_on(index, memory, stop, files, entered)
+    }
+
+    /// Keeps committed entries from the exact sealed load. Later keys can
+    /// belong to different texts after a rollback or snapshot restore.
+    pub(crate) fn resume(
+        index: &mut Connection,
+        memory: usize,
+        parent: &Cancellation,
+        text_through: i64,
+    ) -> Result<Self> {
+        let stop = parent.child();
+        match read_files(index, Some(text_through), &stop) {
+            Ok((files, entered)) => Self::start_on(index, memory, stop, files, entered),
+            Err(error) if crate::index::file::invalid_index_data(&error) => {
+                crate::log!(info, "index: replacing saved full-text files: {error}");
+                crate::search::files::replace_build(index)?;
+                Self::start(index, memory, parent)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn start_on(
+        index: &Connection,
+        memory: usize,
+        stop: Cancellation,
+        files: Vec<Connection>,
+        entered: [Keys; 2],
+    ) -> Result<Self> {
         let build = index
             .path()
             .filter(|path| !path.is_empty())
             .map(std::path::PathBuf::from)
             .ok_or_else(|| StoreError::Invalid("a build file has no path".into()))?;
-        let paths = crate::search::files::paths(index)?
-            .ok_or_else(|| StoreError::Invalid("a build file names no full-text files".into()))?;
-        let stop = parent.child();
-        let mut entered = [Keys::default(), Keys::default()];
-        let mut files = Vec::with_capacity(FILES);
-        for path in &paths {
-            let file = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            // Nothing reads a build's files until it ends, and a build a
-            // crash interrupts is discarded with them.
-            file.pragma_update(None, "journal_mode", "memory")?;
-            file.pragma_update(None, "synchronous", "off")?;
-            file.pragma_update(None, "cache_size", -16_384)?;
-            file.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
-            let cancelled = stop.clone();
-            crate::cancellation::interrupt_on(&file, move || cancelled.check())?;
-            // A build started again in this process keeps what an earlier
-            // start entered.
-            for (bit, table) in [(0, "text_fts"), (1, "output_fts")] {
-                let ids: Vec<i64> =
-                    file.values(&format!("SELECT id FROM {table}_docsize WHERE id > 0"), [])?;
-                for id in ids {
-                    entered[bit].insert(id);
-                }
-            }
-            files.push(file);
-        }
         // Read-write only so SQLite may recover the build file's journal,
         // as the build's other readers may; it writes nothing.
         let reader = Connection::open_with_flags(
@@ -305,6 +308,65 @@ impl SearchFill {
         }
         result
     }
+}
+
+/// The durable FTS sizes also name the postings that committed. Read the
+/// keys and drop only those that can name different texts after recovery.
+fn read_files(
+    index: &Connection,
+    through: Option<i64>,
+    stop: &Cancellation,
+) -> Result<(Vec<Connection>, [Keys; 2])> {
+    let checking = Instant::now();
+    let mut files = crate::search::files::build_files(index, stop, through.is_some())?;
+    let mut entered = [Keys::default(), Keys::default()];
+    let mut kept = [0; 2];
+    for (n, file) in files.iter_mut().enumerate() {
+        for (bit, table) in [(0, "text_fts"), (1, "output_fts")] {
+            let mut select = file.prepare_cached(&format!(
+                "SELECT id FROM {table}_docsize WHERE id BETWEEN 1 AND ?1"
+            ))?;
+            let mut rows = select.query([through.unwrap_or(i64::MAX)])?;
+            while let Some(row) = rows.next()? {
+                let id = row.get(0)?;
+                if file_of(id) != n {
+                    return Err(StoreError::stored_data(
+                        "a full-text posting is in the wrong file",
+                    ));
+                }
+                entered[bit].insert(id);
+                kept[bit] += 1;
+            }
+            drop(rows);
+            drop(select);
+            if let Some(through) = through {
+                let sql =
+                    format!("SELECT id FROM {table}_docsize WHERE id > ?1 ORDER BY id LIMIT ?2");
+                loop {
+                    stop.check()?;
+                    let later: Vec<i64> = file.values(&sql, [through, SETTLE_ROWS])?;
+                    if later.is_empty() {
+                        break;
+                    }
+                    let tx = file.transaction()?;
+                    for id in later {
+                        write_entry(&tx, "main", table, id, None)?;
+                    }
+                    tx.commit()?;
+                }
+            }
+        }
+    }
+    if through.is_some() {
+        crate::log!(
+            info,
+            "index: checked saved full-text files in {:.1} s, retained {} prose and {} tool-output postings",
+            checking.elapsed().as_secs_f64(),
+            kept[0],
+            kept[1]
+        );
+    }
+    Ok((files, entered))
 }
 
 impl Drop for SearchFill {
@@ -604,6 +666,8 @@ impl Coordinator {
                         decoded = Some((group, groups::decode(&bodies[index])?));
                     }
                     let (_, body) = decoded.as_ref().expect("the group is decoded");
+                    #[cfg(feature = "faults")]
+                    crate::fault::check("search.build.fold_text", &id.to_string())?;
                     let (folded, _) = folded_text(groups::slice_decoded(body, start, length)?);
                     folded_bytes += folded.len();
                     batches[file_of(id)].push(Entry::Write { id, bits, folded });
@@ -714,11 +778,26 @@ fn fill_file(file: Connection, batches: &Receiver<Queued>, stop: &Cancellation) 
         written += batch.entries.len();
         drop(batch);
         if written >= COMMIT_ENTRIES || since.elapsed() >= COMMIT_TIME {
-            file.execute_batch("COMMIT; BEGIN")?;
+            commit_file(&file, written)?;
+            file.execute_batch("BEGIN")?;
             written = 0;
             since = Instant::now();
         }
         crate::timing::add(crate::timing::Stage::SearchIndex, started.elapsed());
+    }
+    commit_file(&file, written)?;
+    Ok(())
+}
+
+fn commit_file(file: &Connection, written: usize) -> Result<()> {
+    if written > 0 {
+        crate::fault::check(
+            "search.build.before_commit",
+            file.path()
+                .and_then(|path| std::path::Path::new(path).file_name())
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default(),
+        )?;
     }
     file.execute_batch("COMMIT")?;
     Ok(())

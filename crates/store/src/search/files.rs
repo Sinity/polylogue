@@ -14,8 +14,9 @@
 //! the fill threads until the build ends.
 
 use crate::ConnExt as _;
+use crate::cancellation::Cancellation;
 use crate::{Result, StoreError};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
 /// How many files hold an index's entries. Results do not depend on it.
@@ -27,6 +28,9 @@ pub(crate) const SCHEMA: &str = include_str!("../schema/search.sql");
 /// The meta key naming an index's directory of full-text files.
 const META: &str = "search_files";
 const ID: &str = "search_set";
+/// A private file created for durable fill transactions. Older builds
+/// wrote with their journals in memory and synchronization disabled.
+const BUILD_VERSION: u32 = 1;
 
 /// The value of [`META`] for an index held in memory: its files are
 /// in-memory databases attached to its one connection.
@@ -129,6 +133,9 @@ pub(crate) fn create(conn: &Connection, building: bool) -> Result<()> {
             "INSERT INTO search_file(id, number) VALUES (?1, ?2)",
             rusqlite::params![id, number],
         )?;
+        if building {
+            file.pragma_update(None, "user_version", BUILD_VERSION)?;
+        }
         drop(file);
         std::fs::File::open(path)?.sync_all()?;
     }
@@ -147,21 +154,112 @@ pub(crate) fn verify_identity(conn: &Connection) -> Result<()> {
     let id = crate::meta_get(conn, ID)?
         .ok_or_else(|| StoreError::stored_data("the index names no full-text set"))?;
     for number in 0..FILES {
-        let schema = schema(number);
-        let valid: bool = conn.scalar(
-            &format!(
-                "SELECT count(*) = 1 AND coalesce(min(id = ?1 AND number = ?2), 0)
-                      FROM {schema}.search_file"
-            ),
-            rusqlite::params![id, number],
-        )?;
-        if !valid {
-            return Err(StoreError::stored_data(format!(
-                "full-text file {number} does not belong at that position in the index"
-            )));
-        }
+        verify_file(conn, &schema(number), &id, number)?;
     }
     Ok(())
+}
+
+fn verify_file(conn: &Connection, schema: &str, id: &str, number: usize) -> Result<()> {
+    let valid: bool = conn.scalar(
+        &format!(
+            "SELECT count(*) = 1 AND coalesce(min(id = ?1 AND number = ?2), 0)
+                  FROM {schema}.search_file"
+        ),
+        rusqlite::params![id, number],
+    )?;
+    if !valid {
+        return Err(StoreError::stored_data(format!(
+            "full-text file {number} does not belong at that position in the index"
+        )));
+    }
+    Ok(())
+}
+
+/// Opens files for private fill. An older snapshot can name files that
+/// have since been published. Keep those files with the serving index.
+pub(crate) fn build_files(
+    index: &Connection,
+    stop: &Cancellation,
+    recovering: bool,
+) -> Result<Vec<Connection>> {
+    let paths = paths(index)?
+        .ok_or_else(|| StoreError::stored_data("the build names no full-text files"))?;
+    let id = crate::meta_get(index, ID)?
+        .ok_or_else(|| StoreError::stored_data("the build names no full-text set"))?;
+    if recovering {
+        let path = main_path(index).expect("the build names files on disk");
+        let root = root_of(&path).expect("the build file has an archive root");
+        let installed = crate::index::file::Paths::of(root).index;
+        if installed.try_exists()? {
+            let served = Connection::open_with_flags(&installed, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            served.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+            if named(&served)? == named(index)? {
+                return Err(StoreError::stored_data(
+                    "the saved build names the installed index's full-text files",
+                ));
+            }
+        }
+    }
+    let mut files = Vec::with_capacity(FILES);
+    for (number, path) in paths.iter().enumerate() {
+        stop.check()?;
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(StoreError::stored_data(format!(
+                "full-text file {number} is not a file"
+            )));
+        }
+        let file = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        file.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+        let cancelled = stop.clone();
+        crate::cancellation::interrupt_on(&file, move || cancelled.check())?;
+        verify_file(&file, "main", &id, number)?;
+        if recovering {
+            let version: u32 = file.scalar("PRAGMA user_version", [])?;
+            if version != BUILD_VERSION {
+                return Err(StoreError::stored_data(
+                    "the saved full-text files did not use durable fill transactions",
+                ));
+            }
+            // Check the database's structure. The native journal proves
+            // atomic postings, sizes and totals without retokenizing texts.
+            let check: String = file.scalar("PRAGMA quick_check(1)", [])?;
+            if check != "ok" {
+                return Err(StoreError::stored_data(format!(
+                    "full-text file {number} failed SQLite's check: {check}"
+                )));
+            }
+        }
+        files.push(file);
+    }
+    for file in &files {
+        // Keep committed entries across a stop or a hot rollback journal.
+        // Publication switches these files to WAL with the main database.
+        let mode: String = file.scalar("PRAGMA journal_mode=persist", [])?;
+        if mode != "persist" {
+            return Err(StoreError::stored_data(
+                "a private full-text file could not use a rollback journal",
+            ));
+        }
+        file.pragma_update(None, "synchronous", "full")?;
+        file.pragma_update(None, "cache_size", -16_384)?;
+    }
+    Ok(files)
+}
+
+/// Gives a verified main database replacement files when its previous
+/// files did not survive or belonged to an older build format.
+pub(crate) fn replace_build(index: &mut Connection) -> Result<()> {
+    let path =
+        main_path(index).ok_or_else(|| StoreError::internal("the build file has no pathname"))?;
+    let root =
+        root_of(&path).ok_or_else(|| StoreError::internal("the build file has no archive root"))?;
+    let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    create(&tx, true)?;
+    tx.commit()?;
+    sweep(root)
 }
 
 /// Whether `conn` has its index's files attached.

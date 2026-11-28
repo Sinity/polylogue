@@ -2,11 +2,11 @@
 
 use super::load::Loaded;
 use super::worker::GroupKeys;
-use crate::Result;
 use crate::archive::writer::Position;
 use crate::cancellation::Cancellation;
 use crate::index::file::{self, Paths};
 use crate::sorted_runs::{Merger, RunChecksum};
+use crate::{Result, StoreError};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
@@ -42,16 +42,24 @@ pub(super) struct Assembly {
     pub streamed: u64,
     pub fallback: usize,
     pub finished: bool,
+    #[serde(default)]
+    pub finalized: bool,
 }
 
 impl Assembly {
     pub fn read(index: &Connection) -> Result<Self> {
         let saved: Option<String> = crate::meta_get(index, ASSEMBLY)?;
-        Ok(saved
+        let assembly: Self = saved
             .as_deref()
             .map(serde_json::from_str)
             .transpose()?
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if assembly.finalized && !assembly.finished {
+            return Err(StoreError::stored_data(
+                "the main index was finalized before assembly finished",
+            ));
+        }
+        Ok(assembly)
     }
 
     pub fn record(&self, index: &Connection) -> Result<()> {
