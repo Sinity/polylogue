@@ -208,7 +208,6 @@ pub(crate) trait Columns {
     fn id<T: StoredId>(&self, column: usize) -> rusqlite::Result<T>;
     fn optional_id<T: StoredId>(&self, column: usize) -> rusqlite::Result<Option<T>>;
     fn hash(&self, column: usize) -> rusqlite::Result<[u8; 32]>;
-    fn optional_hash(&self, column: usize) -> rusqlite::Result<Option<[u8; 32]>>;
     fn time_ms(&self, column: usize) -> rusqlite::Result<Timestamp>;
     fn optional_time_ms(&self, column: usize) -> rusqlite::Result<Option<Timestamp>>;
 }
@@ -265,11 +264,6 @@ impl Columns for rusqlite::Row<'_> {
     }
     fn hash(&self, column: usize) -> rusqlite::Result<[u8; 32]> {
         decode_hash(column, self.get(column)?)
-    }
-    fn optional_hash(&self, column: usize) -> rusqlite::Result<Option<[u8; 32]>> {
-        self.get::<_, Option<Vec<u8>>>(column)?
-            .map(|bytes| decode_hash(column, bytes))
-            .transpose()
     }
     fn time_ms(&self, column: usize) -> rusqlite::Result<Timestamp> {
         decode_time(column, self.get(column)?)
