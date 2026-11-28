@@ -1,0 +1,25 @@
+{
+  "sessions": [
+    {
+      "id": "chatgpt:native-occurrences",
+      "kind": "main",
+      "title": "Synthetic attachment occurrences",
+      "messages": [
+        {
+          "id": "chatgpt:node:9:duplicate:user-node",
+          "role": "user",
+          "at": 1,
+          "parent": null,
+          "text": "User image"
+        },
+        {
+          "id": "chatgpt:node:9:duplicate:assistant-node",
+          "role": "assistant",
+          "at": 2,
+          "parent": "chatgpt:node:9:duplicate:user-node",
+          "text": "Assistant image"
+        }
+      ]
+    }
+  ]
+}
