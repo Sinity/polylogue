@@ -51,7 +51,7 @@ Use `--watch` to rebuild on source changes and restart on success. A failed buil
 
 ## Measuring
 
-Use paired benchmarks on the same host and sample. Draw with `cargo xtask bench sample`, measure the first build with `cargo xtask bench run` and add `--incremental` to measure appends. Use `cargo xtask bench pair --a BASE=PATH --b CHANGE=PATH` with two prebuilt `first_build` executables. Use `cargo xtask bench estimate` to fit results from multiple sample sizes and `cargo xtask bench validate RESULT` to compare a prediction with a full result.
+Compare ingest changes on the same host and sample. Draw a sample with `cargo xtask bench sample` and measure a first build with `cargo xtask bench run`. Use `cargo xtask bench pair --a BASE=PATH --b CHANGE=PATH` with two prebuilt `first_build` executables. The pair alternates builds and limits each repetition with `--memory-max`. Read saved results with `cargo xtask bench runs` and `cargo xtask bench show`.
 
 Use `cargo xtask bench tails` for the last pages of archived sessions or `cargo xtask bench reads` for synthetic cold and warm reads. Choose where to keep benchmark manifests, sample copies, archives and reports with `--root DIR`. By default the location comes from `POLYLOGUE_BENCH_HOME` or the `polylogue-bench` directory under XDG data. See [Testing](testing.md#benchmarks) for figures to report.
 
@@ -87,7 +87,7 @@ services.polylogue = {
 
 Each archive gets a `polylogue-NAME` command and service sharing explicit archive and XDG paths. With several archives, set `defaultArchive` for the `polylogue`, `plg` and `plog` aliases. NixOS also requires an existing `user` and runs its commands with that account's home and configured XDG paths. Wrappers put the caller's Git first and supply their own when needed.
 
-Set `settings`, `sinex` and `signals` as described in [configuration](installing.md#configuration). Omitted settings use the binary defaults. Supply credential file paths. For deployments on Sinex the module requires the day setting to come from Sinex. Activation restarts services on a package change. Restart after a configuration-only change to apply it. Services use readiness notification, a watchdog and CPU and I/O weights below interactive work. After a storage failure or archive refusal the service stays stopped. Register hooks, MCP, the browser host and shell completion separately with [`polylogue install TARGET`](installing.md#installing).
+Set `settings`, `sinex` and `signals` as described in [configuration](installing.md#configuration). Omitted settings use the binary defaults. Supply credential file paths. For deployments on Sinex the module requires the day setting to come from Sinex. Activation restarts services on a package change. Restart after a configuration-only change to apply it. Services use readiness notification, a watchdog and CPU and I/O weights below interactive work. After a storage failure or archive refusal the service stays stopped. Register hooks, MCP and shell completion with [`polylogue install TARGET`](installing.md#installing). Home Manager can configure [browser native messaging](installing.md#deployment) for the selected archive.
 
 ## Host job runner
 
