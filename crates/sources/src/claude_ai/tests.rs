@@ -2,6 +2,16 @@ use super::*;
 use crate::parse::run_document;
 use serde_json::json;
 
+/// The rule as a file found at a location meets it: its first bytes alone.
+fn recognize(path: &std::path::Path, head: &[u8]) -> bool {
+    super::recognize(path, &crate::document::Head::new(head))
+}
+
+/// The rule as a file found at a location meets it: its first bytes alone.
+fn recognize_design(path: &std::path::Path, head: &[u8]) -> bool {
+    super::recognize_design(path, &crate::document::Head::new(head))
+}
+
 fn conv(messages: Vec<Json>) -> Json {
     json!({"uuid": "c1", "name": "Named", "summary": "", "created_at": "2026-01-01T00:00:00Z",
            "updated_at": "2026-01-01T00:10:00Z", "account": {"uuid": "acc"},
@@ -170,29 +180,36 @@ fn uploads_keep_name_size_and_extracted_text() {
 }
 
 #[test]
-fn a_message_without_a_uuid_keeps_its_identity_by_position() {
-    let at = |text: &str| {
-        let mut x = m("", "human", ROOT_PARENT, "2026-01-01T00:00:00Z", json!([]));
+fn messages_without_uuids_keep_content_ids_and_source_order() {
+    let at = |text: &str, time: &str| {
+        let mut x = m("", "human", ROOT_PARENT, time, json!([]));
         x.as_object_mut().unwrap().remove("uuid");
         x["text"] = json!(text);
         x
     };
-    let before = run(vec![conv(vec![at("draft"), at("second")])]);
-    let after = run(vec![conv(vec![at("edited draft"), at("second")])]);
-    let ids = |s: &crate::parse::Step| -> Vec<String> {
-        s.output
-            .messages
-            .iter()
-            .map(|r| r.message.id.to_string())
-            .collect()
-    };
-    assert_eq!(ids(&before), ["claude-ai:c1#0", "claude-ai:c1#1"]);
-    assert_eq!(
-        ids(&after),
-        ids(&before),
-        "an edit is a new version, not a new message"
-    );
-    assert_eq!(after.output.messages[0].message.text(), "edited draft");
+    let later = "2026-01-01T00:01:00Z";
+    let earlier = "2026-01-01T00:00:00Z";
+    let before = run(vec![conv(vec![at("draft", later), at("repeat", earlier)])]);
+    let after = run(vec![conv(vec![
+        at("edited draft", later),
+        at("repeat", earlier),
+        at("repeat", later),
+    ])]);
+    let before = before.output.messages;
+    let after = after.output.messages;
+    assert_eq!(before[0].message.text(), "draft");
+    assert_eq!(before[1].message.text(), "repeat");
+    assert_ne!(before[0].message.id, after[0].message.id);
+    assert_eq!(before[1].message.id, after[1].message.id);
+    let first = after[1]
+        .message
+        .id
+        .native()
+        .as_str()
+        .strip_suffix("-0")
+        .unwrap();
+    assert_eq!(after[2].message.id.native().as_str(), format!("{first}-1"));
+    assert!(after.iter().all(|row| row.id_kind == IdKind::Content));
 }
 
 #[test]
@@ -202,8 +219,14 @@ fn recognizers_tell_the_exports_apart() {
     let p = Path::new("/x.zip!/conversations.json");
     assert!(recognize(p, claude));
     assert!(!recognize(p, chatgpt));
-    assert!(!crate::chatgpt::recognize(p, claude));
-    assert!(crate::chatgpt::recognize(p, chatgpt));
+    assert!(!crate::chatgpt::recognize(
+        p,
+        &crate::document::Head::new(claude)
+    ));
+    assert!(crate::chatgpt::recognize(
+        p,
+        &crate::document::Head::new(chatgpt)
+    ));
     let d = Path::new("/x.zip!/design_chats/05c0.json");
     assert!(recognize_design(d, b"{\"uuid\": \"05c0\""));
     assert!(!recognize_design(
@@ -238,13 +261,17 @@ fn a_design_chat_delivers_the_bytes_of_its_inline_images() {
     "messages": [
         {"uuid": "m1", "role": "assistant", "created_at": "2026-01-01T00:00:30Z",
          "content": {"role": "assistant", "attachments": [], "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQID"}}
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQID"}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "invalid!!"}}
          ]}}
     ]});
     let step = run_document(&Design, &serde_json::to_vec(&chat).unwrap()).unwrap();
     assert_eq!(step.output.blobs.len(), 1);
     assert_eq!(step.output.blobs[0].bytes, vec![1, 2, 3]);
     assert_eq!(step.output.blobs[0].hash, BlobHash::of(&[1, 2, 3]));
+    let blocks = &step.output.messages[0].message.blocks;
+    assert!(matches!(&blocks[1], Block::Image(a)
+        if a.failure == Some(polylogue_model::AttachmentFailure::InvalidBase64) && a.blob.is_none()));
 }
 
 #[test]

@@ -27,7 +27,7 @@ fn otlp_disk_ordering_and_refused_prefix_stays_out_after_index_deletion() {
             .collect(),
     );
     let bad = wrap(vec![span(999, "refused prefix")]);
-    let repeated = wrap(vec![span(0, "later repeated history")]);
+    let repeated = wrap(vec![span(0, "message 0")]);
     fs::write(&original, format!("{good}\n{bad}!\n{repeated}\n")).unwrap();
     let expected;
     {

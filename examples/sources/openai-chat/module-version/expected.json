@@ -18,6 +18,7 @@
     "messages": [
       {
         "end": 44,
+        "id_kind": "content",
         "message": {
           "blocks": [
             {
@@ -25,16 +26,17 @@
               "type": "text"
             }
           ],
-          "id": "openai-chat:chat#0",
+          "id": "openai-chat:~e45454cf5b94e51de40625eef0877860abb7105709a37f1bcc9bca888ec8213d~user-35085b468aa12a8a-0",
           "prompt_kind": "prose",
           "role": "user",
-          "session": "openai-chat:chat",
+          "session": "openai-chat:~e45454cf5b94e51de40625eef0877860abb7105709a37f1bcc9bca888ec8213d",
           "at_quality": "unknown"
         },
         "offset": 1
       },
       {
         "end": 97,
+        "id_kind": "content",
         "message": {
           "blocks": [
             {
@@ -42,10 +44,10 @@
               "type": "text"
             }
           ],
-          "id": "openai-chat:chat#1",
-          "parent": "openai-chat:chat#0",
+          "id": "openai-chat:~e45454cf5b94e51de40625eef0877860abb7105709a37f1bcc9bca888ec8213d~assistant-eb3c5cd01c73026f-0",
+          "parent": "openai-chat:~e45454cf5b94e51de40625eef0877860abb7105709a37f1bcc9bca888ec8213d~user-35085b468aa12a8a-0",
           "role": "assistant",
-          "session": "openai-chat:chat",
+          "session": "openai-chat:~e45454cf5b94e51de40625eef0877860abb7105709a37f1bcc9bca888ec8213d",
           "at_quality": "unknown"
         },
         "offset": 45
@@ -53,7 +55,7 @@
     ],
     "sessions": [
       {
-        "id": "openai-chat:chat",
+        "id": "openai-chat:~e45454cf5b94e51de40625eef0877860abb7105709a37f1bcc9bca888ec8213d",
         "kind": "main",
         "started_quality": "unknown"
       }

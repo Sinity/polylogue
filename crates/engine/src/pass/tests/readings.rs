@@ -37,7 +37,9 @@ const fn origin(open: fn(&Path) -> Option<Parse>) -> OriginSpec {
             version: 1,
         }],
         name: "claude-code",
-        harness_prefixes: &[],
+        import: polylogue_sources::origin::Import::LAYOUT,
+        compressed_form_of: None,
+        local_references: None,
         support: Support::Parsed,
         arrival: Arrival::Live,
         route: polylogue_model::Route::Live,
@@ -175,7 +177,11 @@ fn chains_parse_together_and_continue_while_the_writer_is_blocked() {
     }
     w.append("a.jsonl", &claude_user("later", "a", "later text"));
     let live = engine
-        .live_plans(&HashSet::new(), &mut Pass::default())
+        .plan_live_paths(
+            &[w.file("a.jsonl")].into_iter().collect(),
+            &HashSet::new(),
+            &mut Pass::default(),
+        )
         .unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].path, w.file("a.jsonl"));
@@ -192,13 +198,21 @@ fn a_nested_live_scan_does_not_reschedule_a_reading_in_progress() {
     w.append("live.jsonl", &claude_user("two", "live", "second"));
     assert!(
         engine
-            .live_plans(&HashSet::new(), &mut Pass::default())
+            .plan_live_paths(
+                &[path.clone()].into_iter().collect(),
+                &HashSet::new(),
+                &mut Pass::default(),
+            )
             .unwrap()
             .is_empty()
     );
     engine.reparsing.remove(&path);
     let live = engine
-        .live_plans(&HashSet::new(), &mut Pass::default())
+        .plan_live_paths(
+            &[path.clone()].into_iter().collect(),
+            &HashSet::new(),
+            &mut Pass::default(),
+        )
         .unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].path, path);
@@ -250,6 +264,8 @@ fn a_committed_live_path_can_append_while_another_chain_is_still_parsing() {
     }
     let (mut engine, _lock) = engine(&w);
     assert!(engine.run_pass().unwrap().errors.is_empty());
+    engine.watcher =
+        Some(watch::Roots::new(&engine.config, crossbeam_channel::unbounded().0).unwrap());
     let behind = engine
         .reads
         .reader()
@@ -373,6 +389,8 @@ fn live_append_commits_before_waiting_chain_replacements() {
     }
     let (mut engine, _lock) = engine(&w);
     assert!(engine.run_pass().unwrap().errors.is_empty());
+    engine.watcher =
+        Some(watch::Roots::new(&engine.config, crossbeam_channel::unbounded().0).unwrap());
     engine.config.workers = 2;
     engine.config.live_every = Duration::ZERO;
     let behind = engine
@@ -542,7 +560,11 @@ fn live_append_commits_while_an_oversized_chain_waits_for_its_reply() {
     let commits = engine.writer.completion_commits();
     w.append("live.jsonl", &claude_user("later", "live", "live append"));
     let mut live = engine
-        .live_plans(&HashSet::new(), &mut Pass::default())
+        .plan_live_paths(
+            &[w.file("live.jsonl")].into_iter().collect(),
+            &HashSet::new(),
+            &mut Pass::default(),
+        )
         .unwrap();
     assert_eq!(live.len(), 1);
     let mut live = live.pop().unwrap();

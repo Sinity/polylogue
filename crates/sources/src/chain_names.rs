@@ -445,6 +445,26 @@ fn join<E>(
             }
             Stated::Message(index) => {
                 let row = &mut out.messages[index];
+                if row.response.is_some()
+                    && row.id_kind == polylogue_model::IdKind::Native
+                    && row.message.id.origin().as_str() == "claude-code"
+                    && (sessions.contains_key(&row.message.id)
+                        || earlier
+                            .session_of(&row.message.id)
+                            .map_err(SettleError::Lookup)?
+                            .is_some()
+                        || earlier
+                            .alias(&row.message.id)
+                            .map_err(SettleError::Lookup)?
+                            .flatten()
+                            .is_some())
+                {
+                    // A response key ties together distinct record UUIDs.
+                    // A repeated UUID already supplied its own blocks.
+                    removed[index] = true;
+                    reordered = true;
+                    continue;
+                }
                 if let Some(parent) = row.message.parent.take() {
                     row.message.parent = resolve(&names, earlier, parent)?;
                 }

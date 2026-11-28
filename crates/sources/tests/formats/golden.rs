@@ -24,8 +24,8 @@ fn run_case(origin: &str, dir: &Path) -> Result<(), String> {
         .find(|p| p.file_stem().is_some_and(|s| s == "input"))
         .ok_or("no input.* file")?;
     let input = fs::read(&input_file).map_err(|e| format!("input: {e}"))?;
-    let head = &input[..input.len().min(64)];
-    if !(spec.recognize)(path, head) {
+    let head = polylogue_sources::document::Head::new(&input[..input.len().min(64)]);
+    if !(spec.recognize)(path, &head) {
         return Err(format!("{} does not recognize {}", origin, path.display()));
     }
     let mut parser = (spec.open)(path).ok_or("origin does not open this path")?;
@@ -111,6 +111,114 @@ fn golden_cases() {
     }
     assert!(ran > 0, "no golden cases found");
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn tool_results_without_a_status_keep_the_body_and_an_unknown_outcome() {
+    use super::support::{blocks, jsonl, parse};
+    use serde_json::json;
+
+    let grok = jsonl(&[
+        json!({"type":"user","content":"Read a file."}),
+        json!({"type":"tool_result","tool_call_id":"grok-call","content":"Grok result."}),
+    ]);
+    let openai = serde_json::to_vec(&json!([
+        {"role":"user","content":"Read a file."},
+        {"role":"tool","tool_call_id":"openai-call","content":"OpenAI result."}
+    ]))
+    .unwrap();
+    let tool_message = json!([
+        {"role":"tool","parts":[{
+            "type":"tool_call_response","id":"otel-call","response":"OTel result."
+        }]}
+    ]);
+    let otel = serde_json::to_vec(&json!({
+        "resourceSpans":[{"scopeSpans":[{"spans":[{
+            "traceId":"4bf92f3577b34da6a3ce929d0e0e4736",
+            "spanId":"b7ad6b7169203331",
+            "name":"chat synthetic",
+            "startTimeUnixNano":"1735689601000000000",
+            "attributes":[
+                {"key":"gen_ai.operation.name","value":{"stringValue":"chat"}},
+                {"key":"gen_ai.conversation.id","value":{"stringValue":"synthetic"}},
+                {"key":"gen_ai.input.messages","value":{"stringValue":tool_message.to_string()}}
+            ]
+        }]}]}]
+    }))
+    .unwrap();
+    for (origin, path, bytes, call, output) in [
+        (
+            "grok-cli",
+            ".grok/sessions/%2Fwork%2Fproject/synthetic/chat_history.jsonl",
+            grok,
+            "grok-call",
+            "Grok result.",
+        ),
+        (
+            "openai-chat",
+            "chat.json",
+            openai,
+            "openai-call",
+            "OpenAI result.",
+        ),
+        (
+            "otel-genai",
+            "Downloads/otel/trace.json",
+            otel,
+            "otel-call",
+            "OTel result.",
+        ),
+    ] {
+        let parsed = parse(origin, path, &bytes);
+        let results = blocks(&parsed)
+            .into_iter()
+            .filter(|block| block["type"] == "tool_result")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results,
+            [&json!({
+                "type":"tool_result",
+                "call_id":call,
+                "outcome":{"kind":"unknown","reason":"status_field_unreadable"},
+                "output":output,
+            })],
+            "{origin}"
+        );
+    }
+}
+
+#[test]
+fn gemini_cli_reads_string_and_structured_content_parts_in_order() {
+    use super::support::{message, parse};
+    use serde_json::json;
+
+    let input = serde_json::to_vec(&json!({
+        "sessionId":"synthetic-gemini",
+        "messages":[
+            {"id":"plain","type":"user","content":["first", "second"]},
+            {"id":"parts","type":"gemini","content":[{"text":"structured"}, "then plain",
+                {"text":"structured again"}]}
+        ]
+    }))
+    .unwrap();
+    let parsed = parse(
+        "gemini-cli",
+        ".gemini/tmp/synthetic/chats/session-test.json",
+        &input,
+    );
+    assert_eq!(
+        message(&parsed, ":plain")["blocks"],
+        json!([
+            {"type":"text","text":"first\nsecond"}
+        ])
+    );
+    assert_eq!(
+        message(&parsed, ":parts")["blocks"],
+        json!([
+            {"type":"text","text":"structured\nthen plain\nstructured again"}
+        ])
+    );
+    assert_eq!(parsed["counts"]["unread_fields"], json!({}));
 }
 
 /// Objects with their keys in sorted order, however serde_json is built.

@@ -67,6 +67,18 @@ pub(crate) struct State {
     open: Vec<i64>,
 }
 
+impl State {
+    pub(super) fn offset_keys(&mut self, offset: i64) -> bool {
+        if offset == 0 || self.open.is_empty() {
+            return false;
+        }
+        for pk in &mut self.open {
+            *pk += offset;
+        }
+        true
+    }
+}
+
 impl Fold for Reasons {
     type State = State;
     const NAME: &'static str = "tool_calls";

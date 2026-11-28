@@ -2,16 +2,16 @@
 //! ([`crate::measure::time`]), folded over its own messages.
 //!
 //! The calculation adds across a settled message, one no interval crosses,
-//! so the fold holds the messages after its last settled one and settles
-//! them when its state is kept. A message or call that starts before the
-//! settled message cannot be added to what was settled: the run starts
-//! again from the first row. Which code calls count depends on whether the
-//! session holds a call run by a script, so the fold keeps the calculation
-//! both with and without them and chooses at the end.
+//! so the fold holds the clocks after its last settled message and settles
+//! them when its state is kept. Consecutive rows with no start clock
+//! contribute counts and ordering constraints. If a message or call starts
+//! before the settled message, the run starts again from the first row.
+//! Which code calls count depends on whether the session holds a call run
+//! by a script, so the fold keeps both calculations and chooses at the end.
 use super::Output;
 use super::fold::{CallRow, Context, Flow, Fold, MessageRow, SessionRow};
 use crate::Result;
-use crate::measure::time::{Message, Prefix, Rows, Tool, settled};
+use crate::measure::time::{Message, OrderKey, Prefix, TimeRow, Tool, UntimedRows, tool_time_key};
 use polylogue_model::derived::CLUSTER_GAP_MS;
 use serde::{Deserialize, Serialize};
 
@@ -33,25 +33,117 @@ pub(crate) struct State {
 #[derive(Default, Serialize, Deserialize)]
 struct Part {
     prefix: Prefix,
-    pending: Rows,
+    pending: Vec<Pending>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Pending {
+    Clocked {
+        key: OrderKey,
+        earliest_start: i64,
+        message: Message,
+        tools: Vec<Tool>,
+        placement: CallPlacement,
+    },
+    Untimed {
+        rows: UntimedRows,
+        placement: CallPlacement,
+    },
+}
+
+/// Calls constrain the settlement boundary even without start clocks.
+#[derive(Default, Serialize, Deserialize)]
+struct CallPlacement {
+    furthest_result: Option<OrderKey>,
+    /// An unpaired call in or after the latest model message of these rows.
+    waiting: bool,
+}
+
+impl CallPlacement {
+    fn add(&mut self, call: &CallRow) {
+        self.waiting |= !call.paired;
+        if let Some(result) = &call.result
+            && self
+                .furthest_result
+                .as_ref()
+                .is_none_or(|(order, id)| (&result.order, &result.id) > (order, id))
+        {
+            self.furthest_result = Some((result.order.clone(), result.id.clone()));
+        }
+    }
+}
+
+impl Pending {
+    fn calculation(&self) -> TimeRow<'_> {
+        match self {
+            Self::Clocked { message, tools, .. } => TimeRow::Message(message, tools),
+            Self::Untimed { rows, .. } => TimeRow::Untimed(rows),
+        }
+    }
+
+    fn model(&self) -> bool {
+        match self {
+            Self::Clocked { message, .. } => message.author == "model",
+            Self::Untimed { rows, .. } => rows.model,
+        }
+    }
+
+    fn placement(&self) -> &CallPlacement {
+        match self {
+            Self::Clocked { placement, .. } | Self::Untimed { placement, .. } => placement,
+        }
+    }
+
+    fn earliest_start(&self) -> Option<i64> {
+        match self {
+            Self::Clocked { earliest_start, .. } => Some(*earliest_start),
+            Self::Untimed { .. } => None,
+        }
+    }
 }
 
 impl Part {
     /// Adds a message, with the calls `counted` keeps; whether its rows
     /// start before what is settled.
     fn add(&mut self, m: &MessageRow, counted: impl Fn(&CallRow) -> bool) -> Flow {
-        let settled_at = self.prefix.end.as_ref().map(|(_, at)| *at);
-        let starts =
+        let earliest_start =
             m.at.into_iter()
-                .chain(m.calls.iter().filter(|c| counted(c)).filter_map(|c| c.at));
-        if let Some(at) = settled_at
-            && starts.into_iter().any(|start| start < at)
+                .chain(m.calls.iter().filter(|c| counted(c)).filter_map(|c| c.at))
+                .min();
+        let Some(earliest_start) = earliest_start else {
+            if !matches!(self.pending.last(), Some(Pending::Untimed { .. })) {
+                self.pending.push(Pending::Untimed {
+                    rows: UntimedRows::default(),
+                    placement: CallPlacement::default(),
+                });
+            }
+            let Some(Pending::Untimed { rows, placement }) = self.pending.last_mut() else {
+                unreachable!("an untimed row is last");
+            };
+            if m.written_by == "model" {
+                placement.waiting = false;
+            }
+            rows.add_message(
+                &m.written_by,
+                m.prompt_kind.as_deref(),
+                m.stop_reason.as_deref(),
+            );
+            for call in m.calls.iter().filter(|c| counted(c)) {
+                rows.add_call(call.paired);
+                placement.add(call);
+            }
+            return Flow::Continue;
+        };
+        if self
+            .prefix
+            .end
+            .as_ref()
+            .is_some_and(|(_, at)| earliest_start < *at)
         {
             return Flow::Restart;
         }
         let last = m.blocks.last();
-        let index = self.pending.messages.len();
-        self.pending.messages.push(Message {
+        let message = Message {
             id: m.id.clone(),
             at: m.at,
             author: m.written_by.clone(),
@@ -60,71 +152,99 @@ impl Part {
             last_block: last.map(|b| b.kind.clone()),
             open_call: last
                 .is_some_and(|b| m.calls.iter().any(|c| c.block_pk == b.pk && !c.paired)),
+        };
+        let mut placement = CallPlacement::default();
+        let tools = m
+            .calls
+            .iter()
+            .filter(|c| counted(c))
+            .map(|call| {
+                placement.add(call);
+                Tool {
+                    message_index: 0,
+                    key: tool_time_key(
+                        call.action.as_deref(),
+                        &call.tool,
+                        call.command.as_deref(),
+                        call.command_norm.as_deref(),
+                    ),
+                    start: call.at,
+                    end: call.result.as_ref().and_then(|r| r.own_at),
+                    paired: call.paired,
+                    failed: call.outcome == "error",
+                }
+            })
+            .collect();
+        self.pending.push(Pending::Clocked {
+            key: (m.order.clone(), m.id.clone()),
+            earliest_start,
+            message,
+            tools,
+            placement,
         });
-        self.pending.keys.push((m.order.clone(), m.id.clone()));
-        for call in m.calls.iter().filter(|c| counted(c)) {
-            let key = match call.action.as_deref() {
-                Some("shell") => call
-                    .command_norm
-                    .clone()
-                    .unwrap_or_else(|| call.tool.clone()),
-                Some(action) => action.to_owned(),
-                None => call.tool.clone(),
-            };
-            self.pending.tools.push(Tool {
-                message_index: index,
-                key,
-                start: call.at,
-                end: call.result.as_ref().and_then(|r| r.own_at),
-                paired: call.paired,
-                failed: call.outcome == "error",
-            });
-            self.pending.result_keys.push(
-                call.result
-                    .as_ref()
-                    .map(|r| (r.order.clone(), r.id.clone())),
-            );
-        }
         Flow::Continue
+    }
+
+    /// The last message whose intervals can be summed independently.
+    /// No later row reaches back before its clock. Calls up to it have
+    /// their results up to it, or a later model message has passed them.
+    fn settled(&self) -> Option<usize> {
+        let last_model = self.pending.iter().rposition(Pending::model).unwrap_or(0);
+        let mut earliest = None;
+        let later: Vec<_> = self
+            .pending
+            .iter()
+            .rev()
+            .map(|row| {
+                let after = earliest;
+                earliest = earliest.into_iter().chain(row.earliest_start()).min();
+                after
+            })
+            .collect();
+        let mut found = None;
+        let mut latest = self.prefix.last();
+        let mut furthest = None;
+        for (i, (row, later)) in self.pending.iter().zip(later.into_iter().rev()).enumerate() {
+            let placement = row.placement();
+            if i >= last_model && placement.waiting {
+                break;
+            }
+            furthest = furthest.max(placement.furthest_result.as_ref());
+            if let Pending::Clocked { key, message, .. } = row
+                && let Some(at) = message.at
+            {
+                latest = latest.max(Some(at));
+                if latest == Some(at)
+                    && later.is_none_or(|start| start >= at)
+                    && furthest.is_none_or(|result| result <= key)
+                {
+                    found = Some(i);
+                }
+            }
+        }
+        found
     }
 
     /// Adds the pending messages up to the last settled one to the prefix.
     fn settle(&mut self) {
-        let Some(c) = settled(self.prefix.last(), &self.pending) else {
+        let Some(c) = self.settled() else {
             return;
         };
-        let pending = std::mem::take(&mut self.pending);
-        let split = pending.tools.partition_point(|t| t.message_index <= c);
+        let Pending::Clocked { key, message, .. } = &self.pending[c] else {
+            unreachable!("a settled message has a clock");
+        };
+        self.prefix.end = Some((key.clone(), message.at.expect("a settled message is timed")));
         self.prefix.extend(
-            &pending.messages[..=c],
-            &pending.tools[..split],
-            0,
+            self.pending[..=c].iter().map(Pending::calculation),
             CLUSTER_GAP_MS,
         );
-        let at = pending.messages[c].at.expect("a settled message is timed");
-        self.prefix.end = Some((pending.keys[c].clone(), at));
-        let mut tools = pending.tools;
-        let mut results = pending.result_keys;
-        self.pending = Rows {
-            messages: pending.messages[c + 1..].to_vec(),
-            keys: pending.keys[c + 1..].to_vec(),
-            tools: tools
-                .drain(split..)
-                .map(|mut t| {
-                    t.message_index -= c + 1;
-                    t
-                })
-                .collect(),
-            result_keys: results.drain(split..).collect(),
-        };
+        drop(self.pending.drain(..=c));
     }
 
     fn whole(&self) -> Prefix {
         let mut whole = self.prefix.clone();
         whole.extend(
-            &self.pending.messages,
-            &self.pending.tools,
-            0,
+            self.pending.iter().map(Pending::calculation),
             CLUSTER_GAP_MS,
         );
         whole
@@ -134,7 +254,7 @@ impl Part {
 impl Fold for SessionSpan {
     type State = State;
     const NAME: &'static str = "session_span";
-    const VERSION: i64 = 4;
+    const VERSION: i64 = 7;
 
     fn step(state: &mut State, row: &SessionRow, _: &Context<'_>, _: &mut Output) -> Result<Flow> {
         match row {

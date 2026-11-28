@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A message's place in session order (`message_session`): its
 /// `session_order` and ID.
-pub(crate) type OrderKey = (String, String);
+pub(crate) type OrderKey = (Vec<u8>, String);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Span {
@@ -78,7 +78,7 @@ pub(crate) struct Message {
 
 impl Message {
     fn human_prompt(&self) -> bool {
-        self.author == "human" && self.prompt.as_deref() == Some("prose")
+        human_prompt(&self.author, self.prompt.as_deref())
     }
 
     fn ends_with(&self) -> &'static str {
@@ -110,8 +110,14 @@ impl Message {
     }
 }
 
+fn human_prompt(author: &str, prompt: Option<&str>) -> bool {
+    author == "human" && prompt == Some("prose")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Tool {
+    /// Only used to group calls in the read-time calculation.
+    #[serde(skip)]
     pub message_index: usize,
     pub key: String,
     pub start: Option<i64>,
@@ -120,38 +126,75 @@ pub(crate) struct Tool {
     pub failed: bool,
 }
 
-/// What the calculation reads of a session, in session order: its own
-/// messages and the calls they make, with each one's place.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct Rows {
-    pub messages: Vec<Message>,
-    pub keys: Vec<OrderKey>,
-    pub tools: Vec<Tool>,
-    /// Where each call's result is, when it has one.
-    pub result_keys: Vec<Option<OrderKey>>,
+/// Consecutive messages where neither a message nor any of its counted
+/// calls has a start clock. They contribute counts and break the gap between
+/// their timed neighbors, but contribute no intervals or timed failures.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct UntimedRows {
+    messages: i64,
+    prompts: i64,
+    tools: i64,
+    tool_no_result: i64,
+    stop_reported: bool,
+    pub(crate) model: bool,
+    last_model_stop: Option<String>,
 }
 
-/// The rows after `after` in session order, or all of them.
-fn read_rows(conn: &Connection, pk: i64, after: Option<&OrderKey>) -> Result<Rows> {
-    let own = session_sql::own_messages("m", Some("=?1"));
-    let mut params: Vec<rusqlite::types::Value> = vec![pk.into()];
-    let tail = match after {
-        Some((order, id)) => {
-            params.extend([order.clone().into(), id.clone().into()]);
-            " AND (m.session_order,m.id)>(?2,?3)"
+impl UntimedRows {
+    pub(crate) fn add_message(&mut self, author: &str, prompt: Option<&str>, stop: Option<&str>) {
+        self.messages += 1;
+        self.prompts += i64::from(human_prompt(author, prompt));
+        if author == "model" {
+            self.model = true;
+            self.stop_reported |= stop.is_some();
+            self.last_model_stop = stop.map(str::to_owned);
         }
-        None => "",
-    };
+    }
+
+    pub(crate) fn add_call(&mut self, paired: bool) {
+        self.tools += 1;
+        self.tool_no_result += i64::from(!paired);
+    }
+}
+
+pub(crate) enum TimeRow<'a> {
+    Message(&'a Message, &'a [Tool]),
+    Untimed(&'a UntimedRows),
+}
+
+/// Attribute the call as one interval even when its command contains several stages.
+pub(crate) fn tool_time_key(
+    action: Option<&str>,
+    tool: &str,
+    command: Option<&str>,
+    normalized: Option<&str>,
+) -> String {
+    if action == Some("shell") {
+        if let Some(command) = command
+            && normalized != Some(command)
+            && matches!(
+                polylogue_model::command::parse(command),
+                polylogue_model::command::Line::Stages(stages) if stages.len() > 1
+            )
+        {
+            return command.to_owned();
+        }
+        return normalized.unwrap_or(tool).to_owned();
+    }
+    action.unwrap_or(tool).to_owned()
+}
+
+/// The session's own messages and their calls, in session order.
+fn read_rows(conn: &Connection, pk: i64) -> Result<(Vec<Message>, Vec<Tool>)> {
+    let own = session_sql::own_messages("m", Some("=?1"));
     let mut statement=conn.prepare_cached(&format!("SELECT m.id,m.at,m.written_by,m.prompt_kind,m.stop_reason,
-        (SELECT b.kind FROM block b WHERE b.message_pk=m.pk ORDER BY b.idx DESC LIMIT 1),
-        EXISTS(SELECT 1 FROM tool_call t WHERE t.call_block_pk=(SELECT b.pk FROM block b WHERE b.message_pk=m.pk ORDER BY b.idx DESC LIMIT 1) AND t.result_message_id IS NULL),
-        m.session_order
-        FROM message m WHERE {own}{tail} ORDER BY m.session_order,m.id"))?;
+        (SELECT b.kind FROM block b WHERE b.message_pk=m.pk ORDER BY b.position DESC LIMIT 1),
+        EXISTS(SELECT 1 FROM tool_call t WHERE t.call_block_pk=(SELECT b.pk FROM block b WHERE b.message_pk=m.pk ORDER BY b.position DESC LIMIT 1) AND t.result_message_id IS NULL)
+        FROM message m WHERE {own} ORDER BY m.session_order,m.id"))?;
     let mut messages = Vec::new();
-    let mut keys = Vec::new();
-    let mut found = statement.query(rusqlite::params_from_iter(params.iter()))?;
+    let mut found = statement.query([pk])?;
     while let Some(r) = found.next()? {
-        let message = Message {
+        messages.push(Message {
             id: r.get(0)?,
             at: r.get(1)?,
             author: r.get(2)?,
@@ -159,9 +202,7 @@ fn read_rows(conn: &Connection, pk: i64, after: Option<&OrderKey>) -> Result<Row
             stop: r.get(4)?,
             last_block: r.get(5)?,
             open_call: r.get(6)?,
-        };
-        keys.push((r.get(7)?, message.id.clone()));
-        messages.push(message);
+        });
     }
     drop(found);
     let positions: BTreeMap<_, _> = messages
@@ -169,49 +210,42 @@ fn read_rows(conn: &Connection, pk: i64, after: Option<&OrderKey>) -> Result<Row
         .enumerate()
         .map(|(i, m)| (m.id.as_str(), i))
         .collect();
-    // From the messages: a tail reads only the calls of the messages in it.
-    let mut statement=conn.prepare_cached(&format!("SELECT CASE WHEN t.action='shell' THEN coalesce(t.command_norm,t.tool) ELSE coalesce(t.action,t.tool) END,
+    let mut statement=conn.prepare_cached(&format!("SELECT t.tool,
         coalesce(t.at,m.at),CASE WHEN rm.duplicate_of IS NULL AND coalesce(rm.on_active_path,1)=1 THEN rm.at END,t.result_message_id IS NOT NULL,t.outcome='error',m.id,
-        rm.session_order,rm.id
+        t.action,t.command,t.command_norm
         FROM message m CROSS JOIN block b ON b.message_pk=m.pk CROSS JOIN tool_call t ON t.call_block_pk=b.pk
-        LEFT JOIN message rm ON rm.id=t.result_message_id LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.idx=t.result_idx
-        WHERE {own}{tail} AND {}
-        ORDER BY m.session_order,m.id,b.idx,t.call_id,t.command_norm,t.tool",session_sql::counts_as_action("t")))?;
+        LEFT JOIN message rm ON rm.id=t.result_message_id LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
+        WHERE {own} AND {}
+        ORDER BY m.session_order,m.id,b.position,t.call_id,t.command_norm,t.tool",session_sql::counts_as_action("t")))?;
     let mut tools = Vec::new();
-    let mut result_keys = Vec::new();
-    let mut found = statement.query(rusqlite::params_from_iter(params.iter()))?;
+    let mut found = statement.query([pk])?;
     while let Some(r) = found.next()? {
         tools.push(Tool {
             message_index: *positions
                 .get(r.get::<_, String>(5)?.as_str())
                 .ok_or(rusqlite::Error::InvalidQuery)?,
-            key: r.get(0)?,
+            key: tool_time_key(
+                r.get::<_, Option<String>>(6)?.as_deref(),
+                &r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(7)?.as_deref(),
+                r.get::<_, Option<String>>(8)?.as_deref(),
+            ),
             start: r.get(1)?,
             end: r.get(2)?,
             paired: r.get(3)?,
             failed: r.get(4)?,
         });
-        let result: Option<String> = r.get(7)?;
-        result_keys.push(match result {
-            Some(id) => Some((r.get(6)?, id)),
-            None => None,
-        });
     }
-    Ok(Rows {
-        messages,
-        keys,
-        tools,
-        result_keys,
-    })
+    Ok((messages, tools))
 }
 
 /// The same calculation serves the derivation and a read of a behind session.
 pub(crate) fn compute(conn: &Connection, pk: i64, gap_ms: i64) -> Result<(Span, Vec<PartyTime>)> {
-    let rows = read_rows(conn, pk, None)?;
-    if rows.messages.is_empty() {
+    let (messages, tools) = read_rows(conn, pk)?;
+    if messages.is_empty() {
         return Ok(from_events(conn, pk)?.finish());
     }
-    Ok(calculate(&rows.messages, &rows.tools, gap_ms))
+    Ok(calculate(&messages, &tools, gap_ms))
 }
 
 /// A session without messages takes its clocks from its events.
@@ -227,9 +261,18 @@ fn from_events(conn: &Connection, pk: i64) -> Result<Prefix> {
     })
 }
 
-fn calculate(messages: &[Message], tools: &[Tool], gap_ms: i64) -> (Span, Vec<PartyTime>) {
+fn calculate(messages: &[Message], mut tools: &[Tool], gap_ms: i64) -> (Span, Vec<PartyTime>) {
     let mut prefix = Prefix::default();
-    prefix.extend(messages, tools, 0, gap_ms);
+    let rows = messages.iter().enumerate().map(|(index, message)| {
+        let count = tools
+            .iter()
+            .take_while(|tool| tool.message_index == index)
+            .count();
+        let (calls, rest) = tools.split_at(count);
+        tools = rest;
+        TimeRow::Message(message, calls)
+    });
+    prefix.extend(rows, gap_ms);
     prefix.finish()
 }
 
@@ -269,20 +312,32 @@ pub(crate) struct Prefix {
 }
 
 impl Prefix {
-    /// Adds the messages that follow, and their calls; a call's
-    /// `message_index` counts from `offset`.
-    pub(crate) fn extend(
-        &mut self,
-        messages: &[Message],
-        tools: &[Tool],
-        offset: usize,
-        gap_ms: i64,
-    ) {
+    /// Adds the messages and calls after the prefix in session order.
+    pub(crate) fn extend<'a>(&mut self, rows: impl IntoIterator<Item = TimeRow<'a>>, gap_ms: i64) {
         let last_before = self.last;
-        let mut prompts_through = Vec::with_capacity(messages.len());
         let mut clustered = Vec::new();
         let mut waiting = Vec::new();
-        for m in messages {
+        let mut intervals = Vec::new();
+        let mut last_message = None;
+        for row in rows {
+            let (m, tools) = match row {
+                TimeRow::Message(message, tools) => (message, tools),
+                TimeRow::Untimed(rows) => {
+                    self.untimed += rows.messages;
+                    self.prompts += rows.prompts;
+                    self.tools += rows.tools;
+                    self.tool_untimed += rows.tools;
+                    self.tool_no_result += rows.tool_no_result;
+                    self.stop_reported |= rows.stop_reported;
+                    if rows.model {
+                        self.last_model_stop = Some(rows.last_model_stop.clone());
+                    }
+                    self.previous = None;
+                    self.ends = None;
+                    last_message = None;
+                    continue;
+                }
+            };
             match m.at {
                 Some(at) => {
                     self.timed += 1;
@@ -294,7 +349,6 @@ impl Prefix {
             if m.human_prompt() {
                 self.prompts += 1;
             }
-            prompts_through.push(self.prompts);
             if m.author == "model" {
                 self.stop_reported |= m.stop.is_some();
                 self.last_model_stop = Some(m.stop.clone());
@@ -310,36 +364,36 @@ impl Prefix {
                 }
             }
             self.previous = Some((m.at, m.waiting_party()));
-        }
-        if let Some(m) = messages.last() {
-            self.ends = m.at.map(|_| (m.ends_with().to_owned(), m.id.clone()));
-        }
-        let mut intervals = Vec::new();
-        for tool in tools {
-            self.tools += 1;
-            if tool.failed
-                && let Some(start) = tool.start
-                && self.failure.is_none_or(|(at, _)| start < at)
-            {
-                self.failure = Some((start, prompts_through[tool.message_index - offset]));
-            }
-            if !tool.paired {
-                self.tool_no_result += 1;
-                self.tool_untimed += 1;
-            } else {
-                match tool.start.zip(tool.end) {
-                    Some((a, b)) if b > a => intervals.push((a, b, tool.key.clone())),
-                    Some((a, b)) if a == b => {
-                        self.tool_same_timestamp += 1;
-                        self.tool_untimed += 1;
+            last_message = Some(m);
+            for tool in tools {
+                self.tools += 1;
+                if tool.failed
+                    && let Some(start) = tool.start
+                    && self.failure.is_none_or(|(at, _)| start < at)
+                {
+                    self.failure = Some((start, self.prompts));
+                }
+                if !tool.paired {
+                    self.tool_no_result += 1;
+                    self.tool_untimed += 1;
+                } else {
+                    match tool.start.zip(tool.end) {
+                        Some((a, b)) if b > a => intervals.push((a, b, tool.key.clone())),
+                        Some((a, b)) if a == b => {
+                            self.tool_same_timestamp += 1;
+                            self.tool_untimed += 1;
+                        }
+                        Some(_) => {
+                            self.tool_reversed += 1;
+                            self.tool_untimed += 1;
+                        }
+                        None => self.tool_untimed += 1,
                     }
-                    Some(_) => {
-                        self.tool_reversed += 1;
-                        self.tool_untimed += 1;
-                    }
-                    None => self.tool_untimed += 1,
                 }
             }
+        }
+        if let Some(m) = last_message {
+            self.ends = m.at.map(|_| (m.ends_with().to_owned(), m.id.clone()));
         }
         let spans: Vec<(i64, i64)> = intervals.iter().map(|(a, b, _)| (*a, *b)).collect();
         self.intervals += intervals.len() as i64;
@@ -437,61 +491,6 @@ impl Prefix {
         }
         (span, parties)
     }
-}
-
-/// The last message the calculation can stop at and later resume after,
-/// given the latest time before `rows`: it is timed with the latest time so
-/// far, no later message or call starts before it, every call up to it has
-/// its result (if any) up to it, and no call up to it still waits for its
-/// result (it has no model message after it), whose arrival would make the
-/// next derivation read the session again.
-pub(crate) fn settled(before: Option<i64>, rows: &Rows) -> Option<usize> {
-    let n = rows.messages.len();
-    let mut starts = vec![None::<i64>; n];
-    for t in &rows.tools {
-        if let Some(s) = t.start {
-            let slot = &mut starts[t.message_index];
-            *slot = Some(slot.map_or(s, |x| x.min(s)));
-        }
-    }
-    let mut later = vec![None::<i64>; n + 1];
-    for i in (0..n).rev() {
-        later[i] = [later[i + 1], rows.messages[i].at, starts[i]]
-            .into_iter()
-            .flatten()
-            .min();
-    }
-    let last_model = rows.messages.iter().rposition(|m| m.author == "model");
-    let waiting_from = rows
-        .tools
-        .iter()
-        .filter(|t| !t.paired && last_model.is_none_or(|lm| t.message_index >= lm))
-        .map(|t| t.message_index)
-        .min()
-        .unwrap_or(n);
-    let mut found = None;
-    let mut latest = before;
-    let mut furthest: Option<&OrderKey> = None;
-    let mut calls = rows.tools.iter().zip(&rows.result_keys).peekable();
-    for i in 0..waiting_from {
-        let at = rows.messages[i].at;
-        if let Some(at) = at {
-            latest = Some(latest.map_or(at, |l| l.max(at)));
-        }
-        while let Some((_, result)) = calls.next_if(|(t, _)| t.message_index == i) {
-            if let Some(result) = result {
-                furthest = furthest.max(Some(result));
-            }
-        }
-        if let Some(at) = at
-            && latest == Some(at)
-            && later[i + 1].is_none_or(|l| l >= at)
-            && furthest.is_none_or(|k| k <= &rows.keys[i])
-        {
-            found = Some(i);
-        }
-    }
-    found
 }
 
 fn union_ms(mut intervals: Vec<(i64, i64)>) -> i64 {

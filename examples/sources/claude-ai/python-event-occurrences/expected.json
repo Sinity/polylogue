@@ -142,33 +142,6 @@
           "at_precision": "second"
         },
         "id_kind": "content"
-      },
-      {
-        "end": 987,
-        "message": {
-          "at": "2026-01-01T00:02:00Z",
-          "blocks": [
-            {
-              "text": "second occurrence",
-              "type": "text"
-            }
-          ],
-          "id": "claude-ai:repeated",
-          "model": "synthetic-second",
-          "role": "assistant",
-          "session": "claude-ai:event-occurrences",
-          "attrs": {
-            "metadata": {
-              "thinking_config": {
-                "type": "enabled",
-                "budget_tokens": 200
-              }
-            }
-          },
-          "at_quality": "intrinsic",
-          "at_precision": "second"
-        },
-        "offset": 3
       }
     ],
     "sessions": [

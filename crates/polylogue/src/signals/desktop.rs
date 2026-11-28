@@ -20,7 +20,7 @@ async fn persist_update(d: &Daemon, update: &NotificationUpdate) -> Result<bool,
         ))
         .await
         .map_err(Held::from)?;
-    let reader = d.reads.reader().map_err(|e| e.to_string())?;
+    let reader = d.reads.reader()?;
     let (prior, mut checkpoint) = load_or_initial(d, &reader, &context)?;
     drop(reader);
     checkpoint.notifications = Some(update.state.clone());
@@ -30,7 +30,7 @@ async fn persist_update(d: &Daemon, update: &NotificationUpdate) -> Result<bool,
         .cloned()
         .map(|receipt| Event::Desktop { receipt })
         .collect();
-    persist(d, &context, prior, checkpoint, vec![], events).map_err(Held::from)
+    persist(d, &context, prior, checkpoint, vec![], events)
 }
 
 fn recover(
@@ -196,9 +196,8 @@ async fn drive(
                         }
                     }
                 }
-                Err(error) => {
-                    report(d, &error);
-                }
+                Err(error) if error.during_stop(d) => break,
+                Err(error) => report(d, &error),
             }
             if worker_ended {
                 break;
@@ -215,6 +214,7 @@ async fn drive(
                 match persist_update(d,&update).await {
                     Ok(true)=>{let _=update.persisted.send(());}
                     Ok(false)=>{failure=Some(Held::from("notification receipt is pending confirmation"));break;}
+                    Err(error) if error.during_stop(d)=>break,
                     Err(error)=>{failure=Some(error);break;}
                 }
             }
@@ -268,6 +268,7 @@ async fn drain_worker(
                     Held::from("notification receipt is pending confirmation")
                 });
             }
+            Err(error) if error.during_stop(d) => {}
             Err(error) => {
                 failure.get_or_insert(error);
             }

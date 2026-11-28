@@ -45,7 +45,7 @@ fn a_hook_event_never_creates_a_session() {
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM session WHERE stub = 0"),
+        w.count("SELECT count(*) AS n FROM session WHERE has_transcript = 1"),
         0
     );
     assert_eq!(
@@ -66,7 +66,7 @@ fn a_hook_event_never_creates_a_session() {
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(w.texts("h1"), ["hello", "hi"]);
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM session WHERE stub = 0"),
+        w.count("SELECT count(*) AS n FROM session WHERE has_transcript = 1"),
         1,
         "the transcript made the session"
     );
@@ -99,4 +99,66 @@ fn a_stored_hook_line_is_one_event_however_often_it_is_stored() {
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(w.count(events), 2, "storing the lines again added events");
+}
+
+#[test]
+fn a_hook_file_rewritten_on_the_same_inode_keeps_both_original_chains() {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Arc;
+    let w = ClaudeHome::new();
+    let config = w.config(64 << 20);
+    let path = hook_spool(&w).join("4242-00000000000000000000.ndjson");
+    let first = hook_line(
+        1_790_856_000_000_000_000,
+        "PreToolUse",
+        "same-inode",
+        serde_json::json!({"tool_name": "before"}),
+    );
+    fs::write(&path, &first).unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
+    let (mut engine, _lock) = w.engine(64 << 20);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+    let reads = ReadPool::open(&engine.archive).unwrap();
+    let known = || {
+        reads
+            .reader()
+            .unwrap()
+            .known_input_at(&config.machine, path.as_os_str().as_encoded_bytes())
+            .unwrap()
+            .unwrap()
+    };
+    let old = known();
+    let replaced = first.replace("before", "edited");
+    let appended = hook_line(
+        1_790_856_001_000_000_000,
+        "PostToolUse",
+        "same-inode",
+        serde_json::json!({}),
+    );
+    let full = replaced.clone() + &appended;
+    fs::write(&path, &full).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+    let new = known();
+    assert_eq!(old.input_id, new.input_id);
+    assert_ne!(
+        old.chain, new.chain,
+        "a rewritten prefix starts a new chain"
+    );
+
+    fs::write(&path, &replaced).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert_eq!(known().chain, new.chain, "a shorter prefix keeps its chain");
+    for (input, bytes) in [(old, first), (new, full)] {
+        let blobs = Arc::new(engine.archive.blobs().unwrap());
+        let reader = reads.reader().unwrap();
+        let stored = reader
+            .stored_chain(&input.input_id, input.chain.unwrap(), input.stored)
+            .unwrap();
+        let mut actual = Vec::new();
+        stored.reader(blobs).read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, bytes.into_bytes());
+    }
 }

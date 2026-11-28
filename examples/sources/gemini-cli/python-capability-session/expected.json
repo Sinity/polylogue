@@ -8,9 +8,7 @@
     },
     "unreadable": {},
     "skipped": {},
-    "unread_fields": {
-      "user.content[]": 1
-    }
+    "unread_fields": {}
   },
   "output": {
     "background": [],
@@ -47,7 +45,12 @@
         "end": 397,
         "message": {
           "at": "2026-08-01T10:00:01Z",
-          "blocks": [],
+          "blocks": [
+            {
+              "text": "Prove the parser claim.",
+              "type": "text"
+            }
+          ],
           "id": "gemini-cli:user-1",
           "prompt_kind": "prose",
           "role": "user",

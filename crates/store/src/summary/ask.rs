@@ -4,7 +4,7 @@
 
 use crate::Result;
 use crate::StoreError;
-use polylogue_model::LockExt;
+use polylogue_model::{LockExt, SessionId};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 /// rows changed meanwhile, which leaves it due), `false` when it was not
 /// due where the worker reads or the worker cannot compute now.
 pub(crate) struct Asked {
-    pub session_pk: i64,
+    pub session: SessionId,
     pub reply: SyncSender<Result<bool>>,
 }
 
@@ -78,13 +78,13 @@ impl Asking {
         }
     }
 
-    /// Asks the worker for `session_pk`; `None` when no worker runs.
-    pub(crate) fn ask(&self, session_pk: i64) -> Option<Answer> {
+    /// Asks for a session by ID, since a replacement can change its row key.
+    pub(crate) fn ask(&self, session: SessionId) -> Option<Answer> {
         let worker = self.worker.locked();
         let (_, send) = worker.as_ref()?;
         let (reply, answer) = sync_channel(1);
         send(Asked {
-            session_pk,
+            session,
             reply: reply.clone(),
         });
         Some(Answer { reply, answer })

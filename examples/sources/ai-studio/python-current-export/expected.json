@@ -4,15 +4,11 @@
     "used": {
       "model": 6,
       "prompt": 1,
-      "user": 8
+      "user": 9
     },
     "unreadable": {},
-    "skipped": {
-      "user: empty chunk": 1
-    },
-    "unread_fields": {
-      "user.youtubeVideo.url": 1
-    }
+    "skipped": {},
+    "unread_fields": {}
   },
   "output": {
     "background": [],
@@ -283,6 +279,32 @@
         "offset": 1030
       },
       {
+        "end": 1311,
+        "id_kind": "content",
+        "message": {
+          "attrs": {
+            "videoMetadata": {
+              "startOffset": "0s"
+            }
+          },
+          "blocks": [
+            {
+              "direction": "input",
+              "media_type": "video/youtube",
+              "type": "file",
+              "url": "https://example.invalid/synthetic"
+            }
+          ],
+          "id": "ai-studio:current_export~user-1d7ef89682486464-0",
+          "parent": "ai-studio:current_export~user-6cc2d9f6fbedfb0a-0",
+          "prompt_kind": "prose",
+          "role": "user",
+          "session": "ai-studio:current_export",
+          "at_quality": "unknown"
+        },
+        "offset": 1138
+      },
+      {
         "end": 1435,
         "id_kind": "content",
         "message": {
@@ -296,7 +318,7 @@
             }
           ],
           "id": "ai-studio:current_export~user-e513a0a362368b22-0",
-          "parent": "ai-studio:current_export~user-6cc2d9f6fbedfb0a-0",
+          "parent": "ai-studio:current_export~user-1d7ef89682486464-0",
           "prompt_kind": "prose",
           "role": "user",
           "session": "ai-studio:current_export",
@@ -457,7 +479,7 @@
             }
           ],
           "id": "ai-studio:current_export~user-035cc2705126447d-0",
-          "parent": "ai-studio:current_export~assistant-4de48b947bfaa1b3-0",
+          "parent": "ai-studio:14:current_export#id:23:synthetic-branch-parent",
           "prompt_kind": "prose",
           "role": "user",
           "session": "ai-studio:current_export",

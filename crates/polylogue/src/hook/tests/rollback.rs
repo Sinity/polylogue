@@ -93,8 +93,8 @@ fn the_hook_writes_exactly_the_line_shapes_the_rollback_fixture_holds() {
     assert!(recorder.emit(&["rollback-delivery".into()], "context", |_, _, _| true));
 
     let mut written = Vec::new();
-    for file in std::fs::read_dir(dir.path()).unwrap() {
-        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+    for file in spool_files(dir.path()) {
+        let text = std::fs::read_to_string(file).unwrap();
         written.extend(text.lines().map(str::to_owned));
     }
     let expected: Vec<Value> = LINES
@@ -140,7 +140,7 @@ fn this_builds_reader_takes_every_rollback_fixture_line() {
     use polylogue_sources::hook_spool::{HookSpool, ParserState, recognize};
     assert!(recognize(
         Path::new("/home/op/.local/state/polylogue/hooks/4242.ndjson"),
-        LINES.as_bytes()
+        &polylogue_sources::document::Head::new(LINES.as_bytes())
     ));
     let step = polylogue_sources::parse::run(
         &HookSpool::default(),

@@ -35,47 +35,7 @@
     "messages": [
       {
         "end": 1040,
-        "message": {
-          "at": "2026-01-01T00:01:00Z",
-          "blocks": [
-            {
-              "text": "Earlier synthetic message",
-              "type": "text"
-            },
-            {
-              "direction": "input",
-              "media_type": "text/plain",
-              "name": "earlier.txt",
-              "size": 7,
-              "type": "file"
-            },
-            {
-              "data": {
-                "file_name": "earlier.txt",
-                "text": "earlier"
-              },
-              "type": "other",
-              "type_name": "attachment_text"
-            },
-            {
-              "direction": "input",
-              "media_type": "image/png",
-              "name": "reference.png",
-              "source_id": "synthetic-file",
-              "type": "image"
-            }
-          ],
-          "id": "claude-ai:claude-order-fixture#1",
-          "prompt_kind": "prose",
-          "role": "user",
-          "session": "claude-ai:claude-order-fixture",
-          "at_quality": "intrinsic",
-          "at_precision": "second"
-        },
-        "offset": 3
-      },
-      {
-        "end": 1040,
+        "id_kind": "content",
         "message": {
           "at": "2026-01-01T00:02:00Z",
           "blocks": [
@@ -114,7 +74,49 @@
               "type_name": "attachment_text"
             }
           ],
-          "id": "claude-ai:claude-order-fixture#0",
+          "id": "claude-ai:claude-order-fixture~user-8679fdea5489a912-0",
+          "prompt_kind": "prose",
+          "role": "user",
+          "session": "claude-ai:claude-order-fixture",
+          "at_quality": "intrinsic",
+          "at_precision": "second"
+        },
+        "offset": 3
+      },
+      {
+        "end": 1040,
+        "id_kind": "content",
+        "message": {
+          "at": "2026-01-01T00:01:00Z",
+          "blocks": [
+            {
+              "text": "Earlier synthetic message",
+              "type": "text"
+            },
+            {
+              "direction": "input",
+              "media_type": "text/plain",
+              "name": "earlier.txt",
+              "size": 7,
+              "type": "file"
+            },
+            {
+              "data": {
+                "file_name": "earlier.txt",
+                "text": "earlier"
+              },
+              "type": "other",
+              "type_name": "attachment_text"
+            },
+            {
+              "direction": "input",
+              "media_type": "image/png",
+              "name": "reference.png",
+              "source_id": "synthetic-file",
+              "type": "image"
+            }
+          ],
+          "id": "claude-ai:claude-order-fixture~user-d5953c37d343f7a7-0",
           "prompt_kind": "prose",
           "role": "user",
           "session": "claude-ai:claude-order-fixture",

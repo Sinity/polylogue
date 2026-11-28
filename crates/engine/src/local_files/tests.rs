@@ -240,6 +240,7 @@ fn fifo_local_reference_child() {
     engine
         .capture_local_files(
             std::io::Cursor::new(format!("{row}\n")),
+            polylogue_sources::codex::LOCAL_REFERENCES,
             0,
             &mut || Ok(None),
             "fifo-source",
@@ -349,7 +350,7 @@ fn a_local_fifo_without_a_writer_is_reported_unreadable() {
 
 fn visited(value: Json) -> Vec<String> {
     let mut found = Vec::new();
-    visit(&value, &mut |raw| {
+    (polylogue_sources::codex::LOCAL_REFERENCES.each)(&value, &mut |raw| {
         found.push(raw.to_owned());
         Ok(())
     })
@@ -401,6 +402,7 @@ fn recorded_directory_follows_turn_context_and_ignores_relative_cwd() {
     let (mut e, _lock) = engine(&w, 64);
     e.capture_local_files(
         std::io::Cursor::new(text.into_bytes()),
+        polylogue_sources::codex::LOCAL_REFERENCES,
         0,
         &mut || Ok(None),
         "cwd-tracking",
@@ -506,4 +508,62 @@ fn an_appended_rollout_reports_the_local_files_of_its_new_records() {
         late["input"].as_str(),
         Some(blake3::hash(b"late image").to_hex().as_str())
     );
+}
+
+#[test]
+fn resumed_rollout_retries_only_files_missing_from_its_saved_reading() {
+    let w = ClaudeHome::new();
+    let dir = w.home.join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let held = w.dir.path().join("held.png");
+    let missing = w.dir.path().join("later.png");
+    std::fs::write(&held, b"original").unwrap();
+    let row = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"two pictures","local_images":[held, missing]}});
+    let path = dir.join("rollout-photos.jsonl");
+    std::fs::write(
+        &path,
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"photos\"}}}}\n{row}\n"),
+    )
+    .unwrap();
+    let (mut e, _lock) = engine(&w, 64);
+    let found = crate::collect::Found {
+        path: path.clone(),
+        origin: polylogue_sources::origin::by_name("codex").unwrap(),
+    };
+    let plan = e
+        .capture_rollout(
+            &found,
+            FileFacts::of(&std::fs::metadata(&path).unwrap()),
+            &mut Pass::default(),
+        )
+        .unwrap()
+        .unwrap();
+    let saved = e
+        .observe_local_references(&plan, &mut Pass::default(), None)
+        .unwrap();
+    assert!(matches!(
+        saved,
+        Some(LocalFileScan::Manifest { retry: true, .. })
+    ));
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&held, b"changed after the original reading").unwrap();
+    std::fs::write(&missing, b"now available").unwrap();
+    let mut pass = Pass::default();
+    e.observe_local_references(&plan, &mut pass, saved).unwrap();
+    assert_eq!(pass.bytes_read, b"now available".len() as u64);
+    let reader = e.reads.reader().unwrap();
+    for (bytes, present) in [
+        (b"original".as_slice(), true),
+        (b"now available", true),
+        (b"changed after the original reading", false),
+    ] {
+        assert_eq!(
+            reader
+                .latest_chain(&blake3::hash(bytes).to_string())
+                .unwrap()
+                .is_some(),
+            present
+        );
+    }
 }
