@@ -347,7 +347,10 @@ describe("the shared page script", () => {
       expect((await extension.captureTab(tab.id, "sweep")).outcome).toBe("unchanged");
       expect(fetched.filter(({ href }) => href === nativeUrl)).toHaveLength(2);
       expect(stored.map((capture) => capture.raw_provider_payload)).toEqual([snapshot("first"), snapshot("other")]);
-    } finally { window.close(); }
+    } finally {
+      window.dispatchEvent(new window.Event("pagehide"));
+      window.close();
+    }
   });
 });
 
