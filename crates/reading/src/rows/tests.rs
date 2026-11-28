@@ -284,7 +284,12 @@ fn lineage_issue_coordinates_resume_and_reverse_at_both_family_boundaries() {
         )
         .unwrap();
     fixture
-        .link("test:missing", "test:child", "fork", None)
+        .link(
+            "test:missing",
+            "test:child",
+            "fork",
+            Some("test:missing-branch"),
+        )
         .unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
