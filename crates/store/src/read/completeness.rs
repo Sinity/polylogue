@@ -4,7 +4,7 @@
 //! here).
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::sync::{OnceLock, TryLockError, Weak};
+use std::sync::{OnceLock, RwLock, TryLockError, Weak};
 
 #[derive(PartialEq, Eq)]
 pub(super) struct ParsingPosition {
@@ -46,7 +46,7 @@ impl CensusKey {
 
 #[derive(Default)]
 pub(super) struct CensusCache {
-    state: Mutex<CensusCacheState>,
+    state: RwLock<CensusCacheState>,
 }
 
 #[derive(Default)]
@@ -75,7 +75,7 @@ impl CensusCache {
         position: &CensusPosition,
         contracts: &[ReadingContract],
     ) -> Option<Arc<ChainCensus>> {
-        let state = match self.state.try_lock() {
+        let state = match self.state.try_read() {
             Ok(state) => state,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
@@ -160,7 +160,7 @@ struct MeasuringCensus<'a> {
 impl Drop for MeasuringCensus<'_> {
     fn drop(&mut self) {
         let measurement = &self.measurement;
-        let mut state = self.cache.state.locked();
+        let mut state = polylogue_model::unpoisoned(self.cache.state.write());
         state
             .measuring
             .retain(|active| !Arc::ptr_eq(active, measurement));
@@ -255,7 +255,16 @@ impl Reader<'_> {
         let cache = &self.pool.census;
         loop {
             self.check()?;
-            let mut state = cache.state.locked();
+            if let Some(census) = cache
+                .state
+                .locked()
+                .cached(&self.scope, &position, contracts)
+            {
+                return Ok(census);
+            }
+            // Another exact reader may have published while we moved from
+            // the shared lock to the exclusive lock.
+            let mut state = polylogue_model::unpoisoned(cache.state.write());
             if let Some(census) = state.cached(&self.scope, &position, contracts) {
                 return Ok(census);
             }

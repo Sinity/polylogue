@@ -618,7 +618,12 @@ fn slow_provider_calls_cannot_fill_the_read_pool() {
             .collect()
     });
     for answer in answers {
-        crate::test_answers::ok(answer);
+        let rows = crate::test_answers::ok(crate::test_answers::listing(answer));
+        assert_eq!(rows["ranked"], true);
+        assert_eq!(
+            rows["references"],
+            serde_json::json!(["message:claude-code:u1"])
+        );
     }
 }
 
