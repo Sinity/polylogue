@@ -4,6 +4,9 @@
 use super::*;
 use crate::index::file::{IndexFiles, Installed, Paths, RebuildReason, Rebuilding};
 
+#[cfg(feature = "faults")]
+mod search;
+
 fn one_message(input: &str, message: &str, text: &str) -> Batch {
     batch(
         input,
@@ -647,13 +650,31 @@ fn private_build_crash_child() {
     crate::fault::arm(&point, subject, crate::fault::Action::StopProcess, 0, 1);
     if matches!(
         point.as_str(),
-        "index.build.after_load" | "index.build.after_assembly_batch"
+        "index.build.after_load"
+            | "index.build.after_assembly_batch"
+            | "index.build.after_finalization"
     ) {
         let checkpoints = late_checkpoints(&archive, &writer);
         let mut group = checkpoints.begin_group(&archive, 32 << 20).unwrap();
         let sender = writer.sender();
         for (input, chain) in inputs.into_iter().zip(chains) {
-            let mut batch = one_message(input, &format!("{input}-m"), &format!("{input} text"));
+            let id = format!("{input}-m");
+            let text = format!("{input} text");
+            let mut batch = if point == "index.build.after_finalization" && input == "crashed" {
+                let mut message = text_message(&id, input, Role::User, &text, None);
+                message.blocks.extend(call_message(&id, "test-call").blocks);
+                message.blocks.push(Block::ToolResult {
+                    reported_duration_ms: None,
+                    call_id: Some("test-call".into()),
+                    outcome: ToolOutcome::Ok,
+                    output: Some("recovered output".into()),
+                    data: None,
+                    attachments: vec![],
+                });
+                batch(input, Route::Live, 0, vec![row(0, message)], &[input])
+            } else {
+                one_message(input, &id, &text)
+            };
             let mut open = group
                 .worker()
                 .begin(&sender, &batch.input, chain, batch.length)
@@ -771,8 +792,12 @@ fn finish_late_checkpoint(
 
 #[cfg(feature = "faults")]
 #[test]
-fn a_kill_after_load_or_append_reuses_the_committed_work() {
-    for point in ["index.build.after_load", "index.build.after_assembly_batch"] {
+fn a_kill_after_load_assembly_or_finalization_reuses_the_committed_work() {
+    for point in [
+        "index.build.after_load",
+        "index.build.after_assembly_batch",
+        "index.build.after_finalization",
+    ] {
         let directory = crash_at(point);
         let paths = Paths::of(directory.path());
         assert!(paths.loaded.is_dir(), "{point}");
@@ -781,7 +806,7 @@ fn a_kill_after_load_or_append_reuses_the_committed_work() {
         let writer = Writer::start(&archive).unwrap();
         let checkpoints = late_checkpoints(&archive, &writer);
         crate::fault::arm("index.build.loading", "", crate::fault::Action::Fail, 0, 1);
-        if point == "index.build.after_assembly_batch" {
+        if point != "index.build.after_load" {
             // The two sessions fit one batch; neither should be assembled again.
             crate::fault::arm(
                 "index.build.after_assembly_batch",
@@ -791,9 +816,12 @@ fn a_kill_after_load_or_append_reuses_the_committed_work() {
                 1,
             );
         }
+        if point == "index.build.after_finalization" {
+            crate::fault::arm("index.deferred", "", crate::fault::Action::Fail, 0, 1);
+        }
         let resumed = finish_late_checkpoint(&archive, &writer, &checkpoints);
         crate::fault::clear();
-        resumed.unwrap();
+        let stages = resumed.unwrap();
         let pool = serving(&archive);
         let reader = pool.reader().unwrap();
         for input in ["crashed", "second"] {
@@ -801,8 +829,60 @@ fn a_kill_after_load_or_append_reuses_the_committed_work() {
             assert_eq!(found.len(), 1, "{point}");
             assert_eq!(found[0].text(), format!("{input} text"), "{point}");
         }
+        if point == "index.build.after_finalization" {
+            use crate::index::rebuild::RebuildStage;
+            assert_eq!(
+                stages.iter().map(|stage| stage.stage).collect::<Vec<_>>(),
+                [
+                    RebuildStage::Parsing,
+                    RebuildStage::FullText,
+                    RebuildStage::Installing
+                ]
+            );
+            assert_eq!(
+                reader
+                    .query(
+                        "SELECT count(*) AS n FROM tool_call_trigram WHERE tool_call_trigram MATCH 'cargo'",
+                        &[],
+                    )
+                    .unwrap()[0]["n"],
+                1
+            );
+            for (index, term) in [
+                (crate::search::SnippetIndex::Prose, "'crashed'"),
+                (crate::search::SnippetIndex::Output, "'recovered'"),
+            ] {
+                let sql = format!(
+                    "SELECT count(*) AS n FROM ({})",
+                    crate::search::matching_texts(index, term)
+                );
+                assert_eq!(reader.query(&sql, &[]).unwrap()[0]["n"], 1);
+            }
+        }
         assert!(!paths.dir.exists(), "{point}");
     }
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn a_missing_search_file_leaves_the_saved_main_database_readable() {
+    let directory = crash_at("index.build.after_finalization");
+    let paths = Paths::of(directory.path());
+    let index = Connection::open(&paths.build).unwrap();
+    let old = crate::search::files::paths(&index).unwrap().unwrap();
+    drop(index);
+    std::fs::remove_file(&old[0]).unwrap();
+    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+    assert_eq!(messages(&ReadPool::open(&archive).unwrap()), 2);
+    let writer = Writer::start(&archive).unwrap();
+    let checkpoints = late_checkpoints(&archive, &writer);
+    finish_late_checkpoint(&archive, &writer, &checkpoints).unwrap();
+    let installed = crate::archive::open_read(&paths.index).unwrap();
+    assert_ne!(
+        crate::search::files::paths(&installed).unwrap().unwrap(),
+        old
+    );
+    assert_eq!(messages(&serving(&archive)), 2);
 }
 
 /// A build killed while preparing an input and a build killed in the middle

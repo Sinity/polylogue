@@ -599,7 +599,11 @@ fn open_read_connection(path: &Path, recover: bool) -> Result<Connection> {
     conn.pragma_update(None, "temp_store", "file")?;
     conn.pragma_update(Some("temp"), "cache_size", -1024)?;
     crate::sql_functions::register(&conn)?;
-    crate::search::files::attach(&conn)?;
+    // Private readers plan and compose from the build database. Its search
+    // files belong to the fill threads and can be replaced during recovery.
+    if !recover {
+        crate::search::files::attach(&conn)?;
+    }
     Ok(conn)
 }
 

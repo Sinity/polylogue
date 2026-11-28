@@ -218,9 +218,10 @@ the matching load skips its completed sessions. It also skips planning
 input pages if the loaded parse states leave no chains due at the saved
 cut. Otherwise planning checks chains still due and collects outstanding
 failures. A restart before the load is sealed starts loading again from the
-retained parse groups. On a resumed load the builder replaces the partial
-full-text files and fills them from the final text membership. Original
-bytes, authored records and embeddings stay in their own stores.
+retained parse groups. Once the builder has finished the main index, it
+commits that fact with the archive position. A restart at that point
+continues [full-text fill](search.md#index-maintenance). Original bytes,
+authored records and embeddings stay in their own stores.
 When the build ends, `build.db` and its full-text files are synced and switched
 to WAL. The builder renames the database to `ready.db`. Before replacement the writer
 checks its archive identity, position and schema, and verifies that each full-text
