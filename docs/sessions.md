@@ -112,6 +112,7 @@ An attachment is a stored entity, not a flag on a block:
   | Codex | inline `data:` images; `local_images` files, read when the rollout line is observed, because they are screenshots in paths that disappear. This is the one read outside a root, limited to paths a parsed record names; a missing file is `unavailable_at_source` |
   | Hermes | `pastes/`, `image_cache/` |
 
+- In a Claude.ai export, the conversation’s `name` supplies its title when present and nonempty. An empty name leaves the normal title fallback in effect. Each nonempty `attachments[].extracted_content` is a document that records its conversation, source message position, and attachment position. The original file remains listed on the message.
 - In a ChatGPT export, an attachment is matched to the stored export members by the native file ID and the export's naming and library sidecars; a file ID can match without a name, and several distinct matching files stay separate matches.
 - `polylogue attachment:<message>#<n> read --to FILE` works for every origin and writes the exact bytes for any caller, through a temporary file that replaces `FILE` only once the length and hash agree ([reading.md](reading.md#attachments)).
 

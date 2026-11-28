@@ -17,7 +17,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 parser_modules! {
     mod fields;
@@ -650,15 +650,12 @@ impl Rollout {
         let ty = item.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
         let copied = Self::copied(parser_state, ordinal);
         let session = if copied {
-            // Stored once, in the parent; only items with an ID can be
-            // recognized there.
-            let (Some(parent), Some(_)) = (
-                parser_state.copied_from.clone(),
-                item.str("id").filter(|s| !s.is_empty()),
-            ) else {
-                return RecordOutcome::skipped("copied from the parent thread, which stores it");
+            // A copy with a known parent keeps its contents there. Items
+            // without provider IDs use the parent's content names.
+            let Some(parent) = parser_state.copied_from.as_deref() else {
+                return RecordOutcome::skipped("copied from an unnamed parent thread");
             };
-            match session_id(&parent) {
+            match session_id(parent) {
                 Some(s) => s,
                 None => return RecordOutcome::unreadable("parent thread ID is empty"),
             }

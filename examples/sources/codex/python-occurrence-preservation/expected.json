@@ -106,13 +106,8 @@
           "at": "2026-01-01T01:00:02Z",
           "blocks": [
             {
-              "data": {
-                "code": "print(1)",
-                "language": "python",
-                "type": "code"
-              },
-              "type": "other",
-              "type_name": "code"
+              "text": "print(1)",
+              "type": "text"
             }
           ],
           "id": "codex:code-one",
