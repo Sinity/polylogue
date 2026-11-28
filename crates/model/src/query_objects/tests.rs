@@ -85,7 +85,12 @@ fn normalized_span_round_trips_without_copying_source() {
             .as_object_mut()
             .unwrap()
             .insert(field.into(), serde_json::json!("untrusted copied value"));
-        assert!(serde_json::from_value::<NormalizedReadSpan>(copied).is_err());
+        assert_eq!(
+            serde_json::from_value::<NormalizedReadSpan>(copied)
+                .unwrap_err()
+                .to_string(),
+            format!("unknown field `{field}`, expected one of `origin`, `version`, `seek`")
+        );
     }
 }
 
@@ -137,7 +142,12 @@ fn fragment_binding_keeps_membership_without_seek() {
         .as_object_mut()
         .unwrap()
         .insert("seek".into(), serde_json::json!({"start":0,"end":0}));
-    assert!(serde_json::from_value::<ReadSpanBinding>(invented).is_err());
+    assert_eq!(
+        serde_json::from_value::<ReadSpanBinding>(invented)
+            .unwrap_err()
+            .to_string(),
+        "unknown field `seek`, expected one of `origin`, `version`, `membership`"
+    );
 }
 
 #[test]
@@ -147,7 +157,7 @@ fn absent_here_and_seen_options_preserve_the_recorded_execution_shape() {
         "why":false,"ranking_identity":null,
     });
     let decoded: super::QueryExecutionOptions = serde_json::from_value(original.clone()).unwrap();
-    assert!(decoded.here.is_none());
-    assert!(decoded.seen_marks_of.is_none());
+    assert_eq!(decoded.here, None);
+    assert_eq!(decoded.seen_marks_of, None);
     assert_eq!(serde_json::to_value(decoded).unwrap(), original);
 }

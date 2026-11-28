@@ -51,7 +51,7 @@ fn overlap_union_is_commutative_and_keeps_gaps() {
     assert_eq!(merged, right.merge(&left).unwrap().unwrap());
     assert_eq!(merged, merged.merge(&merged).unwrap().unwrap());
     assert_eq!(merged.provenance.spans.len(), 2);
-    assert!(fragment(0, "A").merge(&fragment(2, "B")).unwrap().is_none());
+    assert_eq!(fragment(0, "A").merge(&fragment(2, "B")).unwrap(), None);
     assert_eq!(merged.coverage.total_bytes, None);
 }
 
@@ -80,13 +80,13 @@ fn conflicting_overlaps_and_totals_are_refused() {
         record: different.container.clone(),
         hash: BlobHash::of(b"another version"),
     };
-    assert!(fragment(0, "A").merge(&different).unwrap().is_none());
+    assert_eq!(fragment(0, "A").merge(&different).unwrap(), None);
 }
 
 #[test]
 fn text_fragment_never_verifies_a_source_hash_from_selected_bytes() {
     let value = fragment(7, "body");
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
     let mut check = value.check_source(&value.source_version).unwrap();
     assert_eq!(
         check.push("prefix WRONG tail"),
@@ -124,7 +124,7 @@ fn complete_source_check_streams_bytes_and_utf16_offsets() {
         end: 2,
     };
     // A snippet cannot vouch for its unavailable original prefix or surrogate boundary.
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
     let mut check = value.check_source(&value.source_version).unwrap();
     check.push("A").unwrap();
     assert_eq!(check.push("😀"), Err(TextFragmentError::CharacterBoundary));
@@ -133,7 +133,7 @@ fn complete_source_check_streams_bytes_and_utf16_offsets() {
 #[test]
 fn fragment_refuses_a_boundary_inside_a_character() {
     let value = fragment(2, "X");
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
     let mut check = value.check_source(&value.source_version).unwrap();
     assert_eq!(
         check.push("A😀B"),
@@ -194,13 +194,22 @@ fn partial_selection_carries_no_unselected_body() {
     assert_eq!(value.validate(), Err(TextFragmentError::Origin));
     let value = fragment(7, "KEEP");
     let encoded = serde_json::to_value(&value).unwrap();
-    assert!(encoded["coverage"].get("total_bytes").is_none());
+    assert_eq!(encoded["coverage"].get("total_bytes"), None);
+    assert_eq!(
+        serde_json::from_value::<TextFragment>(encoded.clone()).unwrap(),
+        value
+    );
     let mut injected = encoded;
     injected
         .as_object_mut()
         .unwrap()
         .insert("verified".into(), serde_json::json!(true));
-    assert!(serde_json::from_value::<TextFragment>(injected).is_err());
+    assert_eq!(
+        serde_json::from_value::<TextFragment>(injected)
+            .unwrap_err()
+            .to_string(),
+        "unknown field `verified`, expected one of `container`, `source_version`, `coverage`, `text`, `text_hash`, `provenance`"
+    );
 }
 
 #[test]
@@ -223,7 +232,7 @@ fn text_fragment_exact_revision_never_resolves_a_current_root() {
         reference: value.container.clone(),
     };
     value.provenance.spans[0].reference = value.reference();
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
 }
 
 #[test]

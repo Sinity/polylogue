@@ -63,10 +63,19 @@ fn declared_names_are_the_serde_form() {
         serde_json::json!("send")
     );
     assert_eq!(
+        serde_json::from_value::<DeliverySender>(serde_json::json!("send")).unwrap(),
+        DeliverySender::Send
+    );
+    assert_eq!(
         serde_json::from_value::<DeliverySender>(serde_json::json!("act")).unwrap(),
         DeliverySender::Act
     );
-    assert!(serde_json::from_value::<DeliverySender>(serde_json::json!("Send")).is_err());
+    assert_eq!(
+        serde_json::from_value::<DeliverySender>(serde_json::json!("Send"))
+            .unwrap_err()
+            .to_string(),
+        "unknown variant `Send`, expected one of `hook`, `mcp`, `signal`, `send`, `act`"
+    );
 }
 
 #[test]

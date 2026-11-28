@@ -221,7 +221,12 @@ fn export_control_round_trips_and_refuses_unknown_fields() {
     );
     let mut unknown = value;
     unknown["unexpected_field"] = serde_json::json!(true);
-    assert!(serde_json::from_value::<ExportDelivery>(unknown).is_err());
+    assert_eq!(
+        serde_json::from_value::<ExportDelivery>(unknown)
+            .unwrap_err()
+            .to_string(),
+        "unknown field `unexpected_field`, expected one of `version`, `ordinal`, `source`, `body_hash`, `previous_prefix`, `prefix_hash`"
+    );
     let mut unsupported = delivery;
     unsupported.version = 2;
     assert_eq!(
