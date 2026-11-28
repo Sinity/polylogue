@@ -24,6 +24,13 @@ pub enum ChainStep {
         route: Route,
         shown: bool,
     },
+    /// Other stored chains that hold the same bytes at this range.
+    MatchingInputBytes {
+        input: String,
+        chains: Vec<i64>,
+        start: u64,
+        end: u64,
+    },
     StoredBytes {
         blob: BlobHash,
         size: u64,

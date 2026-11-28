@@ -2,6 +2,64 @@ use super::*;
 use crate::fixture::writer::{WriterArchive, bash, prose};
 
 #[test]
+fn trace_shows_matching_stored_bytes_without_inventing_a_reading() {
+    let mut archive = WriterArchive::new();
+    archive.write("trace", prose("trace", 1, 1, "first"));
+    for (chain, bytes) in [(2, b"rx"), (3, b"xz"), (4, b"ry")] {
+        let mut capture = crate::fixture::writer::step(
+            "input-trace",
+            "claude-code",
+            "/p/trace",
+            Default::default(),
+            0,
+            0,
+        );
+        capture.change = crate::Change::Rewritten;
+        capture.parse.clear();
+        capture.length = bytes.len() as u64;
+        let prepared = archive.archive.prepare_bytes(bytes.as_slice()).unwrap();
+        let stored = archive.writer.store_bytes(prepared, capture).unwrap();
+        assert_eq!(stored.chain, chain);
+    }
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let card = reader
+        .record_chain(&Reference::parse("message:claude-code:trace-p1").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        card.chain.last(),
+        Some(&ChainStep::MatchingInputBytes {
+            input: "input-trace".into(),
+            chains: vec![2, 4],
+            start: 0,
+            end: 1,
+        })
+    );
+    assert_eq!(
+        card.chain
+            .iter()
+            .filter(|step| matches!(step, ChainStep::ReaderVersion { .. }))
+            .count(),
+        1
+    );
+    for chain in [1, 2, 4] {
+        assert_eq!(
+            reader
+                .stored_range(
+                    "input-trace",
+                    chain,
+                    0,
+                    1,
+                    &archive.archive.blob_reader().unwrap()
+                )
+                .unwrap(),
+            b"r"
+        );
+    }
+}
+
+#[test]
 fn trace_maps_a_record_across_every_stored_extent() {
     let mut archive = WriterArchive::new();
     archive.write("trace", prose("trace", 1, 1, "first"));
