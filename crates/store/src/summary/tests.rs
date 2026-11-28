@@ -111,6 +111,35 @@ fn the_first_prompt_still_decides_the_title_after_a_checkpoint() {
 }
 
 #[test]
+fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
+    let mut w = WriterArchive::new();
+    w.write(
+        "a",
+        prose("a", 1, 1_000, "<fork-boilerplate>Resume</fork-boilerplate>"),
+    );
+    w.write("a", prose("a", 2, 2_000, "A later prompt"));
+    let conn =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    // A version-seven fold could forget the untitled prompt at a checkpoint.
+    conn.execute_batch(
+        "UPDATE summary_resume SET state=CAST(json_set(CAST(state AS TEXT),'$.title',NULL) AS BLOB);
+         UPDATE summary_state SET version='7' WHERE name='title';
+         UPDATE meta SET value=json_set(value,'$.title','7') WHERE key='summary_versions';
+         UPDATE session SET prompt_title='A later prompt';",
+    )
+    .unwrap();
+    drop(conn);
+
+    w.restart();
+    assert_eq!(w.writer.derive().unwrap(), 1);
+    assert_eq!(
+        one(&w, "SELECT prompt_title FROM session"),
+        json!({"prompt_title": null})
+    );
+    assert_eq!(w.writer.derive().unwrap(), 0);
+}
+
+#[test]
 fn a_session_takes_its_repository_from_the_nearest_lookup() {
     let mut w = WriterArchive::new();
     let mut s = Session::new(sid("a"), SessionKind::Main);

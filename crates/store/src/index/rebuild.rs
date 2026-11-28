@@ -401,6 +401,7 @@ impl Rebuild {
                 self.count(1);
             }
             self.stage(RebuildStage::Assembling);
+            crate::summary::mark_moved_versions(&mut self.conn)?;
             self.assemble(loaded, after_stream, assemblers, &mut assembly)?;
         } else {
             crate::log!(info, "index: resumed after assembly");
