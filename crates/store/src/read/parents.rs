@@ -114,6 +114,7 @@ struct Frame {
     keys: Vec<Key>,
     copied: Vec<CopiedKey>,
     issues: Vec<ParentIssue>,
+    unstored_copy: bool,
     /// The fork whose parent view this frame is constructing.
     via: Option<(SessionId, Option<String>)>,
 }
@@ -153,6 +154,62 @@ pub struct MessageSelection<'r, 'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// Parent transcript ranges use the same copied members and order as message reads.
+    pub fn parent_parts(
+        &self,
+        id: &SessionId,
+    ) -> Result<(Vec<polylogue_model::read::Part>, Parents, bool)> {
+        let Some(pk) = self.session_pk(id)? else {
+            return Ok((Vec::new(), Parents { issues: Vec::new() }, false));
+        };
+        let (keys, issues, unstored) = parent_keys(self.conn()?, pk, id, false)?;
+        let parents = Parents { issues };
+        if keys.is_empty() {
+            return Ok((Vec::new(), parents, unstored));
+        }
+        // Resolve only inherited headers by key. The parent walk supplies
+        // their order, including a copied prefix whose order differs from
+        // its source session. Transcript bodies remain unread here.
+        let messages =
+            serde_json::to_string(&keys.iter().map(|key| key.message_pk.0).collect::<Vec<_>>())?;
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT picked.key,
+                    CASE WHEN EXISTS(SELECT 1 FROM transcript_line previous
+                          WHERE previous.session_pk = line.session_pk AND previous.position < line.position
+                            AND previous.message_pk IS NOT NULL) THEN line.position ELSE 0 END,
+                    COALESCE((SELECT following.position FROM transcript_line following
+                              WHERE following.session_pk = line.session_pk AND following.position > line.position
+                                AND following.message_pk IS NOT NULL ORDER BY following.position LIMIT 1),
+                             (SELECT max(final.position) + 1 FROM transcript_line final
+                              WHERE final.session_pk = line.session_pk))
+               FROM json_each(?1) picked JOIN transcript_line line ON line.message_pk = picked.value
+               ORDER BY picked.key",
+        )?;
+        let spans =
+            statement.query_map([messages], |row| <(usize, usize, usize)>::try_from(row))?;
+        let mut parts: Vec<polylogue_model::read::Part> = Vec::new();
+        for span in spans {
+            let (item, start, end) = span?;
+            let session = &keys[item].session;
+            if let Some(last) = parts.last_mut()
+                && &last.session == session
+                && last.end == start
+            {
+                last.end = end;
+            } else {
+                parts.push(polylogue_model::read::Part {
+                    session: session.clone(),
+                    start,
+                    end,
+                    inherited: true,
+                    joined_by: None,
+                });
+            }
+        }
+        Ok((parts, parents, unstored))
+    }
+
     pub fn select_messages<'r>(
         &'r self,
         id: &SessionId,
@@ -161,9 +218,9 @@ impl<'a> Reader<'a> {
         let own = self.session_pk(id)?.map(|pk| (pk, id.clone()));
         let has_parents = with_parents
             && !crate::lineage::inherited_prefixes(self.conn()?, &id.to_string())?.is_empty();
-        let (keys, issues) = match own.as_ref().filter(|_| has_parents) {
-            Some((pk, _)) => parent_keys(self.conn()?, *pk, id)?,
-            None => (Vec::new(), Vec::new()),
+        let (keys, issues, _) = match own.as_ref().filter(|_| has_parents) {
+            Some((pk, _)) => parent_keys(self.conn()?, *pk, id, true)?,
+            None => (Vec::new(), Vec::new(), false),
         };
         self.check()?;
         Ok(MessageSelection {
@@ -244,6 +301,7 @@ fn parent_frame(
         keys: Vec::new(),
         copied: Vec::new(),
         issues,
+        unstored_copy: false,
         via,
     })
 }
@@ -252,7 +310,8 @@ fn parent_keys(
     conn: &Connection,
     pk: SessionPk,
     id: &SessionId,
-) -> Result<(Vec<Key>, Vec<ParentIssue>)> {
+    include_own: bool,
+) -> Result<(Vec<Key>, Vec<ParentIssue>, bool)> {
     let mut frames = vec![parent_frame(conn, pk, id.clone(), None)?];
     let mut active = HashSet::from([pk]);
     loop {
@@ -277,7 +336,9 @@ fn parent_keys(
             let Some(parent_pk) = parent_pk else {
                 // A copied prefix whose source is not stored leaves the
                 // child's messages its own; it is no broken link.
-                if !link.copies_prefix {
+                if link.copies_prefix {
+                    frame.unstored_copy = true;
+                } else {
                     frame.issues.push(ParentIssue::MissingParent {
                         child: frame.session.clone(),
                         parent,
@@ -358,20 +419,22 @@ fn parent_keys(
         let (copied, issue) = copied_order(&done.session, std::mem::take(&mut done.copied))?;
         done.keys.extend(copied);
         done.issues.extend(issue);
-        for own in own_keys(conn, done.pk)? {
-            done.keys.push(Key {
-                session_pk: done.pk,
-                session: done.session.clone(),
-                message_pk: own.pk,
-                id: own.id,
-                order: own.record_order,
-            });
+        if include_own || done.via.is_some() {
+            for own in own_keys(conn, done.pk)? {
+                done.keys.push(Key {
+                    session_pk: done.pk,
+                    session: done.session.clone(),
+                    message_pk: own.pk,
+                    id: own.id,
+                    order: own.record_order,
+                });
+            }
         }
         active.remove(&done.pk);
         let Some(child_frame) = frames.last_mut() else {
             let mut seen = HashSet::new();
             done.keys.retain(|key| seen.insert(key.message_pk));
-            return Ok((done.keys, done.issues));
+            return Ok((done.keys, done.issues, done.unstored_copy));
         };
         let (child, branch_point) = done.via.expect("only the root has no incoming fork");
         match done
@@ -397,6 +460,7 @@ fn parent_keys(
             child_frame.keys.extend(done.keys);
         }
         child_frame.issues.extend(done.issues);
+        child_frame.unstored_copy |= done.unstored_copy;
     }
 }
 
@@ -440,7 +504,7 @@ pub(crate) fn compare_session_messages(
         }
         .into());
     }
-    let (keys, issues) = parent_keys(conn, target_pk, target)?;
+    let (keys, issues, _) = parent_keys(conn, target_pk, target, true)?;
     let locate = |id: &str| -> Result<usize> {
         keys.iter().position(|key| key.id == id).ok_or_else(|| {
             issues.first().map_or_else(
