@@ -344,30 +344,17 @@ impl Rebuild {
         search: &mut Option<crate::text_rows::SearchFill>,
     ) -> Result<()> {
         let sealed = self.sealed.take();
-        let (indexes, after_stream) = self.prepare_indexes(sealed.is_none())?;
-        let search_memory = self.archive.memory_budget().search_fill_memory();
-        *search = Some(if sealed.is_some() {
-            // The load is the only writer of these holder rows. Their
-            // maximum key was allocated before any assembly snapshot;
-            // AUTOINCREMENT gives later texts keys above it.
-            let text_through = self
-                .conn
-                .scalar("SELECT coalesce(max(text_id),0) FROM parse_text", [])?;
-            crate::text_rows::SearchFill::resume(
-                &mut self.conn,
-                search_memory,
-                self.archive.stop(),
-                text_through,
-            )?
-        } else {
-            crate::text_rows::SearchFill::start(&self.conn, search_memory, self.archive.stop())?
-        });
-        let mut assembly = if sealed.is_some() {
+        let resumed_load = sealed.is_some();
+        let (indexes, after_stream) = self.prepare_indexes(!resumed_load)?;
+        let mut assembly = if resumed_load {
             progress::Assembly::read(&self.conn)?
         } else {
             progress::Assembly::default()
         };
-        if !assembly.finished {
+        let loaded = if assembly.finished {
+            crate::log!(info, "index: resumed after assembly");
+            None
+        } else {
             let memory = self.archive.memory_budget().side_merge_memory();
             let loaded = match sealed {
                 Some(sealed) => {
@@ -411,11 +398,30 @@ impl Rebuild {
                 self.conn.execute(sql, [])?;
                 self.count(1);
             }
+            Some(loaded)
+        };
+        let search_memory = self.archive.memory_budget().search_fill_memory();
+        *search = Some(if resumed_load {
+            // The load is the only writer of these holder rows. Their
+            // maximum key was allocated before any assembly snapshot;
+            // AUTOINCREMENT gives later texts keys above it. The index
+            // on text_id is available before any search feed starts.
+            let text_through = self
+                .conn
+                .scalar("SELECT coalesce(max(text_id),0) FROM parse_text", [])?;
+            crate::text_rows::SearchFill::resume(
+                &mut self.conn,
+                search_memory,
+                self.archive.stop(),
+                text_through,
+            )?
+        } else {
+            crate::text_rows::SearchFill::start(&self.conn, search_memory, self.archive.stop())?
+        });
+        if let Some(loaded) = loaded {
             self.stage(RebuildStage::Assembling);
             crate::summary::mark_moved_versions(&mut self.conn)?;
             self.assemble(loaded, after_stream, assemblers, &mut assembly)?;
-        } else {
-            crate::log!(info, "index: resumed after assembly");
         }
         crate::archive::index_build::remove_runs(&Paths::of(&self.archive.root))?;
         let search = search

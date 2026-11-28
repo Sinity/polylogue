@@ -195,7 +195,9 @@ fn private_search_replaces_unusable_files_without_losing_the_main_database() {
             "missing" => std::fs::remove_file(&old[1]).unwrap(),
             "installed" => {
                 let paths = Paths::of(root);
-                std::fs::copy(&paths.build, &paths.index).unwrap();
+                index
+                    .execute("VACUUM INTO ?1", [paths.index.to_str().unwrap()])
+                    .unwrap();
             }
             _ => unreachable!(),
         }
