@@ -1043,6 +1043,7 @@ fn since_seen_tracks_the_computed_author_and_new_source_or_authored_work() {
         annotation::{AnnotationPatch, Change},
         user::SeenMark,
     };
+    use serde_json::json;
     let mut archive = WriterArchive::new();
     let first = message("first", "reader", Role::User, 1, vec![]);
     archive.write("reader", vec![first.clone()]);
@@ -1061,23 +1062,35 @@ fn since_seen_tracks_the_computed_author_and_new_source_or_authored_work() {
         ))
         .unwrap()
         .id;
-    let count = |archive: &WriterArchive, author: &str, query: &str| {
+    let rows = |archive: &WriterArchive, author: &str, query: &str| {
         let mut opts = all_columns_options();
         opts.origins = vec!["claude-code".into()];
         opts.seen_marks_of = Some(author.into());
         let program = crate::query::compile(query, &opts).unwrap();
-        crate::ReadPool::open(&archive.archive)
+        let mut rows = crate::ReadPool::open(&archive.archive)
             .unwrap()
             .reader()
             .unwrap()
             .query_rows(&program)
-            .unwrap()
-            .len()
+            .unwrap();
+        for row in &mut rows {
+            present(&program, row).unwrap();
+        }
+        rows
     };
+    let count =
+        |archive: &WriterArchive, author: &str, query: &str| rows(archive, author, query).len();
     let sessions = "sessions where since:seen";
     let annotations = "annotations where kind:note since:seen";
+    let feed = "feed where since:seen | fields kind, ref | sort by kind, ref";
+    let note_change = json!({"kind": "annotation", "ref": note});
+    let session_change = json!({"kind": "session", "ref": "claude-code:reader"});
     assert_eq!(count(&archive, "operator", sessions), 1);
     assert_eq!(count(&archive, "operator", annotations), 1);
+    assert_eq!(
+        rows(&archive, "operator", feed),
+        [note_change.clone(), session_change.clone()]
+    );
     let at = crate::ReadPool::open(&archive.archive)
         .unwrap()
         .reader()
@@ -1107,20 +1120,18 @@ fn since_seen_tracks_the_computed_author_and_new_source_or_authored_work() {
         .unwrap();
     assert_eq!(count(&archive, "operator", sessions), 0);
     assert_eq!(count(&archive, "operator", annotations), 0);
+    assert!(rows(&archive, "operator", feed).is_empty());
     assert_eq!(count(&archive, "operator", "annotations"), 1);
     assert_eq!(
         count(&archive, "operator", "annotations where kind:seen"),
         2
     );
-    let feed_program = crate::query::compile("feed", &all_columns_options()).unwrap();
-    let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let feed_reader = pool.reader().unwrap();
-    let feed = feed_reader.query_rows(&feed_program).unwrap();
-    assert!(feed.iter().all(|row| row["annotation_kind"] != "seen"));
-    drop(feed_reader);
-    drop(pool);
     assert_eq!(count(&archive, "other-reader", sessions), 1);
     assert_eq!(count(&archive, "other-reader", annotations), 1);
+    assert_eq!(
+        rows(&archive, "other-reader", feed),
+        [note_change, session_change.clone()]
+    );
     archive.write(
         "reader",
         vec![
@@ -1130,7 +1141,11 @@ fn since_seen_tracks_the_computed_author_and_new_source_or_authored_work() {
     );
     assert_eq!(count(&archive, "operator", sessions), 1);
     assert_eq!(count(&archive, "operator", annotations), 0);
-    archive
+    assert_eq!(
+        rows(&archive, "operator", feed).as_slice(),
+        std::slice::from_ref(&session_change)
+    );
+    let revised = archive
         .writer
         .archive()
         .user(operator_request(
@@ -1146,8 +1161,16 @@ fn since_seen_tracks_the_computed_author_and_new_source_or_authored_work() {
                 },
             },
         ))
-        .unwrap();
+        .unwrap()
+        .id;
     assert_eq!(count(&archive, "operator", annotations), 1);
+    assert_eq!(
+        rows(&archive, "operator", feed),
+        [
+            json!({"kind": "annotation", "ref": revised}),
+            session_change
+        ]
+    );
 }
 
 #[test]
@@ -1465,11 +1488,8 @@ fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
     }
 }
 
-/// The Store crate has no testkit dependency (testkit itself depends on Store).
-/// This demo population exercises the Reader on current live states, local and
-/// other repositories, open authored work, and a persisted saved question.
 #[test]
-fn every_shipped_query_runs_on_demo_archive() {
+fn shipped_queries_find_their_expected_populations() {
     use polylogue_model::{query_objects::HereScope, saved_queries::SHIPPED_QUERIES};
     use std::collections::{BTreeMap, BTreeSet};
     let d = tempfile::tempdir().unwrap();

@@ -192,9 +192,19 @@ export async function chatActionInPage(action, runId) {
   const messageText = (message) => normalizedText(
     (message?.content?.parts || []).filter((part) => typeof part === "string").join("\n"),
   );
-  const domUserMessages = () => [...document.querySelectorAll('[data-message-author-role="user"][data-message-id]')]
-    .map((node) => ({ id: node.getAttribute("data-message-id"), text: normalizedText(textOf(node)) }))
-    .filter((message) => message.id);
+  // This function runs in the provider's page world, away from the capture
+  // adapter. A current prompt has a bubble and one ID in its search wrapper.
+  const domUserMessages = () => [...document.querySelectorAll(
+    '[data-message-author-role="user"][data-message-id], main [data-chatgpt-search-message-ids]',
+  )].flatMap((node) => {
+    const directId = node.getAttribute("data-message-id");
+    if (directId && node.getAttribute("data-message-author-role") === "user") {
+      return [{ id: directId, text: normalizedText(textOf(node)) }];
+    }
+    const bubble = node.querySelector("[data-user-message-bubble]");
+    const id = node.getAttribute("data-chatgpt-search-message-ids");
+    return bubble && id && /^[\w-]+$/.test(id) ? [{ id, text: normalizedText(textOf(bubble)) }] : [];
+  });
 
   const attachmentState = globalThis.__polylogueChatAttachments;
   const attachments = action.attachments || [];

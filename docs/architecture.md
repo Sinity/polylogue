@@ -214,11 +214,13 @@ once the index is installed. Once the parse tables are loaded, the builder
 seals the assembly and text-key streams together with the exact parse group
 results they came from. SQLite syncs each assembly transaction, including
 the last completed session and the events it left to place. A restart with
-the matching load skips its completed sessions. A restart before that load
-is sealed starts loading again from the retained parse groups. On a resumed
-load the builder replaces the partial full-text files and fills them from
-the final text membership. Original bytes, authored records and embeddings
-stay in their own stores.
+the matching load skips its completed sessions. It also skips planning
+input pages if the loaded parse states leave no chains due at the saved
+cut. Otherwise planning checks chains still due and collects outstanding
+failures. A restart before the load is sealed starts loading again from the
+retained parse groups. On a resumed load the builder replaces the partial
+full-text files and fills them from the final text membership. Original
+bytes, authored records and embeddings stay in their own stores.
 When the build ends, `build.db` and its full-text files are synced and switched
 to WAL. The builder renames the database to `ready.db`. Before replacement the writer
 checks its archive identity, position and schema, and verifies that each full-text

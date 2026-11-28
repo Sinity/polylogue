@@ -24,7 +24,7 @@ fn options() -> Options {
         embeddings: false,
         self_session: None,
         here: None,
-        seen_marks_of: None,
+        seen_marks_of: Some(polylogue_model::Author::Operator.to_string()),
         saved: Default::default(),
         fields: vec![],
         kept: Default::default(),
@@ -269,6 +269,7 @@ fn a_value_outside_a_closed_set_is_refused() {
             Some("session_links"),
         ),
         ("kind:mian", "sessions", "kind", None),
+        ("feed where since:7d", "feed", "since", None),
     ] {
         let f = run(&r, bad)
             .map(|v| panic!("{bad} was answered ({}) instead of refused", v["outcome"]))

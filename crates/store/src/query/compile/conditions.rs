@@ -651,10 +651,11 @@ impl<'a> Compiler<'a> {
         };
         let (range, holds, fails) = match predicate {
             P::Known => return format!("{at} IS NOT NULL"),
+            P::Overlap {
+                since: Some(since),
+                until: Some(until),
+            } if since >= until => (String::new(), "0".into(), "1".into()),
             P::Overlap { since, until } => {
-                if since.zip(until).is_some_and(|(a, b)| a >= b) {
-                    return "0".into();
-                }
                 let mut range = String::new();
                 let mut holds = vec![format!("{last} IS NOT NULL")];
                 if let Some(since) = since {
