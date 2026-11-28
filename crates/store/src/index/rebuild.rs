@@ -185,6 +185,11 @@ impl Rebuild {
         Self::open_at(archive, clock, checkpoints.position(), Some(&identity))
     }
 
+    /// Whether the build database and streams match the saved parse results.
+    pub fn has_retained_load(&self) -> bool {
+        self.sealed.is_some()
+    }
+
     /// Binds the sealed load to all the outcomes of the finished parse plan.
     /// Reusing a load requires those exact results to still be present.
     pub fn prepared(&mut self, checkpoints: &ParseCheckpoints, complete: bool) -> Result<bool> {
