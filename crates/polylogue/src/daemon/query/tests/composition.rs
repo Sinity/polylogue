@@ -56,6 +56,38 @@ fn a_scoped_query_keeps_the_session_selection_and_discards_its_ranking() {
     }
 }
 
+#[test]
+fn negated_empty_time_windows_preserve_missing_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
+    let session = fx
+        .session(SessionFacts {
+            id: "claude-code:time",
+            ..SessionFacts::default()
+        })
+        .unwrap();
+    for message in [
+        msg("dated", "user", "human", "example", at(1, 0)),
+        msg("undated-user", "user", "human", "example", None),
+        msg("undated-assistant", "assistant", "model", "example", None),
+    ] {
+        fx.message(session, message).unwrap();
+    }
+    let w = TestArchive { _dir: dir, fx };
+
+    for since in ["2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z"] {
+        let window = format!("since:{since} AND until:2026-10-01T00:00:00Z");
+        assert_eq!(q(&w, &format!("messages where {window}"))["count"], 0);
+        let negated = format!("messages where NOT ({window})");
+        assert_eq!(row_ids(&q(&w, &negated)), BTreeSet::from(["dated".into()]));
+        let alternative = format!("{negated} OR role:assistant");
+        assert_eq!(
+            row_ids(&q(&w, &alternative)),
+            BTreeSet::from(["dated".into(), "undated-assistant".into()]),
+        );
+    }
+}
+
 pub(super) fn offset_cases()
 -> impl Strategy<Value = (i64, i64, &'static str, &'static str, &'static str)> {
     (
