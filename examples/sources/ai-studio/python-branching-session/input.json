@@ -20,6 +20,12 @@
      {
       "id": "chunk-model-edit-2"
      }
+    ],
+    "citations": [
+     {
+      "uri": "https://example.invalid/first-answer",
+      "title": "First answer source"
+     }
     ]
    },
    {
@@ -39,7 +45,13 @@
        }
       }
      ]
-    }
+    },
+    "citations": [
+     {
+      "uri": "https://example.invalid/second-answer",
+      "title": "Second answer source"
+     }
+    ]
    },
    {
     "id": "chunk-empty-1",
@@ -56,5 +68,11 @@
     "finishReason": "OTHER"
    }
   ]
- }
+ },
+ "citations": [
+  {
+   "uri": "https://example.invalid/prompt-reference",
+   "title": "Prompt reference"
+  }
+ ]
 }

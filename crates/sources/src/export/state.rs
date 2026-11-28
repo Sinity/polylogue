@@ -10,9 +10,27 @@ use std::collections::HashMap;
 pub struct MemoryState {
     first: HashMap<String, polylogue_model::SessionId>,
     previous: HashMap<polylogue_model::SessionId, polylogue_model::MessageId>,
+    metadata: HashMap<String, Vec<u8>>,
+}
+
+impl MemoryState {
+    pub fn with_staged_metadata(metadata: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
+        Self {
+            metadata: metadata.into_iter().collect(),
+            ..Self::default()
+        }
+    }
 }
 
 impl crate::export::ExportState for MemoryState {
+    fn metadata(&mut self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.metadata.get(key).cloned())
+    }
+    fn remember_metadata(&mut self, key: &str, data: &[u8]) -> Result<(), String> {
+        self.metadata.insert(key.to_owned(), data.to_vec());
+        Ok(())
+    }
+
     fn claim_native_id(
         &mut self,
         native: &str,

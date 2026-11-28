@@ -207,9 +207,7 @@ fn captured_stated_facts_survive_spooling_and_parsing() {
         &super::super::tests::startup(),
     )
     .unwrap();
-    let path = dir
-        .path()
-        .join(format!("{}.ndjson", std::os::unix::process::parent_id()));
+    let path = super::super::tests::one_spool_file(dir.path());
     let bytes = std::fs::read(path).unwrap();
     let parsed = polylogue_sources::parse::run(
         &HookSpool::default(),

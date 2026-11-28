@@ -68,6 +68,7 @@ fn a_registered_import_retries_after_restart_without_storing_part_blobs() {
     assert!(retry.pass.errors.is_empty(), "{:?}", retry.pass.errors);
     assert_eq!(retry.already_stored, [path]);
     assert_eq!(retry.pass.bytes_stored, 0);
+    assert_eq!(retry.readable, Readable::Now);
     assert_eq!(w.texts("s1"), ["stored before parse"]);
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 1);
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
@@ -597,6 +598,12 @@ fn repeated_explicit_import_keeps_a_failed_chain_until_its_parser_version_change
         .unwrap();
     assert!(repeat.pass.errors.is_empty(), "{repeat:?}");
     assert_eq!(repeat.pass.bytes_read, 0, "{repeat:?}");
+    let Readable::Incomplete { pending, failed } = &repeat.readable else {
+        panic!("the failed checkpoint was reported as readable: {repeat:?}");
+    };
+    assert!(pending.is_empty(), "{repeat:?}");
+    assert_eq!(failed.len(), 1, "{repeat:?}");
+    assert_eq!(failed[0].subject, path.display().to_string());
     assert_eq!(
         home.count("SELECT count(*) AS n FROM parse_state WHERE state='failed'"),
         1

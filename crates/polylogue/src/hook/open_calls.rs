@@ -1,32 +1,41 @@
 //! The tool calls a harness has open, read incrementally from the hook
 //! spool capture writes: which session (and subagent) a calling tool call
 //! belongs to.
+use super::spool;
 use command_surface::{AgentSession, CallerEvidence, Harness, HookIdentity};
 use polylogue_model::LockExt as _;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{BufRead, BufReader, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
-    path::PathBuf,
+    io::{self, BufRead, BufReader, Seek, SeekFrom},
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
 pub struct OpenCalls {
     directory: PathBuf,
-    cursors: Mutex<BTreeMap<u32, Cursor>>,
+    processes: Mutex<BTreeMap<u32, Process>>,
 }
+
+#[derive(Default)]
+struct Process {
+    opened: bool,
+    active: Option<u64>,
+    files: BTreeMap<Option<u64>, Cursor>,
+    calls: BTreeMap<String, HookIdentity>,
+}
+
 #[derive(Default)]
 struct Cursor {
-    device: u64,
-    inode: u64,
+    facts: Option<polylogue_store::FileFacts>,
     offset: u64,
-    calls: BTreeMap<String, HookIdentity>,
 }
 #[derive(Deserialize)]
 struct Event {
     event: String,
+    #[serde(default)]
+    at_ns: Option<serde_json::Value>,
     harness_pid: u32,
     provider: String,
     #[serde(default)]
@@ -49,53 +58,23 @@ impl OpenCalls {
     pub fn new(directory: PathBuf) -> Self {
         Self {
             directory,
-            cursors: Mutex::default(),
+            processes: Mutex::default(),
         }
     }
     pub fn identity(&self, caller: &CallerEvidence) -> Option<HookIdentity> {
         let pid = caller.harness_pid?;
-        let mut cursors = self.cursors.locked();
-        let Ok(file) = File::open(self.directory.join(format!("{pid}.ndjson"))) else {
-            // The harness's spool file is gone: its cursor is of no use.
-            cursors.remove(&pid);
-            return None;
-        };
-        let metadata = file.metadata().ok()?;
-        let cursor = cursors.entry(pid).or_default();
-        if cursor.device != metadata.dev()
-            || cursor.inode != metadata.ino()
-            || cursor.offset > metadata.len()
-        {
-            *cursor = Cursor {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                ..Default::default()
-            };
-        }
-        let mut input = BufReader::new(file);
-        input.seek(SeekFrom::Start(cursor.offset)).ok()?;
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let bytes = input.read_until(b'\n', &mut line).ok()?;
-            if bytes == 0 || line.last() != Some(&b'\n') {
-                break;
+        let tool = caller.tool_call_id.as_ref()?;
+        let mut processes = self.processes.locked();
+        let process = processes.entry(pid).or_default();
+        if !process.read(&self.directory, pid).ok()? {
+            // The active file was replaced or truncated. Rebuild the open
+            // calls from the complete lines still present.
+            *process = Process::default();
+            if !process.read(&self.directory, pid).ok()? {
+                return None;
             }
-            cursor.offset = cursor.offset.checked_add(bytes.try_into().ok()?)?;
-            let Ok(event) = serde_json::from_slice::<Event>(&line) else {
-                continue;
-            };
-            if event.harness_pid != pid {
-                continue;
-            }
-            cursor.observe(event);
         }
-        // A session association does not identify an active tool invocation.
-        let selected = caller
-            .tool_call_id
-            .as_ref()
-            .and_then(|tool| cursor.calls.get(tool))
-            .cloned();
+        let selected = process.calls.get(tool).cloned();
         selected.filter(|identity| {
             caller
                 .harness
@@ -104,7 +83,63 @@ impl OpenCalls {
         })
     }
 }
-impl Cursor {
+
+impl Process {
+    fn read(&mut self, directory: &Path, pid: u32) -> io::Result<bool> {
+        let current = spool::current(directory, pid);
+        let mut segments = Vec::new();
+        if (!self.opened && current != Some(0))
+            || current
+                .zip(self.active)
+                .is_some_and(|(next, last)| next > last.saturating_add(1) || next < last)
+        {
+            match spool::segments(directory, pid) {
+                Ok(files) => segments = files,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        segments.extend(self.active);
+        segments.extend(current);
+        segments.sort_unstable();
+        segments.dedup();
+
+        let mut events = Vec::new();
+        for segment in std::iter::once(None).chain(segments.into_iter().map(Some)) {
+            let path = segment.map_or_else(
+                || directory.join(format!("{pid}.ndjson")),
+                |number| spool::path(directory, pid, number),
+            );
+            let cursor = self.files.entry(segment).or_default();
+            if !cursor.read(&path, pid, &mut events)? {
+                return Ok(false);
+            }
+        }
+        self.active = self
+            .files
+            .iter()
+            .rev()
+            .find_map(|(segment, cursor)| cursor.facts.and(*segment));
+        // Both installed hook versions can be in flight during a switch.
+        // Their original records carry the observation time across layouts.
+        events.sort_by_key(|event| {
+            event
+                .at_ns
+                .as_ref()
+                .and_then(|at| {
+                    at.as_str()
+                        .and_then(|text| text.parse::<i128>().ok())
+                        .or_else(|| at.as_i64().map(i128::from))
+                })
+                .unwrap_or(i128::MIN)
+        });
+        for event in events {
+            self.observe(event);
+        }
+        self.opened = true;
+        Ok(true)
+    }
+
     fn observe(&mut self, event: Event) {
         let tool = event.tool_use_id.or(event.payload.tool_use_id);
         let session = event
@@ -135,5 +170,44 @@ impl Cursor {
         }
     }
 }
+impl Cursor {
+    fn read(&mut self, path: &Path, pid: u32, events: &mut Vec<Event>) -> io::Result<bool> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(self.facts.is_none());
+            }
+            Err(error) => return Err(error),
+        };
+        let facts = polylogue_store::FileFacts::of(&file.metadata()?);
+        if let Some(old) = self.facts {
+            if old == facts {
+                return Ok(true);
+            }
+            if old.device != facts.device || old.inode != facts.inode || facts.size <= old.size {
+                return Ok(false);
+            }
+        }
+        let mut input = BufReader::new(file);
+        input.seek(SeekFrom::Start(self.offset))?;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let bytes = input.read_until(b'\n', &mut line)?;
+            if bytes == 0 || line.last() != Some(&b'\n') {
+                break;
+            }
+            self.offset += bytes as u64;
+            if let Ok(event) = serde_json::from_slice::<Event>(&line)
+                && event.harness_pid == pid
+            {
+                events.push(event);
+            }
+        }
+        self.facts = Some(facts);
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests;

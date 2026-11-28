@@ -130,8 +130,7 @@ impl polylogue_model::Caused for EngineError {
 }
 
 impl EngineError {
-    /// The source file changed since its read was planned in a way the read
-    /// cannot take as growth ([`read::read_source_range`]).
+    /// The source file changed since its read was planned.
     pub(crate) fn source_changed(&self) -> bool {
         let store = match self {
             Self::Store(error) => Some(error),
@@ -350,6 +349,9 @@ pub struct Pass {
     #[serde(default)]
     pub derivation_pending: bool,
     pub seconds: f64,
+    /// Each phase's name and total seconds, in order of first use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<(String, f64)>,
     pub unreadable_roots: Vec<PathBuf>,
     /// What failed in the pass, each with what it happened to and its cause.
     pub errors: Vec<polylogue_model::Failure>,
@@ -359,7 +361,7 @@ pub struct Pass {
 
 impl Pass {
     /// Adds a later pass's work to this one; unreadable roots and errors
-    /// accumulate.
+    /// accumulate. Phases describe one pass and are not aggregated.
     pub fn add(&mut self, next: Pass) {
         self.authored.applied += next.authored.applied;
         self.authored.present += next.authored.present;
@@ -467,11 +469,24 @@ impl SharedLoopStatus {
         self.state.locked().1
     }
 
-    /// Waits until the count of changes passes `seen` or `until` comes, and
-    /// returns the count then.
-    pub fn wait_past(&self, seen: u64, until: Instant) -> u64 {
+    /// Waits until the count of changes passes `seen`, `until` comes, or
+    /// the caller cancels. A cancellation wakes the wait without counting
+    /// a status change.
+    pub fn wait_past(
+        self: &Arc<Self>,
+        seen: u64,
+        until: Instant,
+        cancellation: Option<&polylogue_store::cancellation::Cancellation>,
+    ) -> u64 {
+        let _wake = cancellation.map(|stop| {
+            let status = Arc::clone(self);
+            stop.on_cancel(move || {
+                let _state = status.state.locked();
+                status.signal.notify_all();
+            })
+        });
         let mut state = self.state.locked();
-        while state.1 <= seen {
+        while state.1 <= seen && cancellation.is_none_or(|stop| !stop.is_cancelled()) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -530,6 +545,10 @@ pub struct ImportClassification {
 #[derive(Debug, Default, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct ImportPackage {
     pub path: PathBuf,
+    /// The content address of the original file stored by this request.
+    /// A directory or a dry run does not store a single original file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<polylogue_model::BlobHash>,
     pub sessions: u64,
     pub documents: u64,
     pub assets: u64,
@@ -552,12 +571,23 @@ pub struct ImportReport {
     /// When what the import stored can be read.
     #[serde(default)]
     pub readable: Readable,
+    /// Current readings with skipped or unreadable records. Known skips do not reduce readability.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_outcomes: Vec<ImportRecordOutcome>,
+    /// The archive position after the import's commits. `readable` describes
+    /// the accepted inputs as seen by a serving reader at or beyond this cut.
+    #[serde(default)]
+    pub position: polylogue_store::archive::writer::Position,
 }
 
-/// When an import's inputs can be read. An import parses and derives what
-/// it stored before it answers, so its rows are readable at once, except
-/// while an index is built: the build reads them, and they are readable
-/// once it is installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ImportRecordOutcome {
+    pub path: PathBuf,
+    #[serde(flatten)]
+    pub records: polylogue_store::read::ImportRecordOutcomes,
+}
+
+/// Readability of the imported inputs that have parsers, in the serving index.
 #[derive(
     Debug, Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
@@ -567,6 +597,10 @@ pub enum Readable {
     Now,
     AfterBuild {
         build: polylogue_store::archive::index_build::IndexBuild,
+    },
+    Incomplete {
+        pending: Vec<PathBuf>,
+        failed: Vec<polylogue_model::Failure>,
     },
 }
 
@@ -632,10 +666,11 @@ pub struct Engine {
     pub archive: Archive,
     writer: Writer,
     reads: ReadPool,
+    import_reads: ReadPool,
     /// The existing archive scope that committed the cached confirmed state.
     read_scope: Option<polylogue_store::ReadScopeToken>,
     blobs: Arc<polylogue_store::blobs::Blobs>,
-    inputs: HashMap<PathBuf, InputState>,
+    inputs: BTreeMap<PathBuf, InputState>,
     /// Rejected writes awaiting checkpoint reload after their plans finish.
     /// Paths excluded from every nested live scan until their readings commit.
     reparsing: HashMap<PathBuf, usize>,
@@ -643,10 +678,13 @@ pub struct Engine {
     watched_loaded: bool,
     readings_pending: bool,
     stored_planning: Option<pass::StoredPlanning>,
+    recent_replay_pending: bool,
     captures: Databases,
     /// Rollout captures waiting for a parse worker, the live ones first
     /// ([`compressed::RolloutCapture`]).
     rollout_captures: std::collections::VecDeque<compressed::RolloutCapture>,
+    /// Sources that moved during a read and need their next observation.
+    source_retries: std::collections::BTreeSet<PathBuf>,
     /// The index build's current step and when it began ([`build_log`]).
     build_step: Option<(&'static str, Instant)>,
     /// What a build's storing turn found, and whether it walked the sources
@@ -656,7 +694,7 @@ pub struct Engine {
     wake: Option<crossbeam_channel::Sender<LoopMsg>>,
     watcher: Option<watch::Roots>,
     databases: BTreeMap<PathBuf, &'static OriginSpec>,
-    live_checked: Instant,
+    last_source_walk: Option<Instant>,
     pass_open: bool,
     collectors_at: Option<Instant>,
     capture_checked: Option<Instant>,
@@ -676,7 +714,10 @@ impl Engine {
 
     /// Commits the rows the writer holds and reports how many of each it wrote.
     fn flush_writes(&mut self) -> Result<WriteReport, EngineError> {
-        Ok(self.writer.flush_rows()?)
+        let _doing = polylogue_store::activity::doing("waiting for the writer");
+        let report = self.writer.flush_rows()?;
+        polylogue_store::activity::progressed();
+        Ok(report)
     }
 
     /// Starts the writer on an archive the caller has locked.
@@ -691,27 +732,31 @@ impl Engine {
     fn with_writer(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
         let reader_memory = config.reader_memory_per_connection()?;
         let reads = ReadPool::with_budget(&archive, 1, reader_memory)?;
+        let import_reads = ReadPool::serving(&archive, 1, reader_memory)?;
         let blobs = Arc::new(archive.blobs()?);
         Ok(Self {
             config,
             archive,
             writer,
             reads,
+            import_reads,
             read_scope: None,
             blobs,
-            inputs: HashMap::new(),
+            inputs: BTreeMap::new(),
             reparsing: HashMap::new(),
             watched_loaded: false,
             readings_pending: false,
             stored_planning: None,
+            recent_replay_pending: true,
             captures: Databases::default(),
             rollout_captures: Default::default(),
+            source_retries: Default::default(),
             build_step: None,
             found_before_build: None,
             wake: None,
             watcher: None,
             databases: BTreeMap::new(),
-            live_checked: Instant::now(),
+            last_source_walk: None,
             pass_open: false,
             collectors_at: None,
             capture_checked: None,

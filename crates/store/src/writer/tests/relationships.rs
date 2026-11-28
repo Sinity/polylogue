@@ -23,7 +23,7 @@ fn chain_replacement_keeps_the_relationship_revision_but_retraction_changes_it()
         child: sid("child"),
         kind: LinkKind::Continuation,
         copies_prefix: false,
-        how: None,
+        reason: None,
         branch_point: None,
         call_id: None,
         evidence: "synthetic explicit marker".into(),
@@ -36,7 +36,7 @@ fn chain_replacement_keeps_the_relationship_revision_but_retraction_changes_it()
     let before = relationship_version(&w);
     assert_ne!(before, empty);
     let mut replacement = original.clone();
-    let mut reading = ChainParse::new().unwrap();
+    let mut reading = Replacement::new().unwrap();
     reading.push(&mut replacement.parse[0]).unwrap();
     w.writer
         .replace_chain(replacement.input, stored.chain, replacement.length, reading)
@@ -49,7 +49,7 @@ fn chain_replacement_keeps_the_relationship_revision_but_retraction_changes_it()
     );
     let mut removed = original;
     removed.parse[0].output.links.clear();
-    let mut reading = ChainParse::new().unwrap();
+    let mut reading = Replacement::new().unwrap();
     reading.push(&mut removed.parse[0]).unwrap();
     w.writer
         .replace_chain(removed.input, stored.chain, removed.length, reading)
@@ -64,7 +64,7 @@ fn relation(parent: &str, child: &str) -> polylogue_model::Link {
         child: sid(child),
         kind: LinkKind::Continuation,
         copies_prefix: false,
-        how: None,
+        reason: None,
         branch_point: None,
         call_id: None,
         evidence: "synthetic explicit marker".into(),
@@ -74,6 +74,116 @@ fn relation(parent: &str, child: &str) -> polylogue_model::Link {
 fn child_relations(w: &TestArchive, parent: &str) -> Vec<crate::lineage::SessionLink> {
     let pool = ReadPool::open(&w.archive).unwrap();
     pool.reader().unwrap().child_links(&sid(parent)).unwrap()
+}
+
+#[test]
+fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
+    use polylogue_model::{
+        Author, Reference,
+        annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink},
+        authorship::{Authorship, Channel},
+        user::{UserRequest, UserWrite},
+    };
+
+    let w = test_archive();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let totals = |reader: &crate::Reader<'_>| {
+        let status = reader.status(&[]).unwrap();
+        (status.sessions, status.sessions_physical)
+    };
+    let current = || totals(&pool.reader().unwrap());
+    let revision = || {
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        (
+            crate::meta_get(conn, crate::read::session_counts::TRANSCRIPTS_REVISION).unwrap(),
+            crate::meta_get(conn, crate::read::session_counts::LINKS_REVISION).unwrap(),
+        )
+    };
+    assert_eq!(current(), (0, 0));
+
+    let mut source = batch("lineage", Route::Live, 0, vec![], &["child"]);
+    source.parse[0]
+        .output
+        .links
+        .push(relation("parent", "child"));
+    let stored = w
+        .store_reading(source.clone(), Some(&SOURCE_RECORD))
+        .unwrap();
+    w.writer.flush().unwrap();
+    let pinned = pool.reader().unwrap();
+    assert_eq!(totals(&pinned), (1, 1));
+    let before = revision();
+
+    let mut event = batch("hooks", Route::Recorded, 0, vec![], &[]);
+    event.input.format = "hook-spool".into();
+    event.parse[0].output.events.push(polylogue_model::Event {
+        session: Some(sid("parent")),
+        kind: "hook_run".into(),
+        at: None,
+        at_quality: polylogue_model::TimeQuality::Unknown,
+        at_until: None,
+        at_precision: None,
+        after: None,
+        range: Some((0, 100)),
+        data: Json::Null,
+    });
+    w.store_reading(event, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.flush().unwrap();
+    assert_eq!(revision(), before, "an event-only session is still a stub");
+    assert_eq!(current(), (1, 1));
+
+    let parent = batch("parent", Route::Live, 0, vec![], &["parent"]);
+    w.store_reading(parent, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.flush().unwrap();
+    assert_ne!(revision().0, before.0);
+    assert_ne!(revision().1, before.1);
+    assert_eq!(current(), (1, 2));
+    assert_eq!(totals(&pinned), (1, 1), "the older read stays pinned");
+    drop(pinned);
+
+    source.parse[0].output.links.clear();
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(&mut source.parse[0]).unwrap();
+    w.writer
+        .replace_chain(source.input, stored.chain, source.length, replacement)
+        .unwrap();
+    assert_eq!(current(), (2, 2));
+
+    let before = revision();
+    w.writer
+        .archive()
+        .user(UserRequest {
+            id: "hide-parent".into(),
+            machine: "test-host".into(),
+            at: Timestamp::from_unix_ms(1).unwrap(),
+            authorship: Authorship {
+                author: Author::Operator,
+                via: Channel::Cli,
+            },
+            write: UserWrite::Assert {
+                annotations: vec![NewAnnotation {
+                    kind: AnnotationKind::Hidden,
+                    key: None,
+                    value: None,
+                    valid_until: None,
+                    links: vec![NewAnnotationLink {
+                        role: LinkRole::About,
+                        reference: Reference::parse("session:claude-code:parent").unwrap(),
+                    }],
+                }],
+            },
+        })
+        .unwrap();
+    assert_eq!(revision(), before, "visibility is read from authored rows");
+    assert_eq!(current(), (1, 1));
+
+    let unlinked = batch("unlinked", Route::Live, 0, vec![], &["unlinked"]);
+    w.store_reading(unlinked, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.flush().unwrap();
+    assert_ne!(revision().0, before.0);
+    assert_eq!(revision().1, before.1);
+    assert_eq!(current(), (2, 2));
 }
 
 #[test]
@@ -156,7 +266,7 @@ fn relations_read_in_coordinate_order_whatever_was_stored_first() {
         ["claude-code:a", "claude-code:b"]
     );
     partial.parse[0].output.links.clear();
-    let mut reading = ChainParse::new().unwrap();
+    let mut reading = Replacement::new().unwrap();
     reading.push(&mut partial.parse[0]).unwrap();
     w.writer
         .replace_chain(partial.input, stored.chain, partial.length, reading)
@@ -165,6 +275,6 @@ fn relations_read_in_coordinate_order_whatever_was_stored_first() {
     // The anchored statement of root -> a remains; the relations and their
     // order are the coordinates', not the order the rows were stored in.
     assert_eq!(child_relations(&w, "root"), links);
-    // The statements behind the relation changed, and with them its cursor.
-    assert_ne!(relationship_version(&w), before);
+    // The remaining statement gives the same visible relation in the same place.
+    assert_eq!(relationship_version(&w), before);
 }

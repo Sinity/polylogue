@@ -7,6 +7,26 @@ use polylogue_store::{Archive, StoreError};
 use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 
+#[test]
+fn each_runtime_joins_its_storage_watcher() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("archive");
+    let mut config = test_daemon::engine_config(fixture.path().join("home"));
+    config.reads_sources = false;
+    let mut ended = Vec::new();
+    for _ in 0..3 {
+        let mut runtime =
+            test_daemon::start_runtime(&root, config.clone(), ArchiveMode::Standalone).unwrap();
+        let events = runtime.worker_events();
+        runtime.shutdown().unwrap();
+        assert_eq!(runtime.worker_events.sender_count(), 1);
+        drop(runtime);
+        ended.push(events);
+        // An orphaned watcher would still own the sender of its old runtime.
+        assert!(ended.iter().all(|events| events.has_changed().is_err()));
+    }
+}
+
 fn read(
     d: &Daemon,
     view: &str,
@@ -136,7 +156,7 @@ fn reading_alternates_setting_is_the_default_and_is_bound_in_the_cursor() {
         let reader = w.daemon.reads.reader().unwrap();
         let seal = CursorSeal {
             key: reader.cursor_key().unwrap(),
-            generation: reader.change_position().unwrap().generation,
+            index_instance: reader.change_position().unwrap().index_instance,
         };
         PageCursor::open(
             call.arguments["steps"][0]["cursor"].as_str().unwrap(),
@@ -200,7 +220,7 @@ fn several_setting_alternates_survive_next_and_previous_when_the_setting_changes
         let reader = w.daemon.reads.reader().unwrap();
         let seal = CursorSeal {
             key: reader.cursor_key().unwrap(),
-            generation: reader.change_position().unwrap().generation,
+            index_instance: reader.change_position().unwrap().index_instance,
         };
         PageCursor::open(
             request.arguments["steps"][0]["cursor"].as_str().unwrap(),
@@ -560,6 +580,7 @@ mod judgments;
 
 mod saved;
 
+mod archive_outcomes;
 mod deliveries;
 mod outcomes;
 
@@ -675,6 +696,7 @@ mod advisory;
 
 mod read_annotations;
 mod read_attachments;
+mod read_composition;
 mod read_links;
 mod read_objects;
 mod read_runs;

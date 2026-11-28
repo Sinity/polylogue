@@ -7,7 +7,7 @@
 use super::Failure;
 use polylogue_render::measures as text;
 use polylogue_store::Reader;
-use polylogue_store::measure::{self, Selection, daily, drift, quota, survival, tool_calls};
+use polylogue_store::measure::{self, Selection, daily, quota, survival, tool_calls};
 use query_language::time::DaySetting;
 use serde::Serialize;
 use serde_json::Value;
@@ -208,17 +208,6 @@ pub static MEASURES: &[Measure] = &[
         text: text::failing,
     },
     Measure {
-        name: "drift",
-        help: "Record types and fields each format's parser did not know, newest first: where the tools' formats moved",
-        whole_archive: true,
-        messages: false,
-        paging: None,
-        argument: None,
-        metrics: &[],
-        run: |r, _| json(drift::drift(r)),
-        text: |data, _| text::drift(data),
-    },
-    Measure {
         name: "unanswered",
         help: "Time to a session ending on an unanswered prompt after 6 quiet hours (Kaplan-Meier)",
         whole_archive: false,
@@ -295,19 +284,6 @@ pub fn find(what: &str) -> Option<(&'static Measure, &str)> {
         .map(|m| (m, metric))
 }
 
-/// Every measure as `| measure` takes it, for help and errors.
-pub fn names() -> String {
-    MEASURES
-        .iter()
-        .map(|m| match (m.argument, m.metrics) {
-            (Some(argument), _) => format!("{}[:{}]", m.name, argument),
-            (None, []) => m.name.to_owned(),
-            (None, metrics) => format!("{}:<{}>", m.name, metrics.join("|")),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 pub fn run(
     reader: &Reader<'_>,
     what: &str,
@@ -353,7 +329,15 @@ fn bad_request(message: String) -> Failure {
 
 pub fn find_checked(what: &str) -> Result<(&'static Measure, &str), Failure> {
     let Some((m, metric)) = find(what) else {
-        return Err(bad_request(format!("no measurement `{what}`: {}", names())));
+        let mut known = MEASURES
+            .iter()
+            .map(|measure| measure.name)
+            .collect::<Vec<_>>();
+        known.sort_unstable();
+        return Err(Failure::refusal(polylogue_model::Reason::UnknownMeasure {
+            value: what.to_owned(),
+            known: known.into_iter().collect(),
+        }));
     };
     if m.argument.is_none() && m.metrics.is_empty() && !metric.is_empty() {
         return Err(bad_request(format!("{} takes no arguments", m.name)));

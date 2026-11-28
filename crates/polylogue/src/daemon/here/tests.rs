@@ -3,8 +3,9 @@ use super::*;
 #[test]
 fn here_matches_main_and_linked_worktree_paths() {
     let temp = tempfile::tempdir().unwrap();
-    let main = temp.path().join("main");
-    let branch = temp.path().join("branch");
+    let root = temp.path().canonicalize().unwrap();
+    let main = root.join("main");
+    let branch = root.join("branch");
     let common = main.join(".git");
     let gitdir = common.join("worktrees/branch");
     std::fs::create_dir_all(&gitdir).unwrap();
@@ -35,7 +36,18 @@ fn here_matches_main_and_linked_worktree_paths() {
             .collect::<BTreeSet<_>>(),
         expected
     );
-    let plain = temp.path().join("plain");
+    let alias = root.join("branch-alias");
+    std::os::unix::fs::symlink(&branch, &alias).unwrap();
+    let mut with_alias = expected;
+    with_alias.insert(text(&alias).unwrap());
+    assert_eq!(
+        paths(&alias.join("src"))
+            .unwrap()
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        with_alias
+    );
+    let plain = root.join("plain");
     std::fs::create_dir(&plain).unwrap();
     assert_eq!(paths(&plain).unwrap(), vec![plain.to_str().unwrap()]);
 }
@@ -43,7 +55,7 @@ fn here_matches_main_and_linked_worktree_paths() {
 #[test]
 fn here_uses_recorded_repository_roots_for_the_worktree_paths() {
     let temp = tempfile::tempdir().unwrap();
-    let main = temp.path().join("main");
+    let main = temp.path().canonicalize().unwrap().join("main");
     std::fs::create_dir_all(main.join(".git")).unwrap();
     let mut archive = polylogue_store::fixture::writer::WriterArchive::new();
     archive.repo_lookups.push(polylogue_model::RepoLookup {

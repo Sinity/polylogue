@@ -37,7 +37,7 @@ pub(crate) struct Touched {
 }
 
 /// The chain a step's rows belong to and what they are written with.
-pub(super) struct Chain<'a> {
+pub(crate) struct Chain<'a> {
     pub input_pk: i64,
     pub input: &'a str,
     pub route: Route,
@@ -53,13 +53,13 @@ pub(super) struct Chain<'a> {
 }
 
 /// The coordinates of a link as its chain states them: its natural key.
-pub(super) fn link_statement(link: &Link) -> Result<Vec<u8>> {
+pub(crate) fn link_statement(link: &Link) -> Result<Vec<u8>> {
     link.validate().map_err(|e| StoreError::Invalid(e.into()))?;
     Ok(serde_json::to_vec(&(
         link.parent.to_string(),
         link.child.to_string(),
         link.kind.as_str(),
-        link.how.map(|how| how.as_str()),
+        link.reason.map(|reason| reason.as_str()),
         link.branch_point.as_ref().map(ToString::to_string),
         link.call_id.as_deref(),
     ))?)
@@ -67,7 +67,7 @@ pub(super) fn link_statement(link: &Link) -> Result<Vec<u8>> {
 
 /// An event's ID: its content ID when it names a session; otherwise an ID
 /// of its input record, since an event about its input is that record's.
-pub(super) fn event_id(
+pub(crate) fn event_id(
     input: &str,
     chain: i64,
     event: &Event,
@@ -116,21 +116,22 @@ const READING_TABLES: &[&str] = &[
     "document_parse",
     "call_outcome",
     "message_injection_field",
-    "prefix_member",
-    "prefix_copy",
+    "shared_prefix_message",
+    "shared_prefix",
     "unused",
-    "export_reading",
+    "export_parse",
     "repo_lookup",
 ];
 
 /// Deletes a chain's reading: its rows in every reading table. What they
 /// stated is recorded in `touched` so the shown rows are computed again, and
 /// the texts they held are released.
-pub(super) fn delete(
+pub(crate) fn delete(
     tx: &Connection,
     changes: &crate::change_summary::ChangeSummary,
     input_pk: i64,
     chain: i64,
+    compare_events: bool,
     touched: &mut Touched,
 ) -> Result<()> {
     let key = params![input_pk, chain];
@@ -142,8 +143,7 @@ pub(super) fn delete(
     };
     for session in strings(
         "SELECT session_id FROM session_parse WHERE input_pk=?1 AND chain=?2
-         UNION SELECT session_id FROM message_parse WHERE input_pk=?1 AND chain=?2
-         UNION SELECT session_id FROM event_parse WHERE input_pk=?1 AND chain=?2 AND session_id IS NOT NULL",
+         UNION SELECT session_id FROM message_parse WHERE input_pk=?1 AND chain=?2",
     )? {
         touched.whole.insert(session);
     }
@@ -158,13 +158,17 @@ pub(super) fn delete(
     {
         touched.messages.insert(row?);
     }
-    for row in tx
-        .prepare_cached(
-            "SELECT session_id,event_id FROM event_parse WHERE input_pk=?1 AND chain=?2",
-        )?
-        .query_map(key, |row| <(Option<String>, String)>::try_from(row))?
-    {
-        touched.events.insert(row?);
+    if !compare_events {
+        for row in tx
+            .prepare_cached(
+                "SELECT session_id,event_id FROM event_parse WHERE input_pk=?1 AND chain=?2",
+            )?
+            .query_map(key, |row| <(Option<String>, String)>::try_from(row))?
+        {
+            let (session, id) = row?;
+            touched.whole.extend(session.iter().cloned());
+            touched.events.insert((session, id));
+        }
     }
     for row in tx
         .prepare_cached("SELECT statement FROM link_parse WHERE input_pk=?1 AND chain=?2")?
@@ -200,12 +204,12 @@ pub(super) fn delete(
     }
     // Copied-prefix facts name both sessions; either may read differently.
     for session in strings(
-        "SELECT parent_id FROM prefix_copy WHERE input_pk=?1 AND chain=?2
-         UNION SELECT child_id FROM prefix_copy WHERE input_pk=?1 AND chain=?2",
+        "SELECT parent_id FROM shared_prefix WHERE input_pk=?1 AND chain=?2
+         UNION SELECT child_id FROM shared_prefix WHERE input_pk=?1 AND chain=?2",
     )? {
         touched.sessions.insert(session);
     }
-    for child in strings("SELECT child_id FROM prefix_copy WHERE input_pk=?1 AND chain=?2")? {
+    for child in strings("SELECT child_id FROM shared_prefix WHERE input_pk=?1 AND chain=?2")? {
         changes.link_child(tx, &child)?;
     }
     crate::fragment::retract(tx, input_pk, chain)?;
@@ -214,6 +218,171 @@ pub(super) fn delete(
             "DELETE FROM {table} WHERE input_pk=?1 AND chain=?2"
         ))?
         .execute(key)?;
+    }
+    Ok(())
+}
+
+/// The event readings before a chain is replaced. Compare them with the
+/// final readings so intermediate statements of the same event cannot
+/// invalidate its shown row or summaries.
+pub(crate) struct ReplacedEvents {
+    format: Option<String>,
+    events: BTreeMap<String, EventFacts>,
+}
+
+#[derive(PartialEq)]
+struct EventFacts {
+    session: Option<String>,
+    after: Option<String>,
+    route: String,
+    position: i64,
+    start: Option<i64>,
+    length: Option<i64>,
+    hash: Vec<u8>,
+    imported: String,
+    content: crate::content::Piece,
+}
+
+impl ReplacedEvents {
+    pub(crate) fn load(tx: &Connection, input: &str, chain: i64) -> Result<Self> {
+        let Some((input_pk, format)) = tx
+            .prepare_cached("SELECT pk,origin FROM input_ref WHERE id=?1")?
+            .query_row([input], |row| <(i64, String)>::try_from(row))
+            .optional()?
+        else {
+            return Ok(Self {
+                format: None,
+                events: BTreeMap::new(),
+            });
+        };
+        Ok(Self {
+            format: Some(format),
+            events: event_facts(tx, input_pk, chain)?,
+        })
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        tx: &Connection,
+        input: &InputKey,
+        chain: i64,
+        touched: &mut Touched,
+    ) -> Result<()> {
+        let input_pk: i64 = tx.scalar("SELECT pk FROM input_ref WHERE id=?1", [&input.id])?;
+        let same_format = self.format.as_deref() == Some(input.format.as_str());
+        let mut reader = crate::content::Reader::default();
+        let mut identities = super::identity::Identities::new(tx);
+        // This replacement's other facts still use their normal composition.
+        touched.events.clear();
+        for (id, mut after) in event_facts(tx, input_pk, chain)? {
+            if let Some(before) = self.events.remove(&id) {
+                if before.content != after.content
+                    && same_event_content(tx, &mut reader, before.content, after.content)?
+                {
+                    // Keep the piece the shown row already names even when
+                    // the new reading packed the same event in another group.
+                    tx.prepare_cached(
+                        "UPDATE event_parse SET content_group=?4,content_start=?5
+                         WHERE input_pk=?1 AND chain=?2 AND event_id=?3",
+                    )?
+                    .execute(params![
+                        input_pk,
+                        chain,
+                        id,
+                        before.content.group,
+                        before.content.start
+                    ])?;
+                    touched.released_groups.insert(after.content.group);
+                    after.content = before.content;
+                }
+                if same_format && before == after {
+                    continue;
+                }
+                touch_event(tx, &mut reader, &mut identities, &id, &before, touched)?;
+            }
+            touch_event(tx, &mut reader, &mut identities, &id, &after, touched)?;
+        }
+        for (id, before) in self.events {
+            touch_event(tx, &mut reader, &mut identities, &id, &before, touched)?;
+        }
+        Ok(())
+    }
+}
+
+fn event_facts(tx: &Connection, input_pk: i64, chain: i64) -> Result<BTreeMap<String, EventFacts>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT event_id,session_id,after_message_id,route,position,source_start,source_length,hash,imported_sources,
+                 content_group,content_start,content_length,data_length
+             FROM event_parse WHERE input_pk=?1 AND chain=?2",
+        )?
+        .query_map(params![input_pk, chain], |row| {
+            Ok((
+                row.get(0)?,
+                EventFacts {
+                    session: row.get(1)?,
+                    after: row.get(2)?,
+                    route: row.get(3)?,
+                    position: row.get(4)?,
+                    start: row.get(5)?,
+                    length: row.get(6)?,
+                    hash: row.get(7)?,
+                    imported: row.get(8)?,
+                    content: crate::content::Piece::of(row, 9)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn same_event_content(
+    tx: &Connection,
+    reader: &mut crate::content::Reader,
+    before: crate::content::Piece,
+    after: crate::content::Piece,
+) -> Result<bool> {
+    if (before.length, before.data_length) != (after.length, after.data_length) {
+        return Ok(false);
+    }
+    let whole = |piece: crate::content::Piece| crate::content::Stretch {
+        group: piece.group,
+        start: piece.start,
+        length: piece.length + piece.data_length.unwrap_or(0),
+    };
+    let before = reader.bytes(tx, whole(before))?.to_vec();
+    Ok(before == reader.bytes(tx, whole(after))?)
+}
+
+fn touch_event(
+    tx: &Connection,
+    reader: &mut crate::content::Reader,
+    identities: &mut super::identity::Identities<'_>,
+    id: &str,
+    facts: &EventFacts,
+    touched: &mut Touched,
+) -> Result<()> {
+    touched
+        .events
+        .insert((facts.session.clone(), id.to_owned()));
+    if let Some(session) = &facts.session {
+        let shown_session = identities.session(session)?;
+        let renamed = shown_session != *session
+            || match &facts.after {
+                Some(after) => identities.message(after)? != *after,
+                None => false,
+            };
+        if renamed {
+            // An old shown ID still needs composing after its reading leaves.
+            let event = read_event(tx, reader, facts.content)?;
+            let (_, shown_id) = identities.event(&event, id)?;
+            touched
+                .events
+                .insert((Some(shown_session.clone()), shown_id));
+        }
+        if renamed || !identities.copies(&shown_session)?.is_empty() {
+            // Different stated IDs can name one shown event through copies.
+            touched.whole.insert(shown_session);
+        }
     }
     Ok(())
 }
@@ -241,11 +410,11 @@ struct Stored {
 }
 
 /// Writes the rows one parse step states into its chain's reading.
-pub(super) fn write(
+pub(crate) fn write(
     tx: &Transaction<'_>,
     chain: &Chain<'_>,
     batch: &Batch,
-    step: &ParseStep,
+    step: &ParsePart,
     touched: &mut Touched,
 ) -> Result<()> {
     let key = params![chain.input_pk, chain.chain];
@@ -289,7 +458,7 @@ pub(super) fn write(
                 chain: chain.chain,
                 parse_version: step.parse_version.clone(),
             });
-        tx.prepare_cached("INSERT INTO prefix_member(input_pk,chain,parent_id,child_id,message_id,source_input,source_chain,source_version,sequence,position,committed) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT DO UPDATE SET committed=coalesce(max(prefix_member.committed,excluded.committed),prefix_member.committed,excluded.committed)")?
+        tx.prepare_cached("INSERT INTO shared_prefix_message(input_pk,chain,parent_id,child_id,message_id,source_input,source_chain,source_version,position,record_position,committed) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT DO UPDATE SET committed=coalesce(max(shared_prefix_message.committed,excluded.committed),shared_prefix_message.committed,excluded.committed)")?
             .execute(params![chain.input_pk,chain.chain,parent,child,member.message.to_string(),source.input,source.chain,source.parse_version,member.position[0].to_string(),member.position[1].to_string(),chain.committed])?;
         write_prefix_copy(tx, chain, &parent, &child, true, touched)?;
     }
@@ -309,7 +478,7 @@ pub(super) fn write(
         }
         for (origin, at) in latest {
             tx.prepare_cached(
-                "INSERT INTO export_reading(input_pk,chain,origin,latest_at) VALUES (?1,?2,?3,?4)
+                "INSERT INTO export_parse(input_pk,chain,origin,latest_at) VALUES (?1,?2,?3,?4)
                  ON CONFLICT(input_pk,chain,origin) DO UPDATE SET latest_at=max(latest_at,excluded.latest_at)",
             )?
             .execute(params![chain.input_pk, chain.chain, origin, at])?;
@@ -372,9 +541,9 @@ fn write_prefix_copy(
 ) -> Result<()> {
     chain.changes.link_child(tx, child)?;
     tx.prepare_cached(
-        "INSERT INTO prefix_copy(input_pk,chain,parent_id,child_id,committed,explicit_members) VALUES (?1,?2,?3,?4,?5,?6)
+        "INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,committed,explicit_members) VALUES (?1,?2,?3,?4,?5,?6)
          ON CONFLICT DO UPDATE SET explicit_members=max(explicit_members,excluded.explicit_members),
-         committed=coalesce(max(prefix_copy.committed,excluded.committed),prefix_copy.committed,excluded.committed)",
+         committed=coalesce(max(shared_prefix.committed,excluded.committed),shared_prefix.committed,excluded.committed)",
     )?
     .execute(params![chain.input_pk, chain.chain, parent, child, chain.committed, explicit_members])?;
     touched.sessions.insert(parent.to_owned());
@@ -385,7 +554,7 @@ fn write_prefix_copy(
 fn write_sessions(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParseStep,
+    step: &ParsePart,
     touched: &mut Touched,
 ) -> Result<()> {
     for session in &step.output.sessions {
@@ -473,7 +642,7 @@ fn write_texts(
         let Some(hash) = hash else { continue };
         let id = crate::text_rows::resolve(tx, hash, packed.get(hash))?;
         tx.prepare_cached(
-            "INSERT INTO parse_text(input_pk,chain,document,item,idx,text_id) VALUES (?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO parse_text(input_pk,chain,document,item,position,text_id) VALUES (?1,?2,?3,?4,?5,?6)",
         )?
         .execute(params![chain.input_pk, chain.chain, document, item, idx as i64, id])?;
     }
@@ -483,7 +652,7 @@ fn write_texts(
 fn write_messages(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParseStep,
+    step: &ParsePart,
     groups: &mut crate::content::Stored<'_>,
     touched: &mut Touched,
 ) -> Result<()> {
@@ -601,14 +770,14 @@ fn write_messages(
             let route = row.route(chain.route);
             let message = &row.message;
             tx.prepare_cached(
-                "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,seq,record_position,
-                     at,route,completion,id_kind,hash,layout,response_key,content_name,
+                "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,position,record_position,
+                     at,route,state,id_kind,hash,layout,response_key,content_name,
                      content_group,content_start,content_length)
                  VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
                  ON CONFLICT(input_pk,chain,message_id) DO UPDATE SET session_id=excluded.session_id,
-                     source_start=excluded.source_start,source_length=excluded.source_length,seq=excluded.seq,
+                     source_start=excluded.source_start,source_length=excluded.source_length,position=excluded.position,
                      record_position=excluded.record_position,at=excluded.at,route=excluded.route,
-                     completion=excluded.completion,id_kind=excluded.id_kind,hash=excluded.hash,
+                     state=excluded.state,id_kind=excluded.id_kind,hash=excluded.hash,
                      layout=excluded.layout,response_key=excluded.response_key,content_name=excluded.content_name,
                      content_group=excluded.content_group,
                      content_start=excluded.content_start,content_length=excluded.content_length",
@@ -674,22 +843,21 @@ fn order_times(
     restates: bool,
     touched: &mut Touched,
 ) -> Result<()> {
-    let mut running: Option<i64> =
-        if restates {
-            None
-        } else {
-            tx.prepare_cached(
+    let mut running: Option<i64> = if restates {
+        None
+    } else {
+        tx.prepare_cached(
             "SELECT order_time FROM message_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3
-             AND (seq,record_position)<(?4,?5) ORDER BY seq DESC,record_position DESC LIMIT 1",
+             AND (position,record_position)<(?4,?5) ORDER BY position DESC,record_position DESC LIMIT 1",
         )?
         .query_row(params![chain.input_pk, chain.chain, session, first.0, first.1], |r| r.get(0))
         .optional()?
         .flatten()
-        };
+    };
     let later = tx
         .prepare_cached(
             "SELECT message_id,at,order_time FROM message_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3
-             AND (seq,record_position)>=(?4,?5) ORDER BY seq,record_position",
+             AND (position,record_position)>=(?4,?5) ORDER BY position,record_position",
         )?
         .query_map(params![chain.input_pk, chain.chain, session, first.0, first.1], |r| {
             <(String, Option<i64>, Option<i64>)>::try_from(r)
@@ -711,7 +879,7 @@ fn order_times(
 fn write_injection_fields(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParseStep,
+    step: &ParsePart,
     index: usize,
     message: &str,
 ) -> Result<()> {
@@ -723,7 +891,7 @@ fn write_injection_fields(
     let insert = |block: u64, field: StatedHookField| -> Result<()> {
         field.validate()?;
         tx.prepare_cached(
-            "INSERT OR IGNORE INTO message_injection_field(input_pk,chain,message_id,block_ordinal,field) VALUES (?1,?2,?3,?4,?5)",
+            "INSERT OR IGNORE INTO message_injection_field(input_pk,chain,message_id,source_block_position,field) VALUES (?1,?2,?3,?4,?5)",
         )?
         .execute(params![chain.input_pk, chain.chain, message, block.to_string(), serde_json::to_string(&field)?])?;
         Ok(())
@@ -758,7 +926,7 @@ fn write_injection_fields(
 fn write_documents(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParseStep,
+    step: &ParsePart,
     touched: &mut Touched,
 ) -> Result<()> {
     for (row, prepared) in step.output.documents.iter().zip(&step.prepared.documents) {
@@ -766,7 +934,7 @@ fn write_documents(
         let time = row.document.source_time;
         let stored: Option<(Option<i64>, String, Vec<u8>)> = tx
             .prepare_cached(
-                "SELECT source_time,route,hash FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3",
+                "SELECT at,route,hash FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3",
             )?
             .query_row(params![chain.input_pk, chain.chain, id], |r| <(_, _, _)>::try_from(r))
             .optional()?;
@@ -804,10 +972,10 @@ fn write_documents(
             touched,
         )?;
         tx.prepare_cached(
-            "INSERT INTO document_parse(input_pk,chain,document_id,route,source_start,source_length,source_time,time,hash,body)
+            "INSERT INTO document_parse(input_pk,chain,document_id,route,source_start,source_length,at,at_details,hash,body)
              VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10)
              ON CONFLICT(input_pk,chain,document_id) DO UPDATE SET route=excluded.route,source_start=excluded.source_start,
-                 source_length=excluded.source_length,source_time=excluded.source_time,time=excluded.time,hash=excluded.hash,
+                 source_length=excluded.source_length,at=excluded.at,at_details=excluded.at_details,hash=excluded.hash,
                  body=excluded.body",
         )?
         .execute(params![
@@ -830,7 +998,7 @@ fn write_documents(
 fn write_events(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParseStep,
+    step: &ParsePart,
     groups: &mut crate::content::Stored<'_>,
     touched: &mut Touched,
 ) -> Result<()> {
@@ -907,12 +1075,12 @@ fn write_events(
         };
         let session = event.session.as_ref().map(ToString::to_string);
         tx.prepare_cached(
-            "INSERT INTO event_parse(input_pk,chain,event_id,session_id,route,seq,source_start,source_length,
+            "INSERT INTO event_parse(input_pk,chain,event_id,session_id,route,position,source_start,source_length,
                  after_message_id,kind,at,hash,imported_sources,
                  content_group,content_start,content_length,data_length)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8-?7,?9,?10,?11,?12,?13,?14,?15,?16,?17)
              ON CONFLICT(input_pk,chain,event_id) DO UPDATE SET session_id=excluded.session_id,route=excluded.route,
-                 seq=excluded.seq,source_start=excluded.source_start,source_length=excluded.source_length,
+                 position=excluded.position,source_start=excluded.source_start,source_length=excluded.source_length,
                  after_message_id=excluded.after_message_id,kind=excluded.kind,at=excluded.at,hash=excluded.hash,
                  imported_sources=excluded.imported_sources,
                  content_group=excluded.content_group,content_start=excluded.content_start,
@@ -945,7 +1113,7 @@ fn write_events(
 fn write_links(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParseStep,
+    step: &ParsePart,
     touched: &mut Touched,
 ) -> Result<()> {
     for link in &step.output.links {
@@ -960,7 +1128,7 @@ fn write_links(
             merged = merge_link(merged, stored);
         }
         tx.prepare_cached(
-            "INSERT INTO link_parse(input_pk,chain,statement,parent_id,child_id,kind,how,route,hash,body,committed)
+            "INSERT INTO link_parse(input_pk,chain,statement,parent_id,child_id,kind,reason,route,hash,body,committed)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(input_pk,chain,statement) DO UPDATE SET route=excluded.route,hash=excluded.hash,
                  body=excluded.body,committed=coalesce(max(link_parse.committed,excluded.committed),link_parse.committed,excluded.committed)",
@@ -972,7 +1140,7 @@ fn write_links(
             link.parent.to_string(),
             link.child.to_string(),
             link.kind.as_str(),
-            link.how.map(|how| how.as_str()),
+            link.reason.map(|reason| reason.as_str()),
             chain.route.as_str(),
             crate::encoding::value_hash(&merged)?.as_slice(),
             serde_json::to_vec(&merged)?,
@@ -985,7 +1153,7 @@ fn write_links(
 
 /// Observations of the same coordinates combine; disagreements have other
 /// statements and stay separate.
-pub(super) fn merge_link(mut link: Link, other: Link) -> Link {
+pub(crate) fn merge_link(mut link: Link, other: Link) -> Link {
     link.copies_prefix |= other.copies_prefix;
     link.evidence = link.evidence.min(other.evidence);
     link
@@ -1103,7 +1271,7 @@ pub(crate) fn text_ids(
 ) -> Result<BTreeMap<usize, i64>> {
     Ok(conn
         .prepare_cached(
-            "SELECT idx,text_id FROM parse_text WHERE input_pk=?1 AND chain=?2 AND document=?3 AND item=?4",
+            "SELECT position,text_id FROM parse_text WHERE input_pk=?1 AND chain=?2 AND document=?3 AND item=?4",
         )?
         .query_map(params![input_pk, chain, document, item], |row| {
             Ok((row.get::<_, i64>(0)? as usize, row.get(1)?))
@@ -1120,9 +1288,9 @@ fn restore_texts(
     blocks: &mut [Block],
 ) -> Result<()> {
     let mut statement = conn.prepare_cached(
-        "SELECT r.idx,g.body,t.start,t.length FROM parse_text r JOIN text t ON t.id=r.text_id
+        "SELECT r.position,g.body,t.start,t.length FROM parse_text r JOIN text t ON t.id=r.text_id
          JOIN content_group g ON g.id=t.group_id
-         WHERE r.input_pk=?1 AND r.chain=?2 AND r.document=?3 AND r.item=?4 ORDER BY r.idx",
+         WHERE r.input_pk=?1 AND r.chain=?2 AND r.document=?3 AND r.item=?4 ORDER BY r.position",
     )?;
     let mut rows = statement.query(params![input_pk, chain, document, item])?;
     while let Some(row) = rows.next()? {
@@ -1138,7 +1306,7 @@ fn restore_texts(
 }
 
 /// Removes the released content groups nothing names any more.
-pub(super) fn remove_released_groups(tx: &Connection, released: &BTreeSet<i64>) -> Result<()> {
+pub(crate) fn remove_released_groups(tx: &Connection, released: &BTreeSet<i64>) -> Result<()> {
     for &group in released {
         crate::content::release(tx, group)?;
     }
@@ -1147,7 +1315,7 @@ pub(super) fn remove_released_groups(tx: &Connection, released: &BTreeSet<i64>) 
 
 /// Removes the released texts no reading holds any more, with their search
 /// entries.
-pub(super) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -> Result<()> {
+pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -> Result<()> {
     for &id in released {
         let unheld: bool = tx
             .prepare_cached(
@@ -1334,7 +1502,7 @@ pub(crate) fn event_readings(conn: &Connection, event_pk: i64) -> Result<Vec<Eve
     let mut reader = crate::content::Reader::default();
     for (event_id, copy) in stated {
         let mut statement = conn.prepare_cached(
-            "SELECT i.id,i.format,r.chain,r.source_start,r.source_start+r.source_length,r.imported_sources,r.hash,
+            "SELECT i.id,i.origin,r.chain,r.source_start,r.source_start+r.source_length,r.imported_sources,r.hash,
                  r.event_id,r.content_group,r.content_start,r.content_length,r.data_length
              FROM event_parse r JOIN input_ref i ON i.pk=r.input_pk
              WHERE (?1 IS NOT NULL AND r.event_id=?1) OR (?2 IS NOT NULL AND r.session_id=?2)",

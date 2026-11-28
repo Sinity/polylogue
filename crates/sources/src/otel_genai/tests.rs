@@ -4,6 +4,11 @@ fn parse(bytes: &[u8]) -> Step {
 }
 use serde_json::json;
 
+/// The rule as a file found at a location meets it: its first bytes alone.
+fn recognize(path: &std::path::Path, head: &[u8]) -> bool {
+    super::recognize(path, &crate::document::Head::new(head))
+}
+
 fn attr(k: &str, v: Json) -> Json {
     let value = match v {
         Json::String(s) => json!({"stringValue": s}),
@@ -33,29 +38,81 @@ fn repeated_history_is_written_once_in_order() {
     let user = json!({"role": "user", "parts": [{"type": "text", "content": "hi"}]});
     let reply = json!({"role": "assistant", "parts": [{"type": "text", "content": "hello"}],
                        "finish_reason": "stop"});
-    let user2 = json!({"role": "user", "parts": [{"type": "text", "content": "more"}]});
     let reply2 = json!({"role": "assistant", "parts": [
         {"type": "reasoning", "content": "think"},
         {"type": "tool_call", "id": "c1", "name": "search", "arguments": {"q": "x"}}]});
     let doc = json!({"resourceSpans": [{"resource": {"attributes": []}, "scopeSpans": [{
     "scope": {"name": "s"},
     "spans": [
-        chat_span("b", 2_000_000_000_000, json!([user, reply, user2]), json!([reply2]), (30, 9)),
+        chat_span("b", 2_000_000_000_000, json!([user, reply, user]), json!([reply2]), (30, 9)),
         chat_span("a", 1_000_000_000_000, json!([user]), json!([reply]), (10, 4)),
         {"traceId": "t1", "spanId": "c", "name": "http GET", "attributes": []}
     ]}]}]});
     let step = parse(&serde_json::to_vec(&doc).unwrap());
     let msgs: Vec<&Message> = step.output.messages.iter().map(|r| &r.message).collect();
     let texts: Vec<String> = msgs.iter().map(|m| m.text()).collect();
-    assert_eq!(texts, ["hi", "hello", "more", "think"]);
+    assert_eq!(texts, ["hi", "hello", "hi", "think"]);
     assert_eq!(msgs[1].usage.output, Some(4));
     assert_eq!(msgs[1].model.as_deref(), Some("gpt-4o"));
     assert_eq!(msgs[1].duration_ms, Some(2000));
     assert_eq!(msgs[3].usage.input, Some(30));
     assert!(matches!(&msgs[3].blocks[1], Block::ToolCall { tool: Some(t), .. } if t == "search"));
-    assert_eq!(msgs[3].id.native().as_str(), "conv-1#3");
+    let first = msgs[0].id.native().as_str().strip_suffix("-0").unwrap();
+    assert_eq!(msgs[2].id.native().as_str(), format!("{first}-1"));
+    for pair in msgs.windows(2) {
+        assert_eq!(pair[1].parent.as_ref(), Some(&pair[0].id));
+    }
     assert_eq!(step.output.sessions.len(), 1);
     assert_eq!(step.counts.records, 3);
+}
+
+#[test]
+fn separate_calls_keep_their_outputs_when_they_repeat_the_same_input() {
+    let user =
+        json!({"id":"provider-prompt","role":"user","parts":[{"type":"text","content":"hi"}]});
+    let reply = |text| json!({"role":"assistant","parts":[{"type":"text","content":text}]});
+    let doc = wrapped(vec![
+        chat_span(
+            "a",
+            1_000_000_000_000,
+            json!([user]),
+            json!([reply("first")]),
+            (1, 1),
+        ),
+        chat_span(
+            "b",
+            2_000_000_000_000,
+            json!([user]),
+            json!([reply("another")]),
+            (2, 2),
+        ),
+        chat_span(
+            "c",
+            3_000_000_000_000,
+            json!([user]),
+            json!([reply("another")]),
+            (3, 3),
+        ),
+    ]);
+    let step = parse(&serde_json::to_vec(&doc).unwrap());
+    let rows = step.output.messages;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].message.id.to_string(), "otel-genai:provider-prompt");
+    assert_eq!(rows[0].id_kind, polylogue_model::IdKind::Native);
+    for (row, text) in rows[1..].iter().zip(["first", "another", "another"]) {
+        assert_eq!(row.message.text(), text);
+        assert_eq!(row.message.parent.as_ref(), Some(&rows[0].message.id));
+        assert_eq!(row.id_kind, polylogue_model::IdKind::Content);
+    }
+    assert_ne!(rows[1].message.id, rows[2].message.id);
+    let first = rows[2]
+        .message
+        .id
+        .native()
+        .as_str()
+        .strip_suffix("-0")
+        .unwrap();
+    assert_eq!(rows[3].message.id.native().as_str(), format!("{first}-1"));
 }
 
 #[test]
@@ -178,14 +235,14 @@ fn malformed_middle_lines_discard_their_prefix_and_preserve_later_spans() {
 }
 
 #[test]
-fn span_order_keeps_nanoseconds_and_file_order() {
+fn span_order_keeps_nanoseconds_and_uses_stable_ids_for_ties() {
     let spans = vec![
         named("last", Some(u64::MAX), "max"),
-        named("tie", Some(42), "tie first"),
+        named("tie-b", Some(42), "tie second"),
         named("b", None, "unknown b"),
-        named("big", Some(9_007_199_254_740_993), "big next"),
-        named("big", Some(9_007_199_254_740_992), "big first"),
-        named("tie", Some(42), "tie second"),
+        named("big-b", Some(9_007_199_254_740_993), "big next"),
+        named("big-a", Some(9_007_199_254_740_992), "big first"),
+        named("tie-a", Some(42), "tie first"),
         named("a", None, "unknown a"),
         named("zero", Some(0), "zero"),
     ];
@@ -285,4 +342,131 @@ fn span_without_a_clock_does_not_invent_time() {
     let event = &step.output.events[0];
     assert!(event.at.is_none() && event.at_until.is_none());
     assert_eq!(event.at_quality, TimeQuality::Unknown);
+}
+
+fn execute_tool_span(id: &str, start: u64, name: &str) -> Json {
+    json!({
+        "traceId": "trace", "spanId": id,
+        "startTimeUnixNano": start.to_string(),
+        "endTimeUnixNano": (start + 1_000_000).to_string(),
+        "attributes": [
+            attr("gen_ai.operation.name", json!("execute_tool")),
+            attr("gen_ai.tool.name", json!(name)),
+            attr("gen_ai.tool.call.id", json!("native-call")),
+            attr("gen_ai.tool.call.arguments", json!("{\"query\":\"forecast\"}")),
+            attr("gen_ai.tool.call.result", json!("Rain")),
+        ],
+        "status": { "code": "STATUS_CODE_ERROR" },
+    })
+}
+
+#[test]
+fn tool_span_uses_the_recorded_parents_conversation_in_either_export_order() {
+    let mut child = execute_tool_span("child", 1_000_000_000_000, "search");
+    child["parentSpanId"] = json!("intermediate");
+    let intermediate = json!({
+        "traceId":"trace", "spanId":"intermediate", "parentSpanId":"parent", "name":"HTTP",
+    });
+    let parent = named("parent", Some(2_000_000_000_000), "named");
+    for spans in [
+        vec![child.clone(), intermediate.clone(), parent.clone()],
+        vec![parent, intermediate, child.clone()],
+    ] {
+        let step = parse(wrapped(spans).to_string().as_bytes());
+        assert_eq!(step.output.sessions.len(), 1);
+        assert_eq!(step.output.events.len(), 2);
+        assert_eq!(step.output.events[0].data, child);
+        let call = &step.output.messages[0].message;
+        let result = &step.output.messages[1].message;
+        assert_eq!(call.session.native().as_str(), "named");
+        assert_eq!(result.session, call.session);
+        assert_eq!(call.id.native().as_str(), "trace:child:tool-call");
+        assert_eq!(result.parent.as_ref(), Some(&call.id));
+        assert_eq!(call.at.unwrap().unix_ns(), 1_000_000_000_000);
+        assert_eq!(result.at.unwrap().unix_ns(), 1_000_001_000_000);
+        assert!(
+            matches!(&call.blocks[..], [Block::ToolCall { call_id: Some(id), tool: Some(tool), input, .. }]
+            if id == "native-call" && tool == "search" && input == &json!({"query":"forecast"}))
+        );
+        assert!(
+            matches!(&result.blocks[..], [Block::ToolResult { call_id: Some(id), outcome: ToolOutcome::Error { reason: None }, output: Some(body), .. }]
+            if id == "native-call" && body == "Rain")
+        );
+    }
+}
+
+#[test]
+fn repeated_span_copy_projects_once_and_conflicting_copy_is_evidence() {
+    let call = execute_tool_span("one", 1_000_000_000_000, "accepted");
+    let different = execute_tool_span("one", 2_000_000_000_000, "conflicting");
+    let before = wrapped(vec![different.clone(), call.clone()]);
+    let after = wrapped(vec![call.clone(), different.clone()]);
+    let step = parse(format!("{before}\n{after}\n").as_bytes());
+    assert_eq!(step.counts.records, 4);
+    assert_eq!(step.counts.used.values().sum::<u64>(), 1);
+    assert_eq!(step.counts.skipped.values().sum::<u64>(), 2);
+    assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
+    assert_eq!(step.output.messages.len(), 2);
+    assert_eq!(step.output.events.len(), 2);
+    assert_eq!(step.output.events[0].kind, "otel_span");
+    assert_eq!(step.output.events[0].data, call);
+    assert_eq!(step.output.events[1].kind, "otel_conflicting_span_id");
+    assert_eq!(step.output.events[1].data["span"], different);
+    assert_eq!(
+        step.output.events[1].data["reason"],
+        "different spans share the trace and span IDs"
+    );
+}
+
+#[test]
+fn explicit_tool_conversation_wins_and_missing_parent_uses_its_trace() {
+    let mut explicit = execute_tool_span("tool", 1_000_000_000_000, "search");
+    explicit["parentSpanId"] = json!("parent");
+    explicit["attributes"]
+        .as_array_mut()
+        .unwrap()
+        .push(attr("gen_ai.conversation.id", json!("tool-conversation")));
+    let mut other_trace = execute_tool_span("tool", 2_000_000_000_000, "search");
+    other_trace["traceId"] = json!("other-trace");
+    other_trace["parentSpanId"] = json!("parent");
+    let parent = named("parent", Some(3_000_000_000_000), "unrelated");
+    let step = parse(
+        wrapped(vec![parent, other_trace, explicit])
+            .to_string()
+            .as_bytes(),
+    );
+    let sessions: Vec<_> = step
+        .output
+        .messages
+        .iter()
+        .map(|row| row.message.session.native().as_str())
+        .collect();
+    assert_eq!(
+        sessions,
+        [
+            "tool-conversation",
+            "tool-conversation",
+            "other-trace",
+            "other-trace",
+            "unrelated"
+        ]
+    );
+    assert_eq!(step.output.events.len(), 3);
+}
+
+#[test]
+fn rejected_lines_and_parent_cycles_cannot_assign_a_conversation() {
+    let mut child = execute_tool_span("child", 1_000_000_000_000, "search");
+    child["parentSpanId"] = json!("parent");
+    let rejected = wrapped(vec![named("parent", Some(2_000_000_000_000), "rejected")]);
+    let cyclic = json!({
+        "traceId": "trace", "spanId": "parent", "parentSpanId": "child",
+    });
+    let accepted = wrapped(vec![child, cyclic]);
+    let step = parse(format!("{rejected}!\n{accepted}\n").as_bytes());
+    assert_eq!(step.output.sessions.len(), 1);
+    assert_eq!(step.output.sessions[0].id.native().as_str(), "trace");
+    assert_eq!(step.output.messages.len(), 2);
+    assert_eq!(step.output.events.len(), 1);
+    assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
 }

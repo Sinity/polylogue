@@ -1,4 +1,5 @@
-//! Coalesced cues from committed index changes and the offline completion catalog.
+//! Coalesced cues from committed index changes, and what completion reads
+//! from the archive.
 use polylogue_model::LockExt;
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -52,8 +53,8 @@ struct Subscriber {
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// Coalesced cues to read the index, each saying what kinds
-/// of record the commits changed, and the count of commits made.
+/// Coalesced cues to read the index, with the record kinds changed and a
+/// count of commits that change content or authored state.
 #[derive(Clone, Default)]
 pub struct CommitEvents {
     subscribers: Arc<Mutex<Vec<Subscriber>>>,
@@ -70,6 +71,10 @@ impl CommitEvents {
     /// between the snapshot and the next incremental read.
     pub fn subscribe(&self) -> CommitSubscription {
         self.subscribe_to(None, None)
+    }
+
+    pub(crate) fn subscribe_to_changes(&self, interests: Committed) -> CommitSubscription {
+        self.subscribe_to(Some(interests), None)
     }
 
     /// Wake the caller's inbox when selected commits first become pending.
@@ -108,7 +113,9 @@ impl CommitEvents {
     pub(crate) fn committed(&self, changed: Committed) {
         // Counted before any subscriber wakes, so a reader opened after
         // loading the count sees every commit it counts.
-        self.made.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if changed.content || changed.authored {
+            self.made.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         self.subscribers.locked().retain(|subscriber| {
             let changed = if let Some(interests) = subscriber.interests {
                 let selected = Committed {
@@ -139,8 +146,8 @@ impl CommitEvents {
 }
 
 impl CommitEvents {
-    /// The logical index commits made since the writer started. A reader
-    /// opened after loading this count sees at least those commits.
+    /// Commits that change content or authored state since the writer started.
+    /// A reader opened after loading this count sees at least those commits.
     pub fn made(&self) -> u64 {
         self.made.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -173,17 +180,8 @@ impl CommitSubscription {
     }
 }
 
-mod catalog;
-pub use catalog::{
-    CatalogReader, CatalogWriter, Dependencies, Kept, Metadata, Parameter, PublisherVocabulary,
-    Saved, Session, Setting, ValueCount,
-};
-
-mod catalog_rows;
-pub use catalog_rows::{DefinitionChange, KeptEntry, SavedEntry, SessionChange, VocabularyChanges};
-
-mod pointer;
-pub use pointer::CatalogPointer;
+mod values;
+pub use values::{KeptName, Session, ValueCount};
 
 #[cfg(test)]
 mod tests;

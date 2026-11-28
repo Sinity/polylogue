@@ -35,12 +35,20 @@ struct Held {
     reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<Box<command_surface::Answer<()>>>,
+    #[serde(skip)]
+    stopped: bool,
+}
+impl Held {
+    fn during_stop(&self, daemon: &Daemon) -> bool {
+        self.stopped && daemon.is_stopping()
+    }
 }
 impl From<String> for Held {
     fn from(reason: String) -> Self {
         Self {
             reason,
             detail: None,
+            stopped: false,
         }
     }
 }
@@ -49,11 +57,24 @@ impl From<&str> for Held {
         reason.to_owned().into()
     }
 }
+impl From<polylogue_store::StoreError> for Held {
+    fn from(error: polylogue_store::StoreError) -> Self {
+        let stopped = matches!(
+            error,
+            polylogue_store::StoreError::Stopped | polylogue_store::StoreError::ReadPoolClosed
+        );
+        Self {
+            stopped,
+            ..Self::from(error.to_string())
+        }
+    }
+}
 impl From<crate::daemon::Failure> for Held {
     fn from(failure: crate::daemon::Failure) -> Self {
         Self {
             reason: "Sinex context is unavailable".into(),
             detail: Some(Box::new(failure.answer())),
+            stopped: false,
         }
     }
 }
@@ -68,10 +89,8 @@ struct LocalAttention {
 fn local_attention(
     reader: &polylogue_store::Reader<'_>,
     context: &polylogue_reading::operation::Context,
-) -> Result<LocalAttention, String> {
-    let catalog = reader
-        .settings_catalog(&context.machine)
-        .map_err(|e| e.to_string())?;
+) -> Result<LocalAttention, Held> {
+    let catalog = reader.settings_catalog(&context.machine)?;
     let (quiet, budget) = polylogue_model::settings::Snapshot::new(catalog)
         .standalone_attention()
         .map_err(|e| e.to_string())?;
@@ -121,10 +140,8 @@ fn load_or_initial(
     d: &Daemon,
     reader: &polylogue_store::Reader<'_>,
     context: &polylogue_reading::operation::Context,
-) -> Result<(Option<polylogue_model::BlobHash>, Checkpoint), String> {
-    let previous = reader
-        .signal_checkpoint(&context.machine)
-        .map_err(|e| e.to_string())?;
+) -> Result<(Option<polylogue_model::BlobHash>, Checkpoint), Held> {
+    let previous = reader.signal_checkpoint(&context.machine)?;
     let prior = previous
         .as_ref()
         .map(Checkpoint::identity)
@@ -155,7 +172,7 @@ fn persist(
     checkpoint: Checkpoint,
     pending_delivery: Vec<PendingDelivery>,
     events: Vec<Event>,
-) -> Result<bool, String> {
+) -> Result<bool, Held> {
     let writes = d.writes.as_ref().ok_or("writer is unavailable")?;
     let commit = Commit {
         prior,
@@ -167,7 +184,7 @@ fn persist(
         .map_err(|e| e.to_string())?;
     let id = format!("signal:{}", id.to_hex());
     let request = context.request(id, UserWrite::SignalCommit(Box::new(commit)));
-    let outcome = writes.archive().user(request).map_err(|e| e.to_string())?;
+    let outcome = writes.archive().user(request)?;
     Ok(!outcome.pending)
 }
 
@@ -178,7 +195,7 @@ struct Tick {
 
 fn tick(d: &Daemon, context: Arc<polylogue_reading::operation::Context>) -> Result<Tick, Held> {
     let clock = &context.clock;
-    let reader = d.reads.reader().map_err(|e| e.to_string())?;
+    let reader = d.reads.reader()?;
     let (prior, checkpoint) = load_or_initial(d, &reader, &context)?;
     if clock.now.as_millisecond() < checkpoint.evaluator.now() {
         return Err("clock precedes the stored evaluator checkpoint".into());

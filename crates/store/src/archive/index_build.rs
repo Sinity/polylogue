@@ -1,18 +1,14 @@
 //! Rebuilding `index.db` in a private file, and which index file each reader
-//! opens. Every standalone rebuild, a first one or one replacing an index
-//! this build cannot use, writes `index-rebuild/build.db` with no
-//! transaction syncs: the engine prepares each chain's reading into a sorted
-//! file under `index-rebuild/sorted/`, and the writer loads them, composes
-//! every session and creates the indexes and search entries
-//! ([`crate::writer::build`]). Only the rebuild pipeline opens the build
-//! file: the writer, the engine's planning reads and tool-database catalog
-//! reads. When the rebuild ends the file is synced, closed, switched to WAL,
-//! renamed `ready.db` and renamed over `index.db`; serving readers then open
-//! the new file. Path selection and both renames share the state lock, so
-//! each selected path still names its file. A new archive's index is
-//! rebuilt the same way: its first pass stores the files its sources find
-//! and the rebuild reads them; with nothing to read, the empty rebuild
-//! installs at the end of that pass.
+//! opens. A bulk rebuild writes `index-rebuild/build.db` with no
+//! transaction syncs, through its own connection ([`crate::index::rebuild`]).
+//! Besides the rebuild, only the rebuild pipeline's reads open the build
+//! file: the engine's planning reads and tool-database catalog reads. When
+//! the rebuild ends the file is synced, closed, switched to WAL and renamed
+//! `ready.db` ([`ready`]), and the index writer, stopped for it, renames it
+//! over `index.db` ([`install`]); serving readers then open the new file. Path selection and both renames share the state lock, so
+//! each selected path still names its file. A serving daemon with no
+//! usable index installs an empty ordinary schema at open. Ordinary
+//! capture and replay fill it as they commit.
 //!
 //! The files and their states are [`crate::index::file`]'s. This module
 //! keeps, per archive and process, the files' state as the archive's holder
@@ -25,7 +21,8 @@
 
 use crate::ConnExt as _;
 use crate::index::file::{
-    self, IndexFiles, IndexRebuild, Installed, Paths, RebuildReason, Rebuilding, Transition,
+    self, IndexFiles, IndexRebuild, Installed, Paths, ReadyIndex, RebuildReason, Rebuilding,
+    Transition,
 };
 use crate::{Result, StoreError, archive::Archive};
 use polylogue_model::LockExt;
@@ -66,11 +63,13 @@ impl std::fmt::Display for IndexBuild {
 pub struct IndexStatus {
     #[serde(flatten)]
     pub files: IndexFiles,
-    /// The last attempt to install a finished rebuild failed; the writer has
-    /// no index connection and tries again at the next commit event, and the
-    /// next start installs it.
+    /// The last attempt to install a finished rebuild failed. The writer
+    /// retries from the file that is on disk at the next commit event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_failure: Option<polylogue_model::Failure>,
+    /// The stages the rebuild in progress has ended, with their records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<crate::index::rebuild::StageRecord>,
 }
 
 /// The index file a pool reads.
@@ -108,6 +107,12 @@ struct Inner {
     /// `None` in a process that does not hold the archive, which derives
     /// them from disk on each use.
     files: Option<IndexFiles>,
+    /// The checked installed index, handed to the writer at startup so
+    /// SQLite need not reconstruct the write-ahead log again.
+    prepared_index: Option<Connection>,
+    /// A daemon resumed a private build while its serving index was empty.
+    seed_recent: bool,
+    pending_install: Option<PendingInstall>,
     install_failure: Option<polylogue_model::Failure>,
     chains: u64,
     chains_read: u64,
@@ -115,6 +120,14 @@ struct Inner {
     bytes_read: u64,
     /// The rebuild's steps, counts and samples.
     measured: super::build_progress::Record,
+    /// The records of the rebuild's stages that have ended.
+    stages: Vec<crate::index::rebuild::StageRecord>,
+}
+
+struct PendingInstall {
+    ready: ReadyIndex,
+    log_cleared: bool,
+    synced: bool,
 }
 
 pub(crate) fn state(root: &Path) -> Arc<State> {
@@ -142,6 +155,20 @@ struct Held<'a> {
 }
 
 impl Held<'_> {
+    fn check_install(&self) -> Result<()> {
+        if self
+            .inner
+            .pending_install
+            .as_ref()
+            .is_some_and(|pending| !pending.log_cleared)
+        {
+            return Err(StoreError::stored_data(
+                "the replaced index's write-ahead log has not been removed",
+            ));
+        }
+        Ok(())
+    }
+
     fn progress(&self) -> Option<IndexBuild> {
         let Rebuilding::Writing { reason } = &self.files.rebuilding else {
             return None;
@@ -162,6 +189,9 @@ impl Held<'_> {
     fn pipeline_index(&self, paths: &Paths) -> PathBuf {
         match self.files.rebuilding {
             Rebuilding::Writing { .. } => paths.build.clone(),
+            Rebuilding::Ready if self.files.serves() && self.inner.install_failure.is_some() => {
+                paths.index.clone()
+            }
             Rebuilding::Ready => paths.ready.clone(),
             Rebuilding::No => paths.index.clone(),
         }
@@ -181,7 +211,7 @@ impl State {
         let inner = self.inner.locked();
         let files = match &inner.files {
             Some(files) => files.clone(),
-            None => IndexFiles::read(&self.root)?,
+            None => IndexFiles::read_paths(&self.root)?,
         };
         Ok(Held { inner, files })
     }
@@ -194,11 +224,24 @@ impl State {
 
     /// Sets the files as the archive's open found or made them.
     /// The counts and measurements start again with the open.
-    fn opened(&self, files: IndexFiles) {
+    fn opened(
+        &self,
+        files: IndexFiles,
+        prepared_index: Option<Connection>,
+        seed_recent: bool,
+        install_failure: Option<polylogue_model::Failure>,
+    ) {
         *self.inner.locked() = Inner {
             files: Some(files),
+            prepared_index,
+            seed_recent,
+            install_failure,
             ..Inner::default()
         };
+    }
+
+    pub(crate) fn take_prepared_index(&self) -> Option<Connection> {
+        self.inner.locked().prepared_index.take()
     }
 
     /// Moves the files to their next state. A rebuild that starts, or starts
@@ -206,7 +249,9 @@ impl State {
     pub(crate) fn step(&self, to: Transition) -> Result<()> {
         let mut inner = self.inner.locked();
         let starting = matches!(to, Transition::Start(_));
-        let installing = matches!(to, Transition::Install);
+        if starting {
+            drop(inner.prepared_index.take());
+        }
         let files = inner.files.as_mut().ok_or_else(|| {
             StoreError::internal("only the archive's holder changes its index files")
         })?;
@@ -218,15 +263,41 @@ impl State {
                 ..Inner::default()
             };
         }
-        if installing {
-            inner.install_failure = None;
-        }
         Ok(())
     }
 
     /// The last attempt to install the finished rebuild failed with `failure`.
-    pub(crate) fn install_failed(&self, failure: polylogue_model::Failure) {
-        self.inner.locked().install_failure = Some(failure);
+    pub(crate) fn install_failed(&self, failure: polylogue_model::Failure) -> bool {
+        let mut inner = self.inner.locked();
+        if inner.install_failure.as_ref() == Some(&failure) {
+            return false;
+        }
+        inner.install_failure = Some(failure);
+        true
+    }
+
+    pub(crate) fn retry_install(&self) -> bool {
+        let inner = self.inner.locked();
+        inner.install_failure.is_some()
+            && (inner.pending_install.is_some()
+                || inner
+                    .files
+                    .as_ref()
+                    .is_some_and(|files| matches!(files.rebuilding, Rebuilding::Ready)))
+    }
+
+    /// Check the reopened writer against the generation published by rename.
+    pub(crate) fn writer_reopened(&self, index: &Connection) -> Result<()> {
+        let mut inner = self.inner.locked();
+        let pending = inner
+            .pending_install
+            .as_ref()
+            .ok_or_else(|| StoreError::internal("no installed rebuild to reopen"))?;
+        pending.ready.verify_open(index)?;
+        crate::index::rebuild::progress::clear(index)?;
+        inner.pending_install = None;
+        inner.install_failure = None;
+        Ok(())
     }
 
     /// A chain read was a chain due, so the total is never below the count:
@@ -296,8 +367,42 @@ impl Archive {
     /// and tool-database comparisons. Its facade owns application-write refusal.
     pub(crate) fn open_index_connection(&self, path: &Path, reads: Reads) -> Result<Connection> {
         let recover = reads == Reads::Pipeline && path == Paths::of(&self.root).build;
-        // No state lock is held while SQLite waits for the writer.
-        super::open_read_connection(path, recover)
+        let inner = self.index_build.inner.locked();
+        if let Some(files) = inner.files.clone() {
+            let held = Held { inner, files };
+            held.check_install()?;
+            // The installer uses the same lock to replace a serving or
+            // ready file and clear its old WAL names. Opening that file
+            // need not wait for a register commit. A private build reader
+            // can wait on its SQLite journal, so it releases this lock.
+            if !recover {
+                return super::open_read_connection(path, false);
+            }
+            drop(held);
+            return super::open_read_connection(path, true);
+        }
+        drop(inner);
+
+        // A separate process's publication cannot be excluded with the
+        // local state lock.
+        let start = std::time::Instant::now();
+        let _publication = crate::write_lock::wait_shared(self, || {
+            self.stop().check()?;
+            if let Some(limit) = crate::read::limit::ReadLimit::current() {
+                limit.check()?;
+            }
+            if start.elapsed() >= super::BUSY_TIMEOUT {
+                return Err(StoreError::Invalid("the index is being installed".into()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(())
+        })?;
+        self.index_build.held()?.check_install()?;
+        let conn = super::open_read_connection(path, recover)?;
+        if path == Paths::of(&self.root).index {
+            crate::search::files::verify_identity(&conn)?;
+        }
+        Ok(conn)
     }
 
     /// Resolve and inspect a read path while an install cannot rename it.
@@ -308,6 +413,7 @@ impl Archive {
     ) -> Result<T> {
         let paths = Paths::of(&self.root);
         let held = self.index_build.held()?;
+        held.check_install()?;
         let path = match reads {
             Reads::Pipeline => held.pipeline_index(&paths),
             Reads::Serving => held.served_index(&paths)?,
@@ -331,6 +437,11 @@ impl Archive {
         let held = self.index_build.held()?;
         Ok(IndexStatus {
             install_failure: held.inner.install_failure.clone(),
+            stages: if matches!(held.files.rebuilding, Rebuilding::No) {
+                Vec::new()
+            } else {
+                held.inner.stages.clone()
+            },
             files: held.files,
         })
     }
@@ -366,6 +477,12 @@ impl Archive {
         self.index_build.held().ok()?.progress()
     }
 
+    /// A resumed private rebuild has an empty serving index available for
+    /// an early batch of recent readings.
+    pub fn rebuild_needs_recent_seed(&self) -> bool {
+        self.index_build.inner.locked().seed_recent
+    }
+
     /// Records the steps the rebuild in progress runs after the one it is
     /// in, in order, for `status` to list those still to come.
     pub fn record_build_plan(&self, steps: &[&str]) {
@@ -389,6 +506,15 @@ impl Archive {
                 crate::timing::writer_seconds,
             )
         });
+    }
+
+    /// Keeps the record of a rebuild stage that ended, for `status`.
+    pub(crate) fn record_stage(&self, record: crate::index::rebuild::StageRecord) {
+        if let Ok(mut held) = self.index_build.held()
+            && !matches!(held.files.rebuilding, Rebuilding::No)
+        {
+            held.inner.stages.push(record);
+        }
     }
 
     /// Records each parse worker's CPU seconds over the last minute.
@@ -415,20 +541,99 @@ impl Archive {
 
 /// Opens the standalone index at archive open. The caller holds the archive
 /// lock, and nothing else in this process has an index file open. A finished
-/// rebuild is installed; an unfinished one starts again for its reason; an
-/// installed index this build cannot use, or none, starts a rebuild.
-pub(crate) fn prepare(archive: &Archive) -> Result<()> {
+/// rebuild is installed only if it belongs to this record. With no usable
+/// index, a serving daemon installs the ordinary schema for catch-up.
+pub(crate) fn prepare(archive: &Archive, install_for_catch_up: bool) -> Result<()> {
+    drop(archive.index_build.take_prepared_index());
     let root = &archive.root;
     let paths = Paths::of(root);
-    let (id, position) =
-        file::archive_identity(&crate::archive::open_read(&archive.archive_db())?)?;
-    let mut files = IndexFiles::at(root, &id, position)?;
+    file::remove_database(&paths.catch_up)?;
+    let register = crate::archive::open_read(&archive.archive_db())?;
+    let (id, position) = file::archive_identity(&register)?;
+    let (mut files, mut inspected) = IndexFiles::inspect(root, &id, position)?;
+    let mut published = None;
+    let mut install_failure = None;
     match files.rebuilding {
-        Rebuilding::Ready => files.step(root, Transition::Install)?,
+        Rebuilding::Ready => {
+            let _publication = crate::write_lock::hold(&register)?;
+            let candidate = ReadyIndex::read(&paths.ready, &id, position).and_then(|ready| {
+                if files.serves()
+                    && let Some(index) = inspected.as_ref()
+                    && file::index_generation(index).ok().as_ref() == Some(&ready.generation)
+                {
+                    ready.verify_open(index)?;
+                    return Ok((ready, true));
+                }
+                if files.serves() {
+                    ready.check_separate_search(&paths.index)?;
+                }
+                Ok((ready, false))
+            });
+            match candidate {
+                Ok((ready, true)) => {
+                    // A ready reader can require a new inode, so a crash may
+                    // leave the duplicate ready file after publication.
+                    files.step(root, Transition::Discard)?;
+                    published = Some(ready);
+                }
+                Ok((ready, false)) => {
+                    drop(inspected.take());
+                    match files.promote(&paths, &ready) {
+                        Ok(()) => {
+                            file::clear_replaced_log(&paths)?;
+                            file::finish_install(root, &paths)?;
+                            published = Some(ready);
+                        }
+                        Err(error) => install_failure = Some(defer_install(&error)),
+                    }
+                }
+                Err(error) if file::invalid_index_data(&error) => {
+                    crate::log!(warning, "index: discarding invalid ready rebuild: {error}");
+                    files.step(root, Transition::Discard)?;
+                }
+                Err(error) => install_failure = Some(defer_install(&error)),
+            }
+        }
         // A directory with no reason is left from a crash before a
         // rebuild's reason was written, or after its install.
         Rebuilding::No if paths.dir.exists() => files.step(root, Transition::Discard)?,
         Rebuilding::No | Rebuilding::Writing { .. } => {}
+    }
+    let resume = install_for_catch_up
+        && matches!(files.rebuilding, Rebuilding::Writing { .. })
+        && crate::index::rebuild::ParseCheckpoints::has_saved_groups(root)?;
+    let seed_recent = resume
+        && (!files.serves()
+            || inspected.as_ref().is_some_and(|index| {
+                matches!(
+                    index.exists("SELECT NOT EXISTS(SELECT 1 FROM parse_state)", []),
+                    Ok(true)
+                )
+            }));
+    if install_for_catch_up && !files.serves() {
+        let record = IndexRebuild::new(
+            files.reason().unwrap_or(RebuildReason::NoIndex),
+            inspected
+                .as_ref()
+                .and_then(|index| crate::schema::index_identity(index).ok()),
+        )?;
+        drop(inspected.take());
+        if !resume && !matches!(files.rebuilding, Rebuilding::Ready) {
+            files.step(root, Transition::Discard)?;
+        }
+        {
+            let index = open_setup(&paths.catch_up)?;
+            archive.ensure_index(&index, false)?;
+            file::record_start(&index, &record, &id)?;
+        }
+        to_wal(&paths.catch_up)?;
+        let _publication = crate::write_lock::hold(&register)?;
+        let ready = ReadyIndex::read(&paths.catch_up, &id, position)?;
+        files.publish(&paths, &paths.catch_up, &ready)?;
+        file::clear_replaced_log(&paths)?;
+        file::remove_database(&paths.catch_up)?;
+        file::sync_directory(root)?;
+        published = Some(ready);
     }
     let record = match (&files.installed, &files.rebuilding) {
         (_, Rebuilding::Writing { .. }) => file::rebuild_record(root)?
@@ -436,11 +641,28 @@ pub(crate) fn prepare(archive: &Archive) -> Result<()> {
         (Installed::Current { .. }, _) => {
             let index =
                 crate::archive::open_runtime_writer(&paths.index, crate::archive::cache::SETUP)?;
-            match archive.ensure_index(&index, false) {
+            drop(inspected.take());
+            if let Some(published) = &published {
+                published.verify_open(&index)?;
+                crate::index::rebuild::progress::clear(&index)?;
+            }
+            let checked =
+                if matches!(files.rebuilding, Rebuilding::Ready) && install_failure.is_some() {
+                    // The compatible incumbent can continue serving while the
+                    // ready candidate is inaccessible, including when its read
+                    // indexes are the reason the candidate was built.
+                    Ok(())
+                } else {
+                    archive.ensure_index(&index, false)
+                };
+            match checked {
                 Ok(()) => {
-                    archive.index_build.opened(files);
                     crate::fault::check("index.after_creation", "")?;
-                    return crate::archive::generation::open(archive, &index);
+                    crate::archive::generation::open(archive, &index)?;
+                    archive
+                        .index_build
+                        .opened(files, Some(index), false, install_failure);
+                    return Ok(());
                 }
                 Err(error) => {
                     let Some(reason) = RebuildReason::of(&error) else {
@@ -452,18 +674,48 @@ pub(crate) fn prepare(archive: &Archive) -> Result<()> {
         }
         (Installed::None, _) => IndexRebuild::new(RebuildReason::NoIndex, None)?,
         (Installed::Unusable { why }, _) => {
-            let previous = crate::archive::open_read(&paths.index)
-                .and_then(|index| crate::schema::index_identity(&index))
-                .ok();
+            let previous = inspected
+                .as_ref()
+                .and_then(|index| crate::schema::index_identity(index).ok());
             IndexRebuild::new(why.clone(), previous)?
         }
     };
-    files.step(root, Transition::Start(record.clone()))?;
-    crate::fault::check("index.after_reason", &root.to_string_lossy())?;
-    let build = create_build_file(archive, &record, &id)?;
-    archive.index_build.opened(files);
+    drop(inspected);
+    // A sealed load may be reused after the engine validates its archive
+    // cut, reader versions and streams. Fresh and unsealed files are reset.
+    let retained = matches!(files.rebuilding, Rebuilding::Writing { .. })
+        && paths.loaded.is_dir()
+        && paths.build.is_file();
+    let build = if retained {
+        None
+    } else {
+        files.step(root, Transition::Start(record.clone()))?;
+        crate::fault::check("index.after_reason", &root.to_string_lossy())?;
+        Some(create_build_file(archive, &record, &id)?)
+    };
+    let index = published
+        .map(|published| {
+            let index =
+                crate::archive::open_runtime_writer(&paths.index, crate::archive::cache::SETUP)?;
+            published.verify_open(&index)?;
+            crate::index::rebuild::progress::clear(&index)?;
+            crate::archive::generation::open(archive, &index)?;
+            Ok::<_, StoreError>(index)
+        })
+        .transpose()?;
+    archive
+        .index_build
+        .opened(files, index, seed_recent, install_failure);
     crate::fault::check("index.after_creation", "")?;
-    crate::archive::generation::open(archive, &build)
+    if let Some(build) = build {
+        crate::archive::generation::open(archive, &build)?;
+    }
+    Ok(())
+}
+
+fn defer_install(error: &StoreError) -> polylogue_model::Failure {
+    crate::log!(warning, "index: keeping ready rebuild for retry: {error}");
+    polylogue_model::Failure::new("installing the rebuilt index", error)
 }
 
 /// Creates the empty build file of a rebuild that has started, with the
@@ -497,10 +749,7 @@ fn open_setup(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// The writer's connection to the build file. Its commits do not sync: a
-/// lost process or boot discards the file at the next open, and the rebuild
-/// starts again from the stored bytes. A failed transaction still rolls
-/// back in process.
+/// The private writer commits both its rows and restart position together.
 pub(crate) fn open_writer(archive: &Archive) -> Result<Connection> {
     let paths = Paths::of(&archive.root);
     let conn = Connection::open_with_flags(
@@ -510,7 +759,7 @@ pub(crate) fn open_writer(archive: &Archive) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_URI,
     )?;
     conn.pragma_update(Some("main"), "journal_mode", "persist")?;
-    conn.pragma_update(Some("main"), "synchronous", "off")?;
+    conn.pragma_update(Some("main"), "synchronous", "full")?;
     conn.pragma_update(None, "temp_store", "file")?;
     conn.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
     crate::archive::writer_settings(&conn, archive.memory_budget().build_cache_mib())?;
@@ -519,34 +768,86 @@ pub(crate) fn open_writer(archive: &Archive) -> Result<Connection> {
 }
 
 /// Ends a rebuild whose rows, search and indexes have committed: syncs the
-/// build file, switches it to WAL while nothing has it open, renames it
-/// `ready.db`, and renames that over `index.db`. The writer has closed its
-/// connection; pipeline pools release theirs here. An idle connection holds
-/// no lock in a rollback journal mode, and a pool drops one opened through
-/// the build path at its next checkout. A rebuild already `Ready` (an
-/// earlier install failed) is only installed.
-pub(crate) fn finish(archive: &Archive) -> Result<()> {
+/// build file and its full-text files, switches them to WAL while nothing
+/// has them open, and renames the build file `ready.db`. The rebuild has
+/// closed its connection; pipeline pools release theirs here. An idle
+/// connection holds no lock in a rollback journal mode, and a pool drops one
+/// opened through the build path at its next checkout.
+pub(crate) fn ready(archive: &Archive) -> Result<()> {
     let paths = Paths::of(&archive.root);
     archive.index_build.release();
-    if archive.index_build.building() {
-        let search = {
-            let conn = open_setup(&paths.build)?;
-            crate::search::files::paths(&conn)?.unwrap_or_default()
-        };
-        for file in search.iter().chain([&paths.build]) {
-            to_wal(file)?;
-        }
-        if let Some(dir) = search.first().and_then(|file| file.parent()) {
-            file::sync_directory(dir)?;
-        }
-        crate::fault::check(
-            "index.build.after_finish_sync",
-            &archive.root.to_string_lossy(),
-        )?;
-        archive.index_build.step(Transition::Ready)?;
+    let search = {
+        let conn = open_setup(&paths.build)?;
+        crate::search::files::paths(&conn)?.unwrap_or_default()
+    };
+    for file in search.iter().chain([&paths.build]) {
+        to_wal(file)?;
     }
-    crate::fault::check("index.build.before_rename", &archive.root.to_string_lossy())?;
-    archive.index_build.step(Transition::Install)
+    if let Some(dir) = search.first().and_then(|file| file.parent()) {
+        file::sync_directory(dir)?;
+    }
+    crate::fault::check(
+        "index.build.after_finish_sync",
+        &archive.root.to_string_lossy(),
+    )?;
+    archive.index_build.step(Transition::Ready)
+}
+
+/// Installs a ready rebuild, or finishes publication if its rename already
+/// succeeded. The incumbent writer closes only after validation passes.
+pub(crate) fn install(
+    archive: &Archive,
+    close_incumbent: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if archive.index_build.inner.locked().pending_install.is_none() {
+        archive.index_build.release();
+        crate::fault::check("index.build.before_rename", &archive.root.to_string_lossy())?;
+    }
+    let register = crate::archive::open_read(&archive.archive_db())?;
+    let _publication = crate::write_lock::hold(&register)?;
+    let mut inner = archive.index_build.inner.locked();
+    let paths = Paths::of(&archive.root);
+    if inner.pending_install.is_none() {
+        let files = inner.files.as_mut().ok_or_else(|| {
+            StoreError::internal("only the archive's holder changes its index files")
+        })?;
+        let (id, position) = file::archive_identity(&register)?;
+        let candidate = ReadyIndex::read(&paths.ready, &id, position).and_then(|ready| {
+            if files.serves() {
+                ready.check_separate_search(&paths.index)?;
+            }
+            Ok(ready)
+        });
+        let ready = match candidate {
+            Ok(ready) => ready,
+            Err(error) => {
+                if file::invalid_index_data(&error) && files.serves() {
+                    files.step(&archive.root, Transition::Discard)?;
+                }
+                return Err(error);
+            }
+        };
+        close_incumbent()?;
+        files.promote(&paths, &ready)?;
+        inner.pending_install = Some(PendingInstall {
+            ready,
+            log_cleared: false,
+            synced: false,
+        });
+    }
+    let pending = inner
+        .pending_install
+        .as_mut()
+        .expect("an installed rebuild");
+    if !pending.log_cleared {
+        file::clear_replaced_log(&paths)?;
+        pending.log_cleared = true;
+    }
+    if !pending.synced {
+        file::finish_install(&archive.root, &paths)?;
+        pending.synced = true;
+    }
+    Ok(())
 }
 
 /// Syncs a finished rebuild's database file and switches it to WAL while
@@ -585,7 +886,7 @@ fn to_wal(path: &Path) -> Result<()> {
 /// Discards a rebuild that failed in this process with `error` and starts
 /// it again for the same reason, its file created again, empty, as
 /// [`prepare`] does after a crash; `status` shows the failure until the
-/// rebuild ends. The writer has closed its connection; pipeline pools
+/// rebuild ends. The rebuild has closed its connection; pipeline pools
 /// release their idle ones, and a pool drops any other at its next use, the
 /// file being a new one.
 pub(crate) fn restart(archive: &Archive, error: &str) -> Result<()> {

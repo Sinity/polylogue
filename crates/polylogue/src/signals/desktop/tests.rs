@@ -123,3 +123,37 @@ async fn notification_cleanup_preserves_the_delivery_workers_error() {
         .unwrap_err();
     assert_eq!(error.reason, "desktop worker: synthetic delivery failure");
 }
+
+#[tokio::test]
+async fn a_stopped_receipt_read_preserves_the_desktop_workers_outcome() {
+    let mut fixture = fixture();
+    fixture.stop().unwrap();
+    for failed in [false, true] {
+        let (updates, mut returned) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(async move {
+            let (persisted, acknowledged) = tokio::sync::oneshot::channel();
+            updates
+                .send(NotificationUpdate {
+                    receipts: Vec::new(),
+                    state: NotificationState::default(),
+                    persisted,
+                })
+                .unwrap();
+            assert!(acknowledged.await.is_err(), "the receipt was not written");
+            if failed {
+                Err(zbus::Error::Failure("synthetic delivery failure".into()))
+            } else {
+                Ok(())
+            }
+        });
+        let result = drain_worker(&fixture.daemon, &mut returned, worker).await;
+        if failed {
+            assert_eq!(
+                result.unwrap_err().reason,
+                "desktop worker: synthetic delivery failure"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
