@@ -107,7 +107,7 @@ fn a_parser_panic_in_the_build_fails_the_chain_with_its_message() {
 
 /// Stops the engine while its loaded rows and assembly streams are sealed.
 fn stop_after_load(home: &ClaudeHome) -> polylogue_store::archive::writer::Position {
-    let (mut engine, lock) = home.engine(1 << 20);
+    let (mut engine, lock) = crate::import::tests::engine(home, 1 << 20);
     engine.config.workers = 1;
     engine.config.reads_sources = false;
     let archive = engine.archive.clone();
@@ -136,7 +136,7 @@ fn stop_after_load(home: &ClaudeHome) -> polylogue_store::archive::writer::Posit
 fn a_sealed_load_skips_planning_while_new_commits_wait_for_the_installed_index() {
     let home = stored_and_unbuilt("retained");
     let cut = stop_after_load(&home);
-    let (mut engine, _lock) = home.engine(1 << 20);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
     engine.config.reads_sources = false;
     let late = home.file("late.jsonl");
     std::fs::write(&late, claude_user("late", "late", "after the cut")).unwrap();
@@ -178,7 +178,7 @@ fn a_damaged_parse_group_revokes_the_load_and_returns_to_planning() {
         .root
         .join("index-rebuild/parsed/group-00000000/group.json");
     std::fs::write(group, b"{}").unwrap();
-    let (mut engine, _lock) = home.engine(1 << 20);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
     engine.config.reads_sources = false;
     fault::arm("read.chains_behind_index", "All:[", Action::Record, 0, 10);
     let resumed = engine.build_index();
@@ -196,7 +196,7 @@ fn a_sealed_load_with_an_outstanding_failure_still_records_its_receipt() {
     let home = stored_and_unbuilt("failed");
     fault::arm("parse", "failed.jsonl", Action::Panic, 0, 1);
     stop_after_load(&home);
-    let (mut engine, _lock) = home.engine(1 << 20);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
     engine.config.reads_sources = false;
     fault::arm("index.build.loading", "", Action::Fail, 0, 1);
     let resumed = engine.build_index();
