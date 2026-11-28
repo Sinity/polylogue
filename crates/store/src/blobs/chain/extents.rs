@@ -84,6 +84,10 @@ struct Checked {
 }
 
 impl ExtentList {
+    pub(super) fn fingerprint(&self) -> [u8; 32] {
+        *self.loaded.as_bytes()
+    }
+
     /// Checks the extents covering `start..length` once: bounds within their
     /// blobs and no overlaps, so a read never selects a different source by
     /// its position. The handle is closed again before this returns.

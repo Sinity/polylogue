@@ -828,7 +828,7 @@ fn run_chain(
         settings,
         bytes_read,
         &mut reading,
-        |reading, batch| {
+        |reading, batch, _parts| {
             keep_decoded(reading, shared, batch);
             Ok(())
         },
@@ -846,7 +846,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
     settings: &ChainSettings,
     bytes_read: &mut u64,
     sink: &mut S,
-    mut keep: impl FnMut(&mut S, PreparedBatch) -> polylogue_store::Result<()>,
+    mut keep: impl FnMut(&mut S, PreparedBatch, &[ParsePart]) -> polylogue_store::Result<()>,
 ) -> Result<bool, EngineError> {
     if let Some(reason) = crate::compressed::rollout_refusal(&plan.input) {
         return Err(polylogue_model::ChainFailure::refused(reason).into());
@@ -911,6 +911,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
                     },
                     files,
                 },
+                std::slice::from_ref(&step),
             )?;
             polylogue_store::timing::time(polylogue_store::timing::Stage::Store, || {
                 sink.part(step)
@@ -968,7 +969,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
                 return Err(EngineError::internal("a replacement returned no rows"));
             };
             let steps = std::mem::take(&mut batch.batch.parse);
-            keep(sink, batch)?;
+            keep(sink, batch, &steps)?;
             for step in steps {
                 polylogue_store::timing::time(polylogue_store::timing::Stage::Store, || {
                     sink.part(step)
