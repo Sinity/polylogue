@@ -1634,6 +1634,57 @@ fn printed_cli_continuation_and_previous_keep_the_accepted_options() {
 }
 
 #[test]
+fn every_shipped_query_runs_on_the_demo_archive() {
+    use polylogue_model::saved_queries::SHIPPED_QUERIES;
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let demo = dir.path().join("morrow");
+    let output = crate::command(dir.path())
+        .args(["demo", demo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let env = crate::Fixture::new(
+        &demo.join("archive"),
+        &demo.join("home"),
+        &demo.join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let documented_units = BTreeMap::from(
+        [
+            ("running", "sessions"),
+            ("waiting", "sessions"),
+            ("recent", "sessions"),
+            ("unfinished", "sessions"),
+            ("notices", "deliveries"),
+            ("review", "annotations"),
+            ("questions", "annotations"),
+            ("triage", "sessions"),
+            ("saved", "queries"),
+            ("open", "annotations"),
+        ]
+        .map(|(name, unit)| (name, unit.to_owned())),
+    );
+    let mut units = BTreeMap::new();
+    for shipped in SHIPPED_QUERIES {
+        let output = cli(&env, &["--json", shipped.name]);
+        assert!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "{}: {output:?}",
+            shipped.name
+        );
+        let reply = listing(json(&output));
+        assert_eq!(reply["definitions"][0]["name"], shipped.name);
+        if shipped.name == "recent" {
+            assert_eq!(reply["count"], 6);
+        }
+        units.insert(shipped.name, reply["unit"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(units, documented_units);
+}
+
+#[test]
 fn saved_query_retry_and_printed_undo_keep_immutable_results() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");

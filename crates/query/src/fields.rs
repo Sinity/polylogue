@@ -1347,6 +1347,7 @@ fields! {
         "the write counter of the change: index.db's for sessions, archive.db's for annotations",
     ),
     FeedAnnotationKind = f(Feed, "annotation_kind", Match, "an annotation's kind"),
+    FeedSince = sp(Feed, "since", "since:seen shows changes after the caller's marks"),
     FeedAfter = sp(
         Feed,
         "after",
