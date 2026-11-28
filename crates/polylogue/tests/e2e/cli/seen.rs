@@ -108,6 +108,161 @@ fn pipe_file_and_finite_stream_do_not_mark_but_explicit_pager_does() {
 }
 
 #[test]
+fn raw_bundle_after_seen_exports_matching_source_records() {
+    use polylogue_model::{bundle::Record, read::ItemKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _daemon) = super::read_pages::three_prompts(dir.path());
+    let target = "session:claude-code:pager";
+    let displayed = env
+        .command()
+        .env("PAGER", "cat")
+        .args([target, "read", "--to", "pager"])
+        .output()
+        .unwrap();
+    assert!(displayed.status.success(), "{displayed:?}");
+    assert_eq!(count(&env), 1);
+
+    let message = line("u4", "pager", "new raw message");
+    let event = json!({
+        "type":"system", "subtype":"turn_duration", "uuid":"duration",
+        "sessionId":"pager", "timestamp":"2026-03-01T10:00:01Z", "durationMs":12
+    });
+    let mut capture = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("home/.claude/projects/-pager/pager.jsonl"))
+        .unwrap();
+    writeln!(capture, "{}{event}", message).unwrap();
+    drop(capture);
+    wait_status(&env, |status| {
+        status["store"]["messages"] == 4 && status["store"]["search_pending"] == 0
+    });
+
+    let first = cli(
+        &env,
+        &[
+            "--json", target, "read", "--view", "raw", "--from", "seen", "--budget", "1",
+        ],
+    );
+    assert!(first.status.success(), "{first:?}");
+    let mut page = read_page(json(&first));
+    let mut presented = Vec::new();
+    let position = page.snapshot.read_position.clone();
+    let mut finished = false;
+    for _ in 0..10 {
+        let has_next = page.document.footer.next.is_some();
+        assert!(
+            !has_next || !page.document.items.is_empty(),
+            "a raw page skipped an invisible block"
+        );
+        presented.extend(
+            page.document
+                .items
+                .into_iter()
+                .filter_map(|item| match item.kind {
+                    ItemKind::Raw { record } => Some((record.reference, record.bytes)),
+                    _ => None,
+                }),
+        );
+        let Some(next) = page.document.footer.next else {
+            finished = true;
+            break;
+        };
+        let answer = follow(&env, &next);
+        assert_eq!(answer.exit_code(), 0, "{answer:?}");
+        page = read_page(answer.value().unwrap().clone());
+    }
+    assert!(finished, "the raw continuation reached the end");
+    assert_eq!(presented.len(), 2);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&presented[0].1).unwrap(),
+        serde_json::from_str::<Value>(&message).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&presented[1].1).unwrap(),
+        event
+    );
+
+    let stream_path = dir.path().join("raw-after-seen.json");
+    let streamed = cli(
+        &env,
+        &[
+            target,
+            "read",
+            "--view",
+            "raw",
+            "--from",
+            "seen",
+            "--format",
+            "json",
+            "--to",
+            stream_path.to_str().unwrap(),
+        ],
+    );
+    assert!(streamed.status.success(), "{streamed:?}");
+    let stream: polylogue_model::read::ReadDocument =
+        serde_json::from_slice(&std::fs::read(&stream_path).unwrap()).unwrap();
+    let raw_stream: Vec<_> = stream
+        .items
+        .into_iter()
+        .filter_map(|item| match item.kind {
+            ItemKind::Raw { record } => Some((record.reference, record.bytes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(raw_stream, presented);
+
+    let destination = format!("{}/raw-after-seen/", dir.path().display());
+    let exported = cli(
+        &env,
+        &[
+            target,
+            "read",
+            "--view",
+            "raw",
+            "--from",
+            "seen",
+            "--to",
+            &destination,
+        ],
+    );
+    assert!(exported.status.success(), "{exported:?}");
+    let records = std::fs::read_to_string(Path::new(&destination).join("records.jsonl")).unwrap();
+    let mut records = records
+        .lines()
+        .map(|line| serde_json::from_str::<Record>(line).unwrap());
+    let Some(Record::Manifest(manifest)) = records.next() else {
+        panic!("manifest leads the export");
+    };
+    manifest.validate().unwrap();
+    assert_eq!((manifest.counts.messages, manifest.counts.events), (1, 1));
+    assert_eq!(
+        manifest.read_position.index_instance,
+        position.index_instance
+    );
+    let source: Vec<_> = records
+        .filter(|record| matches!(record, Record::Message(_) | Record::Event(_)))
+        .collect();
+    assert_eq!(
+        source
+            .iter()
+            .map(|record| record.reference().unwrap())
+            .collect::<Vec<_>>(),
+        presented
+            .iter()
+            .map(|(reference, _)| reference.as_str())
+            .collect::<Vec<_>>(),
+    );
+    let Record::Message(message) = &source[0] else {
+        panic!("message leads the selected activity")
+    };
+    message.validate().unwrap();
+    assert_eq!(message.message.text(), "new raw message");
+    assert_eq!(message.block_ordinals, [0]);
+    assert_eq!(count(&env), 1);
+}
+
+#[test]
 fn actual_mcp_returned_page_marks_and_from_seen_reads_the_remainder() {
     let dir = tempfile::tempdir().unwrap();
     let (env, _daemon) = super::read_pages::three_prompts(dir.path());
