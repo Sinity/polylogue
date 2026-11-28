@@ -11,21 +11,23 @@
 
   function messageOf(node) {
     const element = node?.nodeType === 1 ? node : node?.parentElement;
-    return element?.closest?.(MESSAGE) || null;
+    const message = element?.closest?.(MESSAGE);
+    return message ? { element: message, id: message.getAttribute("data-message-id") } : null;
   }
 
   // A selection inside one message, with what identifies that message.
   function selectionNote(selection, url, provider) {
     const quote = String(selection?.toString?.() || "");
     if (!quote.trim() || !provider || selection.rangeCount < 1) return null;
-    const message = messageOf(selection.anchorNode);
-    if (!message || message !== messageOf(selection.focusNode)) return null;
+    const messageAt = provider.messageAt ?? messageOf;
+    const message = messageAt(selection.anchorNode);
+    if (!message || message.element !== messageAt(selection.focusNode)?.element) return null;
     return {
       quote,
       source: {
         provider: provider.name,
         conversation_id: provider.conversationId(url),
-        message_id: message.getAttribute("data-message-id"),
+        message_id: message.id,
         page_url: url,
         selected_at: new Date().toISOString(),
       },
