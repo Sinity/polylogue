@@ -713,6 +713,7 @@ pub fn rule(id: FieldId) -> Rule {
         FeedRef => Rule::NONE.sql("{r}.ref"),
         FeedSeq => Rule::NONE.sql("{r}.seq"),
         FeedAnnotationKind => Rule::NONE.sql("{r}.annotation_kind"),
+        FeedSince => Rule::NONE.custom(custom::since),
         FeedAfter => Rule::NONE.custom(custom::changes_after),
         FeedSessions => Rule::NONE.custom(custom::selection),
         FeedMessages => Rule::NONE.custom(custom::selection),

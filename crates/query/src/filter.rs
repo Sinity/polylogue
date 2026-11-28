@@ -798,15 +798,21 @@ impl Binder<'_> {
                 if def.name == "since"
                     && matches!(&comparison, Comparison::Match(Value::Scalar {text,..}) if text == "seen") =>
             {
-                if !matches!(unit, Unit::Sessions | Unit::Annotations) {
+                if !matches!(unit, Unit::Sessions | Unit::Annotations | Unit::Feed) {
                     return Err(QueryError::BadValue {
                         field: "since".into(),
                         value: "seen".into(),
                         position: span.start,
-                        message: "since:seen applies to sessions and annotations".into(),
+                        message: "since:seen applies to sessions, annotations and the feed".into(),
                     });
                 }
                 Test::Special(Special::SinceSeen)
+            }
+            _ if id == FieldId::FeedSince => {
+                return Err(QueryError::Invalid {
+                    message: "feed takes since:seen or after:POSITION".into(),
+                    position: span.start,
+                });
             }
             comparison if matches!(def.name, "since" | "until" | "seen_by") => {
                 let Comparison::Match(Value::Scalar { text, .. }) = &comparison else {
