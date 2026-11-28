@@ -259,6 +259,124 @@ fn keyed_fragment(uuid: &str, key: &str, text: &str) -> String {
 }
 
 #[test]
+fn a_response_without_uuids_keeps_its_id_across_commits_and_rewrite() {
+    use polylogue_model::{BlobHash, Block, SessionId};
+    use serde_json::json;
+
+    let fragment = |key, blocks| {
+        format!(
+            "{}\n",
+            json!({"type":"assistant","sessionId":"keyed","message":{
+                "id":key,"role":"assistant","content":blocks
+            }})
+        )
+    };
+    let text = || json!([{"type":"text","text":"Equal text."}]);
+    let records = [
+        fragment("a", text()),
+        fragment("a", text()),
+        fragment(
+            "a",
+            json!([{"type":"image","source":{
+                "type":"base64","media_type":"image/png","data":"eA=="
+            }}]),
+        ),
+        fragment("b", text()),
+    ];
+    let first = "claude-code:keyed~assistant-07812b9989ad7367-0";
+    let second = "claude-code:keyed~assistant-07812b9989ad7367-1";
+    let session = SessionId::parse("claude-code:keyed").unwrap();
+    let prefix = records[..3].iter().map(String::len).sum::<usize>();
+    let mut whole = None;
+    for (chunk, cuts) in [
+        (4096, &[4][..]),
+        (196, &[4][..]),
+        (4096, &[1, 4][..]),
+        (4096, &[2, 4][..]),
+        (4096, &[1, 2, 3, 4][..]),
+    ] {
+        let home = ClaudeHome::new();
+        let mut start = 0;
+        for &end in cuts {
+            home.append("keyed.jsonl", &records[start..end].concat());
+            let (mut engine, _lock) = crate::import::tests::engine(&home, chunk);
+            let pass = engine.run_pass().unwrap();
+            assert!(pass.errors.is_empty(), "{cuts:?}: {pass:?}");
+            start = end;
+        }
+
+        let (mut engine, _lock) = crate::import::tests::engine(&home, chunk);
+        {
+            let reader = engine.reads.reader().unwrap();
+            let messages = reader.messages(&session, false).unwrap();
+            assert_eq!(
+                messages
+                    .iter()
+                    .map(|m| m.id.to_string())
+                    .collect::<Vec<_>>(),
+                [first, second],
+                "{cuts:?}"
+            );
+            assert!(matches!(
+                messages[0].blocks.as_slice(),
+                [Block::Text { text: a }, Block::Text { text: b }, Block::Image(image)]
+                if a == "Equal text." && b == a && image.blob == Some(BlobHash::of(b"x"))
+            ));
+            assert_eq!(messages[1].text(), "Equal text.");
+            let rows = reader
+                .query(
+                    "SELECT message_id, response_key, id_kind, source_start, source_length
+                 FROM message_parse WHERE session_id = 'claude-code:keyed' ORDER BY source_start",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                rows,
+                [
+                    json!({"message_id":first,"response_key":"a","id_kind":"content",
+                           "source_start":0,"source_length":prefix-1}),
+                    json!({"message_id":second,"response_key":"b","id_kind":"content",
+                           "source_start":prefix,"source_length":records[3].len()-1}),
+                ]
+            );
+            let aliases = reader
+                .query(
+                    "SELECT name, target, source_start, source_length
+                 FROM message_alias ORDER BY source_start",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(aliases.len(), 2, "{cuts:?}");
+            assert_eq!(aliases[0]["target"], first);
+            assert_eq!(aliases[1]["target"], first);
+            assert_eq!(aliases[0]["source_start"], records[0].len());
+            assert_eq!(
+                aliases[1]["source_start"],
+                records[0].len() + records[1].len()
+            );
+            let observed = (messages, aliases);
+            match &whole {
+                Some(expected) => assert_eq!(&observed, expected, "{cuts:?}"),
+                None => whole = Some(observed),
+            }
+        }
+        if cuts.len() == 4 {
+            std::fs::write(
+                home.file("keyed.jsonl"),
+                keyed_fragment("replacement", "replacement", "Different text."),
+            )
+            .unwrap();
+            let pass = engine.run_pass().unwrap();
+            assert!(pass.errors.is_empty(), "{pass:?}");
+            let reader = engine.reads.reader().unwrap();
+            let messages = reader.messages(&session, false).unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].id.to_string(), "claude-code:replacement");
+        }
+    }
+}
+
+#[test]
 fn a_response_growing_across_appends_is_joined_from_the_chains_rows() {
     let home = ClaudeHome::new();
     let mut length = 0;
