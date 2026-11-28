@@ -125,10 +125,7 @@ fn stop_after_load(home: &ClaudeHome) -> polylogue_store::archive::writer::Posit
     let stopped = build.join().unwrap();
     fault::clear();
     assert!(sealed, "{stopped:?}");
-    assert!(matches!(
-        stopped,
-        Err(EngineError::Store(polylogue_store::StoreError::Stopped))
-    ));
+    assert!(matches!(stopped, Err(EngineError::Stopped)), "{stopped:?}");
     position
 }
 
