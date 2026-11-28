@@ -31,7 +31,7 @@ Read the test job summary for failed tests and tests taking at least 10 s. Logs 
 
 Use `cargo xtask check` locally to reproduce a hosted failure. It runs formatting, workspace-hack verification when unlinked, Nix checks, Clippy and Rust tests in sequence. Add `--changed` or `--base REF` to narrow the Nix checks and tests. With either flag a diff confined to Nix inputs selects the Nix checks in place of Clippy and Rust tests.
 
-Hosted Rust jobs use rustup and the flake's `check-tools` package for nextest, cargo-hakari, zsh, fish, zip, Node and mold. The development shell and hosted jobs use the same [linker flags](../nix/rustflags.nix). Hosted builds use unpacked split debug information, including for tests. The local profile keeps debug information together because sccache does not store the split files.
+Hosted Rust jobs use rustup and the flake's `check-tools` package for nextest, cargo-hakari, zsh, fish, zip and Node. Hosted builds use unpacked split debug information, including for tests. The local profile keeps debug information together because sccache does not store the split files. The development shell uses mold and compressed debug sections.
 
 Hosted jobs can reuse master's saved build for unchanged packages. Only `lint` on a master push saves it, after `cargo xtask test --no-run` builds the test binaries and `cargo xtask prune-build` removes artifacts unused by Clippy, tests and xtask. Use `cargo xtask warm` to prepare a target with both Clippy configurations and the test binaries.
 
