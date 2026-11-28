@@ -34,7 +34,21 @@ fn all_declared_defaults_validate_and_alternates_keep_order() {
         .unwrap(),
         Value::Alternates(vec!["translation:pl".into(), "simplification".into()])
     );
-    assert!(parse("reading.alternates", "[\"\"]", SettingMode::Standalone).is_err());
+    assert_eq!(
+        parse(
+            "reading.alternates",
+            r#"["translation:pl"]"#,
+            SettingMode::Standalone
+        ),
+        Ok(Value::Alternates(vec!["translation:pl".into()]))
+    );
+    assert_eq!(
+        parse("reading.alternates", "[\"\"]", SettingMode::Standalone),
+        Err(Error::Invalid {
+            key: "reading.alternates".into(),
+            expected: "an ordered JSON list of alternate keys"
+        })
+    );
 }
 #[test]
 fn typed_values_refuse_invalid_minutes_counts_and_plans() {

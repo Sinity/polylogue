@@ -1,0 +1,5 @@
+{"type":"user","uuid":"r1","sessionId":"s5","timestamp":"2026-03-03T10:00:00Z","message":{"role":"user","content":"Run the build."}}
+{"type":"user","sessionId":"s5","timestamp":"2026-03-03T10:00:01Z","message":{"role":"user","content":"[Request interrupted by user]"}}
+{"type":"assistant","uuid":"a1","parentUuid":"r1","sessionId":"s5","timestamp":"2026-03-03T10:00:02Z","message":{"id":"msg_r","role":"assistant","content":[{"type":"text","text":"Starting again."}]}}
+{"type":"user","sessionId":"s5","timestamp":"2026-03-03T10:00:03Z","message":{"role":"user","content":"[Request interrupted by user]"}}
+{"type":"user","sessionId":"s5","timestamp":"2026-03-03T10:00:04Z","message":{"role":"user","content":"[Request interrupted by user]"}}

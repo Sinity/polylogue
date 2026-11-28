@@ -41,7 +41,7 @@ fn manifest() -> Manifest {
 #[test]
 fn bundle_header_refuses_earlier_and_newer_formats() {
     let mut value = manifest();
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
     for version in [0, 1, 2, 3, 4, 5, 6, 8, u32::MAX] {
         value.version = version;
         assert_eq!(
@@ -83,7 +83,7 @@ fn event_identity_refuses_each_malformed_claim() {
         source_start: Some(10),
         source_end: Some(20),
     };
-    assert!(claim.validate().is_ok());
+    assert_eq!(claim.validate(), Ok(()));
     for bad in [
         StatedSource {
             source_chain: 0,
@@ -112,7 +112,7 @@ fn event_identity_refuses_each_malformed_claim() {
         id: id.into(),
         sources,
     };
-    assert!(identity("e", vec![claim.clone()]).validate().is_ok());
+    assert_eq!(identity("e", vec![claim.clone()]).validate(), Ok(()));
     assert_eq!(
         identity("", vec![claim.clone()]).validate(),
         Err(BundleError::InvalidEventIdentity)
@@ -160,7 +160,7 @@ fn inventory_names_are_relative_and_cannot_escape_or_alias_members() {
         hash: BlobHash::of(b"member"),
         size: 6,
     };
-    assert!(file.validate().is_ok());
+    assert_eq!(file.validate(), Ok(()));
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn event_identity_keeps_every_stated_source() {
         identity,
         event,
     };
-    assert!(record.validate().is_ok());
+    assert_eq!(record.validate(), Ok(()));
     record.event.at = Timestamp::from_unix_ms(1);
     assert_eq!(
         record.validate(),
@@ -201,7 +201,7 @@ fn event_identity_keeps_every_stated_source() {
             crate::TimeAccuracy::intrinsic(crate::Precision::Instant),
         )
         .unwrap();
-    assert!(record.validate().is_ok());
+    assert_eq!(record.validate(), Ok(()));
     record.reference = "event:another".into();
     assert_eq!(record.validate(), Err(BundleError::EventReferenceMismatch));
 }
@@ -232,7 +232,7 @@ fn sparse_message_round_trip_keeps_block_positions() {
     let mut partial = full.clone();
     partial.message.blocks.remove(0);
     partial.block_ordinals.remove(0);
-    assert!(partial.validate().is_ok());
+    assert_eq!(partial.validate(), Ok(()));
     let restored: MessageRecord =
         serde_json::from_slice(&serde_json::to_vec(&partial).unwrap()).unwrap();
     assert_eq!(restored, partial);
@@ -306,23 +306,53 @@ fn current_bundle_refuses_unknown_outer_record_fields() {
     let malformed = include_str!("tests/extra-wrapper-field.json");
     let mut valid: serde_json::Value = serde_json::from_str(malformed).unwrap();
     valid.as_object_mut().unwrap().remove("future");
-    assert!(serde_json::from_value::<Record>(valid).is_ok());
-    assert!(serde_json::from_str::<Record>(malformed).is_err());
+    assert_eq!(
+        serde_json::from_value::<Record>(valid).unwrap(),
+        Record::Blob(BlobRecord {
+            reference: format!("blob:{}", "0".repeat(64)),
+            file: FileDescriptor {
+                path: format!("blobs/{}", "0".repeat(64)),
+                hash: BlobHash([0; 32]),
+                size: 0,
+            },
+        })
+    );
+    let field = "\"future\"";
+    let column = malformed.find(field).unwrap() + field.len();
+    assert_eq!(
+        serde_json::from_str::<Record>(malformed)
+            .unwrap_err()
+            .to_string(),
+        format!(
+            r#"invalid value: string "future", expected "record" or "data" at line 1 column {column}"#
+        )
+    );
 }
 
 #[test]
 fn presentation_transfer_cannot_carry_an_omitted_body() {
     use crate::read::ReadRecord;
     let record: ReadRecord = serde_json::from_str(r#"{"kind":"presentation","parts":[]}"#).unwrap();
-    assert!(record.record().is_none());
+    assert_eq!(record.record(), None);
     assert!(record.parts().is_empty());
     assert_eq!(
         serde_json::to_string(&record).unwrap(),
         r#"{"kind":"presentation","parts":[]}"#
     );
-    let forbidden =
-        r#"{"kind":"presentation","parts":[],"record":{"record":"document","data":{}}}"#;
-    assert!(serde_json::from_str::<ReadRecord>(forbidden).is_err());
+    let forbidden = serde_json::json!({
+        "kind": "presentation",
+        "parts": [],
+        "record": {"record": "blob", "data": {
+            "ref": format!("blob:{}", "0".repeat(64)),
+            "file": {"path": format!("blobs/{}", "0".repeat(64)), "hash": "0".repeat(64), "size": 0}
+        }}
+    });
+    assert_eq!(
+        serde_json::from_value::<ReadRecord>(forbidden)
+            .unwrap_err()
+            .to_string(),
+        "unknown field `record`, expected `parts`"
+    );
 }
 
 #[test]
@@ -401,11 +431,11 @@ fn declared_blob_records_require_blob_transfer() {
     .unwrap();
     assert_eq!(value.validate(), Err(BundleError::BlobFlagMismatch));
     value.flags.with_blobs = true;
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
     value.counts.blobs = 0;
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
     value.flags.with_blobs = false;
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
 }
 
 #[test]
@@ -440,8 +470,8 @@ fn annotation_record_carries_no_invented_request() {
     record.validate().unwrap();
     assert_eq!(record.commit(), None);
     let encoded = serde_json::to_value(&record).unwrap();
-    assert!(encoded["data"].get("prepared").is_none());
-    assert!(encoded["data"].get("commit").is_none());
+    assert_eq!(encoded["data"].get("prepared"), None);
+    assert_eq!(encoded["data"].get("commit"), None);
     let decoded: Record = serde_json::from_value(encoded).unwrap();
     assert_eq!(record, decoded);
     let Record::Annotation(mut invalid) = decoded else {

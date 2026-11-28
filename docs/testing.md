@@ -53,6 +53,8 @@ These properties are required for every input; named tests identify existing cov
 - Writes between pages neither repeat nor skip rows, and a rebuild retires the cursor (`writes_between_pages_neither_refuse_nor_repeat_rows`).
 - Re-parsing the same bytes twice yields identical rows; the same question gives identical replies over CLI, socket, HTTP and MCP; every writer-kept counter equals the count it stands for.
 
+The generated Claude Code activity tests compare stored sessions and their inherited reads to a view computed independently from the activity. A fixed seed reaches equal timestamps, backwards time, split assistant responses, multiple text blocks, parent links, copied history, tools and results, compaction, sidechain records and UTF-8 cut inside a line. The engine reads those inputs whole and across arbitrary byte cuts, changes in arrival order, restarts and rebuilds. The smaller legacy-shaped session generator also retains its previously failing seeds.
+
 ## Fault points and crash tests
 
 Crash tests stop the writer after each of append, sync and commit, and check that the next open resumes each state a crash can leave, losing only the uncommitted group ([architecture.md#durability](architecture.md#durability) owns the states).
@@ -109,7 +111,7 @@ Besides the first build, the measured behaviour is interactive reads, the CLI la
 
 **Reads.** The read benchmark generates one 16 MiB session and eight small ones with the testkit builders, checks that a complete read holds every message once in order, that windows at the first, middle and last positions match it, and that repeated windows render the same bytes, then reports daemon start, the first request after each restart and later requests (median and p95), page counts and daemon memory.
 
-The suite runs in the hosted check on each pull request, as four nextest shards in parallel; locally an agent runs only the tests it writes or changes ([development](development.md)). The shards' stages (setup, build, run) are recorded per job in the run's summary lines. A pull request whose changes select every test took 8.8 minutes end to end on 26 November 2026, each shard 2 to 3 minutes of setup, 2 to 3.5 minutes of building and 2 to 3 minutes of running. Selected tests take less; recorded runs give the current figures (`gh run list --workflow check`).
+The hosted check runs affected tests on pull requests and the full suite on master, using four parallel nextest shards. Locally an agent runs only the tests it writes or changes ([development](development.md)). The shards' stages (setup, build, run) are recorded per job in the run's summary lines. A pull request whose changes select every test took 8.8 minutes end to end on 26 November 2026, each shard 2 to 3 minutes of setup, 2 to 3.5 minutes of building and 2 to 3 minutes of running. Selected tests take less; recorded runs give the current figures (`gh run list --workflow check`).
 
 ## Row dictionary
 

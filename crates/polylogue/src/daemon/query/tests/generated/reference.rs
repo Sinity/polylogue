@@ -4,12 +4,15 @@
 //! conditions, and rows come in each unit's default order.
 
 use std::cmp::Reverse;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 pub const ORIGINS: [&str; 3] = ["claude-code", "codex", "chatgpt"];
 pub const REPOS: [&str; 3] = ["op/morrow", "https://github.com/op/morrow", "op/kestrel"];
 pub const REPO_NAMES: [&str; 2] = ["morrow", "kestrel"];
 pub const MODELS: [&str; 2] = ["model-a", "model-b"];
-pub const WORDS: [&str; 5] = ["parser", "chrono", "walrus", "date", "fix"];
+pub const WORDS: [&str; 9] = [
+    "ParSER", "parse", "chrono", "walrus", "date", "fix", "Żółw", "Naïve", "你好",
+];
 pub const COMMANDS: [&str; 3] = ["cargo test", "cargo build", "git status"];
 /// Role and author.
 pub const SPEAKERS: [(&str, &str); 4] = [
@@ -25,10 +28,9 @@ pub const TOOLS: [(&str, &str); 3] = [
     ("Read", "file_read"),
 ];
 pub const OUTCOMES: [&str; 3] = ["ok", "error", "unknown"];
-/// Message costs, in nano-dollars.
-pub const COSTS: [i64; 3] = [200_000_000, 700_000_000, 1_300_000_000];
-/// Cost thresholds, in tenths of a dollar.
-pub const THRESHOLDS: [i64; 3] = [5, 10, 20];
+/// Message costs and query thresholds, in tenths of a dollar.
+pub const COSTS: [i64; 3] = [2, 7, 13];
+pub const TENTH_DOLLAR: i64 = 100_000_000;
 /// 2026-10-01T00:00Z; generated times fall in the three days after it.
 pub const FIRST_DAY: i64 = 1_790_812_800_000;
 pub const HOUR: i64 = 3_600_000;
@@ -59,7 +61,7 @@ pub struct MessageRow {
     pub calls: Vec<CallRow>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallRow {
     pub tool: (&'static str, &'static str),
     pub command: Option<&'static str>,
@@ -220,6 +222,8 @@ pub enum Leaf {
     MessageCostAbove(i64),
     MessageCostUnknown,
     AtBefore(i64),
+    Since(i64),
+    Until(i64),
     AtUnknown,
     WordsAtLeast(usize),
     Word(&'static str),
@@ -249,8 +253,38 @@ fn day(d: i64) -> String {
     format!("2026-10-{d:02}")
 }
 
-fn day_start(d: i64) -> i64 {
+pub fn day_start(d: i64) -> i64 {
     FIRST_DAY + (d - 1) * DAY
+}
+
+/// Search terms over the generator's alphabet. Phrases have adjacent
+/// words in order, and a trailing star on a bare word matches a prefix.
+fn matches_term(text: &str, term: &str) -> bool {
+    fn words(text: &str) -> Vec<String> {
+        let folded: String = text
+            .nfd()
+            .filter(|c| !is_combining_mark(*c))
+            .flat_map(char::to_lowercase)
+            .map(|c| match c {
+                'ł' => 'l',
+                _ => c,
+            })
+            .collect();
+        folded
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    let text = words(text);
+    let term_words = words(term);
+    if term.ends_with('*') {
+        text.iter().any(|word| word.starts_with(&term_words[0]))
+    } else {
+        text.windows(term_words.len())
+            .any(|window| window == term_words)
+    }
 }
 
 impl Leaf {
@@ -279,6 +313,8 @@ impl Leaf {
             Leaf::Role(r) => format!("role:{r}"),
             Leaf::WrittenBy(w) => format!("written_by:{w}"),
             Leaf::AtBefore(d) | Leaf::CallAtBefore(d) => format!("at < {}", day(*d)),
+            Leaf::Since(d) => format!("since:{}T00:00:00.000Z", day(*d)),
+            Leaf::Until(d) => format!("until:{}T00:00:00.000Z", day(*d)),
             Leaf::AtUnknown | Leaf::CallAtUnknown => "at:unknown".into(),
             Leaf::WordsAtLeast(n) => format!("words >= {n}"),
             Leaf::Word(w) => (*w).to_owned(),
@@ -306,7 +342,7 @@ impl Leaf {
             Leaf::WrittenBy(w) if *w != "unknown" => Leaf::WrittenBy("unknown"),
             Leaf::MessageModel(_) => Leaf::MessageModelUnknown,
             Leaf::MessageCostAbove(_) => Leaf::MessageCostUnknown,
-            Leaf::AtBefore(_) => Leaf::AtUnknown,
+            Leaf::AtBefore(_) | Leaf::Since(_) | Leaf::Until(_) => Leaf::AtUnknown,
             Leaf::Outcome(o) if *o != "unknown" => Leaf::Outcome("unknown"),
             Leaf::ExitZero | Leaf::ExitNonzero => Leaf::ExitUnknown,
             Leaf::Command(_) => Leaf::CommandUnknown,
@@ -393,8 +429,8 @@ impl Leaf {
                 any_model.then(|| session.messages.iter().any(|m| m.model == Some(*name))),
             ),
             Leaf::ModelUnknown => TriState::of(!any_model),
-            Leaf::CostAbove(t) => TriState::known(session.cost().map(|c| c > t * 100_000_000)),
-            Leaf::CostBelow(t) => TriState::known(session.cost().map(|c| c < t * 100_000_000)),
+            Leaf::CostAbove(t) => TriState::known(session.cost().map(|c| c > t * TENTH_DOLLAR)),
+            Leaf::CostBelow(t) => TriState::known(session.cost().map(|c| c < t * TENTH_DOLLAR)),
             Leaf::CostUnknown => TriState::of(session.cost().is_none()),
             Leaf::MessagesAtLeast(n) => TriState::of(session.own().count() >= *n),
             Leaf::ToolCallsAbove(n) => TriState::of(session.own_calls().count() > *n),
@@ -441,9 +477,12 @@ impl Leaf {
             }
             Leaf::MessageModel(name) => TriState::known(m().model.map(|x| x == *name)),
             Leaf::MessageModelUnknown => TriState::of(m().model.is_none()),
-            Leaf::MessageCostAbove(t) => TriState::known(m().cost.map(|c| c > t * 100_000_000)),
+            Leaf::MessageCostAbove(t) => TriState::known(m().cost.map(|c| c > t * TENTH_DOLLAR)),
             Leaf::MessageCostUnknown => TriState::of(m().cost.is_none()),
             Leaf::AtBefore(d) => TriState::known(m().at.map(|t| t < day_start(*d))),
+            // The shared time rules include the start and exclude the ending instant.
+            Leaf::Since(d) => TriState::known(m().at.map(|t| t >= day_start(*d))),
+            Leaf::Until(d) => TriState::known(m().at.map(|t| t < day_start(*d))),
             Leaf::AtUnknown => TriState::of(m().at.is_none()),
             Leaf::WordsAtLeast(n) => TriState::of(
                 m().text
@@ -454,10 +493,7 @@ impl Leaf {
             // Unknown authorship remains searchable alongside human/model prose.
             Leaf::Word(w) => TriState::of(
                 matches!(m().speaker.1, "human" | "model" | "unknown")
-                    && m()
-                        .text
-                        .as_deref()
-                        .is_some_and(|t| t.split_whitespace().any(|x| x == *w)),
+                    && m().text.as_deref().is_some_and(|t| matches_term(t, w)),
             ),
             // An unknown path is neither on nor off the path.
             Leaf::Abandoned => m().path.map_or(TriState::Unknown, |on| TriState::of(!on)),

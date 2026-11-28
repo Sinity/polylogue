@@ -29,7 +29,10 @@ fn the_panic_hook_gives_caught_its_location_and_reports_only_uncaught_panics() {
         .name("polylogue-test-uncaught".into())
         .spawn(|| panic!("outside"))
         .unwrap();
-    assert!(thread.join().is_err());
+    assert_eq!(
+        thread.join().unwrap_err().downcast_ref::<&str>(),
+        Some(&"outside")
+    );
     let reported = reported.lock().unwrap();
     assert_eq!(reported.len(), 1);
     assert_eq!(reported[0].0, "polylogue-test-uncaught");

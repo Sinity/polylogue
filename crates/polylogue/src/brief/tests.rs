@@ -258,7 +258,7 @@ fn worked_directory() -> (tempfile::TempDir, polylogue_store::fixture::Fixture) 
             "ok",
             None,
             3_000,
-            None,
+            Some(""),
         ),
         (
             Some("cargo test"),

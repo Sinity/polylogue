@@ -250,8 +250,9 @@ pub(super) fn lay_out(
         items: vec![Vec::new(); page.len()],
         records: Vec::new(),
     };
-    // A raw reading is the stored records, which `decorate` adds.
-    if options.view == View::Raw {
+    // Pages receive the stored bytes in `decorate`. A raw stream also
+    // carries the corresponding portable source records.
+    if options.view == View::Raw && !originals {
         return Ok(laid);
     }
     let selected = |source: &Source| -> Result<bool, Error> {
@@ -299,25 +300,32 @@ pub(super) fn lay_out(
                 }
             };
             let mut items: std::collections::HashMap<EntryKey, Vec<ReadItem>> = Default::default();
-            let record = project_layout(
-                reader,
-                record,
-                LayoutFacts {
-                    inherited: inherited && matches!(&key, EntryKey::Message { .. }),
-                    ..Default::default()
-                },
-                options,
-                at,
-                &selected,
-                bounded,
-                &ready_attachment,
-                &mut footer,
-                &mut |item| {
-                    if let Some(key) = item_key(&item) {
-                        items.entry(key).or_default().push(item);
-                    }
-                },
-            )?;
+            let record = if options.view == View::Raw {
+                Some(ReadRecord::Original {
+                    record: Box::new(record),
+                    parts: Vec::new(),
+                })
+            } else {
+                project_layout(
+                    reader,
+                    record,
+                    LayoutFacts {
+                        inherited: inherited && matches!(&key, EntryKey::Message { .. }),
+                        ..Default::default()
+                    },
+                    options,
+                    at,
+                    &selected,
+                    bounded,
+                    &ready_attachment,
+                    &mut footer,
+                    &mut |item| {
+                        if let Some(key) = item_key(&item) {
+                            items.entry(key).or_default().push(item);
+                        }
+                    },
+                )?
+            };
             *cache = Some(PreparedRecord {
                 key: key.clone(),
                 inherited,

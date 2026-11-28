@@ -285,8 +285,7 @@ pub(super) fn seen_marks(
                 continue;
             };
             if options.view == View::Raw {
-                // The original message is displayed at its header. Its index
-                // block slots account for size but display nothing themselves.
+                // The original message is displayed at its header.
                 if block.is_some() {
                     continue;
                 }

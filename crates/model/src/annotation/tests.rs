@@ -4,18 +4,39 @@ use super::*;
 fn annotation_input_refuses_caller_authorship_and_seen_hash() {
     let value = serde_json::json!({"kind":"note","value":"A statement","links":[{"role":"about","reference":"message:codex:message"}]});
     let parsed: NewAnnotation = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(parsed.links[0].role, LinkRole::About);
+    assert_eq!(
+        parsed,
+        NewAnnotation {
+            kind: AnnotationKind::Note,
+            key: None,
+            value: Some(serde_json::json!("A statement")),
+            valid_until: None,
+            links: vec![NewAnnotationLink {
+                role: LinkRole::About,
+                reference: Reference::Message(crate::MessageId::parse("codex:message").unwrap())
+            }],
+        }
+    );
     for field in ["author", "via", "machine"] {
         let mut with_actor = value.clone();
         with_actor[field] = "operator".into();
-        assert!(
-            serde_json::from_value::<NewAnnotation>(with_actor).is_err(),
-            "{field}"
+        assert_eq!(
+            serde_json::from_value::<NewAnnotation>(with_actor)
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "unknown field `{field}`, expected one of `kind`, `key`, `value`, `valid_until`, `links`"
+            )
         );
     }
     let mut with_hash = value;
     with_hash["links"][0]["seen_hash"] = "00".repeat(32).into();
-    assert!(serde_json::from_value::<NewAnnotation>(with_hash).is_err());
+    assert_eq!(
+        serde_json::from_value::<NewAnnotation>(with_hash)
+            .unwrap_err()
+            .to_string(),
+        "unknown field `seen_hash`, expected `role` or `reference`"
+    );
 }
 #[test]
 fn annotation_revision_patch_distinguishes_inherit_clear_and_replace() {
@@ -138,13 +159,29 @@ fn stored_annotation_needs_author_channel_and_machine() {
         "author":"operator","via":"cli","machine":"host","created_at":"2026-01-01T00:00:00Z",
         "valid_until":null,"links":[{"role":"about","reference":"session:codex:s","seen_hash":null}]
     });
-    serde_json::from_value::<AnnotationFact>(complete.clone()).unwrap();
+    let fact = serde_json::from_value::<AnnotationFact>(complete.clone()).unwrap();
+    assert_eq!(serde_json::to_value(fact).unwrap(), complete);
     for field in ["author", "via", "machine"] {
         let mut missing = complete.clone();
-        missing[field] = serde_json::Value::Null;
-        assert!(
-            serde_json::from_value::<AnnotationFact>(missing).is_err(),
-            "{field}"
+        missing.as_object_mut().unwrap().remove(field);
+        assert_eq!(
+            serde_json::from_value::<AnnotationFact>(missing)
+                .unwrap_err()
+                .to_string(),
+            format!("missing field `{field}`")
+        );
+        let mut null = complete.clone();
+        null[field] = serde_json::Value::Null;
+        let expected = if field == "via" {
+            "string or map"
+        } else {
+            "a string"
+        };
+        assert_eq!(
+            serde_json::from_value::<AnnotationFact>(null)
+                .unwrap_err()
+                .to_string(),
+            format!("invalid type: null, expected {expected}")
         );
     }
 }

@@ -101,7 +101,12 @@ fn a_build_fills_the_files_upkeep_would_write_while_it_composes() {
         .unwrap();
     // Text 6 was held before the build began, so only settling enters it.
     block(&built, 100, "text", 6);
-    let mut fill = SearchFill::start(&built, 64 << 20).unwrap();
+    let mut fill = SearchFill::start(
+        &built,
+        64 << 20,
+        &crate::cancellation::Cancellation::default(),
+    )
+    .unwrap();
     // Composition: blocks follow, one of which leaves again.
     let blocks = [
         (1, "text", 1),
@@ -128,7 +133,7 @@ fn a_build_fills_the_files_upkeep_would_write_while_it_composes() {
         )
         .unwrap();
     fill.settle(&built).unwrap();
-    while !fill.wait(std::time::Duration::from_secs(1)).unwrap() {}
+    fill.wait().unwrap();
     drop(fill);
     crate::search::files::attach(&built).unwrap();
 

@@ -48,6 +48,7 @@ impl SharedScopeIndex {
         // Read without the lock: briefs keep answering from the last state.
         let changes = reader.scope_changes(after.as_ref())?;
         let mut held = self.index.locked();
+        polylogue_store::fault::check("scope_index.apply", "")?;
         let token = reader.scope_token();
         token.check()?;
         match held.as_mut() {

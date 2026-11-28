@@ -196,16 +196,10 @@ impl<'c> Identities<'c> {
         let Some(session) = &event.session else {
             return Ok((None, id.to_owned()));
         };
-        let stated = session.to_string();
-        let shown = self.session(&stated)?;
-        let after = event
-            .after
-            .as_ref()
-            .map(|after| self.message(&after.to_string()))
-            .transpose()?;
-        if shown == stated && after == event.after.as_ref().map(ToString::to_string) {
+        let after = event.after.as_ref().map(ToString::to_string);
+        let Some((shown, after)) = self.moved_event(&session.to_string(), after.as_deref())? else {
             return Ok((None, id.to_owned()));
-        }
+        };
         let invalid = |e: polylogue_model::IdError| crate::StoreError::Invalid(e.to_string());
         let mut moved = event.clone();
         moved.session = Some(SessionId::parse(&shown).map_err(invalid)?);
@@ -218,6 +212,17 @@ impl<'c> Identities<'c> {
             id.to_owned()
         };
         Ok((Some(moved), id))
+    }
+
+    /// The shown coordinates when either of an event's names changes.
+    pub(super) fn moved_event(
+        &mut self,
+        session: &str,
+        after: Option<&str>,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let shown = self.session(session)?;
+        let shown_after = after.map(|id| self.message(id)).transpose()?;
+        Ok((shown != session || shown_after.as_deref() != after).then_some((shown, shown_after)))
     }
 }
 

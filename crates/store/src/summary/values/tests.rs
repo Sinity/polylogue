@@ -56,7 +56,21 @@ fn stored_values_equal_a_recount_at_each_checkpoint() {
     archive.write("s", modelled("s", 2, "Bash", "model-b"));
     archive.write("s", prose("s", 3, 500, "a typed prompt"));
     check(&archive, "appends");
+    let index =
+        crate::archive::open_write(&archive.archive.index_db(), crate::archive::cache::SETUP)
+            .unwrap();
+    assert_eq!(
+        index
+            .execute(
+                "DELETE FROM session_value WHERE field='model' AND value='model-a'",
+                []
+            )
+            .unwrap(),
+        1
+    );
+    drop(index);
     archive.write("s", modelled("s", 4, "Read", "model-a"));
+    check(&archive, "an append after a stored value went missing");
     archive.write("t", prose("t", 1, 100, "another session"));
     check(&archive, "a second session");
     // A rewrite of a stored message takes away what it contributed.

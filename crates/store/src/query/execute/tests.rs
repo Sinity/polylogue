@@ -5,6 +5,7 @@ mod hidden_totals;
 mod lineage;
 mod saved_fields;
 mod search;
+mod shared_rules;
 
 fn options() -> crate::query::Options {
     crate::query::Options {

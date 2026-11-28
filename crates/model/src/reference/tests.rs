@@ -218,7 +218,10 @@ fn accepted_request_reference_preserves_the_existing_opaque_identity() {
         );
         assert_eq!(reference.container(), None);
     }
-    assert!(Reference::parse("request:").is_err());
+    assert_eq!(
+        Reference::parse("request:"),
+        Err(ReferenceError::Incomplete("request:".into()))
+    );
 }
 
 #[test]

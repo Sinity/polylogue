@@ -4,6 +4,7 @@ use polylogue_model::{
     AlternateKind, BlockKind, CallOutcome, DELIVERY_STATES, DeliveryEvent, DeliverySender,
     DocumentAuthorship, DocumentPurpose, LINK_KIND_NAMES, LINK_REASON_NAMES, PromptKind, Role,
     SessionKind, WrittenBy,
+    annotation::values::Outcome,
     user::{ChatStatus, ImportJobStatus},
 };
 
@@ -200,7 +201,17 @@ const SESSION_HAS_NAMES: [&str; 8] = [
 ];
 const MESSAGE_HAS_NAMES: [&str; 4] = ["thinking", "tool_calls", "attachments", "code"];
 pub const LIVE_STATES: &[&str] = polylogue_model::live::LiveState::NAMES;
-pub const SESSION_OUTCOMES: &[&str] = &["solved", "partial", "abandoned", "none"];
+/// The query value for a session with no current outcome annotation.
+pub const NO_SESSION_OUTCOME: &str = "none";
+pub const SESSION_OUTCOMES: &[&str] = &{
+    let mut names = [NO_SESSION_OUTCOME; Outcome::NAMES.len() + 1];
+    let mut i = 0;
+    while i < Outcome::NAMES.len() {
+        names[i] = Outcome::NAMES[i];
+        i += 1;
+    }
+    names
+};
 // The shared enums own the vocabulary; the catalog borrows their spellings.
 const MONTH_DAY_HELP: &str = "Logical month and day in the request day zone";
 const SOURCE_TIME_QUALITY_HELP: &str = "source time quality; unknown when the source does not say";
@@ -1402,6 +1413,8 @@ fields! {
     TurnsInputTokens = f(Turns, "input_tokens", Number, ""),
     TurnsOutputTokens = f(Turns, "output_tokens", Number, ""),
     TurnsCost = f(Turns, "cost", Money, ""),
+    TurnsCostComplete = f(Turns, "cost_complete", Bool, "Every own model response in the turn has a known cost"),
+    TurnsUnpricedResponses = f(Turns, "unpriced_responses", Number, "Own responses in the turn without a price"),
     TurnsAbandoned = f(
         Turns,
         "abandoned",
