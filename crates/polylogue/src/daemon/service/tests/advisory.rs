@@ -96,7 +96,7 @@ fn advisory_brief_reports_an_unreadable_scope_index() {
     assert_eq!(answer["prepared"]["empty"], true);
     assert_eq!(
         answer["prepared"]["left_out"],
-        json!([{"what": "advisories", "reason": "scope index could not be read"}])
+        json!([{"item": "advisories", "reason": "scope index could not be read"}])
     );
     assert!(
         w.daemon

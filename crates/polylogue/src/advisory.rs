@@ -217,7 +217,7 @@ pub fn prepare(
     else {
         return Ok(Prepared {
             left_out: vec![LeftOut {
-                what: "advisories".into(),
+                item: "advisories".into(),
                 reason: "scope index could not be read".into(),
             }],
             ..empty()
