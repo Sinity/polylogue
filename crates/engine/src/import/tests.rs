@@ -75,6 +75,110 @@ fn a_registered_import_retries_after_restart_without_storing_part_blobs() {
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.blob"), 1);
 }
 
+fn commit_import_prefix(
+    home: &polylogue_testkit::ClaudeHome,
+    path: &std::path::Path,
+    origin: &str,
+    original: &str,
+    cursor: u64,
+) {
+    let (mut engine, _lock) = engine(home, cursor);
+    let origin = polylogue_sources::origin::by_name(origin).unwrap();
+    let captured = Captured::stream(&engine.archive, original.as_bytes()).unwrap();
+    let mut plan = engine
+        .import_plan(path, origin, captured, None, &mut ImportReport::default())
+        .unwrap()
+        .unwrap();
+    let job = plan.next_job();
+    assert_eq!((job.start, job.end), (0, cursor));
+    let (batch, done) = pool::run(job, &engine.archive, &engine.blobs, true, None);
+    assert!(done.error.is_none(), "{done:?}");
+    assert_eq!(done.parsed_upto, cursor);
+    for result in engine.writer.store_group(vec![batch.unwrap()]).unwrap() {
+        result.unwrap();
+    }
+    let reader = engine.reads.reader().unwrap();
+    let state = reader
+        .chain_state(&plan.input.id, plan.parser_chain.unwrap())
+        .unwrap();
+    assert_eq!(state.version(), Some(origin.parse_version().as_str()));
+    assert_eq!(state.parsed_to(), cursor);
+    assert!(state.resume().is_some());
+}
+
+#[test]
+fn a_claude_import_reopens_its_response_from_the_exact_committed_offset() {
+    use polylogue_model::{BlobHash, MessageId, SessionId};
+    use serde_json::json;
+
+    let home = polylogue_testkit::ClaudeHome::new();
+    let path = home.dir.path().join("interrupted-response.jsonl");
+    let fragment = |uuid, key, text| {
+        format!(
+            "{}\n",
+            json!({"type":"assistant","uuid":uuid,"sessionId":"import-response","message":{
+                "id":key,"role":"assistant","content":[{"type":"text","text":text}]
+            }})
+        )
+    };
+    let prefix = fragment("first", "split", "First café fragment.")
+        + &fragment("other", "other", "Independent response.");
+    let suffix = fragment("last", "split", "Final fragment.");
+    let cursor = prefix.len() as u64;
+    let original = prefix + &suffix;
+    std::fs::write(&path, &original).unwrap();
+    commit_import_prefix(&home, &path, "claude-code", &original, cursor);
+
+    let (mut engine, _lock) = engine(&home, cursor);
+    let retry = engine
+        .import_with_options(
+            std::slice::from_ref(&path),
+            &ImportOptions {
+                origin: Some("claude-code".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        retry.refused.is_empty() && retry.pass.errors.is_empty(),
+        "{retry:?}"
+    );
+    assert_eq!(retry.already_stored.as_slice(), std::slice::from_ref(&path));
+    assert_eq!(retry.pass.bytes_read, suffix.len() as u64);
+    assert_eq!(retry.pass.bytes_stored, 0);
+    let reader = engine.reads.reader().unwrap();
+    let messages = reader
+        .messages(
+            &SessionId::parse("claude-code:import-response").unwrap(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        messages.iter().map(|m| m.text()).collect::<Vec<_>>(),
+        [
+            "First café fragment.\n\nFinal fragment.",
+            "Independent response."
+        ]
+    );
+    let last = MessageId::parse("claude-code:last").unwrap();
+    let resolved = reader
+        .message_with_block_selection(&last)
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_eq!(resolved.id.to_string(), "claude-code:first");
+    let input = BlobHash::of(original.as_bytes()).to_string();
+    let progress = reader.latest_chain(&input).unwrap().unwrap();
+    assert_eq!(progress.state.parsed_to(), original.len() as u64);
+    assert_eq!(
+        reader
+            .stored_range(&input, progress.chain, 0, progress.stored, &engine.blobs)
+            .unwrap(),
+        original.as_bytes()
+    );
+    assert_eq!(home.count("SELECT count(*) AS n FROM a.extent"), 1);
+}
+
 #[test]
 fn a_codex_import_retry_reads_only_after_its_committed_checkpoint() {
     let home = polylogue_testkit::ClaudeHome::new();
@@ -108,30 +212,7 @@ fn a_codex_import_retry_reads_only_after_its_committed_checkpoint() {
         origin: Some("codex".into()),
         ..Default::default()
     };
-    {
-        let (mut engine, _lock) = engine(&home, cursor);
-        let origin = polylogue_sources::origin::by_name("codex").unwrap();
-        let captured = Captured::stream(&engine.archive, original.as_bytes()).unwrap();
-        let mut plan = engine
-            .import_plan(&path, origin, captured, None, &mut ImportReport::default())
-            .unwrap()
-            .unwrap();
-        let job = plan.next_job();
-        assert_eq!((job.start, job.end), (0, cursor));
-        let (batch, done) = pool::run(job, &engine.archive, &engine.blobs, true, None);
-        assert!(done.error.is_none(), "{done:?}");
-        assert_eq!(done.parsed_upto, cursor);
-        for result in engine.writer.store_group(vec![batch.unwrap()]).unwrap() {
-            result.unwrap();
-        }
-        let reader = engine.reads.reader().unwrap();
-        let state = reader
-            .chain_state(&plan.input.id, plan.parser_chain.unwrap())
-            .unwrap();
-        assert_eq!(state.version(), Some(origin.parse_version().as_str()));
-        assert_eq!(state.parsed_to(), cursor);
-        assert!(state.resume().is_some());
-    }
+    commit_import_prefix(&home, &path, "codex", &original, cursor);
 
     let (mut engine, _lock) = engine(&home, cursor);
     let retry = engine

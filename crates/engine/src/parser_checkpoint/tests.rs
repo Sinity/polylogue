@@ -334,9 +334,9 @@ fn a_response_without_uuids_keeps_its_id_across_commits_and_rewrite() {
                 rows,
                 [
                     json!({"message_id":first,"response_key":"a","id_kind":"content",
-                       "source_start":0,"source_length":prefix}),
+                           "source_start":0,"source_length":prefix-1}),
                     json!({"message_id":second,"response_key":"b","id_kind":"content",
-                       "source_start":prefix,"source_length":records[3].len()}),
+                           "source_start":prefix,"source_length":records[3].len()-1}),
                 ]
             );
             let aliases = reader
