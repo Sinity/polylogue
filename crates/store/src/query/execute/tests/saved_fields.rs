@@ -1043,6 +1043,7 @@ fn since_seen_tracks_the_computed_author_and_new_source_or_authored_work() {
         annotation::{AnnotationPatch, Change},
         user::SeenMark,
     };
+    use serde_json::json;
     let mut archive = WriterArchive::new();
     let first = message("first", "reader", Role::User, 1, vec![]);
     archive.write("reader", vec![first.clone()]);
@@ -1136,7 +1137,10 @@ fn since_seen_tracks_the_computed_author_and_new_source_or_authored_work() {
     );
     assert_eq!(count(&archive, "operator", sessions), 1);
     assert_eq!(count(&archive, "operator", annotations), 0);
-    assert_eq!(rows(&archive, "operator", feed), [session_change.clone()]);
+    assert_eq!(
+        rows(&archive, "operator", feed).as_slice(),
+        std::slice::from_ref(&session_change)
+    );
     let revised = archive
         .writer
         .archive()

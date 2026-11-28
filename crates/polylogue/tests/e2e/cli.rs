@@ -1794,7 +1794,7 @@ fn a_name_taken_by_a_command_refuses_save() {
     let output = cli(&env, &["--json", "sessions", "save", "status"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let answer = serde_json::from_slice(&output.stdout).unwrap();
-    let error = read_failure(&answer);
+    let error = read_failure(answer);
     assert_eq!(error.code.as_deref(), Some("bad_value"));
     assert!(error.message.contains("status"), "{error:?}");
     let output = cli(&env, &["--json", "annotations where kind:saved_query"]);
