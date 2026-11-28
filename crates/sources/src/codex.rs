@@ -712,7 +712,7 @@ impl Rollout {
                 },
             );
         }
-        let mut attrs = BTreeMap::new();
+        let mut attrs = serde_json::Map::new();
         if ty == "message" {
             let code_languages: Vec<_> = item
                 .array("content")
