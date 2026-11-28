@@ -213,12 +213,15 @@ pub(crate) trait Columns {
     fn optional_time_ms(&self, column: usize) -> rusqlite::Result<Option<Timestamp>>;
 }
 
-fn decode_name<T: polylogue_model::StoredName>(column: usize, name: String) -> rusqlite::Result<T> {
+pub(crate) fn decode_name<T: polylogue_model::StoredName>(
+    column: usize,
+    name: String,
+) -> rusqlite::Result<T> {
     T::from_name(&name)
         .ok_or_else(|| unreadable(column, rusqlite::types::Type::Text, Unreadable::Name(name)))
 }
 
-fn decode_id<T: StoredId>(column: usize, text: String) -> rusqlite::Result<T> {
+pub(crate) fn decode_id<T: StoredId>(column: usize, text: String) -> rusqlite::Result<T> {
     T::parse_stored(&text).map_err(|error| {
         unreadable(
             column,
@@ -228,14 +231,14 @@ fn decode_id<T: StoredId>(column: usize, text: String) -> rusqlite::Result<T> {
     })
 }
 
-fn decode_hash(column: usize, bytes: Vec<u8>) -> rusqlite::Result<[u8; 32]> {
+pub(crate) fn decode_hash(column: usize, bytes: Vec<u8>) -> rusqlite::Result<[u8; 32]> {
     let len = bytes.len();
     bytes
         .try_into()
         .map_err(|_| unreadable(column, rusqlite::types::Type::Blob, Unreadable::Hash(len)))
 }
 
-fn decode_time(column: usize, ms: i64) -> rusqlite::Result<Timestamp> {
+pub(crate) fn decode_time(column: usize, ms: i64) -> rusqlite::Result<Timestamp> {
     Timestamp::from_unix_ms(ms)
         .ok_or_else(|| unreadable(column, rusqlite::types::Type::Integer, Unreadable::Time(ms)))
 }
