@@ -338,6 +338,12 @@ fn parent_keys(
                 // child's messages its own; it is no broken link.
                 if link.copies_prefix {
                     frame.unstored_copy = true;
+                } else if link.branch_point.is_none() {
+                    frame.issues.push(ParentIssue::MissingBranchPoint {
+                        child: frame.session.clone(),
+                        parent,
+                        branch_point: None,
+                    });
                 } else {
                     frame.issues.push(ParentIssue::MissingParent {
                         child: frame.session.clone(),

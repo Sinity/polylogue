@@ -1,4 +1,3 @@
-use super::compose::*;
 use super::*;
 use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
 
@@ -58,7 +57,7 @@ fn a_link_that_copies_nothing_is_never_the_unstored_copy_marker() {
     assert!(!unstored);
     assert!(parts.is_empty());
     assert!(
-        matches!(&parents.issues[..], [ParentIssue::MissingParent { parent, .. }] if parent.to_string()=="test:missing")
+        matches!(&parents.issues[..], [ParentIssue::MissingBranchPoint { parent, branch_point: None, .. }] if parent.to_string()=="test:missing")
     );
 }
 
