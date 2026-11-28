@@ -1,6 +1,6 @@
 //! An index rebuild (docs/architecture.md, one path): every stored chain is
-//! read from its first byte, at the length the archive holds when it is
-//! planned, by as many workers as the engine parses with. Each worker writes
+//! read at the length the archive holds when it is planned, by as many
+//! workers as the engine parses with. Each worker writes
 //! whole chains' parses into sorted files of its own
 //! ([`polylogue_store::index::rebuild::RebuildWorker`]); the rebuild then
 //! runs its remaining stages on a thread of its own and installs the file
@@ -18,8 +18,9 @@ use polylogue_store::archive::build_progress::{CountUnit, StepCount};
 use polylogue_store::index::rebuild::{
     LocalFileScan, ParseCheckpoints, ParseGroup, Rebuild, RebuildStage, StageRecord,
 };
-use polylogue_store::parse::ParseSink as _;
+use polylogue_store::parse::{ParsePart, ParseSink as _};
 use polylogue_store::{Change, InputKey};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -104,6 +105,11 @@ impl Drop for Admitted<'_> {
     }
 }
 
+type ReadingPlan = (Plan, Option<LocalFileScan>);
+
+/// Plans that can use one complete parse. A single plan reads independently.
+type ReadingPlans = Vec<ReadingPlan>;
+
 /// What the workers share while they prepare runs.
 struct Prepare {
     archive: polylogue_store::Archive,
@@ -114,7 +120,7 @@ struct Prepare {
     admission: Admission,
     /// The most input bytes one range of a chain reads.
     chunk: u64,
-    plans: Receiver<(Plan, Option<LocalFileScan>)>,
+    plans: Receiver<ReadingPlans>,
     checkpoints: ParseCheckpoints,
     /// Each worker's own memory: its sort buffer and scratch cache.
     worker_memory: usize,
@@ -126,6 +132,7 @@ struct Prepare {
     parsed: AtomicU64,
     reused_chains: AtomicU64,
     reused_bytes: AtomicU64,
+    equivalent_bytes: AtomicU64,
     /// Chains whose bytes cannot be read under their reading version:
     /// recorded as their failed parse state once the index is installed.
     failed: Mutex<Vec<(Plan, polylogue_model::ChainFailure)>>,
@@ -195,97 +202,134 @@ impl Prepare {
     fn work_until_done(&self) -> Result<(), EngineError> {
         let mut group: Option<ParseGroup> = None;
         let (mut group_bytes, mut group_chains) = (0_u64, 0_usize);
-        loop {
-            let plan = self.plans.recv();
-            let Ok((mut plan, local_files)) = plan else {
-                break;
-            };
-            if self.abandoned() {
-                return Err(EngineError::Stopped);
-            }
-            let Change::Reparse { chain } = plan.change else {
-                continue;
-            };
-            let (input, length) = (plan.input.clone(), plan.size);
-            let _doing =
-                polylogue_store::activity::doing_on("reading a stored file", input.id.clone());
-            let admitted = self.admission.admit(
-                length.min(self.chunk) * PREPARED_PER_INPUT_BYTE + length / SCRATCH_DIVISOR,
+        while let Ok(plans) = self.plans.recv() {
+            let length = plans[0].0.size;
+            let retain_parts = plans.len() > 1;
+            let part_memory = length.min(self.chunk) * PREPARED_PER_INPUT_BYTE;
+            let _admitted = self.admission.admit(
+                part_memory + length / SCRATCH_DIVISOR + if retain_parts { part_memory } else { 0 },
                 || self.abandoned(),
             )?;
-            if group.is_none() {
-                group = Some(
-                    self.checkpoints
-                        .begin_group(&self.archive, self.worker_memory)?,
-                );
-            }
-            let mut read = 0;
-            let mut decoded = Vec::new();
-            let current_group = group.as_mut().expect("a parse group was opened");
-            let outcome = {
-                let reading = current_group
-                    .worker()
-                    .begin(&self.writer, &input, chain, length)
-                    .map_err(EngineError::from)
-                    .and_then(|mut open| {
-                        let complete = polylogue_model::caught(|| {
-                            pool::read_chain(
+            let mut equivalent = None;
+            for (mut plan, local_files) in plans {
+                if self.abandoned() {
+                    return Err(EngineError::Stopped);
+                }
+                let Change::Reparse { chain } = plan.change else {
+                    continue;
+                };
+                let input = plan.input.clone();
+                let _doing =
+                    polylogue_store::activity::doing_on("reading a stored file", input.id.clone());
+                if group.is_none() {
+                    group = Some(
+                        self.checkpoints
+                            .begin_group(&self.archive, self.worker_memory)?,
+                    );
+                }
+                let mut read = 0;
+                let mut decoded = Vec::new();
+                let current_group = group.as_mut().expect("a parse group was opened");
+                let outcome = {
+                    let reading = current_group
+                        .worker()
+                        .begin(&self.writer, &input, chain, length)
+                        .map_err(EngineError::from)
+                        .and_then(|mut open| {
+                            self.read_parts(
                                 &mut plan,
-                                &self.archive,
-                                &self.blobs,
-                                &self.settings,
-                                &mut read,
                                 &mut open,
-                                |open, batch| {
-                                    decoded.extend(
-                                        batch.batch.blobs.iter().flat_map(|blob| blob.parts()),
-                                    );
-                                    open.decoded(batch)
-                                },
-                            )
-                        })
-                        .unwrap_or_else(|panic| {
-                            Err(polylogue_model::ChainFailure::from(panic).into())
-                        })?;
-                        if !complete {
-                            return Err(EngineError::Stopped);
+                                &mut read,
+                                &mut decoded,
+                                retain_parts,
+                                &mut equivalent,
+                            )?;
+                            Ok(open)
+                        });
+                    self.parsed.fetch_add(read, Ordering::Relaxed);
+                    match reading {
+                        Ok(open) => {
+                            // A sorter write can only be recovered by abandoning
+                            // the current group.
+                            Box::new(open).end()?;
+                            Some(None)
                         }
-                        Ok(open)
-                    });
-                self.parsed.fetch_add(read, Ordering::Relaxed);
-                match reading {
-                    Ok(open) => {
-                        // Moving rows into the sorter is not transactional. A
-                        // failure here leaves this entire group unpublished.
-                        Box::new(open).end()?;
-                        Some(None)
+                        Err(EngineError::Chain(failure)) => {
+                            self.chain_failed(plan, EngineError::Chain(failure.clone()))?;
+                            Some(Some(failure))
+                        }
+                        Err(error) => {
+                            self.chain_failed(plan, error)?;
+                            None
+                        }
                     }
-                    Err(EngineError::Chain(failure)) => {
-                        self.chain_failed(plan, EngineError::Chain(failure.clone()))?;
-                        Some(Some(failure))
-                    }
-                    Err(error) => {
-                        self.chain_failed(plan, error)?;
-                        None
+                };
+                if let Some(failure) = outcome {
+                    current_group.record(input.id, chain, length, failure, decoded, local_files);
+                    group_bytes = group_bytes.saturating_add(length);
+                    group_chains += 1;
+                    if group_bytes >= GROUP_BYTES || group_chains >= GROUP_CHAINS {
+                        group.take().expect("a parse group was opened").seal()?;
+                        (group_bytes, group_chains) = (0, 0);
                     }
                 }
-            };
-            drop(admitted);
-            if let Some(failure) = outcome {
-                current_group.record(input.id, chain, length, failure, decoded, local_files);
-                group_bytes = group_bytes.saturating_add(length);
-                group_chains += 1;
-                if group_bytes >= GROUP_BYTES || group_chains >= GROUP_CHAINS {
-                    group.take().expect("a parse group was opened").seal()?;
-                    (group_bytes, group_chains) = (0, 0);
-                }
+                self.chains_read.fetch_add(1, Ordering::Relaxed);
+                self.bytes_read.fetch_add(length, Ordering::Relaxed);
+                self.progress();
             }
-            self.chains_read.fetch_add(1, Ordering::Relaxed);
-            self.bytes_read.fetch_add(length, Ordering::Relaxed);
-            self.progress();
         }
         if let Some(group) = group {
             group.seal()?;
+        }
+        Ok(())
+    }
+
+    fn read_parts(
+        &self,
+        plan: &mut Plan,
+        open: &mut polylogue_store::index::rebuild::OpenChain<'_>,
+        read: &mut u64,
+        decoded: &mut Vec<polylogue_store::Chunk>,
+        retain_parts: bool,
+        equivalent: &mut Option<Vec<ParsePart>>,
+    ) -> Result<(), EngineError> {
+        if let Some(parts) = equivalent {
+            polylogue_store::fault::check("reparse.prepare", &plan.input.id)?;
+            for part in parts {
+                self.archive.stop().check()?;
+                open.part(part.clone())?;
+            }
+            self.equivalent_bytes
+                .fetch_add(plan.size, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut parts = retain_parts.then(Vec::new);
+        let complete = polylogue_model::caught(|| {
+            pool::read_chain(
+                plan,
+                &self.archive,
+                &self.blobs,
+                &self.settings,
+                read,
+                open,
+                |open, batch, parsed| {
+                    if !batch.batch.blobs.is_empty() {
+                        parts = None;
+                    }
+                    if let Some(parts) = parts.as_mut() {
+                        parts.extend_from_slice(parsed);
+                    }
+                    decoded.extend(batch.batch.blobs.iter().flat_map(|blob| blob.parts()));
+                    open.decoded(batch)
+                },
+            )
+        })
+        .unwrap_or_else(|panic| Err(polylogue_model::ChainFailure::from(panic).into()))?;
+        if !complete {
+            return Err(EngineError::Stopped);
+        }
+        if plan.parse_pos == plan.size {
+            *equivalent = parts;
         }
         Ok(())
     }
@@ -343,6 +387,7 @@ impl Engine {
             parsed: AtomicU64::new(0),
             reused_chains: AtomicU64::new(0),
             reused_bytes: AtomicU64::new(0),
+            equivalent_bytes: AtomicU64::new(0),
             failed: Mutex::new(Vec::new()),
             left_out: Mutex::new(Vec::new()),
         };
@@ -401,9 +446,10 @@ impl Engine {
         pass.bytes_read += parsed;
         polylogue_store::log!(
             info,
-            "index: parsed {parsed} bytes this attempt; reused {} chains covering {} stored bytes",
+            "index: parsed {parsed} bytes this attempt; reused {} checkpoints covering {} stored bytes; read {} identical bytes only once",
             prepare.reused_chains.load(Ordering::Relaxed),
-            prepare.reused_bytes.load(Ordering::Relaxed)
+            prepare.reused_bytes.load(Ordering::Relaxed),
+            prepare.equivalent_bytes.load(Ordering::Relaxed)
         );
         // The rebuild's later stages run on a thread of their own; requests
         // are answered while they run.
@@ -519,7 +565,7 @@ impl Engine {
     fn plan_build(
         &mut self,
         prepare: &Prepare,
-        plans: Sender<(Plan, Option<LocalFileScan>)>,
+        plans: Sender<ReadingPlans>,
         versions: &[(String, String)],
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
@@ -621,7 +667,7 @@ impl Engine {
                 page.push((plan, local_files));
             }
             prepare.progress();
-            for mut plan in page {
+            for mut plan in self.group_equal_readings(prepare, page)? {
                 // A plan waits for room with the workers; requests are
                 // answered meanwhile.
                 loop {
@@ -644,6 +690,69 @@ impl Engine {
             }
             after = Some(last);
         }
+    }
+
+    /// Group complete, single-range line inputs with the same parser context
+    /// and the same physical blob ranges. Each group is local to one worker.
+    fn group_equal_readings(
+        &self,
+        prepare: &Prepare,
+        page: Vec<ReadingPlan>,
+    ) -> Result<Vec<ReadingPlans>, EngineError> {
+        let eligible = |plan: &Plan| {
+            let memory = plan.size.saturating_mul(PREPARED_PER_INPUT_BYTE * 2);
+            plan.size > 0
+                && plan.size <= prepare.chunk
+                && memory.saturating_add(plan.size / SCRATCH_DIVISOR) <= prepare.admission.limit
+                && matches!(
+                    (plan.origin.open)(&plan.path),
+                    Some(polylogue_sources::Parse::Lines(_))
+                )
+        };
+        let mut counts = BTreeMap::new();
+        for (plan, _) in &page {
+            if eligible(plan) {
+                *counts.entry(plan.input.id.clone()).or_insert(0usize) += 1;
+            }
+        }
+        let mut indexed = BTreeMap::new();
+        let mut groups = Vec::<ReadingPlans>::new();
+        let reader = self.reads.reader()?;
+        for reading in page {
+            let plan = &reading.0;
+            let Change::Reparse { chain } = plan.change else {
+                groups.push(vec![reading]);
+                continue;
+            };
+            if counts.get(&plan.input.id).copied().unwrap_or(0) < 2 || !eligible(plan) {
+                groups.push(vec![reading]);
+                continue;
+            }
+            let fingerprint = match reader.stored_chain(&plan.input.id, chain, plan.size) {
+                Ok(stored) => stored.extent_fingerprint(),
+                // The ordinary read owns the diagnosis if metadata cannot
+                // establish the match.
+                Err(_) => None,
+            };
+            if let Some(fingerprint) = fingerprint {
+                let key = (
+                    plan.input.id.clone(),
+                    plan.path.clone(),
+                    plan.origin.name,
+                    plan.input_finished,
+                    plan.size,
+                    fingerprint,
+                );
+                if let Some(&at) = indexed.get(&key) {
+                    let group: &mut ReadingPlans = &mut groups[at];
+                    group.push(reading);
+                    continue;
+                }
+                indexed.insert(key, groups.len());
+            }
+            groups.push(vec![reading]);
+        }
+        Ok(groups)
     }
 
     /// The plan reading a stored chain from its first byte, or `None` for a

@@ -81,6 +81,12 @@ impl StoredChain {
         self.single
     }
 
+    /// The checked extent mapping for this loaded range. Equal keys at the
+    /// same length name the same blob ranges, even on distinct chains.
+    pub fn extent_fingerprint(&self) -> Option<[u8; 32]> {
+        self.extents.as_ref().map(|extents| extents.fingerprint())
+    }
+
     /// Read a range-sized result; missing or corrupt selected bytes are errors.
     pub fn read_range(&self, store: &crate::blobs::Blobs, start: u64, end: u64) -> Result<Vec<u8>> {
         let end = end.min(self.length);

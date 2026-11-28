@@ -281,11 +281,10 @@ const CREATED_WITH_THE_INDEX: &[&str] = &[
     "key=Text(\"search_files\")",
 ];
 
-/// A rebuild reads an older chain that holds exactly a newer chain's bytes
-/// whole, like every chain, and keeps every chain a message appeared in
-/// recorded (docs/archive.md, readings; docs/architecture.md, one path).
+/// A rebuild reads identical line inputs once and retains the older
+/// chain's independent reading and source evidence (docs/archive.md, readings).
 #[test]
-fn a_rebuild_reads_an_identical_older_chain_whole() {
+fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
     fault::clear();
     let w = ClaudeHome::new();
     // Chains 1 and 3 hold `a`, chains 2 and 4 hold `b`; `a` has a message
@@ -323,23 +322,66 @@ fn a_rebuild_reads_an_identical_older_chain_whole() {
         w.count("SELECT count(*) AS n FROM (SELECT DISTINCT input, chain FROM a.revision)"),
         8
     );
+    let history = || {
+        let mut all = dump(&w);
+        [
+            "event_parse",
+            "message_parse",
+            "parse_state",
+            "session_parse",
+            "wire_shape",
+            "wire_type",
+        ]
+        .into_iter()
+        .map(|table| (table, all.remove(table).unwrap()))
+        .collect::<BTreeMap<_, _>>()
+    };
+    let incremental = history();
+    let rebuild = || {
+        let (archive, lock) = polylogue_store::Archive::open_or_create(&w.root).unwrap();
+        let mut config = w.config(64 << 20);
+        config.workers = 1;
+        config.reads_sources = false;
+        (
+            polylogue_engine::Engine::new(config, archive).unwrap(),
+            lock,
+        )
+    };
     delete_index(&w.root);
     fault::clear();
-    // One worker, so the rebuild writes in one order.
-    let (archive, _lock) = polylogue_store::Archive::open_or_create(&w.root).unwrap();
-    let mut config = w.config(64 << 20);
-    config.workers = 1;
-    let mut engine = polylogue_engine::Engine::new(config, archive).unwrap();
+    let (mut engine, lock) = rebuild();
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     drop(engine);
-    let both = (a.len() + b.len() + captured_a.len() + captured_b.len()) as u64;
-    assert_eq!(pass.bytes_read, 2 * both);
-    // Every chain a message appeared in stays recorded.
-    let chains = w.count(
-        "SELECT count(DISTINCT chain) AS n FROM message_parse s WHERE s.message_id LIKE '%u1%'",
+    drop(lock);
+    let saved = (a.len() + b.len()) as u64;
+    let independent = 2 * (captured_a.len() + captured_b.len()) as u64;
+    assert_eq!(pass.bytes_read, saved + independent);
+    // All the indexed appearances, including older-only messages and shape
+    // receipts, still belong to their original chains.
+    assert_eq!(history(), incremental);
+    assert_eq!(
+        w.count(
+            "SELECT count(DISTINCT chain) AS n FROM message_parse WHERE message_id LIKE '%u1%'"
+        ),
+        4
     );
-    assert_eq!(chains, 4);
+
+    delete_index(&w.root);
+    fault::arm("index.build.loading", "", Action::Fail, 0, 1);
+    {
+        let (mut engine, _lock) = rebuild();
+        let err = engine
+            .run_pass()
+            .expect_err("the first build was interrupted");
+        assert!(err.to_string().contains("index.build.loading"), "{err}");
+    }
+    fault::clear();
+    let (mut engine, _lock) = rebuild();
+    let resumed = engine.run_pass().unwrap();
+    assert!(resumed.errors.is_empty(), "{:?}", resumed.errors);
+    assert_eq!(resumed.bytes_read, 0, "{resumed:?}");
+    assert_eq!(history(), incremental);
 }
 
 /// A transcript line names its message or event by content, not by the row
