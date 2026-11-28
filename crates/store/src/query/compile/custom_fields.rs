@@ -943,12 +943,8 @@ fn since_seen(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Quer
     let target = match x.unit {
         Unit::Sessions => format!("'session:'||{}.id", x.s()),
         Unit::Annotations => format!("'annotation:'||{}.root", x.row()),
-        _ => {
-            return Err(x.bad(
-                "seen".into(),
-                "since:seen applies to sessions and annotations".into(),
-            ));
-        }
+        Unit::Feed => format!("{}.target", x.row()),
+        _ => unreachable!("the binder restricts since:seen to supported units"),
     };
     let at = "json_extract(mark.value,'$.position.at')";
     let index = format!(
@@ -957,12 +953,19 @@ fn since_seen(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Quer
     let archive = format!(
         "CAST(substr(substr({at},instr({at},':')+1),instr(substr({at},instr({at},':')+1),':')+1) AS INTEGER)"
     );
+    let same_index = format!(
+        "substr({at},1,instr({at},':')-1)=(SELECT value FROM main.meta WHERE key='index_instance')"
+    );
     let unchanged = match x.unit {
         Unit::Sessions => format!(
-            "substr({at},1,instr({at},':')-1)=(SELECT value FROM main.meta WHERE key='index_instance') AND {s}.changed<={index} AND COALESCE({s}.live_changed,0)<={index} AND COALESCE({s}.summary_changed,0)<={index}",
+            "{same_index} AND {s}.changed<={index} AND COALESCE({s}.live_changed,0)<={index} AND COALESCE({s}.summary_changed,0)<={index}",
             s = x.s()
         ),
         Unit::Annotations => format!("{}.commit_seq<={archive}", x.row()),
+        Unit::Feed => format!(
+            "(({r}.kind='annotation' AND {r}.seq<={archive}) OR ({r}.kind IN ('session','removed') AND {same_index} AND {r}.seq<={index}))",
+            r = x.row()
+        ),
         _ => unreachable!(),
     };
     Ok(format!(

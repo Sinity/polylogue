@@ -980,10 +980,11 @@ static CHANGES: UnitSpec = UnitSpec {
         "(SELECT 'session' AS kind, cs.id AS ref, cs.pk AS session_pk, \
            MAX(cs.changed, COALESCE(cs.live_changed, 0), COALESCE(cs.summary_changed, 0)) AS seq, \
            cs.changed AS changed, cs.live_changed AS live_changed, cs.summary_changed AS summary_changed, \
-           NULL AS annotation_kind FROM session cs \
-         UNION ALL SELECT 'removed', rs.session_id, NULL, rs.changed, rs.changed, NULL, NULL, NULL \
+           NULL AS annotation_kind, 'session:' || cs.id AS target FROM session cs \
+         UNION ALL SELECT 'removed', rs.session_id, NULL, rs.changed, rs.changed, NULL, NULL, NULL, 'session:' || rs.session_id \
            FROM removed_session rs \
-         UNION ALL SELECT 'annotation', cn.id, NULL, cn.commit_seq, NULL, NULL, NULL, cn.kind FROM source_annotation cn \
+         UNION ALL SELECT 'annotation', cn.id, NULL, cn.commit_seq, NULL, NULL, NULL, cn.kind, 'annotation:' || cn.root \
+           FROM source_annotation cn \
 ) {r}",
     ),
     key: "({r}.kind || ':' || {r}.ref)",
