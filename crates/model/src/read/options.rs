@@ -479,10 +479,10 @@ impl ReadOptions {
                 self.inherited()
                     && matches!(
                         self.view,
-                        View::Overview | View::Tree | View::Live | View::Raw | View::Trace
+                        View::Overview | View::Tree | View::Live | View::Trace
                     ),
                 "inherited",
-                "transcript, dialogue, context, changes",
+                "transcript, dialogue, context, changes, raw",
             ),
             (
                 self.branches()

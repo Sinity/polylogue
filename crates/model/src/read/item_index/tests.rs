@@ -364,8 +364,16 @@ fn entry_classes_show_exactly_what_visible_entries_shows() {
         }
         assert_eq!(counts.shown(&profile), by_class.len() as u64);
     }
-    // Every entry is shown by some reading (the raw view shows them all).
-    assert!(shown_somewhere.iter().all(|shown| *shown));
+    // Encrypted thinking has no standalone display entry. Raw can carry
+    // it within the source message, which counts as a single entry.
+    assert_eq!(
+        entries
+            .iter()
+            .zip(shown_somewhere)
+            .filter_map(|(entry, shown)| (!shown).then_some(entry.kind))
+            .collect::<Vec<_>>(),
+        [EntryKind::ThinkingEncrypted]
+    );
     for class in &classes {
         assert_eq!(EntryClass::from_bits(class.bits()), Some(*class));
     }
