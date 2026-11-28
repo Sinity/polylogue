@@ -6,11 +6,11 @@ input. Change the compiler version in common and both products together.
 
 | Command | Does |
 |---|---|
-| `cargo xtask check --changed` | formatting, the workspace-hack verification, Clippy (unchanged crates reuse their result), the Nix checks when their inputs changed, and the tests your changes since the merge base with `origin/master` can affect |
+| `cargo xtask check --changed` | formatting, the workspace-hack verification when unlinked, Clippy (unchanged crates reuse their result), the Nix checks when their inputs changed, and the tests your changes since the merge base with `origin/master` can affect |
 | `cargo xtask check [--base <ref>]` | the same with every test, or with the parts and tests the changes since the merge base with `<ref>` can affect |
 | `dev/land --queue [--once] [--dry-run]` | the landing queue: test ready pull requests in batches on master's tip and merge green batches ([landing](#landing)) |
 | `dev/land [--dry-run] [--now] <n>` | land one pull request by hand ([landing](#landing)) |
-| `cargo xtask fast` | formatting, the workspace-hack verification and both Clippy configurations, without tests |
+| `cargo xtask fast` | formatting and both Clippy configurations without tests, with workspace-hack verification when unlinked |
 | `cargo xtask test -p <crate> --lib -E 'test(<name>)'` | the selected tests under nextest, building only that crate's library test target and what it depends on |
 | `cargo xtask test --changed`, `--base <ref>` | the tests the changes since the merge base with `origin/master` (or `<ref>`) can affect: changed packages and their dependents |
 | `cargo xtask test --partition hash:<k>/<n>` | part `k` of `n` of the selected tests; a part that holds none passes |
@@ -218,7 +218,10 @@ selection. Keep the experimental target exclusive to the same checkout.
 
 To build against a local checkout of the shared crates, run
 `cargo xtask link-common PATH`, and `cargo xtask unlink-common` before
-committing a lock file. New common commits arrive as a pull request on the
+committing a lock file. The workspace-hack check describes the pinned Git
+dependency graph. While linked, `cargo xtask fast` and `cargo xtask check`
+report that they skip that check and still run formatting and Clippy. New
+common commits arrive as a pull request on the
 `update-polylogue-sinex-common` branch, opened by common's `Update product
 locks` workflow once Sinex's master has adopted them; it moves the Sinex
 revision and the common lock together. The shared
