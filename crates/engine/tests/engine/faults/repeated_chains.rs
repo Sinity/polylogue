@@ -384,6 +384,76 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
     assert_eq!(history(), incremental);
 }
 
+/// A file reverts from `abX` to a longer version of `abc`. The subsequent
+/// append gives the same summaries whether the index was rebuilt or kept,
+/// and leaves the diverging record in its own older chain.
+#[test]
+fn a_reverted_input_appends_identically_after_a_rebuild() {
+    let base = user("a", "revert", "First prompt") + &user("b", "revert", "Second prompt");
+    let first = base.clone() + &user("c", "revert", "Original branch");
+    let diverged = base + &user("different", "revert", "Older branch kept");
+    let restored = first.clone() + &user("d", "revert", "Restored branch continued");
+    let next =
+        user("e", "revert", "Appended prompt") + &assistant("f", "revert", "Appended answer");
+
+    let read = |rebuild: bool| {
+        let home = ClaudeHome::new();
+        {
+            let (mut engine, _lock) = home.engine(64 << 20);
+            for version in [&first, &diverged, &restored] {
+                fs::write(home.file("revert.jsonl"), version).unwrap();
+                let pass = engine.run_pass().unwrap();
+                assert!(pass.errors.is_empty(), "{pass:?}");
+            }
+        }
+        if rebuild {
+            delete_index(&home.root);
+            let (mut engine, _lock) = home.engine(64 << 20);
+            engine.config.reads_sources = false;
+            let pass = engine.run_pass().unwrap();
+            assert!(pass.errors.is_empty(), "{pass:?}");
+        }
+
+        home.append("revert.jsonl", &next);
+        let (mut engine, _lock) = home.engine(64 << 20);
+        let pass = engine.run_pass().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+        assert_eq!(home.count("SELECT count(*) AS n FROM parse_state"), 3);
+        assert_eq!(
+            home.count(
+                "SELECT chain AS n FROM message_parse WHERE message_id = 'claude-code:different'"
+            ),
+            2,
+        );
+        let mut texts = home.texts("revert");
+        texts.sort();
+        assert_eq!(
+            texts,
+            [
+                "Appended answer",
+                "Appended prompt",
+                "First prompt",
+                "Older branch kept",
+                "Original branch",
+                "Restored branch continued",
+                "Second prompt",
+            ]
+        );
+        let summary = home.read(|reader| {
+            reader.query(
+                "SELECT prompt_title, message_count, human_prompt_count, word_count,
+                started_at, last_active_at
+             FROM session WHERE id = 'claude-code:revert'",
+                &[],
+            )
+        });
+        assert_eq!(summary[0]["prompt_title"].as_str(), Some("First prompt"));
+        assert_eq!(summary[0]["message_count"].as_i64(), Some(7));
+        summary
+    };
+    assert_eq!(read(false), read(true));
+}
+
 /// A transcript line names its message or event by content, not by the row
 /// key the order of writes gave it (docs/transcripts.md, transcript lines:
 /// an entry is a function of its message or event alone), so two archives
