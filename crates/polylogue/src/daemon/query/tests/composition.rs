@@ -75,8 +75,8 @@ fn negated_empty_time_windows_preserve_missing_times() {
     }
     let w = TestArchive { _dir: dir, fx };
 
-    for since in ["2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z"] {
-        let window = format!("since:{since} AND until:2026-10-01T00:00:00Z");
+    for since in ["2026-10-01T00:00:00.000Z", "2026-10-02T00:00:00.000Z"] {
+        let window = format!("since:{since} AND until:2026-10-01T00:00:00.000Z");
         assert_eq!(q(&w, &format!("messages where {window}"))["count"], 0);
         let negated = format!("messages where NOT ({window})");
         assert_eq!(row_ids(&q(&w, &negated)), BTreeSet::from(["dated".into()]));
