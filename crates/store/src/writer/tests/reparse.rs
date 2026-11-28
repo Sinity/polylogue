@@ -96,7 +96,7 @@ fn fixture(changed: bool) -> Vec<Batch> {
             child: sid("child"),
             kind: LinkKind::Spawn,
             copies_prefix: false,
-            how: None,
+            reason: None,
             branch_point: None,
             call_id: None,
             evidence: b.input.id.clone(),
@@ -180,6 +180,7 @@ fn write(w: &TestArchive, batches: impl IntoIterator<Item = Batch>) {
 
 #[test]
 fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
+    use polylogue_model::chain::Due;
     let w = test_archive();
     write(
         &w,
@@ -204,11 +205,11 @@ fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
     let index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
     index
         .execute_batch(
-            "UPDATE parse_state SET status='waiting',parsed_upto=40,at_length=100
+            "UPDATE parse_state SET parsed_to=40,waiting=60
             WHERE input_pk=(SELECT pk FROM input_ref WHERE id='waiting');
-         UPDATE parse_state SET status='parsing',parsed_upto=40
+         UPDATE parse_state SET parsed_to=40,waiting=0
             WHERE input_pk=(SELECT pk FROM input_ref WHERE id='partial');
-         UPDATE parse_state SET parse_version='older'
+         UPDATE parse_state SET parser_version='older'
             WHERE input_pk=(SELECT pk FROM input_ref WHERE id='changed');
          DELETE FROM parse_state WHERE input_pk=(SELECT pk FROM input_ref WHERE id='unparsed');",
         )
@@ -222,34 +223,28 @@ fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
         let mut chains: Vec<_> = pool
             .reader()
             .unwrap()
-            .chains_behind_index(
-                &versions,
-                crate::StoppedChains::Finished,
-                crate::RevisionChains::All,
-                None,
-            )
+            .chains_behind_index(&versions, crate::RevisionChains::All, None)
             .unwrap()
             .into_iter()
-            .map(|c| (c.input, c.reading_changed))
+            .map(|c| (c.input, c.due))
             .collect();
-        chains.sort();
+        chains.sort_by(|a, b| a.0.cmp(&b.0));
         chains
     };
     assert_eq!(
         selected(Some("synthetic=1")),
         [
-            ("changed".into(), true),
-            ("partial".into(), false),
-            ("unparsed".into(), true)
+            ("changed".into(), Due::Whole),
+            ("partial".into(), Due::Whole),
+            ("unparsed".into(), Due::Whole)
         ]
     );
-    assert_eq!(
-        selected(None),
-        [("partial".into(), false), ("unparsed".into(), false)]
-    );
+    // An origin with no parser is never due.
+    assert_eq!(selected(None), []);
     assert_eq!(
         selected(Some("synthetic=2")),
-        ["changed", "current", "partial", "unparsed", "waiting"].map(|input| (input.into(), true))
+        ["changed", "current", "partial", "unparsed", "waiting"]
+            .map(|input| (input.into(), Due::Whole))
     );
 }
 
@@ -281,7 +276,7 @@ fn natural_rows(w: &TestArchive) -> Json {
     for (name, sql) in [
         (
             "sources",
-            "SELECT m.id,i.id AS input,s.chain,s.source_start,s.source_end,(s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_ref i ON i.pk=s.input_pk ORDER BY m.id,i.id,s.chain",
+            "SELECT m.id,i.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,(s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_ref i ON i.pk=s.input_pk ORDER BY m.id,i.id,s.chain",
         ),
         (
             "order",
@@ -293,7 +288,7 @@ fn natural_rows(w: &TestArchive) -> Json {
         ),
         (
             "links",
-            "SELECT parent_id,child_id,kind,how,branch_point,spawning_call,evidence,i.id AS input,source_chain FROM link l JOIN input_ref i ON i.pk=l.input_pk ORDER BY parent_id,child_id,kind,how,branch_point,spawning_call,evidence,input,source_chain",
+            "SELECT parent_id,child_id,kind,reason,branch_point,spawning_call,evidence,i.id AS input,source_chain FROM session_link l JOIN input_ref i ON i.pk=l.input_pk ORDER BY parent_id,child_id,kind,reason,branch_point,spawning_call,evidence,input,source_chain",
         ),
         (
             "event_sources",
@@ -309,7 +304,7 @@ fn natural_rows(w: &TestArchive) -> Json {
         ),
         (
             "parse",
-            "SELECT i.id,p.chain,p.parse_version,p.records,p.parsed_upto,p.status FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk ORDER BY i.id,p.chain",
+            "SELECT i.id,p.chain,p.parser_version AS parse_version,p.used+p.skipped+p.unreadable AS records,p.parsed_to AS parsed_upto,CASE WHEN p.state='failed' AND p.failure_kind='refused' THEN 'refused' WHEN p.state='failed' THEN 'failed' WHEN p.waiting>0 THEN 'waiting' ELSE 'done' END AS status FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk ORDER BY i.id,p.chain",
         ),
     ] {
         result.insert(name.into(), json!(r.query(sql, &[]).unwrap()));
@@ -322,7 +317,7 @@ fn replacing_each_chain_equals_a_fresh_build_and_plan_order_does_not_matter() {
     let reparsed = test_archive();
     write(&reparsed, fixture(false));
     for mut b in fixture(true) {
-        let mut reading = ChainParse::new().unwrap();
+        let mut reading = Replacement::new().unwrap();
         reading.push(&mut b.parse[0]).unwrap();
         reparsed
             .writer
@@ -374,9 +369,9 @@ fn retracting_the_winner_restores_complete_structured_payloads() {
             ),
         ],
     );
-    let mut reading = ChainParse::new().unwrap();
+    let mut reading = Replacement::new().unwrap();
     reading
-        .push(&mut ParseStep::new(
+        .push(&mut ParsePart::new(
             Output::default(),
             RecordCounts::default(),
             0..100,
@@ -492,7 +487,7 @@ fn a_later_reading_failure_rolls_back_retraction_and_prior_steps() {
     write(&w, fixture(false));
     let before = natural_rows(&w);
     let mut b = fixture(true).remove(0);
-    let mut reading = ChainParse::new().unwrap();
+    let mut reading = Replacement::new().unwrap();
     let mut later = b.parse[0].clone();
     reading.push(&mut b.parse[0]).unwrap();
     later.output.events.push(Event {
@@ -539,7 +534,7 @@ fn a_chain_reading_preserves_deep_structured_values() {
         data: nested,
     }];
     let mut b = batch("a", Route::Live, 0, vec![row(1, message.clone())], &["s"]);
-    let mut reading = ChainParse::new().unwrap();
+    let mut reading = Replacement::new().unwrap();
     reading.push(&mut b.parse[0]).unwrap();
     w.writer
         .replace_chain(b.input, 1, b.length, reading)
@@ -653,8 +648,8 @@ fn a_session_stated_later_in_a_reading_is_not_removed_mid_transaction() {
         .unwrap()
         .query("SELECT pk FROM session WHERE id='claude-code:s'", &[])
         .unwrap();
-    let mut reading = ChainParse::new().unwrap();
-    let mut prefix = ParseStep::new(Output::default(), RecordCounts::default(), 0..0, false);
+    let mut reading = Replacement::new().unwrap();
+    let mut prefix = ParsePart::new(Output::default(), RecordCounts::default(), 0..0, false);
     prefix.parse_version = original.parse[0].parse_version.clone();
     reading.push(&mut prefix).unwrap();
     let mut replacement = original;
@@ -706,9 +701,9 @@ fn changing_a_shared_event_marks_the_old_and_restored_sessions() {
     write(&w, [winner.clone()]);
     let moved = changed();
     assert!(moved > before);
-    let mut reading = ChainParse::new().unwrap();
+    let mut reading = Replacement::new().unwrap();
     reading
-        .push(&mut ParseStep::new(
+        .push(&mut ParsePart::new(
             Output::default(),
             RecordCounts::default(),
             0..100,
@@ -832,7 +827,7 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
     let pool = ReadPool::open(&w.archive).unwrap();
     let positions = || {
         pool.reader().unwrap().query(
-        "SELECT e.kind,m.id AS after,e.seq FROM event e LEFT JOIN message m ON m.id=e.after_message_id ORDER BY e.kind", &[]).unwrap()
+        "SELECT e.kind,m.id AS after,e.position FROM event e LEFT JOIN message m ON m.id=e.after_message_id ORDER BY e.kind", &[]).unwrap()
     };
     let changed = || {
         pool.reader()
@@ -863,8 +858,8 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
     assert_eq!(
         json!(positions()),
         json!([
-            {"kind":"message_position","after":null,"seq":0},
-            {"kind":"own_position","after":null,"seq":7},
+            {"kind":"message_position","after":null,"position":0},
+            {"kind":"own_position","after":null,"position":7},
         ])
     );
     let before = changed();
@@ -882,13 +877,13 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
     assert_eq!(
         json!(positions()),
         json!([
-            {"kind":"message_position","after":"claude-code:anchor","seq":10},
-            {"kind":"own_position","after":"claude-code:anchor","seq":7},
+            {"kind":"message_position","after":"claude-code:anchor","position":10},
+            {"kind":"own_position","after":"claude-code:anchor","position":7},
         ])
     );
     assert!(changed() > before);
     messages.parse[0].output.messages[0].offset = 50;
-    let mut reading = ChainParse::new().unwrap();
+    let mut reading = Replacement::new().unwrap();
     reading.push(&mut messages.parse[0]).unwrap();
     let before = changed();
     w.writer
@@ -898,14 +893,14 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
     assert_eq!(
         json!(positions()),
         json!([
-            {"kind":"message_position","after":"claude-code:anchor","seq":50},
-            {"kind":"own_position","after":"claude-code:anchor","seq":7},
+            {"kind":"message_position","after":"claude-code:anchor","position":50},
+            {"kind":"own_position","after":"claude-code:anchor","position":7},
         ])
     );
     assert!(changed() > before);
-    let mut reading = ChainParse::new().unwrap();
+    let mut reading = Replacement::new().unwrap();
     reading
-        .push(&mut ParseStep::new(
+        .push(&mut ParsePart::new(
             Output::default(),
             RecordCounts::default(),
             0..100,
@@ -920,22 +915,164 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
     assert_eq!(
         json!(positions()),
         json!([
-            {"kind":"message_position","after":null,"seq":0},
-            {"kind":"own_position","after":null,"seq":7},
+            {"kind":"message_position","after":null,"position":0},
+            {"kind":"own_position","after":null,"position":7},
         ])
     );
     assert!(changed() > before);
 }
 
-/// The totals `status` reads, counted again from the rows.
+#[test]
+fn messages_without_session_facts_show_a_transcript_in_either_reparse_order() {
+    for messages_first in [false, true] {
+        let w = test_archive();
+        let mut events = batch("events", Route::Live, 0, vec![], &[]);
+        events.parse[0].output.events.push(Event {
+            at_quality: polylogue_model::TimeQuality::Intrinsic,
+            at_precision: Some(polylogue_model::Precision::Instant),
+            at_until: None,
+            session: Some(sid("main")),
+            kind: "hook_notification".into(),
+            at: Timestamp::from_unix_ms(1_000),
+            after: None,
+            range: Some((1, 2)),
+            data: json!({"notification_type":"permission_prompt"}),
+        });
+        write(&w, [events.clone()]);
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let transcript = || {
+            pool.reader()
+                .unwrap()
+                .query("SELECT has_transcript FROM session", &[])
+                .unwrap()
+        };
+        assert_eq!(transcript(), [json!({"has_transcript": 0})]);
+        let messages = batch(
+            "messages",
+            Route::Live,
+            0,
+            vec![row(
+                10,
+                text_message("m", "main", Role::User, "A prompt", None),
+            )],
+            &[],
+        );
+        if messages_first {
+            write(&w, [messages.clone()]);
+            assert_eq!(transcript(), [json!({"has_transcript": 1})]);
+        }
+        events.parse[0].output.events[0].range = Some((2, 3));
+        let mut reading = Replacement::new().unwrap();
+        reading.push(&mut events.parse[0]).unwrap();
+        w.writer
+            .replace_chain(events.input, 1, 100, reading)
+            .unwrap();
+        w.writer.derive().unwrap();
+        if !messages_first {
+            assert_eq!(transcript(), [json!({"has_transcript": 0})]);
+            write(&w, [messages]);
+        }
+        assert_eq!(transcript(), [json!({"has_transcript": 1})]);
+    }
+}
+
+#[test]
+fn status_lists_capture_faults_by_kind() {
+    use crate::{CaptureFault, CaptureFaultCategory};
+    use polylogue_model::{Attachment, AttachmentFailure, RecordOutcome};
+
+    let w = test_archive();
+    let mut message = text_message("attachment", "main", Role::User, "readable", None);
+    let image = |failure| {
+        Block::Image(Attachment {
+            failure,
+            ..Attachment::default()
+        })
+    };
+    message.blocks.extend([
+        image(Some(AttachmentFailure::InvalidBase64)),
+        image(Some(AttachmentFailure::InvalidBase64)),
+        image(Some(AttachmentFailure::InvalidBlobHash)),
+        image(None),
+    ]);
+    let mut input = batch("faults", Route::Live, 0, vec![row(10, message)], &["main"]);
+    let counts = &mut input.parse[0].counts;
+    for reason in ["invalid JSON", "invalid JSON", "invalid timestamp"] {
+        counts.records += 1;
+        counts.add("hook", &RecordOutcome::unreadable(reason));
+    }
+    counts.unread("hook", "extra");
+    write(&w, [input.clone()]);
+
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let status = || {
+        pool.reader()
+            .unwrap()
+            .status(&crate::fixture::synthetic_contracts())
+            .unwrap()
+    };
+    let initial = status();
+    assert_eq!(initial.unused_fields, 1);
+    assert_eq!(initial.unused, [("field:hook.extra".to_owned(), 1)]);
+    assert_eq!(
+        initial.capture_faults,
+        [
+            CaptureFault {
+                category: CaptureFaultCategory::UnreadableRecord,
+                kind: "hook".into(),
+                count: 3,
+                most_common_reason: "invalid JSON".into(),
+            },
+            CaptureFault {
+                category: CaptureFaultCategory::FieldFault,
+                kind: "attachment".into(),
+                count: 3,
+                most_common_reason: "invalid inline base64".into(),
+            },
+        ],
+    );
+
+    let mut reading = Replacement::new().unwrap();
+    reading
+        .push(&mut ParsePart::new(
+            Output::default(),
+            RecordCounts::default(),
+            0..100,
+            true,
+        ))
+        .unwrap();
+    w.writer
+        .replace_chain(input.input, 1, 100, reading)
+        .unwrap();
+    assert!(status().capture_faults.is_empty());
+    assert_eq!(status().unused_fields, 0);
+}
+
+/// The totals `status` reads, counted again from the rows once the
+/// session summaries, which message and tool call totals are summed from,
+/// have caught up.
 fn assert_totals_equal_a_recount(w: &TestArchive) {
+    w.writer.derive().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
-    let status = r.status().unwrap();
+    let status = r.status(&crate::fixture::synthetic_contracts()).unwrap();
     let count = |sql: &str| r.query(sql, &[]).unwrap()[0]["n"].as_u64().unwrap();
+    // Each chain shown by the rules of `docs/archive.md` (parse versions).
     let parse_states: std::collections::BTreeMap<String, u64> = r
         .query(
-            "SELECT status, count(*) AS n FROM parse_state GROUP BY status",
+            "SELECT CASE WHEN s.origin <> 'claude-code' THEN 'no_parser'
+                    WHEN p.input_pk IS NULL OR p.parser_version <> 'synthetic=1'
+                      OR p.parsed_to + p.waiting <> c.length THEN 'parsing'
+                    WHEN p.state = 'failed' AND p.failure_kind = 'refused' THEN 'refused'
+                    WHEN p.state = 'failed' THEN 'failed'
+                    WHEN p.waiting > 0 THEN 'waiting' ELSE 'done' END AS status,
+                count(*) AS n
+             FROM (SELECT input, chain, max(length) AS length FROM source_revision
+                   GROUP BY input, chain) c
+             JOIN source_input s ON s.id = c.input
+             LEFT JOIN input_ref i ON i.id = c.input
+             LEFT JOIN parse_state p ON p.input_pk = i.pk AND p.chain = c.chain
+             GROUP BY 1",
             &[],
         )
         .unwrap()
@@ -949,15 +1086,15 @@ fn assert_totals_equal_a_recount(w: &TestArchive) {
         .collect();
     let unused: Vec<(String, u64)> = r
         .query(
-            "SELECT what, sum(count) AS n FROM unused GROUP BY what
-             ORDER BY n DESC, what LIMIT 20",
+            "SELECT item, sum(count) AS n FROM unused WHERE item GLOB 'field:*'
+             GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item LIMIT 20",
             &[],
         )
         .unwrap()
         .into_iter()
         .map(|row| {
             (
-                row["what"].as_str().unwrap().to_owned(),
+                row["item"].as_str().unwrap().to_owned(),
                 row["n"].as_u64().unwrap(),
             )
         })
@@ -968,7 +1105,10 @@ fn assert_totals_equal_a_recount(w: &TestArchive) {
         status.search_pending,
         count("SELECT count(*) AS n FROM search_pending")
     );
-    assert_eq!(status.sessions, count("SELECT count(*) AS n FROM session"));
+    assert_eq!(
+        status.sessions_physical,
+        count("SELECT count(*) AS n FROM session WHERE has_transcript = 1")
+    );
     assert_eq!(status.messages, count("SELECT count(*) AS n FROM message"));
     assert_eq!(
         status.documents,
@@ -1023,8 +1163,31 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
     assert_totals_equal_a_recount(&w);
     // Re-parses retract each chain's rows and counts and write the new reading's.
     for mut b in fixture(true) {
-        let mut reading = ChainParse::new().unwrap();
-        reading.push(&mut b.parse[0]).unwrap();
+        if b.input.id == "a-main-file" {
+            let mut stale = Replacement::new().unwrap();
+            stale.push(&mut b.parse[0].clone()).unwrap();
+            assert!(matches!(
+                w.writer.replace_chain(b.input.clone(), 1, b.length, stale),
+                Err(crate::StoreError::SourceChanged(_))
+            ));
+            assert_totals_equal_a_recount(&w);
+            // The new parser reads the append too and does not retain its message.
+            let start = b.length;
+            b.length += SOURCE_RECORD.len() as u64;
+            b.parse[0].at_end = false;
+            let mut counts = RecordCounts {
+                records: 1,
+                ..Default::default()
+            };
+            counts.add("progress", &RecordOutcome::skipped("display only"));
+            let mut tail = ParsePart::new(Output::default(), counts, start..b.length, true);
+            tail.parse_version.clone_from(&b.parse[0].parse_version);
+            b.parse.push(tail);
+        }
+        let mut reading = Replacement::new().unwrap();
+        for step in &mut b.parse {
+            reading.push(step).unwrap();
+        }
         w.writer
             .replace_chain(b.input, 1, b.length, reading)
             .unwrap();
@@ -1071,7 +1234,7 @@ fn no_unreferenced_versions_after_each_operation() {
         assert_eq!(unreferenced(&w), none);
     }
     for mut b in fixture(true) {
-        let mut reading = ChainParse::new().unwrap();
+        let mut reading = Replacement::new().unwrap();
         reading.push(&mut b.parse[0]).unwrap();
         w.writer
             .replace_chain(b.input, 1, b.length, reading)

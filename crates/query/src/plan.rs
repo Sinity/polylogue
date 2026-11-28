@@ -28,7 +28,7 @@ pub struct Plan {
     saved_object: Option<polylogue_model::query_objects::QueryObject>,
     original: BoundQuery,
     expanded: BoundQuery,
-    /// The expanded question written out, the text its spans locate.
+    /// The text addressed by the expanded question's spans.
     expanded_text: String,
     text: String,
     identity: Query,
@@ -136,8 +136,7 @@ impl Plan {
     pub fn expanded_query(&self) -> &BoundQuery {
         &self.expanded
     }
-    /// The text the spans of [`Plan::expanded_query`] are positions in:
-    /// binding writes a question out in its normal spelling.
+    /// The canonical text addressed by the expanded tree.
     pub fn expanded_text(&self) -> &str {
         &self.expanded_text
     }
@@ -190,9 +189,7 @@ fn prepare_inner(
         }
         let mut catalog = options.catalog();
         let mut query = crate::parse::with_catalog(text, &catalog)?;
-        // The question is spelled canonically before its identity is checked,
-        // which moves every span; the parse still locates the text as written.
-        let mut written = query.clone();
+        let written = query.clone();
         walk(
             &mut query,
             &mut |query| {
@@ -210,6 +207,7 @@ fn prepare_inner(
         let mut saved_definitions: Vec<polylogue_model::query_objects::SavedQueryDefinition> =
             Vec::new();
         let mut identities = BTreeMap::<String, QuestionId>::new();
+        let mut splices_saved_source = false;
         walk(
             &mut query,
             &mut |query| {
@@ -217,6 +215,7 @@ fn prepare_inner(
                     name, arguments, ..
                 } = &query.source
                 {
+                    splices_saved_source = true;
                     let mut source = query.clone();
                     source.transforms.clear();
                     source.attach.clear();
@@ -240,22 +239,25 @@ fn prepare_inner(
             },
             &mut |_| Ok(()),
         )?;
-        normalize_references(&mut query)?;
+        normalize_references(&mut query, &options.origins)?;
 
         let bound = query_language::bind::bind(&query, &catalog)
             .map_err(|e| QueryError::language(e, text))?;
-        query = bound.query().clone();
-        values::normalize(&mut query, bound.typing())
-            .map_err(|error| error.at_written(&mut query, &mut written))?;
+        let (mut query, typing) = bound.into_parts();
+        values::normalize(&mut query, &typing)?;
         walk(&mut query, &mut |_| Ok(()), &mut |condition| {
             resolve(&mut condition.kind)
         })?;
-        normalize_references(&mut query)?;
-        let (original, _) =
-            bind_spelled(&query, &catalog).map_err(|e| QueryError::language(e, text))?;
+        normalize_references(&mut query, &options.origins)?;
+        let resolved = query_language::bind::bind(&query, &catalog)
+            .map_err(|e| QueryError::language(e, text))?;
+        let (mut resolved, typing) = resolved.into_parts();
+        values::check(&mut resolved, &typing)?;
+        // The immutable executable syntax keeps its own spans for later
+        // saved reads. Its spelling is independent of the live invocation.
+        let (original, original_text) =
+            spell_bound(&resolved, &catalog).map_err(|e| QueryError::language(e, text))?;
         let mut identity = original.query().clone();
-        values::check(&mut identity, original.typing())
-            .map_err(|error| error.at_written(&mut identity, &mut written))?;
         for name in referenced_saved_names(&identity) {
             if identities.contains_key(&name) {
                 continue;
@@ -272,7 +274,7 @@ fn prepare_inner(
                 for node in std::iter::once(node).chain(dependency_nodes) {
                     if let Some(existing) = saved_definitions
                         .iter()
-                        .find(|existing| existing.question == node.question)
+                        .find(|existing| existing.query_id == node.query_id)
                     {
                         if *existing != node {
                             return Err(QueryError::invalid(
@@ -305,7 +307,7 @@ fn prepare_inner(
             for dependency in object.definitions {
                 if !saved_definitions
                     .iter()
-                    .any(|known| known.question == dependency.question)
+                    .any(|known| known.query_id == dependency.query_id)
                 {
                     saved_definitions.push(dependency);
                 }
@@ -361,11 +363,13 @@ fn prepare_inner(
         let question_id =
             query_language::identity::question_id(&identity, &identity_catalog, &BTreeMap::new())
                 .map_err(|e| QueryError::language(e, text))?;
-        let (expanded, _) =
-            crate::compile::source::expand_ast(original.query().clone(), text, options)?;
-
-        let (expanded, expanded_text) =
-            bind_spelled(&expanded, &catalog).map_err(|e| QueryError::language(e, text))?;
+        let (expanded, expanded_text) = if splices_saved_source {
+            let (expanded, _) =
+                crate::compile::source::expand_ast(original.query().clone(), text, options)?;
+            bind_spelled(&expanded, &catalog).map_err(|e| QueryError::language(e, text))?
+        } else {
+            (original.clone(), original_text)
+        };
         crate::stages::check_measure_last(&expanded.query().transforms, &written.transforms)?;
         let mut bindings = options.clone();
         // Names are presentation bindings, never additional stored results.
@@ -400,56 +404,16 @@ pub(crate) fn bind_spelled(
     catalog: &Catalog,
 ) -> Result<(BoundQuery, String), query_language::Error> {
     let elaborated = query_language::bind::bind(expanded, catalog)?;
-    let text = query_language::format::format_query(elaborated.query(), catalog)?;
-    let parsed = query_language::parse::parse(&text, catalog)?;
-    Ok((query_language::bind::bind(&parsed, catalog)?, text))
+    spell_bound(elaborated.query(), catalog)
 }
 
-impl QueryError {
-    /// A value refusal located in the bound question's canonical spelling,
-    /// moved to the same condition in the question as written.
-    fn at_written(self, bound: &mut Query, written: &mut Query) -> Self {
-        let Self::BadValue {
-            field,
-            value,
-            position,
-            message,
-        } = self
-        else {
-            return self;
-        };
-        // Positions in the bound spelling are not those of its conditions'
-        // starts, so the refused condition is found by its field and value and
-        // placed by its order among the conditions.
-        let conditions = |query: &mut Query| {
-            let mut conditions = vec![];
-            let _ = walk(query, &mut |_| Ok(()), &mut |condition| {
-                let holds = matches!(
-                    &condition.kind,
-                    ConditionKind::Match { field: name, value: Value::Scalar { text, .. } }
-                        if *name == field && *text == value
-                ) || matches!(
-                    &condition.kind,
-                    ConditionKind::Match { field: name, value: Value::Set { values } }
-                        if *name == field && values.iter().any(|member| matches!(member, Value::Scalar { text, .. } if *text == value))
-                );
-                conditions.push((condition.span.start, holds));
-                Ok(())
-            });
-            conditions
-        };
-        let (bound, written) = (conditions(bound), conditions(written));
-        let position = match bound.iter().position(|(_, holds)| *holds) {
-            Some(index) if bound.len() == written.len() => written[index].0,
-            _ => position,
-        };
-        Self::BadValue {
-            field,
-            value,
-            position,
-            message,
-        }
-    }
+fn spell_bound(
+    bound: &Query,
+    catalog: &Catalog,
+) -> Result<(BoundQuery, String), query_language::Error> {
+    let text = query_language::format::format_query(bound, catalog)?;
+    let parsed = query_language::parse::parse(&text, catalog)?;
+    Ok((query_language::bind::bind(&parsed, catalog)?, text))
 }
 
 pub(crate) fn walk(
@@ -550,21 +514,20 @@ fn visit_extensions(
     })
 }
 
-fn normalize_references(query: &mut Query) -> Result<(), QueryError> {
+fn normalize_references(query: &mut Query, origins: &[String]) -> Result<(), QueryError> {
     walk(query, &mut |_| Ok(()), &mut |condition| {
         let ConditionKind::Reference { reference: text } = &condition.kind else {
             return Ok(());
         };
-        let Some(reference) = polylogue_model::Reference::parse(text)
-            .or_else(|_| polylogue_model::Reference::parse(text))
-            .ok()
-            .filter(|reference| crate::catalog::reference_unit(reference).is_some())
-        else {
-            return Ok(());
-        };
-        condition.kind = ConditionKind::Reference {
-            reference: reference.to_string(),
-        };
+        let reference = polylogue_model::Reference::parse_with_origins(text, |origin| {
+            origins.iter().any(|known| known == origin)
+        })
+        .ok();
+        if let Some(reference) = reference.filter(|r| crate::catalog::reference_unit(r).is_some()) {
+            condition.kind = ConditionKind::Reference {
+                reference: reference.to_string(),
+            };
+        }
         Ok(())
     })
 }

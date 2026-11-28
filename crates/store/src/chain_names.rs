@@ -36,7 +36,7 @@ impl ChainRows {
         let input_pk = conn
             .query_row(
                 "SELECT i.pk FROM input_ref i JOIN parse_state p ON p.input_pk=i.pk
-                 WHERE i.id=?1 AND p.chain=?2 AND p.parse_version=?3 AND p.parsed_upto=?4",
+                 WHERE i.id=?1 AND p.chain=?2 AND p.parser_version=?3 AND p.parsed_to=?4",
                 params![input, chain, parse_version, cursor],
                 |row| row.get::<_, i64>(0),
             )
@@ -54,16 +54,16 @@ impl ChainRows {
         let row = self
             .conn
             .prepare_cached(
-                "SELECT message_id,source_start,source_end FROM message_parse
+                "SELECT message_id,source_start,source_start+source_length,id_kind FROM message_parse
                  WHERE input_pk=?1 AND chain=?2 AND response_key=?3 AND session_id=?4
                  ORDER BY source_start LIMIT 1",
             )?
             .query_row(
                 params![self.input_pk, self.chain, key, session.to_string()],
-                |row| <(String, i64, i64)>::try_from(row),
+                |row| <(String, i64, i64, String)>::try_from(row),
             )
             .optional()?;
-        let Some((id, offset, end)) = row else {
+        let Some((id, offset, end, id_kind)) = row else {
             return Ok(None);
         };
         let (message, _) = crate::writer::read_message(&self.conn, self.input_pk, self.chain, &id)?
@@ -74,7 +74,8 @@ impl ChainRows {
         Ok(Some(MessageRow {
             offset: position(offset)?,
             end: position(end)?,
-            id_kind: IdKind::Native,
+            id_kind: IdKind::from_name(&id_kind)
+                .ok_or_else(|| StoreError::stored(3, "unknown message ID kind"))?,
             page_text: false,
             response: Some(key.to_owned()),
             message,

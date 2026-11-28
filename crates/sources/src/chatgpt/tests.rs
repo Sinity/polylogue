@@ -2,6 +2,11 @@ use super::*;
 
 use serde_json::json;
 
+/// The rule as a file found at a location meets it: its first bytes alone.
+fn recognize(path: &std::path::Path, head: &[u8]) -> bool {
+    super::recognize(path, &crate::document::Head::new(head))
+}
+
 fn node(id: &str, parent: Option<&str>, message: Json) -> (String, Json) {
     (
         id.to_owned(),
@@ -78,6 +83,50 @@ fn every_branch_is_kept_and_the_active_leaf_is_marked() {
     assert_eq!(leaf.after.as_ref().unwrap().native().as_str(), "a2");
     assert_eq!(step.counts.records, 5, "one conversation, four messages");
     assert_eq!(step.counts.used["text"], 4);
+}
+
+#[test]
+fn tool_results_and_active_leaf_use_the_names_of_repeated_id_nodes() {
+    let mut call = msg("shared", "assistant", 1.0, text(&["call"]));
+    call["recipient"] = json!("python");
+    let step = export(&[conv(
+        "repeated",
+        "result",
+        vec![
+            node("call", None, call),
+            node(
+                "result",
+                Some("call"),
+                msg("shared", "tool", 2.0, text(&["result"])),
+            ),
+        ],
+    )]);
+    let [call, result] = step.output.messages.as_slice() else {
+        panic!("expected both nodes");
+    };
+    assert_eq!(call.message.id.native().as_str(), "node:6:shared:call");
+    assert_eq!(result.message.id.native().as_str(), "node:6:shared:result");
+    assert_eq!(result.message.parent.as_ref(), Some(&call.message.id));
+    let [Block::ToolCall { call_id: name, .. }] = call.message.blocks.as_slice() else {
+        panic!("expected a tool call");
+    };
+    let [
+        Block::ToolResult {
+            call_id: answered, ..
+        },
+    ] = result.message.blocks.as_slice()
+    else {
+        panic!("expected a tool result");
+    };
+    assert_eq!(name.as_deref(), Some("node:6:shared:call"));
+    assert_eq!(answered, name);
+    let leaf = step
+        .output
+        .events
+        .iter()
+        .find(|e| e.kind == "active_leaf")
+        .unwrap();
+    assert_eq!(leaf.after.as_ref(), Some(&result.message.id));
 }
 
 #[test]

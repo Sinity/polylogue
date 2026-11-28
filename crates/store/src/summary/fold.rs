@@ -16,6 +16,16 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::RefCell;
 
+/// Rows the fold runs of this process read: what a test counts to show a
+/// summary's cost follows the change.
+#[cfg(any(test, feature = "fixture"))]
+static ROWS_FOLDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(any(test, feature = "fixture"))]
+pub fn rows_folded() -> u64 {
+    ROWS_FOLDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A state is kept after every this many rows of a session.
 pub(crate) const EVERY: u64 = 512;
 
@@ -25,8 +35,8 @@ pub(crate) const EVERY: u64 = 512;
 const LATEST_KEPT: i64 = 4;
 
 /// A row's place in its session's order, as stored bytes: the row's
-/// `session_order`, a zero byte, 0 for a message or 1 for an event, and its
-/// ID. The empty key comes before every row and `FF` after every row.
+/// `session_order`, 0 for a message or 1 for an event, and its ID. No
+/// order is a prefix of another, so nothing separates them. The empty key comes before every row and `FF` after every row.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Key(pub(crate) Vec<u8>);
 
@@ -40,27 +50,25 @@ impl Key {
         Self(vec![0xFF])
     }
 
-    pub(crate) fn message(order: &str, id: &str) -> Self {
+    pub(crate) fn message(order: &[u8], id: &str) -> Self {
         Self::of(order, 0, id)
     }
 
-    pub(crate) fn event(order: &str, id: &str) -> Self {
+    pub(crate) fn event(order: &[u8], id: &str) -> Self {
         Self::of(order, 1, id)
     }
 
-    fn of(order: &str, kind: u8, id: &str) -> Self {
-        let mut bytes = Vec::with_capacity(order.len() + id.len() + 2);
-        bytes.extend_from_slice(order.as_bytes());
-        bytes.push(0);
+    fn of(order: &[u8], kind: u8, id: &str) -> Self {
+        let mut bytes = Vec::with_capacity(order.len() + id.len() + 1);
+        bytes.extend_from_slice(order);
         bytes.push(kind);
         bytes.extend_from_slice(id.as_bytes());
         Self(bytes)
     }
 
     /// The `session_order` the key starts with.
-    pub(crate) fn order(&self) -> &str {
-        let end = self.0.iter().position(|b| *b == 0).unwrap_or(self.0.len());
-        std::str::from_utf8(&self.0[..end]).unwrap_or("")
+    pub(crate) fn order(&self) -> &[u8] {
+        &self.0[..crate::encoding::ORDER_LENGTH.min(self.0.len())]
     }
 
     pub(crate) fn is_start(&self) -> bool {
@@ -76,7 +84,8 @@ impl Key {
             return "no row".into();
         }
         let order = self.order();
-        let rest = &self.0[(order.len() + 1).min(self.0.len())..];
+        let rest = &self.0[order.len()..];
+        let order = polylogue_model::hex(order);
         match rest.split_first() {
             Some((kind, id)) => format!(
                 "{} {} at {order}",
@@ -108,12 +117,15 @@ pub(crate) struct MessageRow {
     pub key: Key,
     pub pk: i64,
     pub id: String,
-    pub order: String,
+    pub order: Vec<u8>,
     pub role: String,
     pub written_by: String,
     pub prompt_kind: Option<String>,
     pub model: Option<String>,
     pub at: Option<i64>,
+    /// The exclusive end of its time's period, when the time is a period.
+    pub at_until: Option<i64>,
+    pub at_precision: Option<String>,
     pub words: i64,
     pub stop_reason: Option<String>,
     pub duplicate: bool,
@@ -155,7 +167,7 @@ pub(crate) struct CallRow {
 }
 
 pub(crate) struct ResultRow {
-    pub order: String,
+    pub order: Vec<u8>,
     pub id: String,
     /// The result message's time, when that message is in its session's own
     /// population.
@@ -413,6 +425,8 @@ impl Run<'_> {
             }
             rows += 1;
             read += 1;
+            #[cfg(any(test, feature = "fixture"))]
+            ROWS_FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if sparse && rows % EVERY == 0 {
                 kept.push(Kept {
                     after: row.key().clone(),
@@ -448,6 +462,20 @@ fn rest(states: &mut States) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(states)?)
 }
 
+/// Carries the checkpoint's references from a composer's index to the
+/// assembled index. All other fold state uses stable source identities.
+pub(crate) fn offset_keys(state: &mut Vec<u8>, messages: i64, calls: i64) -> Result<()> {
+    if messages != 0 || calls != 0 {
+        let mut states: States = serde_json::from_slice(state)?;
+        let prompt_moved = states.values.offset_key(messages);
+        let calls_moved = states.calls.offset_keys(calls);
+        if prompt_moved || calls_moved {
+            *state = serde_json::to_vec(&states)?;
+        }
+    }
+    Ok(())
+}
+
 /// Stores a run's states: those after its start are replaced by the ones
 /// it kept; of the rest, the latest few and those at every [`EVERY`]th
 /// row stay.
@@ -474,98 +502,169 @@ pub(crate) fn keep(tx: &Connection, session_pk: i64, after: &Key, kept: &[Kept])
     Ok(())
 }
 
-/// A session's rows after a key, messages and events merged in key order.
-/// The narrow columns of every row are read at once; a message's blocks,
-/// calls and readings when it is reached.
+/// Rows a run reads from the index at a time, of messages and of events:
+/// a run holds at most this many of each, whatever the session's length.
+const PAGE: i64 = 256;
+
+/// A session's rows after a key, messages and events merged in key order,
+/// read a page at a time. The narrow columns of a page are read at once; a
+/// message's blocks, calls and readings when it is reached.
 struct Rows {
     session_pk: i64,
-    messages: std::iter::Peekable<std::vec::IntoIter<MessageRow>>,
-    events: std::iter::Peekable<std::vec::IntoIter<EventRow>>,
+    after: Key,
+    messages: Page<MessageRow>,
+    events: Page<EventRow>,
+}
+
+/// The rows of one table read so far and not yet folded, and where the
+/// next page starts: the last row's `(session_order, id)`.
+struct Page<R> {
+    rows: std::collections::VecDeque<R>,
+    from: (Vec<u8>, String),
+    done: bool,
+}
+
+impl<R> Page<R> {
+    fn new(order: &[u8]) -> Self {
+        Self {
+            rows: Default::default(),
+            from: (order.to_vec(), String::new()),
+            done: false,
+        }
+    }
 }
 
 impl Rows {
-    fn after(conn: &Connection, session_pk: i64, after: &Key) -> Result<Self> {
+    fn after(_: &Connection, session_pk: i64, after: &Key) -> Result<Self> {
         let order = after.order();
-        let messages: Vec<MessageRow> = conn
-            .prepare_cached(
-                "SELECT m.pk, m.id, m.session_order, m.role, m.written_by, m.prompt_kind, m.model,
-                        m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
-                        m.duplicate_of IS NULL AND coalesce(m.on_active_path, 1) = 1,
-                        coalesce(json_extract(m.attrs_json, '$.production.response_boundary_unknown'), 0) <> 0
-                 FROM message m INDEXED BY message_session
-                 WHERE m.session_pk = ?1 AND m.session_order >= ?2
-                 ORDER BY m.session_order, m.id",
-            )?
-            .query_map(params![session_pk, order], |r| {
-                let id: String = r.get(1)?;
-                let order: String = r.get(2)?;
-                Ok(MessageRow {
-                    key: Key::message(&order, &id),
-                    pk: r.get(0)?,
-                    id,
-                    order,
-                    role: r.get(3)?,
-                    written_by: r.get(4)?,
-                    prompt_kind: r.get(5)?,
-                    model: r.get(6)?,
-                    at: r.get(7)?,
-                    words: r.get(8)?,
-                    stop_reason: r.get(9)?,
-                    duplicate: r.get(10)?,
-                    own: r.get(11)?,
-                    boundary_unknown: r.get(12)?,
-                    blocks: Vec::new(),
-                    calls: Vec::new(),
-                    inputs: Vec::new(),
-                })
-            })?
-            .filter(|m| !matches!(m, Ok(m) if m.key <= *after))
-            .collect::<rusqlite::Result<_>>()?;
-        let events: Vec<EventRow> = conn
-            .prepare_cached(
-                "SELECT e.id, e.session_order, e.kind, e.at, e.content_group,
-                        e.content_start + e.content_length, e.data_length
-                 FROM event e INDEXED BY event_session_order
-                 WHERE e.session_pk = ?1 AND e.session_order >= ?2
-                 ORDER BY e.session_order, e.id",
-            )?
-            .query_map(params![session_pk, order], |r| {
-                let id: String = r.get(0)?;
-                let order: String = r.get(1)?;
-                Ok(EventRow {
-                    key: Key::event(&order, &id),
-                    kind: r.get(2)?,
-                    at: r.get(3)?,
-                    data: crate::content::Stretch {
-                        group: r.get(4)?,
-                        start: r.get(5)?,
-                        length: r.get(6)?,
-                    },
-                })
-            })?
-            .filter(|e| !matches!(e, Ok(e) if e.key <= *after))
-            .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
             session_pk,
-            messages: messages.into_iter().peekable(),
-            events: events.into_iter().peekable(),
+            after: after.clone(),
+            messages: Page::new(order),
+            events: Page::new(order),
         })
     }
 
+    /// Reads the next page of messages when none is left unread.
+    fn fill_messages(&mut self, conn: &Connection) -> Result<()> {
+        while self.messages.rows.is_empty() && !self.messages.done {
+            let page: Vec<MessageRow> = conn
+                .prepare_cached(
+                    "SELECT m.pk, m.id, m.session_order, m.role, m.written_by, m.prompt_kind, m.model,
+                            m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
+                            m.duplicate_of IS NULL AND coalesce(m.on_active_path, 1) = 1,
+                            coalesce(json_extract(m.attrs_json, '$.production.response_boundary_unknown'), 0) <> 0,
+                            m.at_until, m.at_precision
+                     FROM message m INDEXED BY message_session
+                     WHERE m.session_pk = ?1 AND (m.session_order, m.id) > (?2, ?3)
+                     ORDER BY m.session_order, m.id LIMIT ?4",
+                )?
+                .query_map(
+                    params![self.session_pk, self.messages.from.0, self.messages.from.1, PAGE],
+                    |r| {
+                        let id: String = r.get(1)?;
+                        let order: Vec<u8> = r.get(2)?;
+                        Ok(MessageRow {
+                            key: Key::message(&order, &id),
+                            pk: r.get(0)?,
+                            id,
+                            order,
+                            role: r.get(3)?,
+                            written_by: r.get(4)?,
+                            prompt_kind: r.get(5)?,
+                            model: r.get(6)?,
+                            at: r.get(7)?,
+                            words: r.get(8)?,
+                            stop_reason: r.get(9)?,
+                            duplicate: r.get(10)?,
+                            own: r.get(11)?,
+                            boundary_unknown: r.get(12)?,
+                            at_until: r.get(13)?,
+                            at_precision: r.get(14)?,
+                            blocks: Vec::new(),
+                            calls: Vec::new(),
+                            inputs: Vec::new(),
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            self.messages.done = (page.len() as i64) < PAGE;
+            if let Some(last) = page.last() {
+                self.messages.from = (last.order.clone(), last.id.clone());
+            }
+            let after = &self.after;
+            self.messages
+                .rows
+                .extend(page.into_iter().filter(|m| m.key > *after));
+        }
+        Ok(())
+    }
+
+    /// Reads the next page of events when none is left unread.
+    fn fill_events(&mut self, conn: &Connection) -> Result<()> {
+        while self.events.rows.is_empty() && !self.events.done {
+            let page: Vec<(String, EventRow)> = conn
+                .prepare_cached(
+                    "SELECT e.id, e.session_order, e.kind, e.at, e.content_group,
+                            e.content_start + e.content_length, e.data_length
+                     FROM event e INDEXED BY event_session_order
+                     WHERE e.session_pk = ?1 AND (e.session_order, e.id) > (?2, ?3)
+                     ORDER BY e.session_order, e.id LIMIT ?4",
+                )?
+                .query_map(
+                    params![
+                        self.session_pk,
+                        self.events.from.0,
+                        self.events.from.1,
+                        PAGE
+                    ],
+                    |r| {
+                        let id: String = r.get(0)?;
+                        let order: Vec<u8> = r.get(1)?;
+                        Ok((
+                            id.clone(),
+                            EventRow {
+                                key: Key::event(&order, &id),
+                                kind: r.get(2)?,
+                                at: r.get(3)?,
+                                data: crate::content::Stretch {
+                                    group: r.get(4)?,
+                                    start: r.get(5)?,
+                                    length: r.get(6)?,
+                                },
+                            },
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            self.events.done = (page.len() as i64) < PAGE;
+            if let Some((id, last)) = page.last() {
+                self.events.from = (last.key.order().to_owned(), id.clone());
+            }
+            let after = &self.after;
+            self.events
+                .rows
+                .extend(page.into_iter().map(|(_, e)| e).filter(|e| e.key > *after));
+        }
+        Ok(())
+    }
+
     fn next(&mut self, conn: &Connection) -> Result<Option<SessionRow>> {
-        let message_first = match (self.messages.peek(), self.events.peek()) {
+        self.fill_messages(conn)?;
+        self.fill_events(conn)?;
+        let message_first = match (self.messages.rows.front(), self.events.rows.front()) {
             (None, None) => return Ok(None),
             (Some(_), None) => true,
             (None, Some(_)) => false,
             (Some(m), Some(e)) => m.key < e.key,
         };
         if !message_first {
-            return Ok(self.events.next().map(SessionRow::Event));
+            return Ok(self.events.rows.pop_front().map(SessionRow::Event));
         }
-        let mut m = self.messages.next().expect("peeked");
+        let mut m = self.messages.rows.pop_front().expect("looked at");
         m.blocks = conn
             .prepare_cached(
-                "SELECT pk, kind, text_id IS NOT NULL FROM block WHERE message_pk = ?1 ORDER BY idx",
+                "SELECT pk, kind, text_id IS NOT NULL FROM block WHERE message_pk = ?1 ORDER BY position",
             )?
             .query_map([m.pk], |r| {
                 Ok(BlockRow {
@@ -586,10 +685,10 @@ impl Rows {
                  FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
                  LEFT JOIN message rm ON rm.id = t.result_message_id
                  WHERE b.message_pk = ?1 AND t.session_pk = ?3
-                 ORDER BY b.idx, t.call_id, t.command_norm, t.tool",
+                 ORDER BY b.position, t.call_id, t.command_norm, t.tool",
             )?
             .query_map(params![m.pk, m.at, self.session_pk], |r| {
-                let order: Option<String> = r.get(10)?;
+                let order: Option<Vec<u8>> = r.get(10)?;
                 Ok(CallRow {
                     pk: r.get(0)?,
                     block_pk: r.get(1)?,

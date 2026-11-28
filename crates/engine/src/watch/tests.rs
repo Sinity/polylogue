@@ -80,3 +80,33 @@ fn removing_a_watched_root_marks_it_for_rewatch_but_a_change_below_it_does_not()
     roots.take();
     assert!(roots.retry);
 }
+
+#[test]
+fn live_admission_leaves_paths_and_overflow_for_reconciliation() {
+    let home = tempfile::tempdir().unwrap();
+    let mut config = crate::test_config();
+    config.home = home.path().to_path_buf();
+    config.tool_dirs.clear();
+    let (send, _) = crossbeam_channel::unbounded();
+    let mut roots = Roots::new(&config, send).unwrap();
+    let path = home.path().join("cold.jsonl");
+    roots
+        .changes
+        .locked()
+        .record(Ok(notify::Event::new(notify::EventKind::Remove(
+            notify::event::RemoveKind::File,
+        ))
+        .add_path(path.clone())));
+    roots.changes.locked().record(Ok(
+        notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan)
+    ));
+    assert_eq!(
+        roots.take_live(&config),
+        [path.clone()].into_iter().collect()
+    );
+    assert!(roots.take_live(&config).is_empty());
+    let pending = roots.take();
+    assert_eq!(pending.paths, [path].into_iter().collect());
+    assert!(pending.full);
+    assert!(!roots.has_changes());
+}

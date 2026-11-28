@@ -4,6 +4,10 @@
 -- prose (text and thinking blocks, documents). output_fts: tool output
 -- (tool_result blocks, and bodies written through file-writing and
 -- file-editing tool calls). Membership follows the blocks (search_triggers.sql).
+CREATE TABLE search_file (
+  id                TEXT PRIMARY KEY,
+  number            INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
 CREATE VIRTUAL TABLE text_fts USING fts5(body, content='', contentless_delete=1,
                                          tokenize='unicode61 remove_diacritics 2');
 CREATE VIRTUAL TABLE output_fts USING fts5(body, content='', contentless_delete=1,

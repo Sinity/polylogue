@@ -1,8 +1,31 @@
 use super::*;
 
 #[test]
+fn completeness_reasons_keep_their_wire_names_and_order() {
+    let wire = concat!(
+        r#"["missing_declaration","missing_checkpoint","parse_version_changed","parser_behind","#,
+        r#""capture_pending","parsing_coverage_pending","refused","parse_failed","derivation_behind","search_pending","index_building","#,
+        r#""stream_not_applied","stream_behind"]"#,
+    );
+    assert_eq!(
+        serde_json::to_string(CompletenessReason::ALL).unwrap(),
+        wire
+    );
+    assert_eq!(
+        serde_json::from_str::<Vec<CompletenessReason>>(wire).unwrap(),
+        CompletenessReason::ALL
+    );
+}
+
+#[test]
 fn primary_observation_age_decodes_from_tagged_json() {
-    for age in ["0", "2", "0.436835857", "4.2e-1", "null"] {
+    for (age, expected) in [
+        ("0", Some(0.)),
+        ("2", Some(2.)),
+        ("0.436835857", Some(0.436835857)),
+        ("4.2e-1", Some(0.42)),
+        ("null", None),
+    ] {
         let json =
             format!(r#"{{"mode":"primary","sinex_position_seconds_ago":{age},"state":"current"}}"#);
         let freshness: IndexFreshness = serde_json::from_str(&json).unwrap();
@@ -13,10 +36,7 @@ fn primary_observation_age_decodes_from_tagged_json() {
         else {
             panic!("primary freshness expected")
         };
-        assert_eq!(
-            sinex_position_seconds_ago,
-            serde_json::from_str::<Option<f64>>(age).unwrap()
-        );
+        assert_eq!(sinex_position_seconds_ago, expected);
         assert_eq!(
             serde_json::from_str::<IndexFreshness>(&serde_json::to_string(&freshness).unwrap())
                 .unwrap(),
@@ -32,11 +52,36 @@ fn primary_observation_age_decodes_from_tagged_json() {
             ..
         }
     ));
-    for age in [r#""0.2""#, "{}", "[]", "true", "1e400", "NaN", "Infinity"] {
-        let json =
-            format!(r#"{{"mode":"primary","sinex_position_seconds_ago":{age},"state":"current"}}"#);
-        assert!(
-            serde_json::from_str::<IndexFreshness>(&json).is_err(),
+    let prefix = r#"{"mode":"primary","sinex_position_seconds_ago":"#;
+    for (age, expected) in [
+        (
+            r#""0.2""#,
+            r#"invalid type: string "0.2", expected a JSON number"#,
+        ),
+        ("{}", "invalid type: map, expected a JSON number"),
+        ("[]", "invalid type: sequence, expected a JSON number"),
+        (
+            "true",
+            "invalid type: boolean `true`, expected a JSON number",
+        ),
+        ("1e400", "observation age must be finite"),
+    ] {
+        let json = format!(r#"{prefix}{age},"state":"current"}}"#);
+        assert_eq!(
+            serde_json::from_str::<IndexFreshness>(&json)
+                .unwrap_err()
+                .to_string(),
+            expected,
+            "{age}"
+        );
+    }
+    for age in ["NaN", "Infinity"] {
+        let json = format!(r#"{prefix}{age},"state":"current"}}"#);
+        assert_eq!(
+            serde_json::from_str::<IndexFreshness>(&json)
+                .unwrap_err()
+                .to_string(),
+            format!("expected value at line 1 column {}", prefix.len() + 1),
             "{age}"
         );
     }

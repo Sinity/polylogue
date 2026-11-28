@@ -18,7 +18,7 @@ The live-event writers retain failed appends with their original observation tim
 
 | State | Rule | Shown with it |
 |---|---|---|
-| `ended` | a `SessionEnd`, or the root process gone after a `Stop` | the event or process line |
+| `ended` | a `SessionEnd`, a `HostedEnded`, or the root process gone after a `Stop` | the event or process line. For a hosted stdio agent, `HostedEnded` and the live view show the exit status and up to the last 12 lines of standard error from its last 16 KiB, even if the agent wrote no transcript |
 | `stale` | root process gone with no `SessionEnd` (killed, crashed, rebooted); or, with no process events, no hook events for 15 minutes. A day after its latest event a stale session is `ended`: the live table holds sessions with a live root or an event in the last day | "process gone at T, no end event" |
 | `waiting` | waiting on the operator: a `PermissionRequest` or a permission or elicitation notification with nothing after it; an `AskUserQuestion` or `ExitPlanMode` call open; a `Stop` whose turn ended with a question (`ending: question`); the registry says `blocked` | what it waits for, since when |
 | `working` | a turn in progress: a prompt, a tool call or a subagent after the last stop; or the registry says `busy` | the open tool or last event |
@@ -30,6 +30,8 @@ The live-event writers retain failed appends with their original observation tim
 - **Stalls** are waits on something other than the operator: `rate_limit` and `api_error` (a `StopFailure`, by its error type), `long_call` (a tool call open for 30 minutes), `queue` (a message sent to a session Polylogue hosts waits behind the turn it is running; the daemon writes the number waiting to the registry route as `HostedQueued` lines, and the stall ends when the number returns to zero, the session goes idle or it ends). A stall is shown with the state and never counts as waiting.
 - `live_until` is the next instant at which the state or stall changes with no new event; empty when only events can change them.
 - **The live clock.** The daemon wakes at the earliest `live_until` of the sessions in the live table and gives each session whose instant passed a new change counter, so a transition that comes from time alone reaches the change feed, `read --follow` and open web views like any other session change. Nothing polls.
+
+Every live read includes a live root regardless of the age of its latest event, including edited files and the next live-state deadline.
 
 A subagent's live state is its parent's process plus its own `SubagentStart`/`SubagentStop`. Query fields on sessions: `live`, `running` (`live` in `working`, `waiting`, `idle`, `unknown`), `waiting`, `waiting_on`, `stall`, `process_alive`, `harness_status`, `open_tool`, `edited_files`, `task`, `todo`, `live_since`, `live_until`, `last_event_at`, `live_rank`, `peers`.
 

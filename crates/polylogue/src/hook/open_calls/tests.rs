@@ -136,3 +136,41 @@ fn a_reused_pid_never_applies_another_harnesses_hook_identity() {
     };
     assert!(registry.identity(&caller).is_none());
 }
+
+#[test]
+fn rollback_and_rotation_preserve_open_call_attribution() {
+    let directory = tempfile::tempdir().unwrap();
+    let legacy = directory.path().join("17.ndjson");
+    let registry = OpenCalls::new(directory.path().into());
+    let caller = caller_details(Some("call"));
+    let mut start = event("PreToolUse", "old", Some("call"), Some("old-worker"));
+    start["at_ns"] = json!("100");
+    append(&legacy, start);
+
+    let mut large = event("Notification", "old", None, None);
+    large["at_ns"] = json!("200");
+    large["payload"]["body"] = json!("x".repeat(spool::SEGMENT_BYTES as usize));
+    spool::append(directory.path(), 17, format!("{large}\n").as_bytes()).unwrap();
+    assert_eq!(
+        registry.identity(&caller).unwrap().agent_id.as_deref(),
+        Some("old-worker")
+    );
+
+    let mut finished = event("PostToolUse", "old", Some("call"), None);
+    finished["at_ns"] = json!("300");
+    spool::append(directory.path(), 17, format!("{finished}\n").as_bytes()).unwrap();
+    assert!(registry.identity(&caller).is_none());
+    assert_eq!(spool::segments(directory.path(), 17).unwrap(), [0, 1]);
+
+    // A rolled-back hook can still write its old file. A new daemon reading
+    // both layouts should keep the later open call, even on a cold start.
+    let mut reopened = event("PreToolUse", "new", Some("call"), Some("new-worker"));
+    reopened["at_ns"] = json!("400");
+    append(&legacy, reopened);
+    for installed in [registry, OpenCalls::new(directory.path().into())] {
+        assert_eq!(
+            installed.identity(&caller).unwrap().agent_id.as_deref(),
+            Some("new-worker")
+        );
+    }
+}

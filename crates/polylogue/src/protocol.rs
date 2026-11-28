@@ -1,8 +1,9 @@
 //! Product failure codes classified once into the shared transport contract.
-pub mod act;
+pub mod acts;
 pub mod browser;
 pub mod complete {
-    //! Full query completion uses the shared replacement span and candidate type.
+    //! Completion of a query, or of a setting's key or value, uses the shared
+    //! replacement span and candidate type.
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
@@ -15,11 +16,16 @@ pub mod complete {
         pub text: String,
         /// UTF-8 byte offset of the cursor (default: end of text)
         pub position: Option<u64>,
+        /// Complete setting keys instead of a query: the text is the typed
+        /// start of the key
+        #[serde(default)]
+        pub setting: bool,
+        /// With `setting`, complete this key's values instead
+        pub key: Option<String>,
     }
     pub type Answer = Vec<query_language::complete::Completion>;
 }
 
-pub mod context;
 pub mod embed {
     //! Embedding builds and their previews.
     use schemars::JsonSchema;
@@ -50,10 +56,6 @@ pub mod help {
         /// Print the full reference
         #[serde(default)]
         pub all: bool,
-        /// Write the reference to a file or browser
-        pub to: Option<String>,
-        /// The reference's document format
-        pub format: Option<String>,
         /// List fields for this unit
         #[schemars(extend("unlisted" = true))]
         pub unit: Option<String>,
@@ -69,6 +71,42 @@ pub mod import {
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct StatusArguments {
+        /// BLAKE3 addresses of the imported inputs to check
+        #[schemars(extend("argument_form" = "words"))]
+        pub inputs: Vec<polylogue_model::BlobHash>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    pub struct Status {
+        pub position: polylogue_model::ChangePosition,
+        pub inputs: Vec<InputStatus>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    pub struct InputStatus {
+        pub input: polylogue_model::BlobHash,
+        /// Absent when the archive has no imported revision of this input.
+        pub stored: Option<StoredInputStatus>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    pub struct StoredInputStatus {
+        pub origin: String,
+        pub chain: i64,
+        pub bytes: u64,
+        /// The parser version this daemon expects, when the origin has a parser.
+        pub parser_version: Option<String>,
+        pub checkpoint_version: Option<String>,
+        pub state: polylogue_model::chain::ChainStatusName,
+        /// What the checkpoint read, skipped or could not read.
+        pub records: polylogue_store::read::ImportRecordOutcomes,
+        /// The parser read the stored bytes without unreadable records and their transcript summaries are ready.
+        pub readable: bool,
+    }
+
     #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Arguments {
@@ -81,9 +119,6 @@ pub mod import {
         /// Read the paths as this declared structure (an origin name), or python-vectors for one of Python Polylogue's vector stores
         #[serde(default)]
         pub origin: Option<String>,
-        /// Withdraw page blocks missing from an imported working copy
-        #[serde(default)]
-        pub withdraw_missing: bool,
         /// Fetch provider conversations changed since this time
         pub since: Option<String>,
         /// Cancel a provider import
@@ -120,25 +155,10 @@ pub mod import {
 
 pub mod line;
 pub mod query;
-pub mod read;
 pub mod resume {
     //! Resuming a session through its tool's own command.
-    use polylogue_model::SessionId;
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
-    use std::path::PathBuf;
-
-    #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-    #[serde(deny_unknown_fields)]
-    pub struct Arguments {
-        /// `origin:native_id`
-        #[schemars(extend("argument_form" = "positional"))]
-        pub session: Option<SessionId>,
-        /// The directory (default: the caller's working directory)
-        pub cwd: Option<PathBuf>,
-        /// At most this many sessions
-        pub limit: Option<u64>,
-    }
 
     /// The sessions in a directory worth resuming, or one session's plan.
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -272,13 +292,14 @@ pub fn kind(code: polylogue_model::Code) -> FailureKind {
         | Code::RowNumbersOffTerminal => FailureKind::BadRequest,
         Code::Ambiguous => FailureKind::Ambiguous,
         Code::StaleCursor => FailureKind::StaleCursor,
-        Code::NotBuilt
-        | Code::NotYetAvailable
+        Code::NotBuilt => FailureKind::NotBuilt,
+        Code::NotYetAvailable
         | Code::IndexBuilding
         | Code::PrimaryContextMissing
         | Code::PrimaryContextPending
         | Code::PrimaryContextStale => FailureKind::NotYetAvailable,
-        Code::Refused
+        Code::ModelCallsOff
+        | Code::Refused
         | Code::OperatorRequired
         | Code::EmbeddingsOff
         | Code::Confirm
@@ -309,10 +330,7 @@ pub fn kind(code: polylogue_model::Code) -> FailureKind {
         Code::DeadlineExceeded | Code::Busy => FailureKind::Timeout,
         Code::Internal => FailureKind::Internal,
         Code::Cancelled => FailureKind::Cancelled,
-        Code::Empty
-        | Code::ModelCallsOff
-        | Code::Degraded
-        | Code::Demo
+        Code::Demo
         | Code::AttachmentOutput
         | Code::ReaderUnavailable
         | Code::Schema
@@ -344,6 +362,9 @@ pub fn protocol_mismatch(operation: &str, error: impl std::fmt::Display) -> Fail
 pub fn failure(code: polylogue_model::Code, message: impl Into<String>) -> Failure {
     let mut failure = Failure::new(kind(code), message);
     failure.code = Some(code.as_str().to_owned());
+    if code == polylogue_model::Code::Cancelled {
+        failure.retryable = true;
+    }
     failure
 }
 
@@ -474,15 +495,20 @@ pub fn written<T>(value: T, pending: bool) -> Answer<T> {
 
 pub const AWAITING_CONFIRMATION: &str = "accepted locally; awaiting Sinex confirmation";
 
-/// A read over an index that is not current keeps its value and says why.
+/// A read with a known gap keeps its value and says why. An outstanding
+/// parsing count is a note alongside a completed delivery.
 pub fn read<T>(value: T, freshness: &polylogue_model::freshness::ReadFreshness) -> Answer<T> {
     if freshness.up_to_date() {
         Answer::ok(value)
+    } else if freshness.only_parsing_coverage_pending() {
+        let mut answer = Answer::ok(value);
+        answer.envelope.notes = freshness.notes();
+        answer
     } else {
         command_surface::Answer {
             outcome: command_surface::Outcome::Degraded {
                 value,
-                missing: freshness.notes().into_iter().map(str::to_owned).collect(),
+                missing: freshness.notes(),
             },
             envelope: command_surface::Envelope {
                 next: vec![],

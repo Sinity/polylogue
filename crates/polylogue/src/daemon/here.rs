@@ -28,6 +28,26 @@ fn paths(cwd: &Path) -> Result<Vec<String>, Failure> {
             "here needs an absolute working directory",
         ));
     }
+    let physical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let mut paths = worktree_paths(&physical)?;
+    if physical != cwd {
+        // A shell alias can name a checkout, or only a directory within it.
+        // Include its worktree root when it reaches one, otherwise its cwd.
+        let alias = cwd
+            .ancestors()
+            .find(|path| {
+                path.canonicalize()
+                    .is_ok_and(|target| paths.iter().any(|root| target == Path::new(root)))
+            })
+            .unwrap_or(cwd);
+        paths.push(text(alias)?);
+        paths.sort();
+        paths.dedup();
+    }
+    Ok(paths)
+}
+
+fn worktree_paths(cwd: &Path) -> Result<Vec<String>, Failure> {
     let mut found = None;
     for directory in cwd.ancestors() {
         let marker = directory.join(".git");

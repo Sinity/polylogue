@@ -6,12 +6,13 @@
 use super::*;
 use polylogue_store::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
 use proptest::prelude::*;
-use proptest::strategy::Union;
-use proptest::test_runner::FileFailurePersistence;
+use proptest::strategy::{Union, ValueTree};
+use proptest::test_runner::{FileFailurePersistence, RngSeed, TestRunner};
 use reference::{
     COMMANDS, COSTS, CallRow, Cond, FIRST_DAY, HOUR, Leaf, MODELS, MessageRow, ORIGINS, OUTCOMES,
-    REPO_NAMES, REPOS, Row, Rows, SPEAKERS, SessionRow, THRESHOLDS, TOOLS, TriState, Unit, WORDS,
+    REPO_NAMES, REPOS, Row, Rows, SPEAKERS, SessionRow, TENTH_DOLLAR, TOOLS, TriState, Unit, WORDS,
 };
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 mod reference;
@@ -25,6 +26,13 @@ fn config(cases: u32) -> ProptestConfig {
             "src/daemon/query/tests/generated/regressions.txt",
         ))),
         ..ProptestConfig::default()
+    }
+}
+
+fn query_config() -> ProptestConfig {
+    ProptestConfig {
+        rng_seed: RngSeed::Fixed(42),
+        ..config(48)
     }
 }
 
@@ -59,14 +67,19 @@ fn message_row() -> impl Strategy<Value = MessageRow> {
         time(),
         prop::option::of(prop::collection::vec(0..WORDS.len(), 1..4)),
         prop_oneof![6 => Just(None), 1 => Just(Some(false)), 1 => Just(Some(true))],
-        prop::collection::vec(call_row(), 0..3),
+        prop_oneof![
+            3 => prop::collection::vec(call_row(), 0..3),
+            1 => call_row().prop_map(|call| vec![call.clone(), call]),
+        ],
     )
         .prop_map(|(speaker, model, cost, at, words, path, calls)| {
             let model_wrote = SPEAKERS[speaker].1 == "model";
             MessageRow {
                 speaker: SPEAKERS[speaker],
                 model: model.filter(|_| model_wrote).map(|m| MODELS[m]),
-                cost: cost.filter(|_| model_wrote).map(|c| COSTS[c]),
+                cost: cost
+                    .filter(|_| model_wrote)
+                    .map(|c| COSTS[c] * TENTH_DOLLAR),
                 at,
                 text: words.map(|w| w.iter().map(|i| WORDS[*i]).collect::<Vec<_>>().join(" ")),
                 path,
@@ -100,7 +113,7 @@ fn unit() -> impl Strategy<Value = Unit> {
 
 fn leaf(unit: Unit) -> BoxedStrategy<Leaf> {
     let origin = || prop::sample::select(ORIGINS.to_vec());
-    let threshold = || prop::sample::select(THRESHOLDS.to_vec());
+    let threshold = || prop::sample::select(COSTS.to_vec());
     let day = || 1i64..5;
     let choices: Vec<BoxedStrategy<Leaf>> = match unit {
         Unit::Sessions => vec![
@@ -147,11 +160,26 @@ fn leaf(unit: Unit) -> BoxedStrategy<Leaf> {
             threshold().prop_map(Leaf::MessageCostAbove).boxed(),
             Just(Leaf::MessageCostUnknown).boxed(),
             day().prop_map(Leaf::AtBefore).boxed(),
+            day().prop_map(Leaf::Since).boxed(),
+            day().prop_map(Leaf::Until).boxed(),
             Just(Leaf::AtUnknown).boxed(),
             (0usize..4).prop_map(Leaf::WordsAtLeast).boxed(),
-            prop::sample::select(WORDS.to_vec())
-                .prop_map(Leaf::Word)
-                .boxed(),
+            prop::sample::select(vec![
+                "parser",
+                "parse",
+                "chrono",
+                "walrus",
+                "date",
+                "fix",
+                "żółw",
+                "zolw",
+                "naive",
+                "你好",
+                "par*",
+                "\"naive zolw\"",
+            ])
+            .prop_map(Leaf::Word)
+            .boxed(),
             Just(Leaf::Abandoned).boxed(),
             origin().prop_map(Leaf::SessionOrigin).boxed(),
         ],
@@ -204,6 +232,291 @@ fn unit_and_cond() -> impl Strategy<Value = (Unit, Cond)> {
 
 fn unit_and_conds() -> impl Strategy<Value = (Unit, Cond, Cond)> {
     unit().prop_flat_map(|u| (Just(u), cond(u), cond(u)))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Order {
+    Default,
+    Id,
+    Relevance,
+}
+
+#[derive(Debug)]
+struct QueryCase {
+    rows: Rows,
+    unit: Unit,
+    condition: Cond,
+    order: Order,
+}
+
+fn query_cases() -> impl Strategy<Value = QueryCase> {
+    let general = (rows(), unit_and_cond()).prop_map(|(rows, (unit, condition))| QueryCase {
+        order: if condition.ranks() {
+            Order::Id
+        } else {
+            Order::Default
+        },
+        rows,
+        unit,
+        condition,
+    });
+    let bounds = (
+        prop::sample::select(COSTS.to_vec()),
+        1usize..5,
+        1i64..4,
+        0..4,
+    )
+        .prop_map(|(cost, count, day, field)| {
+            let (unit, leaf) = match field {
+                0 => (Unit::Messages, Leaf::MessageCostAbove(cost)),
+                1 => (Unit::Sessions, Leaf::MessagesAtLeast(count)),
+                2 => (Unit::Messages, Leaf::Since(day)),
+                _ => (Unit::Messages, Leaf::Until(day)),
+            };
+            let count = if field >= 2 { count.max(2) } else { count };
+            let messages = (0..count)
+                .map(|i| MessageRow {
+                    speaker: ("assistant", "model"),
+                    model: None,
+                    cost: Some(cost * TENTH_DOLLAR),
+                    at: Some(reference::day_start(day) + i as i64 - 1),
+                    text: None,
+                    path: None,
+                    calls: vec![],
+                })
+                .collect();
+            QueryCase {
+                rows: Rows {
+                    sessions: vec![generated_session(messages)],
+                },
+                unit,
+                condition: Cond::Leaf(leaf),
+                order: Order::Default,
+            }
+        });
+    let text = (
+        prop::sample::select(vec![
+            ("parser", "ParSER", "parse"),
+            ("żółw", "Żółw", "walrus"),
+            ("naive", "Naïve", "walrus"),
+            ("你好", "你好", "walrus"),
+            ("pars*", "ParSER", "sparse"),
+            ("\"naive zolw\"", "Naïve Żółw", "Żółw Naïve"),
+        ]),
+        1usize..4,
+        any::<bool>(),
+    )
+        .prop_map(|((term, matching, other), extra_words, short_first)| {
+            let start = FIRST_DAY;
+            let mut bodies = [
+                (
+                    format!("{matching}{}", " date".repeat(extra_words)),
+                    start + 1,
+                ),
+                (matching.to_owned(), start),
+                (other.to_owned(), start + 2),
+            ];
+            if short_first {
+                bodies.swap(0, 1);
+            }
+            let messages = bodies
+                .into_iter()
+                .map(|(text, at)| MessageRow {
+                    speaker: ("user", "human"),
+                    model: None,
+                    cost: None,
+                    at: Some(at),
+                    text: Some(text),
+                    path: None,
+                    calls: vec![],
+                })
+                .collect();
+            QueryCase {
+                rows: Rows {
+                    sessions: vec![generated_session(messages)],
+                },
+                unit: Unit::Messages,
+                condition: Cond::Leaf(Leaf::Word(term)),
+                order: Order::Relevance,
+            }
+        });
+    let repeated = call_row().prop_map(|call| {
+        let tool = call.tool.0;
+        let session = |calls| {
+            generated_session(vec![MessageRow {
+                speaker: ("assistant", "model"),
+                model: None,
+                cost: None,
+                at: None,
+                text: None,
+                path: None,
+                calls,
+            }])
+        };
+        QueryCase {
+            rows: Rows {
+                sessions: vec![
+                    session(vec![call.clone(), call.clone()]),
+                    session(vec![call]),
+                ],
+            },
+            unit: Unit::ToolCalls,
+            condition: Cond::Leaf(Leaf::Tool(tool)),
+            order: Order::Default,
+        }
+    });
+    prop_oneof![8 => general, 4 => bounds, 6 => text, 2 => repeated]
+}
+
+fn generated_session(messages: Vec<MessageRow>) -> SessionRow {
+    SessionRow {
+        origin: "claude-code",
+        subagent: false,
+        repo: None,
+        messages,
+    }
+}
+
+impl QueryCase {
+    fn query(&self) -> String {
+        let sort = if matches!(self.order, Order::Id) {
+            " | sort by id"
+        } else {
+            ""
+        };
+        format!("{} where {}{sort}", self.unit.name(), self.condition.text())
+    }
+
+    fn expected(&self) -> Vec<String> {
+        let mut found = reference::answer(&self.rows, self.unit, &self.condition);
+        if matches!(self.order, Order::Relevance) {
+            // Each matching message contains the term exactly once. BM25
+            // then ranks the shorter message first, regardless of corpus size.
+            found.sort_by_key(|row| {
+                let Row::Message(i, j) = *row else {
+                    unreachable!()
+                };
+                self.rows.sessions[i].messages[j]
+                    .text
+                    .as_deref()
+                    .unwrap()
+                    .split_whitespace()
+                    .count()
+            });
+        }
+        let keys = reference_keys(&self.rows, &found);
+        if matches!(self.order, Order::Id) {
+            sorted(keys)
+        } else {
+            keys
+        }
+    }
+}
+
+#[test]
+fn generated_cases_include_query_boundaries() {
+    let mut runner = TestRunner::new(ProptestConfig {
+        failure_persistence: None,
+        ..query_config()
+    });
+    let seen = RefCell::new(BTreeSet::new());
+    runner
+        .run(&query_cases(), |case| {
+            let Cond::Leaf(leaf) = &case.condition else {
+                return Ok(());
+            };
+            let mut seen = seen.borrow_mut();
+            let messages = &case.rows.sessions[0].messages;
+            match leaf {
+                Leaf::MessageCostAbove(cost)
+                    if messages.iter().any(|m| m.cost == Some(cost * TENTH_DOLLAR)) =>
+                {
+                    seen.insert("cost equal to threshold");
+                }
+                Leaf::MessagesAtLeast(count)
+                    if messages.iter().filter(|m| m.path != Some(false)).count() == *count =>
+                {
+                    seen.insert("message count equal to threshold");
+                }
+                Leaf::Since(day) | Leaf::Until(day)
+                    if messages
+                        .iter()
+                        .any(|m| m.at == Some(reference::day_start(*day))) =>
+                {
+                    seen.insert(if matches!(leaf, Leaf::Since(_)) {
+                        "since boundary"
+                    } else {
+                        "until boundary"
+                    });
+                }
+                Leaf::Word(term) if matches!(case.order, Order::Relevance) => {
+                    let expected = case.expected();
+                    if expected.len() != 2 || expected.contains(&reference::message_id(0, 2)) {
+                        return Ok(());
+                    }
+                    let matching_text =
+                        || messages.iter().take(2).filter_map(|m| m.text.as_deref());
+                    if matching_text().any(|text| !text.is_ascii()) {
+                        seen.insert("non-ASCII match");
+                    }
+                    if !term.chars().any(char::is_uppercase)
+                        && matching_text().any(|text| text.chars().any(char::is_uppercase))
+                    {
+                        seen.insert("mixed-case match");
+                    }
+                    if term.ends_with('*') {
+                        seen.insert("prefix match");
+                    }
+                    if term.starts_with('"') {
+                        seen.insert("phrase match");
+                    }
+                    if expected != sorted(expected.clone()) {
+                        seen.insert("relevance before ID");
+                    }
+                }
+                Leaf::Tool(_) if case.rows.sessions.len() == 2 => {
+                    if let Some(first) = messages.first()
+                        && let [a, b] = first.calls.as_slice()
+                        && a == b
+                        && case.rows.sessions[1]
+                            .messages
+                            .first()
+                            .is_some_and(|m| m.calls.as_slice() == std::slice::from_ref(a))
+                    {
+                        seen.insert("repeated call within and across sessions");
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut seen = seen.into_inner();
+    let offsets = super::composition::offset_cases();
+    for _ in 0..32 {
+        let (_, _, utc, local, offset) = offsets.new_tree(&mut runner).unwrap().current();
+        if utc[..10] != local[..10] {
+            seen.insert(offset);
+        }
+    }
+    assert_eq!(
+        seen,
+        BTreeSet::from([
+            "+05:30",
+            "+05:45",
+            "-03:30",
+            "cost equal to threshold",
+            "message count equal to threshold",
+            "since boundary",
+            "until boundary",
+            "non-ASCII match",
+            "mixed-case match",
+            "prefix match",
+            "phrase match",
+            "relevance before ID",
+            "repeated call within and across sessions",
+        ])
+    );
 }
 
 /// The generated rows written into an archive, sessions and messages in
@@ -294,9 +607,14 @@ fn build(rows: &Rows) -> TestArchive {
 
 /// Runs a query for its whole answer.
 fn all(w: &TestArchive, text: &str) -> Value {
+    all_through(&w.fx.reads().unwrap().reader().unwrap(), text)
+}
+
+/// [`all`] through a reader the caller keeps for several queries.
+fn all_through(reader: &Reader<'_>, text: &str) -> Value {
     let mut request = ask(text);
     request.page_size = Some(1 << 40);
-    run_q(w, request).unwrap_or_else(|f| panic!("{text}: {} {}", f.code(), f.message))
+    run(reader, request).unwrap_or_else(|f| panic!("{text}: {} {}", f.code(), f.message))
 }
 
 fn result_rows(v: &Value) -> Vec<Value> {
@@ -322,10 +640,6 @@ fn keys(unit: Unit, v: &Value) -> Vec<String> {
             ),
         })
         .collect()
-}
-
-fn key_set(unit: Unit, v: &Value) -> BTreeSet<String> {
-    keys(unit, v).into_iter().collect()
 }
 
 #[test]
@@ -361,17 +675,17 @@ fn generated_call_keys_preserve_distinct_time_conditions() {
     }
     let query = "tool_calls where session:claude-code:call-times";
     assert_eq!(all(&w, query)["count"], 2);
-    let unknown = key_set(Unit::ToolCalls, &all(&w, &format!("{query} at:unknown")));
-    let known = key_set(
+    let unknown = keys(Unit::ToolCalls, &all(&w, &format!("{query} at:unknown")));
+    let known = keys(
         Unit::ToolCalls,
         &all(&w, &format!("{query} NOT at:unknown")),
     );
     assert_eq!(unknown.len(), 1);
     assert_eq!(known.len(), 1);
-    assert!(unknown.is_disjoint(&known));
+    assert_ne!(unknown, known);
     for condition in ["at < 2026-10-02", "NOT (at >= 2026-10-02)"] {
         assert_eq!(
-            key_set(Unit::ToolCalls, &all(&w, &format!("{query} {condition}"))),
+            keys(Unit::ToolCalls, &all(&w, &format!("{query} {condition}"))),
             known,
             "{condition}: the source's point time survives a null call cache"
         );
@@ -479,71 +793,73 @@ fn harness_without_prompt_kind_is_false_for_prose_beside_unknown_fields() {
         "(model:model-a AND walrus) OR parser",
         "model:model-a AND ((model:model-a AND walrus) OR parser)",
     ] {
-        assert!(key_set(Unit::Messages, &all(&w, &over(Unit::Messages, condition))).is_empty());
         assert_eq!(
-            key_set(
+            keys(Unit::Messages, &all(&w, &over(Unit::Messages, condition))),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            keys(
                 Unit::Messages,
                 &all(&w, &over(Unit::Messages, &format!("NOT ({condition})")))
             ),
-            BTreeSet::from(["g00m00".into()]),
+            ["g00m00"],
             "{condition} is false for this harness message"
         );
     }
     // A missing model still has the usual three-valued field logic.
     for condition in ["model:model-a", "NOT model:model-a"] {
-        assert!(key_set(Unit::Messages, &all(&w, &over(Unit::Messages, condition))).is_empty());
+        assert_eq!(
+            keys(Unit::Messages, &all(&w, &over(Unit::Messages, condition))),
+            Vec::<String>::new()
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(query_config())]
+
+    /// Compare the complete sequence, including repeated calls, for
+    /// the unit order, an explicit sort, and relevance order.
+    #[test]
+    fn generated_queries_return_what_the_reference_evaluator_returns(
+        case in query_cases(),
+    ) {
+        let w = build(&case.rows);
+        let text = case.query();
+        let want = case.expected();
+        let v = all(&w, &text);
+        prop_assert_eq!(keys(case.unit, &v), &want[..], "{}", text);
+        prop_assert_eq!(v["count"].as_u64(), Some(want.len() as u64), "{}", text);
     }
 }
 
 proptest! {
     #![proptest_config(config(48))]
 
-    /// Every generated query returns the rows the reference evaluator
-    /// gives, in the unit's order (as a set when words rank them), with
-    /// the same count.
+    /// Conditions combine on row identities. The same projected call
+    /// can appear several times, and each occurrence follows the condition.
     #[test]
-    fn generated_queries_return_what_the_reference_evaluator_returns(
-        rows in rows(),
-        (unit, cond) in unit_and_cond(),
-    ) {
+    fn conditions_combine_without_losing_rows(rows in rows(), (unit, a, b) in unit_and_conds()) {
         let w = build(&rows);
-        let text = format!("{} where {}", unit.name(), cond.text());
-        let v = all(&w, &text);
-        let got = keys(unit, &v);
-        let want = reference_keys(&rows, &reference::answer(&rows, unit, &cond));
-        if cond.ranks() {
-            prop_assert_eq!(sorted(got.clone()), sorted(want.clone()), "{}", text);
-        } else {
-            prop_assert_eq!(&got, &want, "{}", text);
-        }
-        prop_assert_eq!(v["count"].as_u64(), Some(want.len() as u64), "{}", text);
-    }
-
-    /// Conditions combine as sets: `A B` and `B A` agree, `A B` is the
-    /// intersection and `A OR B` the union of `A`'s and `B`'s rows, `NOT
-    /// NOT A` and `A A` are `A`, and adding a condition never adds rows.
-    #[test]
-    fn conditions_combine_as_sets(rows in rows(), (unit, a, b) in unit_and_conds()) {
-        let w = build(&rows);
+        let members = |predicate: &Cond| sorted(every_row(&rows, unit)
+            .into_iter()
+            .filter(|(_, row)| reference::evaluate(&rows, predicate, *row) == TriState::Yes)
+            .map(|(key, _)| key)
+            .collect());
+        let and = members(&Cond::And(Box::new(a.clone()), Box::new(b.clone())));
+        let or = members(&Cond::Or(Box::new(a.clone()), Box::new(b.clone())));
+        let only_a = members(&a);
         let (a, b) = (a.text(), b.text());
-        let q = |conditions: String| key_set(unit, &all(&w, &over(unit, &conditions)));
-        let only_a = q(format!("({a})"));
-        let only_b = q(format!("({b})"));
-        let both = q(format!("({a}) ({b})"));
-        prop_assert_eq!(&both, &q(format!("({b}) ({a})")), "{} / {}", a, b);
-        prop_assert_eq!(
-            &both,
-            &only_a.intersection(&only_b).cloned().collect::<BTreeSet<_>>(),
-            "{} AND {}", a, b
-        );
-        prop_assert_eq!(
-            q(format!("(({a}) OR ({b}))")),
-            only_a.union(&only_b).cloned().collect::<BTreeSet<_>>(),
-            "{} OR {}", a, b
-        );
-        prop_assert_eq!(&q(format!("NOT (NOT ({a}))")), &only_a, "NOT NOT {}", a);
-        prop_assert_eq!(&q(format!("({a}) ({a})")), &only_a, "{} twice", a);
-        prop_assert!(both.is_subset(&only_a));
+        for (condition, expected) in [
+            (format!("({a}) ({b})"), &and),
+            (format!("({b}) ({a})"), &and),
+            (format!("(({a}) OR ({b}))"), &or),
+            (format!("NOT (NOT ({a}))"), &only_a),
+            (format!("({a}) ({a})"), &only_a),
+        ] {
+            let query = over(unit, &condition);
+            prop_assert_eq!(sorted(keys(unit, &all(&w, &query))), &expected[..], "{}", query);
+        }
     }
 
     /// `Q | agg count` counts `Q`'s rows; `sessions where Q | agg sum(cost)`
@@ -640,22 +956,22 @@ proptest! {
     ) {
         let w = build(&rows);
         let text = c.text();
-        let everything = key_set(unit, &all(&w, &over(unit, "")));
-        let yes = key_set(unit, &all(&w, &over(unit, &format!("({text})"))));
-        let no = key_set(unit, &all(&w, &over(unit, &format!("NOT ({text})"))));
-        prop_assert!(yes.is_disjoint(&no), "{}: both {:?}", text, yes.intersection(&no).collect::<Vec<_>>());
-        let neither: BTreeSet<String> = everything.difference(&yes).filter(|k| !no.contains(*k)).cloned().collect();
-        let unknown: BTreeSet<String> = every_row(&rows, unit)
-            .into_iter()
-            .filter(|(_, row)| reference::evaluate(&rows, &c, *row) == TriState::Unknown)
-            .map(|(key, _)| key)
-            .collect();
-        prop_assert_eq!(&neither, &unknown, "{}", text);
+        let [mut yes, mut no, mut unknown] = [vec![], vec![], vec![]];
+        for (key, row) in every_row(&rows, unit) {
+            match reference::evaluate(&rows, &c, row) {
+                TriState::Yes => yes.push(key),
+                TriState::No => no.push(key),
+                TriState::Unknown => unknown.push(key),
+            }
+        }
+        let q = |condition: &str| sorted(keys(unit, &all(&w, &over(unit, condition))));
+        prop_assert_eq!(q(""), sorted([yes.clone(), no.clone(), unknown.clone()].concat()));
+        prop_assert_eq!(q(&format!("({text})")), sorted(yes), "{}", text);
+        prop_assert_eq!(q(&format!("NOT ({text})")), sorted(no), "NOT {}", text);
         if let Cond::Leaf(leaf) = &c
             && let Some(form) = leaf.unknown_form()
         {
-            let selected = key_set(unit, &all(&w, &over(unit, &form.text())));
-            prop_assert_eq!(&selected, &neither, "{} and {}", text, form.text());
+            prop_assert_eq!(q(&form.text()), sorted(unknown), "{} and {}", text, form.text());
         }
     }
 
@@ -735,6 +1051,8 @@ proptest! {
         c in cond(Unit::ToolCalls),
     ) {
         let w = build(&rows);
+        let pool = w.fx.reads().unwrap();
+        let reader = pool.reader().unwrap();
         let queries = [
             over(Unit::Sessions, &format!("({})", s.text())),
             over(Unit::Sessions, &format!("({}) | sort by cost", s.text())),
@@ -749,7 +1067,7 @@ proptest! {
             over(Unit::ToolCalls, "| group by outcome | count"),
         ];
         for query in &queries {
-            let whole = all(&w, query);
+            let whole = all_through(&reader, query);
             let want = result_rows(&whole);
             for size in 1..=want.len() as u64 + 1 {
                 let mut got = vec![];
@@ -758,7 +1076,7 @@ proptest! {
                     let mut request = ask(query);
                     request.page_size = Some(size);
                     request.cursor = cursor.as_deref();
-                    let page = run_q(&w, request)
+                    let page = run(&reader, request)
                         .unwrap_or_else(|f| panic!("{query} by {size}: {} {}", f.code(), f.message));
                     prop_assert_eq!(&page["count"], &whole["count"], "{} by {}", query, size);
                     got.extend(result_rows(&page));
@@ -778,7 +1096,7 @@ proptest! {
 
     /// A ranking orders rows and never changes which match or how many:
     /// words ranked by relevance against the same rows sorted by time, and
-    /// `similar:` with vectors for every text, for some, and disabled. A
+    /// `similar:` with vectors for every text, for some, and for none. A
     /// count after `similar:` needs no ranking, so it computes no similarity.
     #[test]
     fn a_ranking_never_changes_which_rows_match(
@@ -790,7 +1108,7 @@ proptest! {
         let w = build(&rows);
         let ranked = all(&w, &over(Unit::Messages, &format!("({}) {word}", m.text())));
         let timed = all(&w, &over(Unit::Messages, &format!("({}) {word} | sort by at", m.text())));
-        prop_assert_eq!(key_set(Unit::Messages, &ranked), key_set(Unit::Messages, &timed));
+        prop_assert_eq!(sorted(keys(Unit::Messages, &ranked)), sorted(keys(Unit::Messages, &timed)));
         prop_assert_eq!(&ranked["count"], &timed["count"]);
 
         let query = over(Unit::Sessions, &format!("({})", s.text()));
@@ -799,32 +1117,28 @@ proptest! {
         // Stored vectors stay, so each variant adds to the one before.
         for vectors in ["none", "some texts", "every text"] {
             let similarity = match vectors {
-                "every text" => Some(vectors_for(&w, |_| true)),
-                "some texts" => Some(vectors_for(&w, |session| session.ends_with('0') || session.ends_with('2'))),
-                _ => None,
+                "every text" => vectors_for(&w, |_| true),
+                "some texts" => vectors_for(&w, |session| session.ends_with('0') || session.ends_with('2')),
+                _ => std::sync::Arc::new(polylogue_store::vectors::Similarity::unknown()),
             };
-            let near = |_: &str| -> Result<std::sync::Arc<polylogue_store::vectors::Similarity>, String> {
-                Ok(std::sync::Arc::clone(similarity.as_ref().unwrap()))
+            let near = |_: &str| -> Result<std::sync::Arc<polylogue_store::vectors::Similarity>, polylogue_store::StoreError> {
+                Ok(std::sync::Arc::clone(&similarity))
             };
             let mut request = ask(&ranked_text);
             request.page_size = Some(1 << 40);
-            request.embeddings = similarity.is_some();
-            if similarity.is_some() {
-                request.near = Some(&near);
-            }
+            request.embeddings = true;
+            request.near = Some(&near);
             let v = run_q(&w, request).unwrap();
-            prop_assert_eq!(key_set(Unit::Sessions, &v), key_set(Unit::Sessions, &plain), "{}", vectors);
+            prop_assert_eq!(sorted(keys(Unit::Sessions, &v)), sorted(keys(Unit::Sessions, &plain)), "{}", vectors);
             prop_assert_eq!(&v["count"], &plain["count"], "{}", vectors);
-            if similarity.is_some() {
-                prop_assert!(
+            prop_assert!(
                     v["unknown"]["similar"]
                         .as_u64()
                         .is_some_and(|n| Some(n) <= plain["count"].as_u64()),
                     "{}", v
                 );
-            }
         }
-        let never = |_: &str| -> Result<std::sync::Arc<polylogue_store::vectors::Similarity>, String> {
+        let never = |_: &str| -> Result<std::sync::Arc<polylogue_store::vectors::Similarity>, polylogue_store::StoreError> {
             panic!("a count computed a similarity")
         };
         let count_text = format!("{ranked_text} | agg count");
@@ -835,16 +1149,22 @@ proptest! {
         prop_assert_eq!(counted["rows"][0]["count"].as_u64(), Some(result_rows(&plain).len() as u64));
         prop_assert_eq!(&counted["outcome"], "rows");
     }
+}
+
+proptest! {
+    #![proptest_config(config(24))]
 
     /// The matches of `exists`, `seq(...)` and `| matches` never depend on
     /// the order the rows were written in: the same rows written with
-    /// sessions and messages shuffled give the same answers.
+    /// sessions and messages shuffled give the same answers. Each case
+    /// draws its own rows and its own order, so one shuffle per case
+    /// covers as many orders as the cases.
     #[test]
     fn matches_do_not_depend_on_the_order_rows_are_read(
         rows in rows(),
         a in cond(Unit::ToolCalls),
         b in cond(Unit::ToolCalls),
-        shuffles in prop::collection::vec(any::<u64>(), 3),
+        seed in any::<u64>(),
     ) {
         let (a, b) = (a.text(), b.text());
         let queries = [
@@ -856,54 +1176,84 @@ proptest! {
             over(Unit::ToolCalls, &format!("({a})")),
         ];
         let answers = |w: &TestArchive| -> Vec<Value> {
-            queries.iter().map(|q| all(w, q)["rows"].clone()).collect()
+            let pool = w.fx.reads().unwrap();
+            let reader = pool.reader().unwrap();
+            queries.iter().map(|q| all_through(&reader, q)["rows"].clone()).collect()
         };
-        let first = answers(&build(&rows));
-        for seed in shuffles {
-            let mut order = written_order(&rows);
-            shuffle(&mut order, seed);
-            prop_assert_eq!(&answers(&write(&rows, &order)), &first, "shuffled by {}", seed);
-        }
+        let mut order = written_order(&rows);
+        shuffle(&mut order, seed);
+        prop_assert_eq!(&answers(&write(&rows, &order)), &answers(&build(&rows)), "shuffled by {}", seed);
     }
 
-    /// Values in a query stay values: search words, quoted values and IDs
-    /// full of SQL and search syntax either run or are refused as a bad
-    /// query, never break the statement, never return more rows than the
-    /// unit holds, and leave the archive as it was.
-    #[test]
-    fn query_values_never_become_statements(payload in payload()) {
-        let w = morrow();
-        let quoted = format!("\"{}\"", payload.replace('\\', "\\\\").replace('"', "\\\""));
-        let before = all(&w, "messages where active:* parser")["count"].clone();
-        for (unit, text) in [
-            ("sessions", quoted.clone()),
-            ("sessions", format!("kind:* title:{quoted}")),
-            ("sessions", format!("kind:* repo:{quoted}")),
-            ("sessions", format!("kind:* origin:{quoted}")),
-            ("sessions", format!("kind:* id:{quoted}")),
-            ("sessions", format!("kind:* tag:{quoted}")),
-            ("messages", format!("messages where active:* {quoted}")),
-            ("messages", format!("messages where active:* model:{quoted}")),
-            ("tool_calls", format!("tool_calls where action:* command:{quoted}")),
-            ("tool_calls", format!("tool_calls where action:* output:{quoted}")),
-            ("annotations", format!("annotations where value:{quoted}")),
-        ] {
-            let total = match unit {
-                "sessions" => all(&w, "kind:*")["count"].as_u64(),
-                "messages" => all(&w, "messages where active:*")["count"].as_u64(),
-                "tool_calls" => all(&w, "tool_calls where action:*")["count"].as_u64(),
-                _ => all(&w, "annotations")["count"].as_u64(),
-            };
-            match run_q(&w, ask(&text)) {
-                Ok(v) => prop_assert!(v["count"].as_u64() <= total, "{}: {}", text, v["count"]),
-                Err(f) => prop_assert!(
-                    !matches!(f.code(), "store" | "internal"),
-                    "{}: {} {}", text, f.code(), f.message
+}
+
+/// Values in a query stay values: search words, quoted values and IDs
+/// full of SQL and search syntax either run or are refused as a bad
+/// query, never break the statement, never return more rows than the
+/// unit holds, and leave the archive as it was. Every case reads the same
+/// archive, so each case also shows the cases before it changed nothing.
+#[test]
+fn query_values_never_become_statements() {
+    let w = morrow();
+    let before = all(&w, "messages where active:* parser")["count"].clone();
+    let totals = [
+        ("sessions", all(&w, "kind:*")["count"].as_u64()),
+        (
+            "messages",
+            all(&w, "messages where active:*")["count"].as_u64(),
+        ),
+        (
+            "tool_calls",
+            all(&w, "tool_calls where action:*")["count"].as_u64(),
+        ),
+        ("annotations", all(&w, "annotations")["count"].as_u64()),
+    ];
+    let total = |unit: &str| totals.iter().find(|(name, _)| *name == unit).unwrap().1;
+    proptest::test_runner::TestRunner::new(config(48))
+        .run(&payload(), |payload| {
+            let quoted = format!("\"{}\"", payload.replace('\\', "\\\\").replace('"', "\\\""));
+            for (unit, text) in [
+                ("sessions", quoted.clone()),
+                ("sessions", format!("kind:* title:{quoted}")),
+                ("sessions", format!("kind:* repo:{quoted}")),
+                ("sessions", format!("kind:* origin:{quoted}")),
+                ("sessions", format!("kind:* id:{quoted}")),
+                ("sessions", format!("kind:* tag:{quoted}")),
+                ("messages", format!("messages where active:* {quoted}")),
+                (
+                    "messages",
+                    format!("messages where active:* model:{quoted}"),
                 ),
+                (
+                    "tool_calls",
+                    format!("tool_calls where action:* command:{quoted}"),
+                ),
+                (
+                    "tool_calls",
+                    format!("tool_calls where action:* output:{quoted}"),
+                ),
+                ("annotations", format!("annotations where value:{quoted}")),
+            ] {
+                match run_q(&w, ask(&text)) {
+                    Ok(v) => prop_assert!(
+                        v["count"].as_u64() <= total(unit),
+                        "{}: {}",
+                        text,
+                        v["count"]
+                    ),
+                    Err(f) => prop_assert!(
+                        !matches!(f.code(), "store" | "internal"),
+                        "{}: {} {}",
+                        text,
+                        f.code(),
+                        f.message
+                    ),
+                }
             }
-        }
-        prop_assert_eq!(&all(&w, "messages where active:* parser")["count"], &before);
-    }
+            prop_assert_eq!(&all(&w, "messages where active:* parser")["count"], &before);
+            Ok(())
+        })
+        .unwrap();
 }
 
 /// SQL and full-text syntax, quotes, control and direction characters,

@@ -13,6 +13,8 @@
 //! feature); the sandbox and the child-process support need neither.
 
 #[cfg(feature = "archives")]
+pub mod activity;
+#[cfg(feature = "archives")]
 mod bundle;
 #[cfg(feature = "archives")]
 mod claude_home;
@@ -22,7 +24,13 @@ pub mod codex;
 mod morrow;
 mod process;
 mod sandbox;
+#[cfg(feature = "archives")]
+pub mod schedule;
+#[cfg(feature = "archives")]
+pub mod view;
 
+#[cfg(feature = "archives")]
+pub use activity::{Activity, File, Transcript};
 #[cfg(feature = "archives")]
 pub use bundle::session_bundle;
 #[cfg(feature = "archives")]
@@ -36,10 +44,5 @@ pub use process::ProcessExit;
 pub use process::{die_with_parent, spawn_daemon};
 pub use sandbox::Sandbox;
 
-/// Stable synthetic executable identity for in-process archive fixtures.
-pub fn stopped_attempt() -> polylogue_model::batch::StoppedAttempt {
-    polylogue_model::batch::StoppedAttempt {
-        executable: polylogue_model::BlobHash::of(b"synthetic test executable"),
-        parser_settings: None,
-    }
-}
+#[cfg(feature = "archives")]
+pub use view::View;

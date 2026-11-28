@@ -92,7 +92,7 @@ fn previous_coordinates_invert_the_existing_session_family_order() {
             links: vec![StoredLink {
                 kind: LinkKind::Fork,
                 copies_prefix: false,
-                how: None,
+                reason: None,
                 parent: target,
                 child,
                 branch_point: None,
@@ -307,7 +307,7 @@ fn lineage_issue_coordinates_resume_and_reverse_at_both_family_boundaries() {
     crate::records::reference(&reader, &reference, true, Some(&at(LinkIssue, 0)), &mut |record, _, position| {
         let SelectedRecord::LinkIssue { session, issue } = record else { panic!("issue coordinate resolved another family") };
         assert_eq!(session.to_string(), "test:child");
-        assert!(matches!(*issue, polylogue_model::read::ParentIssue::MissingParent { parent, .. } if parent.to_string() == "test:missing"));
+        assert!(matches!(*issue, polylogue_model::read::ParentIssue::MissingBranchPoint { parent, branch_point: None, .. } if parent.to_string() == "test:missing"));
         observed.push(position);
         Ok(false)
     }).unwrap();

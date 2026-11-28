@@ -11,7 +11,7 @@ pub use cli::picker;
 mod auth;
 mod client;
 mod commands;
-mod completion_catalog;
+mod completion;
 mod config;
 mod daemon;
 mod demo;
@@ -36,6 +36,7 @@ mod socket;
 mod test_answers;
 #[cfg(test)]
 mod test_daemon;
+mod unbuilt;
 mod web;
 
 use cli::invocation::Shape;
@@ -137,12 +138,16 @@ fn run() -> ExitCode {
             if matches!(invocation.shape, Shape::Help) {
                 argv[1] = "help".into();
             }
+            let argv_words = argv[1..].to_vec();
             let matches = match cli::command().try_get_matches_from(argv) {
                 Ok(matches) => matches,
                 Err(error) => {
                     client_pipe_signal();
                     if start.hook {
                         return hook_startup_error(error);
+                    }
+                    if let Some(unbuilt) = cli::unbuilt_option(&error, &argv_words) {
+                        return cli::fail_with(process.output, invocation.json, &unbuilt, &[]);
                     }
                     return cli::parse_error(error, process.output);
                 }
@@ -161,21 +166,10 @@ fn run() -> ExitCode {
                     cli::run(&matches, &client)
                 }
                 cli::Configuration::Deployment => {
-                    let mut startup = match load_startup(&process, &invocation, &start) {
+                    let startup = match load_startup(&process, &invocation, &start) {
                         Ok(startup) => startup,
                         Err(exit) => return exit,
                     };
-                    if cli::needs_engine(&matches, &startup.mode) {
-                        startup.stopped_attempt = match executable_attempt() {
-                            Ok(attempt) => Some(attempt),
-                            Err(error) => {
-                                return start.failed(&protocol::failure(
-                                    polylogue_model::Code::Io,
-                                    format!("reading this executable: {error}"),
-                                ));
-                            }
-                        };
-                    }
                     cli::run_configured(&matches, &startup)
                 }
             }
@@ -186,24 +180,32 @@ fn run() -> ExitCode {
                 Ok(client) => client,
                 Err(error) => return start.failed(&error.failure()),
             };
-            // Saved names are recognised from the catalog the daemon
-            // publishes beside the archive.
-            let catalog = cli::line::FirstWordCatalog::load(&client.paths, &client.archive);
-            let parsed = match cli::line::parse(words, &catalog, cli::run_line::terminal()) {
+            let mut parsed = match cli::line::parse(
+                words,
+                &cli::line::SavedNames::default(),
+                cli::run_line::terminal(),
+            ) {
                 Ok(parsed) => parsed,
                 Err(error) => {
-                    let mut failure = protocol::failure(error.code, error.message);
-                    failure.hint = error.try_line.map(|line| format!("try: {line}"));
-                    if !error.candidates.is_empty() {
-                        failure
-                            .hint
-                            .get_or_insert_default()
-                            .push_str(&format!("\n{}", error.candidates.join("\n")));
-                    }
-                    return cli::fail_with(process.output, invocation.json, &failure, &[]);
+                    return cli::fail_with(process.output, invocation.json, &error.failure(), &[]);
                 }
             };
             crate::client::remember_this_process(&process.environment);
+            // An authored saved name is known to the daemon only; with the
+            // daemon down the word stays a search, and the line fails as
+            // every line does then.
+            if let Some(word) = parsed.possible_saved_name()
+                && cli::completion::is_saved_name(&client.archive, word)
+            {
+                let saved = cli::line::SavedNames {
+                    authored: vec![word.to_owned()],
+                };
+                // The saved name takes the one word the search took, so
+                // the rest of the line parses as it did.
+                if let Ok(line) = cli::line::parse(words, &saved, cli::run_line::terminal()) {
+                    parsed = line;
+                }
+            }
             cli::run_line::run(parsed, &client)
         }
     }
@@ -249,16 +251,13 @@ fn complete(
 ) -> ExitCode {
     client_pipe_signal();
     // Unfinished words complete with what the arguments so far select.
-    let catalog = config::Client::load(process, invocation.overrides.clone())
+    let archive = config::Client::load(process, invocation.overrides.clone())
         .ok()
-        .map(|client| cli::completion::Catalog {
-            path: client.paths.completion_catalog(&client.archive),
-            archive_key: runtime_dir::archive_key(&client.archive),
-        });
+        .map(|client| client.archive);
     cli::completion::capture(cli::completion::Context {
         arguments: completion.arguments.clone(),
         index: completion.index,
-        catalog,
+        archive,
         prefix: completion.prefix.clone(),
     });
     let basename = arguments
@@ -276,29 +275,6 @@ fn complete(
     })
     .complete();
     ExitCode::SUCCESS
-}
-
-/// The process boundary captures the running image, rather than a build label.
-fn executable_attempt() -> std::io::Result<polylogue_model::batch::StoppedAttempt> {
-    // Opening the process image keeps the running executable even after an upgrade
-    // replaces its former path.
-    #[cfg(target_os = "linux")]
-    let file = std::fs::File::open("/proc/self/exe")?;
-    #[cfg(not(target_os = "linux"))]
-    let file = std::fs::File::open(std::env::current_exe()?)?;
-    attempt_from_executable(file)
-}
-
-fn attempt_from_executable(
-    file: std::fs::File,
-) -> std::io::Result<polylogue_model::batch::StoppedAttempt> {
-    let mut digest = blake3::Hasher::new();
-    digest.update_reader(file)?;
-    Ok(polylogue_model::batch::StoppedAttempt {
-        executable: polylogue_model::BlobHash(*digest.finalize().as_bytes()),
-        // Parser selection currently has no configurable parser settings.
-        parser_settings: None,
-    })
 }
 
 /// The daemon and `polylogue internal host` write to peers that may go away, so a

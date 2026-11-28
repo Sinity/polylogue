@@ -4,29 +4,31 @@ use super::*;
 /// prompt; a harness without one has none.
 #[test]
 fn headless_resume_uses_each_harness_own_command() {
-    let claude = SessionId::parse("claude-code:0199a1b2-3c4d-7e8f-9012-345678901234").unwrap();
-    assert_eq!(
-        headless_resume(&claude, "ping text").unwrap(),
-        [
-            "claude",
-            "--resume",
-            "0199a1b2-3c4d-7e8f-9012-345678901234",
-            "-p",
-            "ping text"
-        ]
-    );
-    let codex = SessionId::parse("codex:0199a1b2-3c4d-7e8f-9012-345678901234").unwrap();
-    assert_eq!(
-        headless_resume(&codex, "t").unwrap(),
-        [
-            "codex",
-            "exec",
-            "resume",
-            "0199a1b2-3c4d-7e8f-9012-345678901234",
-            "t"
-        ]
-    );
-    let gemini = SessionId::parse("gemini-cli:0199a1b2-3c4d-7e8f-9012-345678901234").unwrap();
+    let id = "0199a1b2-3c4d-7e8f-9012-345678901234";
+    for (origin, program, prefix) in [
+        ("claude-code", "claude", ["--resume", id, "-p", "--"]),
+        ("codex", "codex", ["exec", "resume", id, "--"]),
+    ] {
+        let session = SessionId::parse(&format!("{origin}:{id}")).unwrap();
+        for text in ["ping text", "- draft '$name'\nsecond line", "--help"] {
+            let argv = headless_resume(&session, text).unwrap();
+            assert_eq!(argv[0], program);
+            // An inert receiver records the arguments without interpreting them.
+            let received = std::process::Command::new("sh")
+                .args(["-c", r#"printf '%s\000' "$@""#, program])
+                .args(&argv[1..])
+                .output()
+                .unwrap();
+            assert!(received.status.success(), "{received:?}");
+            let expected: Vec<u8> = prefix
+                .into_iter()
+                .chain([text])
+                .flat_map(|arg| arg.bytes().chain([0]))
+                .collect();
+            assert_eq!(received.stdout, expected, "{origin}: {text:?}");
+        }
+    }
+    let gemini = SessionId::parse(&format!("gemini-cli:{id}")).unwrap();
     assert_eq!(headless_resume(&gemini, "t"), None);
 }
 
@@ -47,17 +49,18 @@ fn resumed_runs_of_one_session_queue_in_order() {
     let run = |n: u8| ResumeRun {
         session: session.clone(),
         delivery: format!("d{n}"),
-        text: String::new(),
+        argv: Vec::new(),
+        cwd: PathBuf::new(),
     };
     let reported = || match received.try_recv() {
-        Ok(Report::Resume(run)) => Some(run.delivery),
+        Ok(Report::Resume(run, _)) => Some(run.delivery),
         Ok(_) => panic!("only resumes are reported"),
         Err(_) => None,
     };
-    assert!(acts.resume(run(1)));
+    assert!(acts.resume(run(1)).unwrap().is_some());
     assert_eq!(reported(), Some("d1".into()));
-    assert!(!acts.resume(run(2)));
-    assert!(!acts.resume(run(3)));
+    assert!(acts.resume(run(2)).unwrap().is_none());
+    assert!(acts.resume(run(3)).unwrap().is_none());
     assert_eq!(reported(), None, "queued runs wait for the running one");
     assert_eq!(
         acts.resume_finished(&session).map(|r| r.delivery),
@@ -68,7 +71,7 @@ fn resumed_runs_of_one_session_queue_in_order() {
         Some("d3".into())
     );
     assert_eq!(acts.resume_finished(&session), None);
-    assert!(acts.resume(run(4)));
+    assert!(acts.resume(run(4)).unwrap().is_some());
     assert_eq!(reported(), Some("d4".into()));
 }
 
@@ -89,11 +92,12 @@ fn a_resume_nobody_can_run_leaves_the_session_free() {
     let run = |n: u8| ResumeRun {
         session: session.clone(),
         delivery: format!("d{n}"),
-        text: String::new(),
+        argv: Vec::new(),
+        cwd: PathBuf::new(),
     };
-    assert!(!acts.resume(run(1)));
+    assert!(acts.resume(run(1)).is_err());
     assert_eq!(acts.resume_finished(&session), None);
-    assert!(!acts.resume(run(2)));
+    assert!(acts.resume(run(2)).is_err());
     assert_eq!(acts.resume_finished(&session), None);
 }
 
@@ -234,8 +238,11 @@ fn one_session_adapter_block_does_not_delay_another() {
 #[test]
 fn a_delivery_is_released_even_when_the_flag_cannot_be_raised() {
     let (reports, _received) = std::sync::mpsc::channel();
+    let dir = tempfile::tempdir().unwrap();
+    let mail = dir.path().join("mail");
+    std::fs::write(&mail, b"not a directory").unwrap();
     let acts = Acts::new(
-        PathBuf::from("/nonexistent"),
+        mail.clone(),
         PathBuf::new(),
         PathBuf::new(),
         PathBuf::new(),
@@ -245,8 +252,14 @@ fn a_delivery_is_released_even_when_the_flag_cannot_be_raised() {
     let session = SessionId::parse("claude-code:s1").unwrap();
     acts.take(vec![("ping".to_owned(), ())]);
     assert!(acts.handed_out("ping"));
-    assert!(acts.hand_to_hook("ping", &session).is_err());
+    assert_eq!(
+        acts.hand_to_hook("ping", &session).unwrap_err().kind(),
+        std::io::ErrorKind::NotADirectory
+    );
     assert!(!acts.handed_out("ping"));
+    std::fs::remove_file(&mail).unwrap();
+    acts.hand_to_hook("ping", &session).unwrap();
+    assert!(crate::mailbox::raised(&mail, &session));
 }
 
 /// A Codex answer that the app-server could not be sent leaves the request
@@ -269,14 +282,20 @@ fn a_failed_codex_answer_keeps_the_request_pending() {
     ));
     // The first request is a kind Polylogue does not answer: nothing is
     // sent and both requests remain, oldest first.
-    assert!(hosted.answer(true, None).is_err());
+    assert_eq!(
+        hosted.answer(true, None).unwrap_err().to_string(),
+        "unsupported: Polylogue does not answer item/permissions/requestApproval requests"
+    );
     assert_eq!(hosted.requests.len(), 2);
     assert_eq!(hosted.requests.front().unwrap().0, json!(7));
     // A closed connection fails the send and keeps the request as well.
     hosted.requests.pop_front();
     let _ = hosted.connection.child.kill();
     let _ = hosted.connection.child.wait();
-    assert!(hosted.answer(true, None).is_err());
+    assert_eq!(
+        hosted.answer(true, None).unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
     assert_eq!(hosted.requests.len(), 1);
     assert!(!hosted.connection.is_running());
 }

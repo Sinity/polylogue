@@ -50,10 +50,25 @@ impl ClaudeHome {
     pub fn engine(&self, chunk: u64) -> (Engine, ArchiveLock) {
         let (archive, lock) = Archive::open_or_create(&self.root).expect("open the archive");
         (
-            Engine::new(self.config(chunk), archive, crate::stopped_attempt())
-                .expect("start the engine"),
+            Engine::new(self.config(chunk), archive).expect("start the engine"),
             lock,
         )
+    }
+
+    /// [`Self::engine`] on an archive with an installed index: a new
+    /// archive's first pass, run without sources, installs its empty
+    /// rebuild, as a daemon started before any file is found does
+    /// (docs/installing.md). Imports then parse into the installed index;
+    /// with none installed they are stored and read after the rebuild.
+    pub fn installed_engine(&self, chunk: u64) -> (Engine, ArchiveLock) {
+        let (mut engine, lock) = self.engine(chunk);
+        if engine.archive.index_build().is_some() {
+            engine.config.reads_sources = false;
+            let pass = engine.run_pass().expect("install the empty rebuild");
+            assert!(pass.errors.is_empty(), "{pass:?}");
+            engine.config.reads_sources = true;
+        }
+        (engine, lock)
     }
 
     /// A session file in the project directory.
@@ -74,13 +89,15 @@ impl ClaudeHome {
         ReadPool::open(&Archive::at(&self.root)).expect("open readers")
     }
 
-    /// Runs `read` on a new reader, again when the index was replaced under
-    /// it, as a build's install does (`StoreError::ReadIndexReplaced`).
+    /// Runs `read` on a new reader.
     pub fn read<T>(
         &self,
         read: impl Fn(&polylogue_store::Reader<'_>) -> polylogue_store::Result<T>,
     ) -> T {
-        self.reads().read_current(read).expect("read the archive")
+        self.reads()
+            .reader()
+            .and_then(|reader| read(&reader))
+            .expect("read the archive")
     }
 
     /// The index file as the archive holds it now: the private build file

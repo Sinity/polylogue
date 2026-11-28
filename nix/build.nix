@@ -80,10 +80,11 @@ let
       }
       ''
         node ${../extension}/scripts/validate-manifest.mjs
-        node ${../extension}/scripts/build.mjs --out "$out"
+        node ${../extension}/scripts/build.mjs --revision ${lib.escapeShellArg revision} --out "$out"
         mkdir -p "$out/share/polylogue/extension"
         chrome=$(jq -r '.artifacts.chrome' "$out/build-manifest.json")
         unzip -q "$out/$chrome" -d "$out/share/polylogue/extension"
+        jq -er '.chrome_extension_id' "$out/build-manifest.json" > "$out/share/polylogue/extension-id"
       '';
   checks = {
     settings = import ./checks/settings.nix { inherit pkgs; };
@@ -155,7 +156,7 @@ in
     LLVM_COV = "${toolchain}/lib/rustlib/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/bin/llvm-cov";
     LLVM_PROFDATA = "${toolchain}/lib/rustlib/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/bin/llvm-profdata";
     TZDIR = "${pkgs.tzdata}/share/zoneinfo";
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--compress-debug-sections=zlib";
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = import ./rustflags.nix;
     shellHook = ''
       # On a host that provides it, each checkout builds in its own target
       # under the shared compiler cache, seeded from a warm target of the same

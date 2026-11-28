@@ -17,10 +17,16 @@ fn check(kind: AnnotationKind, key: Option<&str>, links: &[(LinkRole, &str)]) ->
 #[test]
 fn saved_names_do_not_occupy_the_query_hash_namespace() {
     for key in ["deadbeef", "ABCDEF", "0123456789"] {
-        assert!(
-            check(AnnotationKind::SavedQuery, Some(key), &[]).is_err(),
+        assert_eq!(
+            check(AnnotationKind::SavedQuery, Some(key), &[]),
+            Err(InvalidAnnotation::Key {
+                kind: AnnotationKind::SavedQuery,
+                expected: "a name that is not entirely hexadecimal",
+            }),
             "{key}"
         );
+        let name = format!("{key}-query");
+        assert_eq!(check(AnnotationKind::SavedQuery, Some(&name), &[]), Ok(()));
     }
     for key in ["research", "cost-30d", "a saved query"] {
         check(AnnotationKind::SavedQuery, Some(key), &[]).unwrap();
@@ -62,64 +68,79 @@ fn a_new_saved_query_name_is_one_query_name_can_say() {
 
 #[test]
 fn authored_target_shapes_preserve_judgments_and_page_membership() {
-    assert!(
+    assert_eq!(
         check(
             AnnotationKind::Note,
             None,
             &[(LinkRole::About, "message:codex:m")]
-        )
-        .is_ok()
+        ),
+        Ok(())
     );
-    assert!(check(AnnotationKind::Note, None, &[]).is_err());
-    assert!(
+    assert_eq!(
+        check(AnnotationKind::Note, None, &[]),
+        Err(InvalidAnnotation::About {
+            kind: AnnotationKind::Note,
+            expected: "one or more references"
+        })
+    );
+    assert_eq!(
         check(
             AnnotationKind::Highlight,
             Some("yellow"),
             &[(LinkRole::About, "span:message:codex:m#b=0-4")]
-        )
-        .is_ok()
+        ),
+        Ok(())
     );
-    assert!(
+    assert_eq!(
         check(
             AnnotationKind::Highlight,
             Some("yellow"),
             &[(LinkRole::About, "message:codex:m")]
-        )
-        .is_err()
+        ),
+        Err(InvalidAnnotation::About {
+            kind: AnnotationKind::Highlight,
+            expected: "exactly one span"
+        })
     );
-    assert!(
+    assert_eq!(
         check(
             AnnotationKind::Title,
             None,
             &[(LinkRole::About, "session:codex:s")]
-        )
-        .is_ok()
+        ),
+        Ok(())
     );
-    assert!(
+    assert_eq!(
         check(
             AnnotationKind::Title,
             None,
             &[(LinkRole::About, "message:codex:m")]
-        )
-        .is_err()
+        ),
+        Err(InvalidAnnotation::About {
+            kind: AnnotationKind::Title,
+            expected: "exactly one session"
+        })
     );
-    assert!(
+    assert_eq!(
         check(
             AnnotationKind::Judgment,
             Some("accepted"),
             &[(LinkRole::About, "annotation:a@r1")]
-        )
-        .is_ok()
+        ),
+        Ok(())
     );
-    assert!(
+    assert_eq!(
         check(
             AnnotationKind::Judgment,
             Some("accepted"),
             &[(LinkRole::About, "annotation:a")]
-        )
-        .is_err()
+        ),
+        Err(InvalidAnnotation::About {
+            kind: AnnotationKind::Judgment,
+            expected: "exactly one annotation revision"
+        })
     );
-    assert!(
+    assert_eq!(
         check(
             AnnotationKind::Member,
             Some("reviewer"),
@@ -128,27 +149,41 @@ fn authored_target_shapes_preserve_judgments_and_page_membership() {
                 (LinkRole::MemberOf, "page:p"),
                 (LinkRole::RoleOf, "role:reviewer")
             ]
-        )
-        .is_ok()
+        ),
+        Ok(())
     );
-    assert!(
+    assert_eq!(
         check(
             AnnotationKind::Member,
             Some("reviewer"),
-            &[(LinkRole::About, "message:codex:m")]
-        )
-        .is_err()
+            &[
+                (LinkRole::About, "message:codex:m"),
+                (LinkRole::MemberOf, "page:p"),
+                (LinkRole::RoleOf, "role:reviewer")
+            ]
+        ),
+        Err(InvalidAnnotation::About {
+            kind: AnnotationKind::Member,
+            expected: "exactly one session"
+        })
     );
-    assert!(
+    assert_eq!(check(AnnotationKind::Page, Some("project"), &[]), Ok(()));
+    assert_eq!(
         check(
             AnnotationKind::Page,
             Some("project"),
             &[(LinkRole::About, "session:codex:s")]
-        )
-        .is_err()
+        ),
+        Err(InvalidAnnotation::About {
+            kind: AnnotationKind::Page,
+            expected: "no reference"
+        })
     );
-    assert!(check(AnnotationKind::Slot, None, &[(LinkRole::SlotOf, "page:p")]).is_ok());
-    assert!(
+    assert_eq!(
+        check(AnnotationKind::Slot, None, &[(LinkRole::SlotOf, "page:p")]),
+        Ok(())
+    );
+    assert_eq!(
         check(
             AnnotationKind::Comparison,
             Some("clarity"),
@@ -156,16 +191,19 @@ fn authored_target_shapes_preserve_judgments_and_page_membership() {
                 (LinkRole::About, "message:codex:a"),
                 (LinkRole::About, "message:codex:b")
             ]
-        )
-        .is_ok()
+        ),
+        Ok(())
     );
-    assert!(
+    assert_eq!(
         check(
             AnnotationKind::Comparison,
             Some("clarity"),
             &[(LinkRole::About, "message:codex:a")]
-        )
-        .is_err()
+        ),
+        Err(InvalidAnnotation::About {
+            kind: AnnotationKind::Comparison,
+            expected: "at least two references"
+        })
     );
 }
 #[test]
@@ -175,19 +213,19 @@ fn relation_shapes_allow_query_evidence_but_pin_authored_revisions() {
         (LinkRole::DerivedFrom, "result:population"),
         (LinkRole::Evidence, "query:abc"),
     ];
-    assert!(check(AnnotationKind::Finding, None, &links).is_ok());
+    assert_eq!(check(AnnotationKind::Finding, None, &links), Ok(()));
     let links = [
         (LinkRole::About, "message:codex:m"),
         (LinkRole::DerivedFrom, "annotation:rubric"),
     ];
-    assert!(matches!(
+    assert_eq!(
         check(AnnotationKind::RubricValue, Some("clarity"), &links),
         Err(InvalidAnnotation::Link {
             role: LinkRole::DerivedFrom,
-            ..
+            reference: r("annotation:rubric"),
         })
-    ));
-    assert!(
+    );
+    assert_eq!(
         check(
             AnnotationKind::RubricValue,
             Some("clarity"),
@@ -195,8 +233,8 @@ fn relation_shapes_allow_query_evidence_but_pin_authored_revisions() {
                 (LinkRole::About, "message:codex:m"),
                 (LinkRole::DerivedFrom, "annotation:rubric@r1")
             ]
-        )
-        .is_ok()
+        ),
+        Ok(())
     );
     for role in [
         LinkRole::RepliesTo,
@@ -206,7 +244,7 @@ fn relation_shapes_allow_query_evidence_but_pin_authored_revisions() {
         LinkRole::Corrects,
         LinkRole::Blocks,
     ] {
-        assert!(
+        assert_eq!(
             check(
                 AnnotationKind::Claim,
                 None,
@@ -215,38 +253,55 @@ fn relation_shapes_allow_query_evidence_but_pin_authored_revisions() {
                     (LinkRole::About, "annotation:claim@r1"),
                     (role, "annotation:claim@r1")
                 ]
-            )
-            .is_ok()
-        );
-        assert!(
-            matches!(
-                check(
-                    AnnotationKind::Claim,
-                    None,
-                    &[
-                        (LinkRole::About, "message:codex:m"),
-                        (role, "annotation:claim")
-                    ]
-                ),
-                Err(InvalidAnnotation::Link { role: refused, .. }) if refused == role
             ),
+            Ok(())
+        );
+        assert_eq!(
+            check(
+                AnnotationKind::Claim,
+                None,
+                &[
+                    (LinkRole::About, "message:codex:m"),
+                    (LinkRole::About, "annotation:claim"),
+                    (role, "annotation:claim"),
+                ]
+            ),
+            Err(InvalidAnnotation::Link {
+                role,
+                reference: r("annotation:claim")
+            }),
+            "{role:?}"
+        );
+        assert_eq!(
+            check(
+                AnnotationKind::Claim,
+                None,
+                &[
+                    (LinkRole::About, "message:codex:m"),
+                    (role, "annotation:claim@r1"),
+                ]
+            ),
+            Err(InvalidAnnotation::RelationWithoutAbout {
+                role,
+                reference: r("annotation:claim@r1")
+            }),
             "{role:?}"
         );
     }
 }
 #[test]
 fn revisions_and_withdrawals_refuse_mixed_roots() {
-    assert!(
+    assert_eq!(
         check(
             AnnotationKind::Claim,
             None,
             &[
-                (LinkRole::About, "message:codex:future"),
+                (LinkRole::About, "message:codex:m"),
                 (LinkRole::Revises, "annotation:a@left"),
                 (LinkRole::Revises, "annotation:a@right")
             ]
-        )
-        .is_ok()
+        ),
+        Ok(())
     );
     assert_eq!(
         check(
@@ -260,7 +315,7 @@ fn revisions_and_withdrawals_refuse_mixed_roots() {
         ),
         Err(InvalidAnnotation::RevisionFamilies)
     );
-    assert!(
+    assert_eq!(
         check(
             AnnotationKind::Withdrawal,
             None,
@@ -268,22 +323,41 @@ fn revisions_and_withdrawals_refuse_mixed_roots() {
                 (LinkRole::Withdraws, "annotation:family"),
                 (LinkRole::Withdraws, "alternate:translation@r1")
             ]
-        )
-        .is_ok()
+        ),
+        Ok(())
     );
     assert_eq!(
         check(AnnotationKind::Withdrawal, None, &[]),
         Err(InvalidAnnotation::NoWithdrawalTarget)
     );
-    assert!(
+    assert_eq!(
+        check(
+            AnnotationKind::Withdrawal,
+            None,
+            &[(LinkRole::Withdraws, "alternate:translation@r1")]
+        ),
+        Ok(())
+    );
+    assert_eq!(
         check(
             AnnotationKind::Withdrawal,
             None,
             &[(LinkRole::Withdraws, "alternate:translation@r1#0")]
-        )
-        .is_err()
+        ),
+        Err(InvalidAnnotation::Link {
+            role: LinkRole::Withdraws,
+            reference: r("alternate:translation@r1#0")
+        })
     );
-    assert!(
+    assert_eq!(
+        check(
+            AnnotationKind::Claim,
+            None,
+            &[(LinkRole::About, "message:codex:m")]
+        ),
+        Ok(())
+    );
+    assert_eq!(
         check(
             AnnotationKind::Claim,
             None,
@@ -291,10 +365,10 @@ fn revisions_and_withdrawals_refuse_mixed_roots() {
                 (LinkRole::About, "message:codex:m"),
                 (LinkRole::Withdraws, "annotation:a")
             ]
-        )
-        .is_err()
+        ),
+        Err(InvalidAnnotation::WithdrawalRole)
     );
-    assert!(matches!(
+    assert_eq!(
         check(
             AnnotationKind::Claim,
             None,
@@ -303,16 +377,46 @@ fn revisions_and_withdrawals_refuse_mixed_roots() {
                 (LinkRole::About, "message:codex:m")
             ]
         ),
-        Err(InvalidAnnotation::DuplicateLink { .. })
-    ));
-    assert!(check(AnnotationKind::SavedQuery, None, &[]).is_err());
-    assert!(check(AnnotationKind::SavedQuery, Some(""), &[]).is_err());
-    assert!(
+        Err(InvalidAnnotation::DuplicateLink {
+            role: LinkRole::About,
+            reference: r("message:codex:m")
+        })
+    );
+    assert_eq!(
+        check(AnnotationKind::SavedQuery, Some("research"), &[]),
+        Ok(())
+    );
+    assert_eq!(
+        check(
+            AnnotationKind::Title,
+            None,
+            &[(LinkRole::About, "session:codex:s")]
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check(AnnotationKind::SavedQuery, None, &[]),
+        Err(InvalidAnnotation::Key {
+            kind: AnnotationKind::SavedQuery,
+            expected: "nonempty"
+        })
+    );
+    assert_eq!(
+        check(AnnotationKind::SavedQuery, Some(""), &[]),
+        Err(InvalidAnnotation::Key {
+            kind: AnnotationKind::SavedQuery,
+            expected: "nonempty"
+        })
+    );
+    assert_eq!(
         check(
             AnnotationKind::Title,
             Some("unexpected"),
             &[(LinkRole::About, "session:codex:s")]
-        )
-        .is_err()
+        ),
+        Err(InvalidAnnotation::Key {
+            kind: AnnotationKind::Title,
+            expected: "absent"
+        })
     );
 }

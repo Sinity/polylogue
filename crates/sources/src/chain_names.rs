@@ -14,7 +14,8 @@
 //! - **Content names.** A message without a native ID is written as its
 //!   content name and its record's position ([`crate::content_ids`]); it is
 //!   numbered by how many earlier messages of the chain have the same
-//!   content name. A reference written the same way names the same message.
+//!   content name, after the records of each response have joined.
+//!   A reference written the same way names the same message.
 //! - **Aliases.** A parent, or the message an event follows, named through
 //!   alias rows is the nearest message the aliases lead to; an alias row's
 //!   target is stored that way too, so one lookup resolves any name.
@@ -165,20 +166,19 @@ impl<B: EarlierRows> Formed<B> {
                 self.responses
                     .insert((row.message.session.clone(), key.clone()), row.clone());
             }
-            if row.id_kind == polylogue_model::IdKind::Content
-                && let Some(name) = content_ids::settled_name(row.message.id.native().as_str())
-            {
-                self.content
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push(row.offset);
-            }
         }
         for alias in &out.aliases {
             self.aliases
                 .insert(alias.name.clone(), alias.target.clone());
         }
-        self.written.extend(written);
+        for number in written {
+            self.content
+                .entry(number.name.clone())
+                .or_default()
+                .push(number.source_start);
+            self.written
+                .insert((number.name, number.written_at), number.occurrence);
+        }
         Ok(())
     }
 }
@@ -228,8 +228,13 @@ impl<B: EarlierRows> EarlierRows for Formed<B> {
     }
 }
 
-/// Each content name and position as written, with the number it was given.
-pub type Numbers = Vec<((String, u64), u64)>;
+/// A message given a new occurrence number in this step.
+pub struct Numbered {
+    name: String,
+    written_at: u64,
+    source_start: u64,
+    occurrence: u64,
+}
 
 /// Settles the chain-local names of one step's rows against the chain's
 /// earlier rows. Returns each content name and position as written with the
@@ -237,9 +242,9 @@ pub type Numbers = Vec<((String, u64), u64)>;
 pub fn settle<E>(
     out: &mut Output,
     earlier: &mut dyn EarlierRows<Error = E>,
-) -> Result<Numbers, SettleError<E>> {
-    let written = number_content(out, earlier)?;
+) -> Result<Vec<Numbered>, SettleError<E>> {
     join(out, earlier)?;
+    let written = number_content(out, earlier)?;
     let mut seen = std::collections::HashSet::new();
     out.links.retain(|link| seen.insert(link.clone()));
     dedup(&mut out.prefix_copies);
@@ -251,7 +256,7 @@ pub fn settle<E>(
 fn number_content<E>(
     out: &mut Output,
     earlier: &mut dyn EarlierRows<Error = E>,
-) -> Result<Numbers, SettleError<E>> {
+) -> Result<Vec<Numbered>, SettleError<E>> {
     let mut next: HashMap<String, u64> = HashMap::new();
     let mut given: HashMap<MessageId, MessageId> = HashMap::new();
     let mut written = Vec::new();
@@ -269,24 +274,45 @@ fn number_content<E>(
         };
         let id = content_ids::numbered(row.message.id.origin().as_str(), &name, *number)
             .ok_or("a content name does not form an ID")?;
-        written.push(((name, position), *number));
+        written.push(Numbered {
+            name,
+            written_at: position,
+            source_start: row.offset,
+            occurrence: *number,
+        });
         *number += 1;
         given.insert(std::mem::replace(&mut row.message.id, id.clone()), id);
+    }
+    // A response part's provisional name identifies its record, not
+    // another occurrence of the message. Keep it as an alias key for the
+    // next step and rename any references to it to the message's ID.
+    for alias in &out.aliases {
+        if content_ids::as_written(&alias.name).is_some()
+            && let Some(target) = &alias.target
+        {
+            given.insert(
+                alias.name.clone(),
+                given.get(target).unwrap_or(target).clone(),
+            );
+        }
     }
     let mut rename = |id: &mut MessageId| -> Result<(), SettleError<E>> {
         let Some((name, position)) = content_ids::as_written(id) else {
             return Ok(());
         };
-        let settled = match given.get(id) {
-            Some(settled) => settled.clone(),
-            None => content_ids::numbered(
+        let settled = if let Some(settled) = given.get(id) {
+            settled.clone()
+        } else if let Some(Some(target)) = earlier.alias(id).map_err(SettleError::Lookup)? {
+            target
+        } else {
+            content_ids::numbered(
                 id.origin().as_str(),
                 name,
                 earlier
                     .content_before(name, position)
                     .map_err(SettleError::Lookup)?,
             )
-            .ok_or("a content name does not form an ID")?,
+            .ok_or("a content name does not form an ID")?
         };
         *id = settled;
         Ok(())
@@ -331,7 +357,6 @@ fn number_content<E>(
         rename(&mut member.message)?;
     }
     for alias in &mut out.aliases {
-        rename(&mut alias.name)?;
         if let Some(target) = &mut alias.target {
             rename(target)?;
         }
@@ -445,6 +470,26 @@ fn join<E>(
             }
             Stated::Message(index) => {
                 let row = &mut out.messages[index];
+                if row.response.is_some()
+                    && row.id_kind == polylogue_model::IdKind::Native
+                    && row.message.id.origin().as_str() == "claude-code"
+                    && (sessions.contains_key(&row.message.id)
+                        || earlier
+                            .session_of(&row.message.id)
+                            .map_err(SettleError::Lookup)?
+                            .is_some()
+                        || earlier
+                            .alias(&row.message.id)
+                            .map_err(SettleError::Lookup)?
+                            .flatten()
+                            .is_some())
+                {
+                    // A response key ties together distinct record UUIDs.
+                    // A repeated UUID already supplied its own blocks.
+                    removed[index] = true;
+                    reordered = true;
+                    continue;
+                }
                 if let Some(parent) = row.message.parent.take() {
                     row.message.parent = resolve(&names, earlier, parent)?;
                 }

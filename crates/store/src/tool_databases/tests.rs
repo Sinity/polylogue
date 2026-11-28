@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Batch, Change, ParseStep, ReadPool, Writer, staging::PreparedBatch};
+use crate::{Batch, Change, ParsePart, ReadPool, Writer, staging::PreparedBatch};
 
 struct Test {
     dir: tempfile::TempDir,
@@ -18,6 +18,8 @@ impl Test {
         Connection::open(&db).unwrap().execute_batch(sql).unwrap();
         let (archive, lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
         let writer = Writer::start(&archive).unwrap();
+        // A new archive's first index is its empty rebuild, installed.
+        crate::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
         Self {
             observation: Observation {
                 machine: "test-machine".into(),
@@ -61,7 +63,7 @@ impl Test {
                 let first = length == 0;
                 let from = length;
                 length += bytes.len() as u64;
-                let mut parse = ParseStep::new(
+                let mut parse = ParsePart::new(
                     polylogue_model::Output::default(),
                     polylogue_model::RecordCounts::default(),
                     from..length,
@@ -106,11 +108,11 @@ impl Test {
     fn lines(&self) -> Vec<Value> {
         let pool = ReadPool::open(&self.archive).unwrap();
         let reader = pool.reader().unwrap();
-        let p = reader.input_progress(&self.input.id).unwrap().unwrap();
+        let p = reader.latest_chain(&self.input.id).unwrap().unwrap();
         let bytes = reader
-            .stored_chain(&self.input.id, p.chain, p.length)
+            .stored_chain(&self.input.id, p.chain, p.stored)
             .unwrap()
-            .read_range(&self.archive.blobs().unwrap(), 0, p.length)
+            .read_range(&self.archive.blobs().unwrap(), 0, p.stored)
             .unwrap();
         String::from_utf8(bytes)
             .unwrap()
@@ -438,7 +440,7 @@ fn an_invalid_comparison_position_does_not_change_row_hashes() {
     let conn = Connection::open(t.archive.index_db()).unwrap();
     let (pk, before): (i64, Vec<u8>) = conn
         .query_row(
-            "SELECT input_pk,hash FROM tool_row WHERE tbl='items'",
+            "SELECT input_pk,hash FROM tool_row WHERE table_name='items'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -456,9 +458,11 @@ fn an_invalid_comparison_position_does_not_change_row_hashes() {
         matches!(update.write(&conn,pk), Err(crate::StoreError::StoredValue { column: None, reason }) if reason == "negative database comparison length")
     );
     let after: Vec<u8> = conn
-        .query_row("SELECT hash FROM tool_row WHERE tbl='items'", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT hash FROM tool_row WHERE table_name='items'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(before, after);
 }

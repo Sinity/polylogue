@@ -72,9 +72,71 @@ fn a_session_without_a_title_is_named_by_its_first_prompt() {
         prose("a", 1, 1_000, "\n  Fix the flaky crash test\nplease"),
     );
     assert_eq!(
-        one(&w, "SELECT title, derived_title FROM session"),
-        json!({"title": null, "derived_title": "Fix the flaky crash test"})
+        one(&w, "SELECT title, prompt_title FROM session"),
+        json!({"title": null, "prompt_title": "Fix the flaky crash test"})
     );
+}
+
+#[test]
+fn the_first_prompt_still_decides_the_title_after_a_checkpoint() {
+    for first in [
+        None,
+        Some("<fork-boilerplate>Continue the work</fork-boilerplate>"),
+    ] {
+        let mut before = bash("a", 1, 1_000, "true", true, "");
+        if let Some(first) = first {
+            before.extend(prose("a", 2, 2_000, first));
+        }
+        let after = prose("a", 3, 3_000, "The next prompt");
+        let mut resumed = WriterArchive::new();
+        resumed.write("a", before.clone());
+        assert!(!resumed.rows("SELECT rows FROM summary_resume").is_empty());
+        resumed.restart();
+        resumed.write("a", after.clone());
+
+        let mut uninterrupted = WriterArchive::new();
+        before.extend(after);
+        uninterrupted.write("a", before);
+        let expected = if first.is_none() {
+            json!({"prompt_title": "The next prompt"})
+        } else {
+            json!({"prompt_title": null})
+        };
+        assert_eq!(
+            one(&uninterrupted, "SELECT prompt_title FROM session"),
+            expected
+        );
+        assert_eq!(one(&resumed, "SELECT prompt_title FROM session"), expected);
+    }
+}
+
+#[test]
+fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
+    let mut w = WriterArchive::new();
+    w.write(
+        "a",
+        prose("a", 1, 1_000, "<fork-boilerplate>Resume</fork-boilerplate>"),
+    );
+    w.write("a", prose("a", 2, 2_000, "A later prompt"));
+    let conn =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    // A version-seven fold could forget the untitled prompt at a checkpoint.
+    conn.execute_batch(
+        "UPDATE summary_resume SET state=CAST(json_set(CAST(state AS TEXT),'$.title',NULL) AS BLOB);
+         UPDATE summary_state SET version='7' WHERE name='title';
+         UPDATE meta SET value=json_set(value,'$.title','7') WHERE key='summary_versions';
+         UPDATE session SET prompt_title='A later prompt';",
+    )
+    .unwrap();
+    drop(conn);
+
+    w.restart();
+    assert_eq!(w.writer.derive().unwrap(), 1);
+    assert_eq!(
+        one(&w, "SELECT prompt_title FROM session"),
+        json!({"prompt_title": null})
+    );
+    assert_eq!(w.writer.derive().unwrap(), 0);
 }
 
 #[test]
@@ -282,7 +344,7 @@ fn forked_subagent(w: &mut WriterArchive, description: Option<&str>) {
         links: vec![polylogue_model::Link {
             kind: polylogue_model::LinkKind::Spawn,
             copies_prefix: true,
-            how: None,
+            reason: None,
             parent: sid("parent"),
             child,
             branch_point: Some(polylogue_model::MessageId::parse("claude-code:parent-p1").unwrap()),
@@ -312,9 +374,9 @@ fn a_display_title_without_a_prose_prompt_is_unknown() {
         assert_eq!(
             one(
                 &w,
-                "SELECT derived_title FROM session WHERE id = 'claude-code:agent-fork'"
+                "SELECT prompt_title FROM session WHERE id = 'claude-code:agent-fork'"
             ),
-            json!({"derived_title": null})
+            json!({"prompt_title": null})
         );
     }
 }
@@ -709,7 +771,7 @@ fn a_held_derivation_does_not_hold_parse_commits() {
     let title = |id: &str| -> Option<String> {
         index()
             .query_row(
-                "SELECT derived_title FROM session WHERE id = ?1",
+                "SELECT prompt_title FROM session WHERE id = ?1",
                 [format!("claude-code:{id}")],
                 |r| r.get(0),
             )
@@ -930,11 +992,11 @@ fn a_call_lookup_reads_no_line_of_its_session() {
     let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     for (sql, wanted) in [
         (
-            "SELECT seq FROM transcript_call WHERE session_pk = ?1 AND call_id = ?2 ORDER BY seq",
+            "SELECT position FROM transcript_call WHERE session_pk = ?1 AND call_id = ?2 ORDER BY position",
             "SEARCH transcript_call USING PRIMARY KEY (session_pk=? AND call_id=?)",
         ),
         (
-            "SELECT c.call_id, c.seq, c.class
+            "SELECT c.call_id, c.position, c.class
              FROM json_each(?2) j CROSS JOIN transcript_call c
              WHERE c.session_pk = ?1 AND c.call_id = j.value",
             "SEARCH c USING PRIMARY KEY (session_pk=? AND call_id=?)",
@@ -953,4 +1015,48 @@ fn a_call_lookup_reads_no_line_of_its_session() {
             "{plan:?}"
         );
     }
+}
+
+/// A run streams the session's rows and keeps states that do not grow with
+/// the session: folding from the first row across 100 Git commits keeps
+/// states of the same size near the end as near the start
+/// (the links found are written, not carried in the state).
+#[test]
+fn a_run_from_the_first_row_keeps_states_flat_in_the_rows() {
+    let mut w = WriterArchive::new();
+    let mut messages = Vec::new();
+    for n in 0..2_000u32 {
+        let at = 1_000 + i64::from(n) * 20;
+        if n % 20 == 0 {
+            messages.extend(bash(
+                "s",
+                n,
+                at,
+                &format!("git commit -m step{n}"),
+                true,
+                &format!("[main {:07x}] step", 0x1000000 + n),
+            ));
+        } else {
+            messages.extend(prose("s", n, at, "a question"));
+        }
+    }
+    w.write_underived("s", messages);
+    let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    crate::sql_functions::register(&index).unwrap();
+    let pk: i64 = index
+        .query_row(
+            "SELECT pk FROM session WHERE id = 'claude-code:s'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let run = super::fold::Run { conn: &index }
+        .session(pk, &super::Key::start())
+        .unwrap();
+    assert!(run.read >= 2_000, "{}", run.read);
+    let sizes: Vec<usize> = run.kept.iter().map(|k| k.state.len()).collect();
+    let (early, late) = (sizes[0], sizes[sizes.len() - 2]);
+    // Counters gain digits; nothing is held per row or per commit.
+    assert!(late <= early + 64, "a state of {early} bytes became {late}");
+    assert_eq!(run.output.links.unwrap().commits().len(), 100);
 }

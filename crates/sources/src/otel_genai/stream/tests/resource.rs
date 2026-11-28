@@ -15,7 +15,7 @@ impl Read for Spans {
             let bytes = match self.next {
                 0 => br#"{"resourceSpans":[{"scopeSpans":[{"spans":["#.to_vec(),
                 1..=12_000 => format!(
-                    "{}{{\"spanId\":\"{}\",\"name\":\"{}\"}}",
+                    "{}{{\"traceId\":\"synthetic\",\"spanId\":\"{}\",\"name\":\"{}\"}}",
                     if self.next == 1 { "" } else { "," },
                     self.next,
                     "x".repeat(2048)
@@ -61,6 +61,7 @@ fn many_spans_scan_with_one_record_buffer() {
     let (stats, refused) = scan(&mut input, &mut sink).unwrap();
     assert_eq!(refused, 0);
     assert_eq!(sink.accepted, 12_000);
+    assert_eq!(sink.metadata, 12_000);
     assert_eq!(stats.elements, 12_000);
     assert!(stats.peak_element_bytes < 4500, "{stats:?}");
     let growth = peak().saturating_sub(before);

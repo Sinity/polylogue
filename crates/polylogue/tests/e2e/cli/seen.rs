@@ -39,20 +39,23 @@ fn pipe_file_and_finite_stream_do_not_mark_but_explicit_pager_does() {
     let displayed = env
         .command()
         .env("PAGER", "cat")
-        .args([
-            target,
-            "read",
-            "--view",
-            "context",
-            "--at",
-            "claude-code:u2",
-            "--to",
-            "pager",
-        ])
+        .args([target, "read", "--to", "pager"])
         .output()
         .unwrap();
     assert!(displayed.status.success(), "{displayed:?}");
     assert_eq!(count(&env), 1);
+    // What the session appends after the displayed reading is its remainder.
+    let mut capture = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("home/.claude/projects/-pager/pager.jsonl"))
+        .unwrap();
+    capture
+        .write_all(line("u4", "pager", "fourth marker delta").as_bytes())
+        .unwrap();
+    drop(capture);
+    wait_status(&env, |status| {
+        status["store"]["messages"] == 4 && status["store"]["search_pending"] == 0
+    });
     let after = cli(
         &env,
         &[
@@ -62,7 +65,7 @@ fn pipe_file_and_finite_stream_do_not_mark_but_explicit_pager_does() {
     let after = read_page(json(&after));
     let mut text = super::read_current::Items::default();
     text.push(&after);
-    assert_eq!(text.text(), "second marker betathird marker gamma");
+    assert_eq!(text.text(), "fourth marker delta");
     let file_after = dir.path().join("after.json");
     let out = cli(
         &env,
@@ -82,7 +85,7 @@ fn pipe_file_and_finite_stream_do_not_mark_but_explicit_pager_does() {
         serde_json::from_slice(&std::fs::read(file_after).unwrap()).unwrap();
     let mut items = super::read_current::Items::default();
     items.push_document(&document);
-    assert_eq!(items.text(), "second marker betathird marker gamma");
+    assert_eq!(items.text(), "fourth marker delta");
     assert_eq!(
         count(&env),
         1,
@@ -99,9 +102,166 @@ fn pipe_file_and_finite_stream_do_not_mark_but_explicit_pager_does() {
     items.push(&again);
     assert_eq!(
         items.text(),
-        "second marker betathird marker gamma",
+        "fourth marker delta",
         "export must leave the accepted mark unchanged"
     );
+}
+
+#[test]
+fn raw_bundle_after_seen_exports_matching_source_records() {
+    use polylogue_model::{bundle::Record, read::ItemKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _daemon) = super::read_pages::three_prompts(dir.path());
+    let target = "session:claude-code:pager";
+    let displayed = env
+        .command()
+        .env("PAGER", "cat")
+        .args([target, "read", "--to", "pager"])
+        .output()
+        .unwrap();
+    assert!(displayed.status.success(), "{displayed:?}");
+    assert_eq!(count(&env), 1);
+
+    let message = line("u4", "pager", "new raw message");
+    let event = json!({
+        "type":"system", "subtype":"turn_duration", "uuid":"duration",
+        "sessionId":"pager", "timestamp":"2026-03-01T10:00:01Z", "durationMs":12
+    });
+    let mut capture = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("home/.claude/projects/-pager/pager.jsonl"))
+        .unwrap();
+    writeln!(capture, "{}{event}", message).unwrap();
+    drop(capture);
+    wait_status(&env, |status| {
+        status["store"]["messages"] == 4 && status["store"]["search_pending"] == 0
+    });
+
+    let first = cli(
+        &env,
+        &[
+            "--json", target, "read", "--view", "raw", "--from", "seen", "--budget", "1",
+        ],
+    );
+    assert!(first.status.success(), "{first:?}");
+    let mut page = read_page(json(&first));
+    let mut presented = Vec::new();
+    let position = page.snapshot.read_position.clone();
+    let mut finished = false;
+    for _ in 0..10 {
+        let has_next = page.document.footer.next.is_some();
+        assert!(
+            !has_next || !page.document.items.is_empty(),
+            "a raw page skipped an invisible block"
+        );
+        presented.extend(
+            page.document
+                .items
+                .into_iter()
+                .filter_map(|item| match item.kind {
+                    ItemKind::Raw { record } => Some((record.reference, record.bytes)),
+                    _ => None,
+                }),
+        );
+        let Some(next) = page.document.footer.next else {
+            finished = true;
+            break;
+        };
+        let answer = follow(&env, &next);
+        assert_eq!(answer.exit_code(), 0, "{answer:?}");
+        page = read_page(answer.value().unwrap().clone());
+    }
+    assert!(finished, "the raw continuation reached the end");
+    assert_eq!(presented.len(), 2);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&presented[0].1).unwrap(),
+        serde_json::from_str::<Value>(&message).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&presented[1].1).unwrap(),
+        event
+    );
+
+    let stream_path = dir.path().join("raw-after-seen.json");
+    let streamed = cli(
+        &env,
+        &[
+            target,
+            "read",
+            "--view",
+            "raw",
+            "--from",
+            "seen",
+            "--format",
+            "json",
+            "--to",
+            stream_path.to_str().unwrap(),
+        ],
+    );
+    assert!(streamed.status.success(), "{streamed:?}");
+    let stream: polylogue_model::read::ReadDocument =
+        serde_json::from_slice(&std::fs::read(&stream_path).unwrap()).unwrap();
+    let raw_stream: Vec<_> = stream
+        .items
+        .into_iter()
+        .filter_map(|item| match item.kind {
+            ItemKind::Raw { record } => Some((record.reference, record.bytes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(raw_stream, presented);
+
+    let destination = format!("{}/raw-after-seen/", dir.path().display());
+    let exported = cli(
+        &env,
+        &[
+            target,
+            "read",
+            "--view",
+            "raw",
+            "--from",
+            "seen",
+            "--to",
+            &destination,
+        ],
+    );
+    assert!(exported.status.success(), "{exported:?}");
+    let destination = Path::new(&destination);
+    let Record::Manifest(manifest) =
+        serde_json::from_slice(&std::fs::read(destination.join("manifest.json")).unwrap()).unwrap()
+    else {
+        panic!("the directory bundle has its own manifest");
+    };
+    manifest.validate().unwrap();
+    assert_eq!((manifest.counts.messages, manifest.counts.events), (1, 1));
+    assert_eq!(
+        manifest.read_position.index_instance,
+        position.index_instance
+    );
+    let records = std::fs::read_to_string(destination.join("records.jsonl")).unwrap();
+    let source: Vec<_> = records
+        .lines()
+        .map(|line| serde_json::from_str::<Record>(line).unwrap())
+        .filter(|record| matches!(record, Record::Message(_) | Record::Event(_)))
+        .collect();
+    assert_eq!(
+        source
+            .iter()
+            .map(|record| record.reference().unwrap())
+            .collect::<Vec<_>>(),
+        presented
+            .iter()
+            .map(|(reference, _)| reference.as_str())
+            .collect::<Vec<_>>(),
+    );
+    let Record::Message(message) = &source[0] else {
+        panic!("message leads the selected activity")
+    };
+    message.validate().unwrap();
+    assert_eq!(message.message.text(), "new raw message");
+    assert_eq!(message.block_ordinals, [0]);
+    assert_eq!(count(&env), 1);
 }
 
 #[test]
@@ -140,12 +300,18 @@ fn actual_mcp_returned_page_marks_and_from_seen_reads_the_remainder() {
             serde_json::from_value(reply["result"]["structuredContent"].clone()).unwrap();
         read_page(answer.value().unwrap().clone())
     };
-    let first = read(request(
-        json!({"verb":"read", "view":"context", "at":"claude-code:u2", "budget":100000}),
+    // One item a page, until the first message is shown whole; each page
+    // the MCP call returns is displayed.
+    let mut page = read(request(
+        json!({"verb":"read", "budget":1, "hide":["annotations"]}),
     ));
     let mut text = super::read_current::Items::default();
-    text.push(&first);
-    assert_eq!(text.text(), "opening question");
+    text.push(&page);
+    while text.text() != "opening question" {
+        let next = page.document.footer.next.expect("a next page");
+        page = read(next.request);
+        text.push(&page);
+    }
     assert_eq!(count(&env), 1);
     let mut page = read(request(
         json!({"verb":"read", "from":"seen", "budget":100000}),

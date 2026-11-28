@@ -2,12 +2,70 @@ use super::*;
 use crate::fixture::writer::{WriterArchive, bash, prose};
 
 #[test]
+fn trace_shows_matching_stored_bytes_without_inventing_a_reading() {
+    let mut archive = WriterArchive::new();
+    archive.write("trace", prose("trace", 1, 1, "first"));
+    for (chain, bytes) in [(2, b"rx"), (3, b"xz"), (4, b"ry")] {
+        let mut capture = crate::fixture::writer::step(
+            "input-trace",
+            "claude-code",
+            "/p/trace",
+            Default::default(),
+            0,
+            0,
+        );
+        capture.change = crate::Change::Rewritten;
+        capture.parse.clear();
+        capture.length = bytes.len() as u64;
+        let prepared = archive.archive.prepare_bytes(bytes.as_slice()).unwrap();
+        let stored = archive.writer.store_bytes(prepared, capture).unwrap();
+        assert_eq!(stored.chain, chain);
+    }
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let card = reader
+        .record_chain(&Reference::parse("message:claude-code:trace-p1").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        card.chain.last(),
+        Some(&ChainStep::MatchingInputBytes {
+            input: "input-trace".into(),
+            chains: vec![2, 4],
+            start: 0,
+            end: 1,
+        })
+    );
+    assert_eq!(
+        card.chain
+            .iter()
+            .filter(|step| matches!(step, ChainStep::ReaderVersion { .. }))
+            .count(),
+        1
+    );
+    for chain in [1, 2, 4] {
+        assert_eq!(
+            reader
+                .stored_range(
+                    "input-trace",
+                    chain,
+                    0,
+                    1,
+                    &archive.archive.blob_reader().unwrap()
+                )
+                .unwrap(),
+            b"r"
+        );
+    }
+}
+
+#[test]
 fn trace_maps_a_record_across_every_stored_extent() {
     let mut archive = WriterArchive::new();
     archive.write("trace", prose("trace", 1, 1, "first"));
     archive.write("trace", prose("trace", 2, 2, "second"));
     let index = Connection::open(archive.archive.index_db()).unwrap();
-    index.execute("UPDATE message_parse SET source_start=1,source_end=3 WHERE message_id='claude-code:trace-p1'",[]).unwrap();
+    index.execute("UPDATE message_parse SET source_start=1,source_length=2 WHERE message_id='claude-code:trace-p1'",[]).unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
     let card = reader
@@ -54,9 +112,9 @@ fn trace_states_a_record_beyond_the_reader_checkpoint() {
     archive.write("trace", prose("trace", 1, 1, "first"));
     archive.write("trace", prose("trace", 2, 2, "second"));
     let index = Connection::open(archive.archive.index_db()).unwrap();
-    index.execute("UPDATE message_parse SET source_start=1,source_end=3 WHERE message_id='claude-code:trace-p1'",[]).unwrap();
+    index.execute("UPDATE message_parse SET source_start=1,source_length=2 WHERE message_id='claude-code:trace-p1'",[]).unwrap();
     for (parsed_upto, covered) in [(3_i64, true), (2, false)] {
-        index.execute("UPDATE parse_state SET parsed_upto=?1 WHERE input_pk=(SELECT pk FROM input_ref WHERE id='input-trace')",[parsed_upto]).unwrap();
+        index.execute("UPDATE parse_state SET parsed_to=?1 WHERE input_pk=(SELECT pk FROM input_ref WHERE id='input-trace')",[parsed_upto]).unwrap();
         let pool = crate::ReadPool::open(&archive.archive).unwrap();
         let reader = pool.reader().unwrap();
         let card = reader
@@ -96,8 +154,13 @@ fn trace_preserves_missing_range_and_checks_block_span_and_call_identity() {
         );
     }
     let index = Connection::open(archive.archive.index_db()).unwrap();
-    index.execute("UPDATE message_parse SET source_end=source_start WHERE message_id='claude-code:trace-p1'",[]).unwrap();
-    index.execute("UPDATE parse_state SET parse_version='' WHERE input_pk=(SELECT pk FROM input_ref WHERE id='input-trace')",[]).unwrap();
+    index
+        .execute(
+            "UPDATE message_parse SET source_length=0 WHERE message_id='claude-code:trace-p1'",
+            [],
+        )
+        .unwrap();
+    index.execute("DELETE FROM parse_state WHERE input_pk=(SELECT pk FROM input_ref WHERE id='input-trace')",[]).unwrap();
     let reader = pool.reader().unwrap();
     let card = reader
         .record_chain(&Reference::parse("message:claude-code:trace-p1").unwrap())
@@ -188,8 +251,8 @@ fn trace_states_when_the_reader_checkpoint_stops_before_the_record() {
     archive.write("trace", prose("trace", 1, 1, "first"));
     archive.write("trace", prose("trace", 2, 2, "second"));
     let index = Connection::open(archive.archive.index_db()).unwrap();
-    index.execute("UPDATE message_parse SET source_start=1,source_end=3 WHERE message_id='claude-code:trace-p1'",[]).unwrap();
-    index.execute("UPDATE parse_state SET parsed_upto=0 WHERE input_pk=(SELECT pk FROM input_ref WHERE id='input-trace')",[]).unwrap();
+    index.execute("UPDATE message_parse SET source_start=1,source_length=2 WHERE message_id='claude-code:trace-p1'",[]).unwrap();
+    index.execute("UPDATE parse_state SET parsed_to=0 WHERE input_pk=(SELECT pk FROM input_ref WHERE id='input-trace')",[]).unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
     let card = reader

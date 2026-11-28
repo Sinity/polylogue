@@ -341,8 +341,8 @@ impl ShowProfile {
             tools: options.tools(),
             thinking: options.thinking(),
             harness: options.harness(),
-            branches: options.branches,
-            output_lines: options.output_lines,
+            branches: options.branches(),
+            output_lines: options.output_lines(),
         }
     }
 
@@ -388,13 +388,11 @@ impl ShowProfile {
                 _ => None,
             };
         }
-        // A raw reading shows each message's stored record once, at its
-        // header; its blocks count toward the page by their size.
+        // A raw reading shows one item per message or event. A message's
+        // individual blocks neither display nor take up their own slots.
         if self.view == View::Raw {
-            return Some(match entry.kind {
-                EntryKind::Header | EntryKind::Event => entry.tokens_line,
-                _ => entry.tokens_full,
-            });
+            return matches!(entry.kind, EntryKind::Header | EntryKind::Event)
+                .then_some(entry.tokens_line);
         }
         // A collapsed harness message is its header and one line of its text.
         if entry.written_by == WrittenBy::Harness

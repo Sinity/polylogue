@@ -3,7 +3,9 @@
 //! a build fills them on separate threads. They live in one directory under
 //! the archive root, named by the index's meta `search_files`: renaming the
 //! index file (building, installing, setting aside) never moves them, and the
-//! name commits with the index. A directory leaves after its index file;
+//! name commits with the index. A completed build checks that each file
+//! has its search set's identity and the number matching its name.
+//! A directory leaves after its index file;
 //! one left by a crash between the two is removed at the next open
 //! ([`sweep`]).
 //!
@@ -24,6 +26,7 @@ pub(crate) const SCHEMA: &str = include_str!("../schema/search.sql");
 
 /// The meta key naming an index's directory of full-text files.
 const META: &str = "search_files";
+const ID: &str = "search_set";
 
 /// The value of [`META`] for an index held in memory: its files are
 /// in-memory databases attached to its one connection.
@@ -40,10 +43,10 @@ pub(crate) fn schema(n: usize) -> String {
 }
 
 /// The archive root of an index file: index files live in the root or in
-/// its build directory.
+/// its rebuild's directory.
 fn root_of(index: &Path) -> Option<&Path> {
     let parent = index.parent()?;
-    if parent.file_name() == Some(std::ffi::OsStr::new(crate::archive::index_build::DIR)) {
+    if parent.file_name() == Some(std::ffi::OsStr::new(crate::index::file::DIR)) {
         parent.parent()
     } else {
         Some(parent)
@@ -85,32 +88,47 @@ pub(crate) fn paths(conn: &Connection) -> Result<Option<Vec<PathBuf>>> {
 }
 
 fn paths_in(index: &Path, name: &str) -> Result<Vec<PathBuf>> {
+    if !valid_name(name) {
+        return Err(StoreError::stored_data(
+            "the index names an invalid full-text directory",
+        ));
+    }
     let root = root_of(index)
         .ok_or_else(|| StoreError::Invalid("an index file has no directory".into()))?;
     let dir = root.join(name);
     Ok((0..FILES).map(|n| dir.join(format!("{n}.db"))).collect())
 }
 
+fn valid_name(name: &str) -> bool {
+    name.strip_prefix("search-")
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 /// Names and creates the full-text files of a new index, in the transaction
 /// that creates its schema. A build's files keep a rollback journal until
 /// the build ends, when they switch to WAL with the index
-/// ([`crate::archive::index_build::finish`]); any other index's files are in
+/// ([`crate::archive::index_build::ready`]); any other index's files are in
 /// WAL from the start.
 pub(crate) fn create(conn: &Connection, building: bool) -> Result<()> {
     let Some(index) = main_path(conn) else {
         crate::meta_set(conn, META, IN_MEMORY)?;
         return Ok(());
     };
-    let name = format!("search-{}", uuid::Uuid::now_v7().simple());
+    let id = uuid::Uuid::now_v7().simple().to_string();
+    let name = format!("search-{id}");
     let files = paths_in(&index, &name)?;
     let dir = files[0].parent().expect("a file in the directory");
     std::fs::create_dir(dir)?;
-    for path in &files {
+    for (number, path) in files.iter().enumerate() {
         let file = Connection::open(path)?;
         if !building {
             file.pragma_update(None, "journal_mode", "wal")?;
         }
         file.execute_batch(SCHEMA)?;
+        file.execute(
+            "INSERT INTO search_file(id, number) VALUES (?1, ?2)",
+            rusqlite::params![id, number],
+        )?;
         drop(file);
         std::fs::File::open(path)?.sync_all()?;
     }
@@ -118,7 +136,31 @@ pub(crate) fn create(conn: &Connection, building: bool) -> Result<()> {
     if let Some(root) = dir.parent() {
         std::fs::File::open(root)?.sync_all()?;
     }
+    crate::meta_set(conn, ID, &id)?;
     crate::meta_set(conn, META, &name)?;
+    Ok(())
+}
+
+/// Checks the files attached to an index against the set it created.
+/// The set can move without changing identity.
+pub(crate) fn verify_identity(conn: &Connection) -> Result<()> {
+    let id = crate::meta_get(conn, ID)?
+        .ok_or_else(|| StoreError::stored_data("the index names no full-text set"))?;
+    for number in 0..FILES {
+        let schema = schema(number);
+        let valid: bool = conn.scalar(
+            &format!(
+                "SELECT count(*) = 1 AND coalesce(min(id = ?1 AND number = ?2), 0)
+                      FROM {schema}.search_file"
+            ),
+            rusqlite::params![id, number],
+        )?;
+        if !valid {
+            return Err(StoreError::stored_data(format!(
+                "full-text file {number} does not belong at that position in the index"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -150,9 +192,9 @@ pub(crate) fn attach(conn: &Connection) -> Result<()> {
         let index = main_path(conn)
             .ok_or_else(|| StoreError::Invalid("an index in memory names files on disk".into()))?;
         for (n, path) in paths_in(&index, &name)?.into_iter().enumerate() {
-            if !path.is_file() {
-                return Err(StoreError::Invalid(format!(
-                    "the index's full-text file {} is missing",
+            if !std::fs::metadata(&path)?.is_file() {
+                return Err(StoreError::stored_data(format!(
+                    "the index's full-text path {} is not a file",
                     path.display()
                 )));
             }
@@ -175,50 +217,14 @@ fn in_schema(sql: &str, schema: &str) -> String {
     .replace("INSERT INTO ", &format!("INSERT INTO {schema}."))
 }
 
-/// The full-text files the index file at `index` names, read without
-/// attaching anything; `None` for a file that is not an index on disk.
-pub(crate) fn named_on_disk(index: &Path) -> Option<Vec<PathBuf>> {
-    let name = name_on_disk(index)?;
-    paths_in(index, &name).ok()
-}
-
-/// Removes the directory holding `files`, once their index file is gone.
-pub(crate) fn remove(files: &[PathBuf]) -> Result<()> {
-    let Some(dir) = files.first().and_then(|file| file.parent()) else {
-        return Ok(());
-    };
-    match std::fs::remove_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// The directory an index file names, read without attaching anything.
-fn name_on_disk(index: &Path) -> Option<String> {
-    if !index.is_file() {
-        return None;
-    }
-    let conn = Connection::open_with_flags(
-        index,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    conn.busy_timeout(crate::archive::BUSY_TIMEOUT).ok()?;
-    named(&conn).ok().flatten().filter(|name| name != IN_MEMORY)
-}
-
 /// Removes the directories of full-text files under `root` that no index
 /// file names: left by a crash between removing an index and its files, or
 /// by a build that failed before its schema committed. The caller holds the
 /// archive lock. Index files are `index*.db` in the root (`index.db`) and the build directory's files; no other store
-/// is opened. Nothing is removed when an index file cannot be read.
+/// is opened. A busy or unreadable index defers collection to the next open.
 pub(crate) fn sweep(root: &Path) -> Result<()> {
     let mut named = std::collections::HashSet::new();
-    for dir in [
-        root.to_path_buf(),
-        root.join(crate::archive::index_build::DIR),
-    ] {
+    for dir in [root.to_path_buf(), root.join(crate::index::file::DIR)] {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -238,7 +244,7 @@ pub(crate) fn sweep(root: &Path) -> Result<()> {
                 )
                 .map_err(StoreError::from)
                 .and_then(|conn| {
-                    conn.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+                    conn.busy_timeout(crate::index::file::INSPECTION_WAIT)?;
                     self::named(&conn)
                 }) {
                     Ok(Some(name)) => {
@@ -253,7 +259,7 @@ pub(crate) fn sweep(root: &Path) -> Result<()> {
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("search-") && entry.file_type()?.is_dir() && !named.contains(&name) {
+        if valid_name(&name) && entry.file_type()?.is_dir() && !named.contains(&name) {
             match std::fs::remove_dir_all(entry.path()) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

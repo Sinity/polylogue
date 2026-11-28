@@ -39,13 +39,64 @@ fn extent_writer_refuses_stale_append_without_replacing_prefix() {
     assert_eq!(stored_bytes(&w), b"abcdefghi");
 }
 
+#[test]
+fn catch_up_finds_a_continued_read_and_keeps_the_earlier_cut() {
+    use crate::archive::writer::Position;
+
+    let w = test_archive();
+    let reads = ReadPool::open(&w.archive).unwrap();
+    let first = store(&w, bytes(&w.archive, 0, b"abc")).unwrap();
+    let before = reads.reader().unwrap().change_position().unwrap().archive;
+    let cut = Position(before.try_into().unwrap());
+    let mut continuation = bytes(&w.archive, 3, b"def");
+    continuation.batch.continues = true;
+    continuation.batch.observation = None;
+    let continued = store(&w, continuation).unwrap();
+    assert_eq!(first.chain, continued.chain);
+    assert_eq!(stored_bytes(&w), b"abcdef");
+
+    let reader = reads.reader().unwrap();
+    let through = Position(
+        reader
+            .change_position()
+            .unwrap()
+            .archive
+            .try_into()
+            .unwrap(),
+    );
+    let conn = rusqlite::Connection::open(w.archive.archive_db()).unwrap();
+    let counts: (i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM revision), (SELECT count(*) FROM observation)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (1, 1));
+    let changed = reader.changed_input_ids(cut, through, None, 8).unwrap();
+    assert_eq!(changed, ["input"]);
+    let versions = [("claude-code".to_owned(), "synthetic=1".to_owned())];
+    for (at, length) in [(cut, 3), (through, 6)] {
+        let chains = reader
+            .chains_behind_index_at(
+                &versions,
+                crate::RevisionChains::All,
+                Some(&changed),
+                Some(at),
+            )
+            .unwrap();
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].stored, length);
+    }
+}
+
 /// The input's latest revision read back from its stored extents.
 fn stored_bytes(w: &TestArchive) -> Vec<u8> {
     let reads = ReadPool::open(&w.archive).unwrap();
     let reader = reads.reader().unwrap();
-    let progress = reader.input_progress("input").unwrap().unwrap();
+    let progress = reader.latest_chain("input").unwrap().unwrap();
     let chain = reader
-        .stored_chain("input", progress.chain, progress.length)
+        .stored_chain("input", progress.chain, progress.stored)
         .unwrap();
     let mut actual = Vec::new();
     chain
@@ -116,7 +167,7 @@ fn a_stale_step_is_refused_for_its_own_cause_not_the_bytes() {
     use polylogue_model::{Cause, Caused as _};
     let w = test_archive();
     let step = |range: std::ops::Range<u64>| {
-        let mut step = ParseStep::new(Output::default(), counts(0), range, false);
+        let mut step = ParsePart::new(Output::default(), counts(0), range, false);
         step.parse_version = "synthetic=1".into();
         step
     };
@@ -126,12 +177,13 @@ fn a_stale_step_is_refused_for_its_own_cause_not_the_bytes() {
     let mut stale = bytes(&w.archive, 3, b"def");
     stale.batch.parse = vec![step(1..4)];
     match store(&w, stale) {
-        Err(error @ StoreError::RowsRefused { .. }) => {
+        Err(error @ StoreError::StalePart { .. }) => {
             assert_eq!(
                 error.to_string(),
-                "reading starts at 1 after committed position 3"
+                "the part of input chain 1 starts at byte 1 under synthetic=1, where its stored parse ends at 3 under synthetic=1"
             );
-            assert_eq!(error.cause(), Cause::Request, "{error}");
+            assert_eq!(error.cause(), Cause::Transient, "{error}");
+            assert!(!error.cause().recurs());
         }
         other => panic!("expected the stale step's refusal, got {other:?}"),
     }

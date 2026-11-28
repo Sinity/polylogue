@@ -38,24 +38,26 @@ use std::thread::JoinHandle;
 mod assets;
 mod attachments;
 mod batch;
-pub mod build;
 mod capture;
-mod chain;
+pub(crate) mod chain;
 mod compose;
 mod derive_thread;
 mod hook_fields;
 pub(crate) mod identity;
+mod index_connection;
 pub(crate) use readings::{read_message, shown_message};
 pub(crate) mod readings;
-mod rows;
+pub(crate) mod rows;
 mod search;
-mod shown;
-pub use chain::{ChainParse, ChainSink};
+pub(crate) mod shown;
+pub use chain::Replacement;
 
+use crate::archive::writer::Position;
 use crate::archive::writer::captured::stored_reading_chain;
 use crate::encoding::{PreparedDocument, PreparedMessage, block_text, unpack_block};
+use crate::index::file::{ARCHIVE_POSITION, Rebuilding, index_generation, index_position};
 pub use batch::{
-    Batch, DatabaseLog, ImportMember, InContainer, InFlight, InputKey, Observation, ParseStep,
+    Batch, DatabaseLog, ImportMember, InContainer, InFlight, InputKey, Observation, ParsePart,
     WriteReport,
 };
 use search::*;
@@ -72,18 +74,16 @@ enum Msg {
     /// Sessions whose live state changed with the clock alone: each gets a
     /// new change counter, so the change feed carries the transition.
     LiveClock(Vec<String>, SyncSender<Result<()>>),
-    /// Load a build's runs, compose (on this many threads), index and
-    /// install the build file.
-    Build(
-        Vec<std::path::PathBuf>,
-        usize,
-        Option<crossbeam_channel::Sender<&'static str>>,
-        SyncSender<Result<Vec<build::BuildPhase>>>,
+    /// Close the index connection, install the rebuild that is ready and
+    /// open the installed index ([`crate::index::rebuild`]).
+    Install(SyncSender<Result<()>>),
+    ReplaceChain(
+        InputKey,
+        i64,
+        u64,
+        Box<Replacement>,
+        SyncSender<Result<u64>>,
     ),
-    ReplaceChain(InputKey, i64, u64, Box<ChainParse>, SyncSender<Result<u64>>),
-    /// Record one older chain's reading from a newer chain of the same
-    /// input holding the same bytes.
-    CopyReading(crate::ReadingCopy, SyncSender<Result<Result<bool>>>),
     Stop,
     /// The archive committed: what follows from it in the index is applied.
     Wake,
@@ -95,12 +95,18 @@ enum Msg {
     /// answered with the number of sessions derived.
     Derive(SyncSender<Result<u64>>),
     DeriveInBackground(SyncSender<Result<bool>>),
+    DeriveCommittedSummaries,
     /// One wave of derived values from the derive thread, answered with
     /// which sessions it applied.
-    DeriveWrite(Box<crate::summary::Write>, SyncSender<Result<Vec<bool>>>),
+    DeriveWrite(
+        String,
+        Box<crate::summary::Write>,
+        SyncSender<Result<Vec<bool>>>,
+    ),
     /// One batch of full-text entries from the search thread, answered with
     /// the number written.
     SearchWrite(
+        String,
         Box<crate::text_rows::SearchEntries>,
         SyncSender<Result<u64>>,
     ),
@@ -112,14 +118,6 @@ enum Msg {
 pub struct Writer {
     sender: WriterSender,
     archive: Option<crate::archive::writer::ArchiveWriter>,
-    /// The archive's stop request ([`Archive::stop`]). It ends the writer's
-    /// long work early: a derive pass after the transaction in progress, a
-    /// first build's ending (its deferred indexes) at its next step, replay
-    /// of stored bytes and copies of identical-chain readings by rolling
-    /// back their unfinished index transaction. What committed stays; the
-    /// rest is done at the next start. Capture and authored writes are not
-    /// affected.
-    stop: crate::cancellation::Cancellation,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -142,23 +140,46 @@ struct WriterQueue {
     published: Arc<Published>,
 }
 
-/// The archive position the index writer has taken in, as its last commit
-/// recorded it, and whether the writer has ended.
+/// The open writer's index generation, how far it has followed the archive,
+/// and whether the writer has ended.
 #[derive(Default)]
 struct Published {
-    state: Mutex<(u64, bool)>,
+    state: Mutex<Publication>,
     changed: std::sync::Condvar,
 }
 
+#[derive(Default)]
+struct Publication {
+    generation: Option<String>,
+    position: u64,
+    closed: bool,
+}
+
 impl Published {
-    fn publish(&self, position: crate::archive::writer::Position) {
+    fn publish(&self, position: Position) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 = state.0.max(position.0);
+        state.position = position.0;
         self.changed.notify_all();
     }
 
+    fn replace(&self, generation: Option<String>, position: Position) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = generation;
+        state.position = position.0;
+        self.changed.notify_all();
+    }
+
+    fn is_generation(&self, generation: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+            .as_deref()
+            == Some(generation)
+    }
+
     fn close(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
         self.changed.notify_all();
     }
 }
@@ -226,21 +247,28 @@ const BYTES_PER_TRANSACTION: u64 = 128 << 20;
 /// The writer thread's name; its busy time is read from its activity.
 pub(crate) const WRITER_THREAD: &str = "polylogue-writer";
 
-/// The writer's index connection: the private build file while a build runs,
-/// otherwise `index.db`, with the archive attached read-only.
-fn open_index_writer(archive: &Archive, building: bool) -> Result<Connection> {
-    let index = if building {
-        crate::archive::index_build::open_writer(archive)?
-    } else {
-        open_runtime_writer(
-            &archive.index_db(),
-            archive.memory_budget().writer_cache_mib(),
-        )?
+/// The writer's index connection: `index.db` with the archive attached
+/// read-only, or none while no index this build reads is installed. A
+/// rebuild writes its own file ([`crate::index::rebuild`]).
+fn open_index_writer(archive: &Archive) -> Result<index_connection::IndexConnection> {
+    if !archive.index_files()?.serves() {
+        return Ok(index_connection::IndexConnection::Absent(archive.clone()));
+    }
+    let cache_mib = archive.memory_budget().writer_cache_mib();
+    let index = match archive.index_build.take_prepared_index() {
+        Some(index) => {
+            crate::archive::writer_settings(&index, cache_mib)?;
+            index
+        }
+        None => open_runtime_writer(
+            &crate::index::file::Paths::of(&archive.root).index,
+            cache_mib,
+        )?,
     };
     let uri = format!("file:{}?mode=ro", archive.archive_db().display());
     index.execute("ATTACH DATABASE ?1 AS a", [uri])?;
     crate::source::views(&index)?;
-    Ok(index)
+    Ok(index_connection::IndexConnection::Open(index))
 }
 
 impl Writer {
@@ -251,16 +279,14 @@ impl Writer {
     }
 
     /// Starts the archive writer and the index writer of `archive` with
-    /// `bytes` as its byte home. A build writes the private index file and
-    /// defers search and secondary indexes; a stop keeps its committed rows
-    /// and positions for the next start, and a crash discards it
-    /// ([`crate::archive::index_build`]).
+    /// `bytes` as its byte home. While no index this build reads is
+    /// installed, the index writer has none and refuses index writes with
+    /// `index_building`; a rebuild writes its own file
+    /// ([`crate::index::rebuild`]).
     pub fn start_with(archive: &Archive, bytes: Arc<dyn crate::bytes::Bytes>) -> Result<Self> {
-        // A build writes its private file ([`crate::archive::index_build`]).
-        let building = archive.index_build.building();
-        let index = open_index_writer(archive, building)?;
+        let index = open_index_writer(archive)?;
+        let serves = matches!(index, index_connection::IndexConnection::Open(_));
         let installed = archive.root.join("index.db");
-        crate::chain_progress::open(&index)?;
         let commits = crate::completion::CommitEvents::default();
         let archive_writer =
             crate::archive::writer::ArchiveWriter::start(archive, commits.clone())?;
@@ -293,12 +319,10 @@ impl Writer {
                 },
             )
         };
-        if let Some(kept) =
-            crate::meta_get(&index, ARCHIVE_POSITION)?.and_then(|kept| kept.parse().ok())
-        {
+        if let Ok(conn) = index.get() {
             queue
                 .published
-                .publish(crate::archive::writer::Position(kept));
+                .replace(Some(index_generation(conn)?), index_position(conn)?);
         }
         let mut inner = Inner {
             follow,
@@ -309,11 +333,11 @@ impl Writer {
             archive: archive_reads,
             index,
             report: WriteReport::default(),
-            // Both read the installed index, once a build has ended.
+            // Both read the installed index, once there is one.
             search: Search::start(
                 installed.clone(),
                 queue.clone(),
-                !building,
+                serves,
                 archive.memory_budget().search_cache_mib(),
             )?,
             derive: derive_thread::DeriveThread::start(
@@ -323,14 +347,12 @@ impl Writer {
                 archive.memory_budget().search_cache_mib(),
             )?,
             location: archive.clone(),
-            build_job: None,
         };
 
         let handle = polylogue_model::spawn_named(WRITER_THREAD, move || inner.run(&rx))?;
         Ok(Self {
             sender: WriterSender(queue),
             archive: Some(archive_writer),
-            stop,
             handle: Some(handle),
         })
     }
@@ -360,11 +382,6 @@ impl Writer {
     /// writer after what it was sent, so the index takes in every archive
     /// commit before it stops; later calls fail with [`StoreError::WriterGone`].
     pub fn stop(&mut self) {
-        let started =
-            (self.handle.is_some() && self.stop.is_cancelled()).then(std::time::Instant::now);
-        if started.is_some() {
-            crate::log!(info, "shutdown writer drain started");
-        }
         if let Some(mut archive) = self.archive.take() {
             archive.stop();
         }
@@ -373,13 +390,6 @@ impl Writer {
             let _ = h.join();
         }
         self.sender.0.bytes.close();
-        if let Some(started) = started {
-            crate::log!(
-                info,
-                "shutdown writer drain finished in {:?}",
-                started.elapsed()
-            );
-        }
     }
 }
 
@@ -409,7 +419,7 @@ impl WriterSender {
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .0,
+                .position,
         )
     }
 
@@ -436,14 +446,14 @@ impl WriterSender {
             limit.map(|limit| limit.cancellation.on_cancel(wake(Arc::clone(published))));
         let mut state = published.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if state.0 >= position.0 {
+            if state.position >= position.0 {
                 return Ok(());
             }
             if let Some(limit) = limit {
                 limit.check()?;
             }
             stop.check()?;
-            if state.1 {
+            if state.closed {
                 return Err(StoreError::WriterGone);
             }
             let wait = limit
@@ -461,7 +471,17 @@ impl WriterSender {
         self.0.commits.subscribe()
     }
 
-    /// The logical index commits made since the writer started; see
+    /// Changes to content or authored state, which status and scope display.
+    pub fn content_and_authored_commits(&self) -> crate::completion::CommitSubscription {
+        self.0
+            .commits
+            .subscribe_to_changes(crate::completion::Committed {
+                query_records: false,
+                ..crate::completion::Committed::EVERY
+            })
+    }
+
+    /// Commits changing content or authored state since the writer started; see
     /// [`crate::completion::CommitEvents::made`].
     pub fn commits_made(&self) -> u64 {
         self.0.commits.made()
@@ -483,36 +503,18 @@ impl WriterSender {
         input: InputKey,
         chain: i64,
         length: u64,
-        reading: ChainParse,
+        reading: Replacement,
     ) -> Result<u64> {
         self.queue_chain(input, chain, length, reading)?
             .recv()
             .map_err(|_| StoreError::WriterGone)?
     }
 
-    /// Ends a standalone build: loads `runs` ([`build::BuildRun`]) into the
-    /// build file, composes every session, writes the indexes and search
-    /// entries and installs the file. Returns the phases it took.
-    pub fn build(&self, runs: Vec<std::path::PathBuf>) -> Result<Vec<build::BuildPhase>> {
-        // Two composers, so that batches meet the writer out of order.
-        self.0.ask(|reply| Msg::Build(runs, 2, None, reply))
-    }
-
-    /// [`Self::build`] without waiting, its sessions composed by
-    /// `composers` threads: each phase's name is sent to `announce` as it
-    /// starts, and the phases come on the returned receiver once the file
-    /// is installed.
-    pub fn start_build(
-        &self,
-        runs: Vec<std::path::PathBuf>,
-        composers: usize,
-        announce: crossbeam_channel::Sender<&'static str>,
-    ) -> Result<Receiver<Result<Vec<build::BuildPhase>>>> {
-        let (reply, wait) = sync_channel(1);
-        self.0
-            .send(Msg::Build(runs, composers, Some(announce), reply))
-            .map_err(|_| StoreError::WriterGone)?;
-        Ok(wait)
+    /// Stops the index writer's use of its index for the install of a
+    /// ready rebuild, installs it and starts it again on the new
+    /// `index.db`. The next commit event retries a failed rename or reopen.
+    pub fn install(&self) -> Result<()> {
+        self.0.ask(Msg::Install)
     }
 
     /// Queue a chain without waiting for its transaction to commit.
@@ -521,8 +523,22 @@ impl WriterSender {
         input: InputKey,
         chain: i64,
         length: u64,
-        mut reading: ChainParse,
+        reading: Replacement,
     ) -> Result<Receiver<Result<u64>>> {
+        let (reply, wait) = sync_channel(1);
+        self.send_chain(input, chain, length, reading, reply)?;
+        Ok(wait)
+    }
+
+    /// Queues a chain's replacement; `reply` answers once it committed.
+    pub(crate) fn send_chain(
+        &self,
+        input: InputKey,
+        chain: i64,
+        length: u64,
+        mut reading: Replacement,
+        reply: SyncSender<Result<u64>>,
+    ) -> Result<()> {
         reading.finish()?;
         reading.check(&input.id, chain)?;
         // Bytes the reading decoded (inline images) are stored first: the
@@ -532,7 +548,6 @@ impl WriterSender {
                 result?;
             }
         }
-        let (reply, wait) = sync_channel(1);
         if self
             .0
             .send(Msg::ReplaceChain(
@@ -546,25 +561,13 @@ impl WriterSender {
         {
             return Err(StoreError::WriterGone);
         }
-        Ok(wait)
+        Ok(())
     }
 
     /// Accepts one completed discovery walk; it is visible once its index
     /// transaction commits.
     pub fn coverage(&self, coverage: polylogue_model::capture::Coverage) -> Result<()> {
         self.0.ask(|reply| Msg::Coverage(Box::new(coverage), reply))
-    }
-
-    /// Records one older chain's complete reading from its newer chain of
-    /// the same bytes. A successful copy commits all its rows and source commits
-    /// before answering. The inner answer is `false` when copying would not
-    /// equal parsing, or an error from the copy;
-    /// both leave the chain unchanged and let the caller parse it instead.
-    /// Transaction, transport and stop failures are outer errors. A stop
-    /// interrupts only this reconstructible copy as `Stopped`;
-    /// copies already committed remain recorded.
-    pub fn copy_reading(&self, copy: crate::ReadingCopy) -> Result<Result<bool>> {
-        self.0.ask(|reply| Msg::CopyReading(copy, reply))
     }
 
     /// Puts sessions whose live state changed with the clock alone on the change feed.
@@ -583,6 +586,14 @@ impl WriterSender {
     /// This does not finalize a first build; [`Self::derive`] owns that boundary.
     pub fn derive_in_background(&self) -> Result<bool> {
         self.0.ask(Msg::DeriveInBackground)
+    }
+
+    /// Fold summaries already marked due by committed readings while
+    /// parsing and full-text indexing continue on their own workers.
+    pub fn derive_committed_summaries(&self) -> Result<()> {
+        self.0
+            .send(Msg::DeriveCommittedSummaries)
+            .map_err(|_| StoreError::WriterGone)
     }
 
     /// Installs export associations derived from committed source observations.
@@ -622,7 +633,7 @@ struct Inner {
     published: Arc<Published>,
     /// `archive.db`, read only.
     archive: Connection,
-    index: Connection,
+    index: index_connection::IndexConnection,
     report: WriteReport,
     /// The search thread ([`search_thread`]): woken after each commit, and
     /// allowed to write once the index is out of a first build.
@@ -630,16 +641,12 @@ struct Inner {
     /// Runs derive passes, sending their values here to be applied.
     derive: derive_thread::DeriveThread,
     location: Archive,
-    /// A build being loaded, composed and installed, advanced one step at a
-    /// time between the messages the writer serves ([`build::BuildJob`]).
-    build_job: Option<build::BuildJob>,
 }
 
 impl Inner {
-    /// A build is in progress: the build file holds no rows until the batch
-    /// build loads them ([`build`]).
-    fn building(&self) -> bool {
-        self.location.index_build.building()
+    /// Whether the writer has an installed index to write.
+    fn serves(&self) -> bool {
+        matches!(self.index, index_connection::IndexConnection::Open(_))
     }
 
     fn run(&mut self, rx: &Receiver<Msg>) {
@@ -652,27 +659,13 @@ impl Inner {
         let mut assets = Vec::new();
         let mut coverage = Vec::new();
         let mut live_clock = Vec::new();
-        let mut copies = Vec::new();
         let mut replacements = Vec::new();
-        let mut builds = Vec::new();
+        let mut installs = Vec::new();
         // An archive commit woke the writer and what it handed over may not
         // be applied yet.
         let mut following = false;
         loop {
-            // While a build runs, the writer takes a waiting message or else
-            // goes on with the build's next step.
-            let first = if self.build_job.is_some() {
-                match rx.try_recv() {
-                    Ok(first) => first,
-                    Err(TryRecvError::Empty) => {
-                        let _busy = crate::timing::start_stage(crate::timing::Stage::Writer);
-                        let _doing = crate::activity::doing("building the index");
-                        self.advance_build();
-                        continue;
-                    }
-                    Err(TryRecvError::Disconnected) => break,
-                }
-            } else if following {
+            let first = if following {
                 // What archive commits hand over goes into the next batch's
                 // transaction when one follows at once, as it does after a
                 // capture; otherwise it is applied in a transaction of its own.
@@ -698,7 +691,9 @@ impl Inner {
             };
             let _busy = crate::timing::start_stage(crate::timing::Stage::Writer);
             let _doing = crate::activity::doing("writing");
+            self.retry_lost_index();
             let mut stopping = false;
+            let mut derive_committed = false;
             let mut group = Vec::new();
             let mut rows = 0;
             let mut bytes = 0;
@@ -718,16 +713,12 @@ impl Inner {
                     live_clock.push((sessions, reply));
                     false
                 }
-                Msg::CopyReading(copy, reply) => {
-                    copies.push((copy, reply));
-                    false
-                }
                 Msg::ReplaceChain(input, chain, length, reading, reply) => {
                     replacements.push((input, chain, length, *reading, reply));
                     false
                 }
-                Msg::Build(runs, composers, announce, reply) => {
-                    builds.push((runs, composers, announce, reply));
+                Msg::Install(reply) => {
+                    installs.push(reply);
                     false
                 }
                 Msg::Stop => {
@@ -760,12 +751,16 @@ impl Inner {
                     background_derives.push(reply);
                     false
                 }
-                Msg::DeriveWrite(write, reply) => {
-                    derive_writes.push((write, reply));
+                Msg::DeriveCommittedSummaries => {
+                    derive_committed = true;
                     false
                 }
-                Msg::SearchWrite(entries, reply) => {
-                    search_writes.push((entries, reply));
+                Msg::DeriveWrite(generation, write, reply) => {
+                    derive_writes.push((generation, write, reply));
+                    false
+                }
+                Msg::SearchWrite(generation, entries, reply) => {
+                    search_writes.push((generation, entries, reply));
                     false
                 }
             };
@@ -784,22 +779,37 @@ impl Inner {
             if !group.is_empty() {
                 crate::timing::time(crate::timing::Stage::Rows, || self.write_group(group));
             }
-            for (write, reply) in derive_writes.drain(..) {
-                // Computed from the installed index: while a build is being
-                // written, nothing of it is applied and its sessions stay due.
-                if self.building() {
+            if derive_committed && self.serves() {
+                self.derive.request(derive_thread::Waiting::Nobody);
+            }
+            for (generation, write, reply) in derive_writes.drain(..) {
+                // Computed from the installed index: with none, nothing of
+                // it is applied and its sessions stay due.
+                if !self.serves() || !self.published.is_generation(&generation) {
                     let _ = reply.send(Ok(vec![false; write.len()]));
                     continue;
                 }
-                let result = crate::summary::apply(&self.index, &write);
+                let _doing = crate::activity::doing("writing session summaries");
+                let result = self
+                    .index
+                    .get()
+                    .and_then(|index| crate::summary::apply(index, &write));
                 if result.is_ok() {
                     self.commits
                         .committed(crate::completion::Committed::CONTENT);
                 }
                 let _ = reply.send(result);
             }
-            for (entries, reply) in search_writes.drain(..) {
-                let result = crate::text_rows::apply_entries(&self.index, &entries);
+            for (generation, entries, reply) in search_writes.drain(..) {
+                if !self.published.is_generation(&generation) {
+                    let _ = reply.send(Ok(0));
+                    continue;
+                }
+                let _doing = crate::activity::doing("writing search entries");
+                let result = self
+                    .index
+                    .get()
+                    .and_then(|index| crate::text_rows::apply_entries(index, &entries));
                 // Settled search text is a commit its readers see: status
                 // stops saying search text is pending.
                 if matches!(result, Ok(applied) if applied > 0) {
@@ -809,45 +819,46 @@ impl Inner {
                 let _ = reply.send(result);
             }
             for (input, chain, length, reading, reply) in replacements.drain(..) {
+                let _doing = crate::activity::doing("replacing a chain reading");
                 let _ = reply.send(crate::timing::time(crate::timing::Stage::Rows, || {
                     self.replace_chain(input, chain, length, reading)
                 }));
             }
-            for (runs, composers, announce, reply) in builds.drain(..) {
-                if self.build_job.is_some() {
-                    let _ = reply.send(Err(StoreError::Invalid(
-                        "a build is already being loaded".into(),
-                    )));
-                } else {
-                    self.build_job = Some(build::BuildJob::new(runs, composers, announce, reply));
-                }
+            for reply in installs.drain(..) {
+                let _doing = crate::activity::doing("installing the rebuilt index");
+                let _ = reply.send(self.install_build());
             }
 
             for reply in derives.drain(..) {
-                // A build in progress holds no rows to derive from until it
-                // is installed.
-                if self.building() {
+                // With no installed index there are no rows to derive from.
+                if !self.serves() {
                     let _ = reply.send(Ok(0));
                 } else {
                     self.request_derive(derive_thread::Waiting::Derive(reply));
                 }
             }
             for (staged, reply) in assets.drain(..) {
-                let before = self.index.total_changes();
+                let changes =
+                    |inner: &Self| inner.index.get().map_or(0, |index| index.total_changes());
+                let before = changes(self);
                 let result = self.install_assets(*staged);
-                if result.is_ok() && self.index.total_changes() != before {
+                if result.is_ok() && changes(self) != before {
                     self.commits
                         .committed(crate::completion::Committed::CONTENT);
                 }
                 let _ = reply.send(result);
             }
             for reply in background_derives.drain(..) {
-                let pending = crate::summary::caught_up(&self.index).map(|current| !current);
+                let pending = self
+                    .index
+                    .get()
+                    .and_then(crate::summary::caught_up)
+                    .map(|current| !current);
                 let requested = pending.as_ref().is_ok_and(|pending| *pending);
                 // A caller with no new reading must not wait for an unrelated
                 // computation, including the work preparing that computation.
                 let _ = reply.send(pending);
-                if requested && !self.building() {
+                if requested && self.serves() {
                     self.request_derive(derive_thread::Waiting::Nobody);
                 }
             }
@@ -857,10 +868,7 @@ impl Inner {
             for (sessions, reply) in live_clock.drain(..) {
                 let _ = reply.send(self.write_live_clock(&sessions));
             }
-            for (copy, reply) in copies.drain(..) {
-                let _ = reply.send(self.write_copy_reading(&copy));
-            }
-            if !flushes.is_empty() || self.build_job.is_some() {
+            if !flushes.is_empty() {
                 following = false;
                 if let Err(error) = self.follow_archive() {
                     self.report.errors.push(polylogue_model::Failure::new(
@@ -872,17 +880,15 @@ impl Inner {
             for (reply, derive) in flushes.drain(..) {
                 let mut report = std::mem::take(&mut self.report);
                 merge_report(&mut report, self.followed.take_report());
-                // Whatever a flush reports written is also derived, once the
-                // index is out of a build.
-                if derive && !self.building() {
+                // Whatever a flush reports written is also derived, when
+                // there is an installed index.
+                if derive && self.serves() {
                     self.request_derive(derive_thread::Waiting::Flush(reply, Box::new(report)));
                 } else {
                     let _ = reply.send(Ok(report));
                 }
             }
             self.restart_full_logs();
-            // A steady stream of messages still lets the build go on.
-            self.advance_build();
 
             if stopping {
                 break;
@@ -894,45 +900,39 @@ impl Inner {
         }
         self.derive.stop();
         self.search.stop();
-        let closed = self
-            .follow_archive()
-            .and_then(|()| crate::chain_progress::mark_current(&self.index));
+        let closed = self.follow_archive();
         self.published.close();
         if let Err(error) = closed {
-            crate::log!(error, "writer: chain progress: {error}");
+            crate::log!(error, "writer: following the archive: {error}");
         }
     }
 
-    /// Applies, in an index transaction of its own, what archive commits
-    /// with no index transaction after them changed: the chain progress of
-    /// the chains and inputs they stored (bytes stored without parsed rows,
-    /// a write whose index transaction failed), and the text of alternates
-    /// committed after the index's `archive_position`, which it advances.
+    /// Applies, in an index transaction of its own, the text of alternates
+    /// committed after the index's `archive_position`, which it advances to
+    /// the archive's last commit.
     fn follow_archive(&mut self) -> Result<()> {
-        // Drained before taking what was handed over, so a commit after this
-        // point wakes the writer again.
+        // Drained before reading the position, so a commit after this point
+        // wakes the writer again.
         while self.follow.try_recv().is_ok() {}
-        let followed = self.followed.take_followed();
-        let result = self.apply_followed(&followed);
-        if result.is_err() {
-            self.followed.give_back(followed);
-        }
-        result
-    }
-
-    fn apply_followed(&mut self, followed: &crate::archive::writer::Handover) -> Result<()> {
-        let position = followed.position.0.to_string();
-        let kept = crate::meta_get(&self.index, ARCHIVE_POSITION)?;
-        if followed.changes.is_empty() && kept.as_deref() == Some(position.as_str()) {
-            self.published.publish(followed.position);
+        // With no installed index, a rebuild takes in the archive up to its
+        // position, and the installed rebuild follows it from there.
+        if matches!(self.index, index_connection::IndexConnection::Absent(_)) {
             return Ok(());
         }
+        let followed = self.followed.committed_position();
+        let position = followed.0.to_string();
+        let kept = crate::meta_get(self.index.get()?, ARCHIVE_POSITION)?;
+        if kept.as_deref() == Some(position.as_str()) {
+            self.published.publish(followed);
+            return Ok(());
+        }
+        let _doing = crate::activity::doing("applying archive commits");
         let after: i64 = kept.and_then(|kept| kept.parse().ok()).unwrap_or(-1);
         let tx = self
             .index
+            .get_mut()?
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before = tx.total_changes();
-        crate::chain_progress::refresh(&tx, &followed.changes)?;
         let alternates: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM source_alternate WHERE commit_seq > ?1)",
             [after],
@@ -947,7 +947,7 @@ impl Inner {
         }
         crate::meta_set(&tx, ARCHIVE_POSITION, &position)?;
         tx.commit()?;
-        self.published.publish(followed.position);
+        self.published.publish(followed);
         if changed {
             self.commits
                 .committed(crate::completion::Committed::CONTENT);
@@ -958,8 +958,8 @@ impl Inner {
 
     /// Projects every alternate's text into the index.
     fn project_alternate_text(&mut self) -> Result<()> {
-        let before = self.index.total_changes();
-        let tx = self.index.transaction()?;
+        let before = self.index.get()?.total_changes();
+        let tx = self.index.get_mut()?.transaction()?;
         crate::alternates::project(&tx)?;
         let changed = tx.total_changes() != before;
         if changed {
@@ -980,23 +980,27 @@ impl Inner {
         if self.stop.is_cancelled() {
             return;
         }
+        // Without an index connection there is no log of its to restart.
+        let Ok(index) = self.index.get() else {
+            return;
+        };
         let wait = std::time::Duration::from_millis(100);
         let limit = crate::archive::WAL_AUTOCHECKPOINT;
         let mut results = vec![crate::archive::restart_full_log(
-            &self.index,
+            index,
             "main",
-            &self.location.index_db(),
+            &crate::index::file::Paths::of(&self.location.root).index,
             limit,
             wait,
         )];
         // The full-text files the writer has attached, once a build is installed.
-        if crate::search::files::attached(&self.index).unwrap_or(false)
-            && let Ok(Some(files)) = crate::search::files::paths(&self.index)
+        if crate::search::files::attached(index).unwrap_or(false)
+            && let Ok(Some(files)) = crate::search::files::paths(index)
         {
             for (n, path) in files.iter().enumerate() {
                 if !self.stop.is_cancelled() {
                     results.push(crate::archive::restart_full_log(
-                        &self.index,
+                        index,
                         &crate::search::files::schema(n),
                         path,
                         limit,
@@ -1019,7 +1023,7 @@ impl Inner {
         if sessions.is_empty() {
             return Ok(());
         }
-        let tx = self.index.transaction()?;
+        let tx = self.index.get_mut()?.transaction()?;
         let counter = bump_counter(&tx)?;
         for session in sessions {
             tx.prepare_cached("UPDATE session SET live_changed = ?2 WHERE id = ?1")?
@@ -1032,45 +1036,12 @@ impl Inner {
         Ok(())
     }
 
-    fn write_copy_reading(&mut self, copy: &crate::ReadingCopy) -> Result<Result<bool>> {
-        self.until_stopped(|inner| inner.copy_reading_uninterrupted(copy))?
-            .ok_or(StoreError::Stopped)
-    }
-
-    fn copy_reading_uninterrupted(&mut self, copy: &crate::ReadingCopy) -> Result<Result<bool>> {
-        let tx = self.index.transaction()?;
-        let counter = bump_counter(&tx)?;
-        let answer = crate::fault::check("write.copy_reading", &copy.input)
-            .and_then(|()| crate::identical_chains::copy_reading(&tx, copy, counter));
-        let answer = match answer {
-            Err(StoreError::Sqlite(error))
-                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
-            {
-                // SQLite has rolled back the interrupted transaction. Do not
-                // turn cancellation into a refusal followed by parsing.
-                return Err(StoreError::Sqlite(error));
-            }
-            answer => answer,
-        };
-        if matches!(answer, Ok(true)) {
-            crate::write_lock::commit(tx)?;
-            self.commits
-                .committed(crate::completion::Committed::CONTENT);
-            self.report.transactions += 1;
-        } else {
-            // A refusal or a copy error leaves no rows, source commits or
-            // write-counter change from this attempt.
-            tx.rollback()?;
-        }
-        Ok(answer)
-    }
-
     fn write_coverage(&mut self, coverage: polylogue_model::capture::Coverage) -> Result<()> {
         crate::fault::check("write.coverage", &coverage.machine)?;
         coverage
             .validate()
             .map_err(|error| StoreError::Invalid(error.into()))?;
-        let tx = self.index.transaction()?;
+        let tx = self.index.get_mut()?.transaction()?;
         bump_counter(&tx)?;
         crate::coverage::apply(&tx, &coverage)?;
         crate::write_lock::commit(tx)?;
@@ -1091,8 +1062,15 @@ impl Inner {
                     return Err(StoreError::WriterGone);
                 }
                 inner.project_alternate_text()?;
-                crate::text_rows::index_pending(&inner.index)?;
-                crate::summary::mark_moved_versions(&mut inner.index)
+                // Search text settled here is a commit its readers are told
+                // of, as the search thread's batches are: status reads its
+                // snapshot again and stops saying search text is pending.
+                if crate::text_rows::index_pending(inner.index.get()?)? > 0 {
+                    inner
+                        .commits
+                        .committed(crate::completion::Committed::CONTENT);
+                }
+                crate::summary::mark_moved_versions(inner.index.get_mut()?)
             })
             .and_then(|prepared| prepared.ok_or(StoreError::WriterGone));
         match (prepared, waiting) {
@@ -1134,9 +1112,13 @@ impl Inner {
         }
         let stop = self.stop.clone();
         self.index
+            .get()?
             .progress_handler(1_000, Some(move || stop.is_cancelled()))?;
         let result = work(self);
-        self.index.progress_handler(0, None::<fn() -> bool>)?;
+        // An install or restart replaced the connection, or left none.
+        if let Ok(index) = self.index.get() {
+            index.progress_handler(0, None::<fn() -> bool>)?;
+        }
         match result {
             Ok(value) => Ok(Some(value)),
             Err(StoreError::Stopped) if self.stop.is_cancelled() => Ok(None),
@@ -1151,76 +1133,74 @@ impl Inner {
         }
     }
 
-    /// Runs the build's next step and answers its caller once it ends.
-    fn advance_build(&mut self) {
-        let Some(mut job) = self.build_job.take() else {
-            return;
-        };
-        job.show_step();
-        let stepped = self.until_stopped(|inner| inner.build_step(&mut job));
-        job.hide_step();
-        match stepped {
-            Ok(Some(false)) => self.build_job = Some(job),
-            Ok(Some(true)) => job.finish(Ok(())),
-            Ok(None) => job.finish(Err(StoreError::Stopped)),
-            // A job that ran with no build in progress, or failed while
-            // installing, leaves the files as they are.
-            Err(error) if job.installing || !self.location.index_build.building() => {
-                job.finish(Err(error))
+    /// Closes the writer's connection to the index being replaced, if any,
+    /// installs the ready rebuild and opens the installed `index.db`.
+    /// Connection-level state (the attached register and its views) is set
+    /// up again on the new connection. After rename an error leaves the
+    /// installed generation in place, and the next retry reopens it.
+    fn install_build(&mut self) -> Result<()> {
+        if self.serves() && matches!(self.location.index_files()?.rebuilding, Rebuilding::No) {
+            return Ok(());
+        }
+        let synced = std::time::Instant::now();
+        let installed = (|| {
+            crate::archive::index_build::install(&self.location, || self.index.close())?;
+            let index = open_index_writer(&self.location)?;
+            let conn = index.get()?;
+            let generation = index_generation(conn)?;
+            let position = index_position(conn)?;
+            self.location.index_build.writer_reopened(conn)?;
+            self.index = index;
+            self.published.replace(Some(generation), position);
+            Ok(())
+        })();
+        crate::timing::add(crate::timing::Stage::Sync, synced.elapsed());
+        match &installed {
+            Ok(()) => {
+                self.search.ready();
+                self.commits
+                    .committed(crate::completion::Committed::CONTENT);
             }
             Err(error) => {
-                // The full-text fill's threads write the files the restart
-                // removes: they end first.
-                job.search = None;
-                let error = match self.restart_build(&error.to_string()) {
-                    Ok(()) => error,
-                    Err(restart) => StoreError::Invalid(format!(
-                        "{error}; the failed build could not be discarded: {restart}"
-                    )),
-                };
-                job.finish(Err(error));
+                if !self.serves()
+                    && self
+                        .location
+                        .index_files()
+                        .is_ok_and(|files| matches!(files.rebuilding, Rebuilding::No))
+                {
+                    self.published.replace(None, Position(0));
+                }
+                self.report_install_failure(error);
             }
+        }
+        installed
+    }
+
+    /// Reports a failed validation, rename or reopen. Before a candidate
+    /// passes validation the writer still has its incumbent open.
+    fn report_install_failure(&mut self, error: &StoreError) {
+        let subject = "installing the rebuilt index";
+        let failure = polylogue_model::Failure::new(subject, error);
+        if self.location.index_build.install_failed(failure.clone()) {
+            crate::log!(error, "writer: {subject}: {error}");
+        }
+        if !self.serves() {
+            self.index = index_connection::IndexConnection::Lost(failure);
         }
     }
 
-    /// Discards a build that failed and makes its file again, empty, as
-    /// opening the archive after a crash does. The next build reads every
-    /// chain again and composes from its own runs; the failed build's
-    /// readings and partly composed sessions would otherwise read as
-    /// upkeep's, which composition takes from the index session by session.
-    fn restart_build(&mut self, error: &str) -> Result<()> {
-        self.index.flush_prepared_statement_cache();
-        let failed = std::mem::replace(&mut self.index, Connection::open_in_memory()?);
-        let restarted = failed
-            .close()
-            .map_err(|(_, error)| StoreError::from(error))
-            .and_then(|()| crate::archive::index_build::restart(&self.location, error));
-        // The writer goes on with the build file there is, made again or not.
-        self.index = open_index_writer(&self.location, true)?;
-        crate::chain_progress::open(&self.index)?;
-        restarted
-    }
-
-    /// Closes the writer's connection to the build file, installs it and
-    /// opens the installed `index.db`. Connection-level state (the attached
-    /// register, its views and the chain-progress triggers) is set up again
-    /// on the new connection. A failed install leaves the writer on the build
-    /// file, which a later finish installs.
-    fn install_build(&mut self) -> Result<()> {
-        self.index.flush_prepared_statement_cache();
-        let built = std::mem::replace(&mut self.index, Connection::open_in_memory()?);
-        built.close().map_err(|(_, error)| error)?;
-        let synced = std::time::Instant::now();
-        let installed = crate::archive::index_build::finish(&self.location);
-        crate::timing::add(crate::timing::Stage::Sync, synced.elapsed());
-        self.index = open_index_writer(&self.location, self.location.index_build.building())?;
-        crate::chain_progress::install_triggers(&self.index)?;
-        installed
+    /// Tries again the step that left the writer without an index
+    /// connection.
+    fn retry_lost_index(&mut self) {
+        if self.location.index_build.retry_install() {
+            let _ = self.install_build();
+        }
     }
 
     /// Writes a group in one transaction per database. If it fails, each
     /// batch is retried alone, so one bad batch costs only itself.
     fn write_group(&mut self, group: Vec<capture::Parsed>) {
+        let _doing = crate::activity::doing("writing parsed rows");
         if group.iter().any(|parsed| parsed.batches.is_empty())
             && let Err(error) = self.follow_archive()
         {
@@ -1339,7 +1319,7 @@ impl Inner {
                 has_step = true;
                 if step.delivery.is_none()
                     || crate::wire_shapes::admit_export(
-                        &self.index,
+                        self.index.get()?,
                         &batch.input.id,
                         *chain,
                         batch.length,
@@ -1355,12 +1335,9 @@ impl Inner {
             return Ok(());
         }
         let indexed = batches.collect::<Vec<_>>();
-        // While a build's load and composition run, the build file has no
-        // indexes to write rows by: the bytes are stored, and upkeep reads
-        // them once the build is installed.
-        let reads = self.build_job.is_none();
         let itx = self
             .index
+            .get_mut()?
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::fault::check("write.replay_rows", "")?;
         let counter = bump_counter(&itx)?;
@@ -1368,41 +1345,27 @@ impl Inner {
         let mut touched = readings::Touched::default();
         let mut batches = 0u64;
         for (b, chain) in indexed.iter().zip(chains) {
-            if reads {
-                for p in &b.parse {
-                    let source_commit = crate::source::Source::reading_commit(
-                        &itx,
-                        &b.input.id,
+            for p in &b.parse {
+                let source_commit =
+                    crate::source::Source::reading_commit(&itx, &b.input.id, chain, p.parsed_upto)?;
+                rows::write_step(
+                    &itx,
+                    b,
+                    p,
+                    rows::StepWrite {
                         chain,
-                        p.parsed_upto,
-                    )?;
-                    rows::write_step(
-                        &itx,
-                        b,
-                        p,
-                        rows::StepWrite {
-                            counter,
-                            chain,
-                            source_commit: &source_commit,
-                            replacement: false,
-                            changes: &changes,
-                        },
-                        &mut touched,
-                    )?;
-                }
+                        source_commit: &source_commit,
+                        replacement: false,
+                        changes: &changes,
+                    },
+                    &mut touched,
+                )?;
             }
             batches += 1;
         }
         let messages = rows::finish(&itx, touched, &changes, counter)?;
-        let followed = self.followed.take_followed();
-        let committed = crate::chain_progress::refresh(&itx, &followed.changes)
-            .and_then(|()| crate::fault::check("write.index_commit", ""))
-            .and_then(|()| Ok(itx.commit()?));
-        if let Err(error) = committed {
-            // What the archive handed over is applied by a later transaction.
-            self.followed.give_back(followed);
-            return Err(error);
-        }
+        crate::fault::check("write.index_commit", "")?;
+        itx.commit()?;
         self.commits
             .committed(crate::completion::Committed::CONTENT);
         self.search.wake();
@@ -1449,14 +1412,7 @@ fn replayed_input(batch: &Batch) -> bool {
 
 /// Failure records still commit so a stop never erases their diagnosis.
 fn cancellable_replay(batch: &Batch) -> bool {
-    replayed_input(batch)
-        && batch.parse.iter().all(|step| {
-            !matches!(
-                step.progress,
-                polylogue_model::batch::StepProgress::Refused { .. }
-                    | polylogue_model::batch::StepProgress::Failed { .. }
-            )
-        })
+    replayed_input(batch) && batch.parse.iter().all(|step| step.failure.is_none())
 }
 
 /// Packs each step's rows and settles its attachment references on the
@@ -1487,9 +1443,6 @@ fn prepare_batches(location: &Archive, batches: &mut [&mut Batch]) -> Result<()>
 /// How long what archive commits handed over waits for a batch whose
 /// transaction it can join.
 const FOLLOW_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// The meta key of the archive position the index has followed to.
-const ARCHIVE_POSITION: &str = "archive_position";
 
 /// Adds `other`'s figures to `report`.
 fn merge_report(report: &mut WriteReport, other: WriteReport) {

@@ -7,12 +7,12 @@
 use super::readings::{self, Touched};
 use super::*;
 use crate::change_summary::ChangeSummary;
+use polylogue_model::chain::ChainState;
 
-mod checkpoint;
+mod state;
 
 /// How a step's rows are written.
-pub(super) struct StepWrite<'a> {
-    pub counter: i64,
+pub(crate) struct StepWrite<'a> {
     /// The chain the step's bytes were stored in.
     pub chain: i64,
     /// The record commit that holds the step's bytes.
@@ -25,10 +25,10 @@ pub(super) struct StepWrite<'a> {
 
 /// Writes a parse step's rows into its chain's reading, recording what they
 /// state in `touched`.
-pub(super) fn write_step(
+pub(crate) fn write_step(
     tx: &Transaction<'_>,
     b: &Batch,
-    p: &ParseStep,
+    p: &ParsePart,
     w: StepWrite<'_>,
     touched: &mut Touched,
 ) -> Result<()> {
@@ -41,25 +41,28 @@ pub(super) fn write_step(
         return Ok(());
     }
     tx.prepare_cached(
-        "INSERT INTO input_ref(id,format,route) VALUES (?1,?2,?3)
-         ON CONFLICT(id) DO UPDATE SET format=excluded.format,route=excluded.route
-         WHERE format IS NOT excluded.format OR route IS NOT excluded.route",
+        "INSERT INTO input_ref(id,origin,route) VALUES (?1,?2,?3)
+         ON CONFLICT(id) DO UPDATE SET origin=excluded.origin,route=excluded.route
+         WHERE origin IS NOT excluded.origin OR route IS NOT excluded.route",
     )?
     .execute(params![b.input.id, b.input.format, b.input.route.as_str()])?;
     let input_pk: i64 = tx
         .prepare_cached("SELECT pk FROM input_ref WHERE id=?1")?
         .query_row([&b.input.id], |row| row.get(0))?;
-    let previous = checkpoint::read(tx, input_pk, chain)?;
-    if p.delivery.is_none() && !accept_step(previous.as_ref(), p)? {
-        return Ok(());
+    let previous = crate::parse_state::state(tx, input_pk, chain)?;
+    if w.replacement && previous.seen_to() > b.length {
+        return Err(StoreError::SourceChanged(
+            "a longer reading of this chain committed before its replacement",
+        ));
     }
+    state::check_start(&b.input.id, chain, &previous, p)?;
     if let Some(update) = &p.comparison {
         update.write(tx, input_pk)?;
     }
     let source_commit = w.source_commit;
-    let checkpoint = checkpoint::Update::new(b, p, previous.as_ref(), w.counter)?;
+    let next = state::next(&previous, p, b.length)?;
     if p.reset {
-        readings::delete(tx, w.changes, input_pk, chain, touched)?;
+        readings::delete(tx, w.changes, input_pk, chain, w.replacement, touched)?;
     }
     let committed = Some(source_commit.sequence).filter(|n| *n > 0);
     readings::write(
@@ -71,6 +74,8 @@ pub(super) fn write_step(
             chain,
             committed,
             changes: w.changes,
+            holds_changed: matches!(previous, ChainState::Parsed { .. })
+                != matches!(next, ChainState::Parsed { .. }),
         },
         b,
         p,
@@ -96,9 +101,29 @@ pub(super) fn write_step(
         },
         p,
     )?;
-    checkpoint.write(tx, input_pk, chain)?;
+    crate::parse_state::write(tx, input_pk, chain, &next)?;
+    let mut attachment_faults = std::collections::BTreeMap::new();
+    for failure in p
+        .output
+        .messages
+        .iter()
+        .flat_map(|row| &row.message.blocks)
+        .chain(
+            p.output
+                .documents
+                .iter()
+                .flat_map(|row| &row.document.blocks),
+        )
+        .flat_map(polylogue_model::Block::attachments)
+        .filter_map(|attachment| attachment.failure)
+    {
+        *attachment_faults
+            .entry(failure.describe().to_owned())
+            .or_default() += 1;
+    }
     let a = &p.counts;
     let groups = [
+        ("fault:attachment: ", &attachment_faults, 0),
         ("skipped:", &a.skipped, 1),
         ("unreadable:", &a.unreadable, 0),
         ("field:", &a.unread_fields, 0),
@@ -106,9 +131,9 @@ pub(super) fn write_step(
     for (prefix, map, counted_only) in groups {
         for (what, count) in map {
             tx.prepare_cached(
-                "INSERT INTO unused(input_pk, chain, format, what, count, counted_only)
+                "INSERT INTO unused(input_pk, chain, origin, item, count, counted_only)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(input_pk, chain, what) DO UPDATE SET count = count + excluded.count",
+                 ON CONFLICT(input_pk, chain, item) DO UPDATE SET count = count + excluded.count",
             )?
             .execute(params![
                 input_pk,
@@ -141,12 +166,13 @@ pub(crate) fn finish(
         touched,
     )?;
     finish_summaries(tx, changes, counter)?;
+    crate::meta_set(tx, "parsing_position", counter)?;
     Ok(written)
 }
 
 /// Marks the sessions a transaction's shown rows changed due for their
 /// summaries. Nothing of a summary is computed here.
-pub(super) fn finish_summaries(
+pub(crate) fn finish_summaries(
     tx: &Transaction<'_>,
     changes: &ChangeSummary,
     counter: i64,
@@ -155,7 +181,7 @@ pub(super) fn finish_summaries(
     changes.finish_links(tx)
 }
 
-fn validate_range(batch: &Batch, step: &ParseStep) -> Result<()> {
+fn validate_range(batch: &Batch, step: &ParsePart) -> Result<()> {
     if step.start > step.parsed_upto
         || step.parsed_upto > batch.length
         || i64::try_from(batch.length).is_err()
@@ -165,26 +191,4 @@ fn validate_range(batch: &Batch, step: &ParseStep) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// A continuing reading can only extend its committed prefix. Explicit resets
-/// replace a complete reading, including row dumps whose accounting starts later.
-fn accept_step(previous: Option<&checkpoint::Stored>, step: &ParseStep) -> Result<bool> {
-    if step.reset {
-        return Ok(true);
-    }
-    let cursor = previous.map_or(0, checkpoint::Stored::cursor);
-    if step.start < cursor
-        && step.parsed_upto <= cursor
-        && previous.is_some_and(|prior| prior.version() == step.parse_version)
-    {
-        return Ok(false);
-    }
-    if step.start != cursor {
-        return Err(StoreError::Invalid(format!(
-            "reading starts at {} after committed position {cursor}",
-            step.start
-        )));
-    }
-    Ok(true)
 }

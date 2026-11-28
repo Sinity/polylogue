@@ -45,20 +45,20 @@ row! {
         record_order: i64,
         input: String,
         chain: i64,
-        seq: u64,
+        position: u64,
         record_position: u64,
     }
     statements {
         const OF_COPY = concat!(
             super::order::record_ranks!(),
-            "SELECT DISTINCT m.pk, m.id, c.record_order, ir.id AS input, s.chain, s.seq, s.record_position
+            "SELECT DISTINCT m.pk, m.id, c.record_order, ir.id AS input, s.chain, s.position, s.record_position
             FROM message m
             JOIN record_ranks c ON c.pk=m.pk
             JOIN message_parse s ON s.message_id = m.id
             JOIN input_ref ir ON ir.pk=s.input_pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL
-              AND EXISTS(SELECT 1 FROM prefix_copy p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=0)
-              AND NOT EXISTS(SELECT 1 FROM prefix_copy p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=1)
+              AND EXISTS(SELECT 1 FROM shared_prefix p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=0)
+              AND NOT EXISTS(SELECT 1 FROM shared_prefix p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=1)
             ORDER BY m.session_order, m.id"
         );
     }
@@ -74,14 +74,14 @@ row! {
         source_input: String,
         source_chain: i64,
         source_version: String,
-        sequence: String,
         position: String,
+        record_position: String,
     }
     statements {
         const OF_COPY = concat!(
             super::order::record_ranks!(),
-            "SELECT DISTINCT m.pk, m.id, c.record_order, p.source_input, p.source_chain, p.source_version, p.sequence, p.position
-            FROM prefix_member p JOIN message m ON m.id=p.message_id JOIN record_ranks c ON c.pk=m.pk
+            "SELECT DISTINCT m.pk, m.id, c.record_order, p.source_input, p.source_chain, p.source_version, p.position, p.record_position
+            FROM shared_prefix_message p JOIN message m ON m.id=p.message_id JOIN record_ranks c ON c.pk=m.pk
             WHERE p.child_id=?2 AND p.parent_id=?3 AND m.session_pk=?1 AND m.duplicate_of IS NULL"
         );
     }
@@ -91,7 +91,7 @@ row! {
     /// A message's session and its place there.
     struct MessagePlace {
         session_pk: SessionPk,
-        session_order: String,
+        session_order: Vec<u8>,
     }
     statements {
         const OF_MESSAGE = "SELECT session_pk, session_order FROM message WHERE id=?1 AND duplicate_of IS NULL";
@@ -114,6 +114,7 @@ struct Frame {
     keys: Vec<Key>,
     copied: Vec<CopiedKey>,
     issues: Vec<ParentIssue>,
+    unstored_copy: bool,
     /// The fork whose parent view this frame is constructing.
     via: Option<(SessionId, Option<String>)>,
 }
@@ -153,6 +154,62 @@ pub struct MessageSelection<'r, 'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// Parent transcript ranges use the same copied members and order as message reads.
+    pub fn parent_parts(
+        &self,
+        id: &SessionId,
+    ) -> Result<(Vec<polylogue_model::read::Part>, Parents, bool)> {
+        let Some(pk) = self.session_pk(id)? else {
+            return Ok((Vec::new(), Parents { issues: Vec::new() }, false));
+        };
+        let (keys, issues, unstored) = parent_keys(self.conn()?, pk, id, false)?;
+        let parents = Parents { issues };
+        if keys.is_empty() {
+            return Ok((Vec::new(), parents, unstored));
+        }
+        // Resolve only inherited headers by key. The parent walk supplies
+        // their order, including a copied prefix whose order differs from
+        // its source session. Transcript bodies remain unread here.
+        let messages =
+            serde_json::to_string(&keys.iter().map(|key| key.message_pk.0).collect::<Vec<_>>())?;
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT picked.key,
+                    CASE WHEN EXISTS(SELECT 1 FROM transcript_line previous
+                          WHERE previous.session_pk = line.session_pk AND previous.position < line.position
+                            AND previous.message_pk IS NOT NULL) THEN line.position ELSE 0 END,
+                    COALESCE((SELECT following.position FROM transcript_line following
+                              WHERE following.session_pk = line.session_pk AND following.position > line.position
+                                AND following.message_pk IS NOT NULL ORDER BY following.position LIMIT 1),
+                             (SELECT max(final.position) + 1 FROM transcript_line final
+                              WHERE final.session_pk = line.session_pk))
+               FROM json_each(?1) picked JOIN transcript_line line ON line.message_pk = picked.value
+               ORDER BY picked.key",
+        )?;
+        let spans =
+            statement.query_map([messages], |row| <(usize, usize, usize)>::try_from(row))?;
+        let mut parts: Vec<polylogue_model::read::Part> = Vec::new();
+        for span in spans {
+            let (item, start, end) = span?;
+            let session = &keys[item].session;
+            if let Some(last) = parts.last_mut()
+                && &last.session == session
+                && last.end == start
+            {
+                last.end = end;
+            } else {
+                parts.push(polylogue_model::read::Part {
+                    session: session.clone(),
+                    start,
+                    end,
+                    inherited: true,
+                    joined_by: None,
+                });
+            }
+        }
+        Ok((parts, parents, unstored))
+    }
+
     pub fn select_messages<'r>(
         &'r self,
         id: &SessionId,
@@ -161,9 +218,9 @@ impl<'a> Reader<'a> {
         let own = self.session_pk(id)?.map(|pk| (pk, id.clone()));
         let has_parents = with_parents
             && !crate::lineage::inherited_prefixes(self.conn()?, &id.to_string())?.is_empty();
-        let (keys, issues) = match own.as_ref().filter(|_| has_parents) {
-            Some((pk, _)) => parent_keys(self.conn()?, *pk, id)?,
-            None => (Vec::new(), Vec::new()),
+        let (keys, issues, _) = match own.as_ref().filter(|_| has_parents) {
+            Some((pk, _)) => parent_keys(self.conn()?, *pk, id, true)?,
+            None => (Vec::new(), Vec::new(), false),
         };
         self.check()?;
         Ok(MessageSelection {
@@ -221,7 +278,7 @@ fn parent_frame(
         // Conflicting provider branch points do not erase separately recorded
         // byte copies. Their listed members choose no provider branch_point.
         let copies: Vec<String> = conn.values(
-            "SELECT DISTINCT parent_id FROM prefix_copy WHERE child_id=?1 AND explicit_members=1 ORDER BY parent_id",
+            "SELECT DISTINCT parent_id FROM shared_prefix WHERE child_id=?1 AND explicit_members=1 ORDER BY parent_id",
             [session.to_string()],
         )?;
         for parent in copies {
@@ -244,6 +301,7 @@ fn parent_frame(
         keys: Vec::new(),
         copied: Vec::new(),
         issues,
+        unstored_copy: false,
         via,
     })
 }
@@ -252,7 +310,8 @@ fn parent_keys(
     conn: &Connection,
     pk: SessionPk,
     id: &SessionId,
-) -> Result<(Vec<Key>, Vec<ParentIssue>)> {
+    include_own: bool,
+) -> Result<(Vec<Key>, Vec<ParentIssue>, bool)> {
     let mut frames = vec![parent_frame(conn, pk, id.clone(), None)?];
     let mut active = HashSet::from([pk]);
     loop {
@@ -271,13 +330,21 @@ fn parent_keys(
                 }
             };
             let parent_pk: Option<SessionPk> = conn.value(
-                "SELECT pk FROM session WHERE id=?1 AND stub=0",
+                "SELECT pk FROM session WHERE id=?1 AND has_transcript=1",
                 [parent.to_string()],
             )?;
             let Some(parent_pk) = parent_pk else {
                 // A copied prefix whose source is not stored leaves the
                 // child's messages its own; it is no broken link.
-                if !link.copies_prefix {
+                if link.copies_prefix {
+                    frame.unstored_copy = true;
+                } else if link.branch_point.is_none() {
+                    frame.issues.push(ParentIssue::MissingBranchPoint {
+                        child: frame.session.clone(),
+                        parent,
+                        branch_point: None,
+                    });
+                } else {
                     frame.issues.push(ParentIssue::MissingParent {
                         child: frame.session.clone(),
                         parent,
@@ -289,7 +356,7 @@ fn parent_keys(
                 frame.issues.push(ParentIssue::Cycle { session: parent });
                 continue;
             }
-            let explicit: bool = conn.exists("SELECT EXISTS(SELECT 1 FROM prefix_copy WHERE parent_id=?1 AND child_id=?2 AND explicit_members=1)", params![parent.to_string(),frame.session.to_string()])?;
+            let explicit: bool = conn.exists("SELECT EXISTS(SELECT 1 FROM shared_prefix WHERE parent_id=?1 AND child_id=?2 AND explicit_members=1)", params![parent.to_string(),frame.session.to_string()])?;
             if explicit || link.copies_prefix && link.branch_point.is_none() {
                 let (child_text, parent_text) = (frame.session.to_string(), parent.to_string());
                 let params = params![parent_pk, child_text, parent_text];
@@ -305,12 +372,12 @@ fn parent_keys(
                         input: copied.input,
                         chain: copied.chain,
                         version: String::new(),
-                        sequence: copied.seq,
+                        sequence: copied.position,
                         position: copied.record_position,
                         key: key(copied.pk, copied.id, copied.record_order),
                     });
                 }
-                let missing: Vec<MessageId> = conn.values("SELECT DISTINCT p.message_id FROM prefix_member p WHERE p.child_id=?1 AND p.parent_id=?2 AND NOT EXISTS(SELECT 1 FROM message m WHERE m.id=p.message_id AND m.session_pk=?3 AND m.duplicate_of IS NULL) ORDER BY p.message_id",
+                let missing: Vec<MessageId> = conn.values("SELECT DISTINCT p.message_id FROM shared_prefix_message p WHERE p.child_id=?1 AND p.parent_id=?2 AND NOT EXISTS(SELECT 1 FROM message m WHERE m.id=p.message_id AND m.session_pk=?3 AND m.duplicate_of IS NULL) ORDER BY p.message_id",
                     params![child_text, parent_text, parent_pk])?;
                 frame.issues.extend(missing.into_iter().map(|message| {
                     ParentIssue::MissingCopiedMessage {
@@ -331,8 +398,8 @@ fn parent_keys(
                         input: listed.source_input,
                         chain: listed.source_chain,
                         version: listed.source_version,
-                        sequence: coordinate(&listed.sequence)?,
-                        position: coordinate(&listed.position)?,
+                        sequence: coordinate(&listed.position)?,
+                        position: coordinate(&listed.record_position)?,
                         key: key(listed.pk, listed.id, listed.record_order),
                     });
                 }
@@ -358,20 +425,22 @@ fn parent_keys(
         let (copied, issue) = copied_order(&done.session, std::mem::take(&mut done.copied))?;
         done.keys.extend(copied);
         done.issues.extend(issue);
-        for own in own_keys(conn, done.pk)? {
-            done.keys.push(Key {
-                session_pk: done.pk,
-                session: done.session.clone(),
-                message_pk: own.pk,
-                id: own.id,
-                order: own.record_order,
-            });
+        if include_own || done.via.is_some() {
+            for own in own_keys(conn, done.pk)? {
+                done.keys.push(Key {
+                    session_pk: done.pk,
+                    session: done.session.clone(),
+                    message_pk: own.pk,
+                    id: own.id,
+                    order: own.record_order,
+                });
+            }
         }
         active.remove(&done.pk);
         let Some(child_frame) = frames.last_mut() else {
             let mut seen = HashSet::new();
             done.keys.retain(|key| seen.insert(key.message_pk));
-            return Ok((done.keys, done.issues));
+            return Ok((done.keys, done.issues, done.unstored_copy));
         };
         let (child, branch_point) = done.via.expect("only the root has no incoming fork");
         match done
@@ -397,6 +466,7 @@ fn parent_keys(
             child_frame.keys.extend(done.keys);
         }
         child_frame.issues.extend(done.issues);
+        child_frame.unstored_copy |= done.unstored_copy;
     }
 }
 
@@ -417,11 +487,11 @@ pub(crate) fn compare_session_messages(
 ) -> Result<std::cmp::Ordering> {
     let target_pk: SessionPk = conn
         .scalar_optional(
-            "SELECT pk FROM session WHERE id=?1 AND stub=0",
+            "SELECT pk FROM session WHERE id=?1 AND has_transcript=1",
             [target.to_string()],
         )?
         .ok_or_else(|| StoreError::NotFound(format!("session:{target}")))?;
-    let coordinate = |id: &MessageId| -> Result<(String, SessionPk, String)> {
+    let coordinate = |id: &MessageId| -> Result<(String, SessionPk, Vec<u8>)> {
         let id = crate::chain_names::resolved_message(conn, id)?.to_string();
         let place = conn
             .maybe(&MessagePlace::OF_MESSAGE, [&id])?
@@ -440,7 +510,7 @@ pub(crate) fn compare_session_messages(
         }
         .into());
     }
-    let (keys, issues) = parent_keys(conn, target_pk, target)?;
+    let (keys, issues, _) = parent_keys(conn, target_pk, target, true)?;
     let locate = |id: &str| -> Result<usize> {
         keys.iter().position(|key| key.id == id).ok_or_else(|| {
             issues.first().map_or_else(

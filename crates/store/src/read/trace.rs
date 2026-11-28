@@ -1,9 +1,12 @@
 //! The message's recorded source routes, without guessing a byte range or blob.
-use super::*;
+use super::{tool_pairs::call_source, *};
+use crate::archive::writer::agreement;
 use polylogue_model::{
     Reference, Route,
-    read::{ChainStep, TraceCard},
+    bundle::fragments::seek::SourceTextPiece,
+    read::{ChainStep, Source, TraceCard},
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 row! {
     /// A reading of a message: its input and byte range, whether it is the
@@ -15,15 +18,13 @@ row! {
         source_end: u64,
         route: Route,
         shown: bool,
-        parse_version: Option<String>,
-        status: Option<String>,
-        parsed_upto: Option<u64>,
+        stored: u64,
     }
     statements {
-        const OF_MESSAGE = "SELECT i.id AS input, s.chain, s.source_start, s.source_end, s.route,
-            (s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown, p.parse_version, p.status, p.parsed_upto
-            FROM message m JOIN shown_message_parse s ON s.message_pk=m.pk JOIN input_ref i ON i.pk=s.input_pk
-            LEFT JOIN parse_state p ON p.input_pk=s.input_pk AND p.chain=s.chain
+        const OF_MESSAGE = "SELECT i.id AS input, s.chain, s.source_start, s.source_start + s.source_length AS source_end, s.route,
+            (s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown,
+            (SELECT max(r.length) FROM source_revision r WHERE r.input=i.id AND r.chain=s.chain) AS stored
+            FROM message m JOIN assembled_message_parse s ON s.message_pk=m.pk JOIN input_ref i ON i.pk=s.input_pk
             WHERE m.id=?1 ORDER BY 6 DESC, i.id, s.chain";
     }
 }
@@ -47,6 +48,53 @@ row! {
 }
 
 impl Reader<'_> {
+    /// A selected item and the original coordinates at which it is read.
+    pub fn reading_item(&self, reference: &Reference) -> Result<Option<Source>> {
+        let (message, block) = match reference {
+            Reference::ToolCall(session, call) => {
+                let Some(row) = call_source(self.conn()?, session, call)? else {
+                    return Ok(None);
+                };
+                return Ok(Some(Source {
+                    reference: reference.to_string(),
+                    ..Source::block(&row.message, session, row.block()?, false)
+                }));
+            }
+            Reference::Block { n, .. } => (self.trace_message(reference)?, Some(*n)),
+            Reference::Span { container, .. }
+                if matches!(
+                    container.as_ref(),
+                    Reference::Message(_) | Reference::Block { .. } | Reference::ToolCall(..)
+                ) =>
+            {
+                let Some(span) = self.select_span_source(reference)? else {
+                    return Ok(None);
+                };
+                let message = self.trace_message(span.container())?;
+                let block = match span.seek().start.piece {
+                    SourceTextPiece::Body { body } => Some(body.block),
+                    SourceTextPiece::Separator { before, .. } => Some(before.block),
+                    SourceTextPiece::Empty => None,
+                };
+                (message, block)
+            }
+            _ => return Ok(None),
+        };
+        let Some(message) = message else {
+            return Ok(None);
+        };
+        let Some(session) = self.message_session(&message)? else {
+            return Ok(None);
+        };
+        Ok(Some(Source {
+            reference: reference.to_string(),
+            message: Some(message),
+            block,
+            source_session: Some(session),
+            inherited: false,
+        }))
+    }
+
     /// The concrete message containing a traceable item. Unsupported families
     /// remain outside this API rather than masquerading as missing records.
     fn trace_message(&self, reference: &Reference) -> Result<Option<MessageId>> {
@@ -58,7 +106,7 @@ impl Reader<'_> {
                     conn.scalar_optional("SELECT pk FROM message WHERE id=?1", [id.to_string()])?;
                 let Some(pk) = pk else { return Ok(None) };
                 if let Reference::Block { n, .. } = reference {
-                    let present = conn.exists("SELECT EXISTS(SELECT 1 FROM block WHERE message_pk=?1 AND coalesce(ordinal,cast(idx AS TEXT))=?2)", params![pk, n.to_string()])?;
+                    let present = conn.exists("SELECT EXISTS(SELECT 1 FROM block WHERE message_pk=?1 AND coalesce(source_position,cast(position AS TEXT))=?2)", params![pk, n.to_string()])?;
                     if !present {
                         return Err(StoreError::ReferenceUnavailable {
                             reference: reference.to_string(),
@@ -68,23 +116,11 @@ impl Reader<'_> {
                 }
                 Ok(Some(id))
             }
-            Reference::Span { container, .. } => {
-                let message = self.trace_message(container)?;
-                if message.is_some() && self.select_span_source(reference)?.is_none() {
-                    return Ok(None);
-                }
-                Ok(message)
-            }
+            Reference::Span { .. } => Ok(self
+                .reading_item(reference)?
+                .and_then(|source| source.message)),
             Reference::ToolCall(session, call) => {
-                let conn = self.conn()?;
-                let ids: Vec<MessageId> = conn.values("SELECT m.id FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk JOIN session s ON s.pk=t.session_pk WHERE s.id=?1 AND t.call_id=?2 ORDER BY t.pk LIMIT 2", params![session.to_string(), call])?;
-                if ids.len() > 1 {
-                    return Err(StoreError::Ambiguous {
-                        reference: reference.to_string(),
-                        candidates: ids.into_iter().map(|id| format!("message:{id}")).collect(),
-                    });
-                }
-                Ok(ids.into_iter().next())
+                Ok(call_source(self.conn()?, session, call)?.map(|row| row.message))
             }
             _ => Err(polylogue_model::Reason::TraceTarget {}.into()),
         }
@@ -121,6 +157,7 @@ impl Reader<'_> {
                 reason: "record source is unavailable".into(),
             });
         }
+        let matching = matching_input_bytes(conn, &sources)?;
         for TraceSource {
             input,
             chain,
@@ -128,11 +165,10 @@ impl Reader<'_> {
             source_end: end,
             route,
             shown,
-            parse_version: version,
-            status,
-            parsed_upto,
+            stored,
         } in sources
         {
+            let state = crate::parse_state::state_of_input(conn, &input, chain)?;
             if end < start {
                 return Err(StoreError::stored_data(
                     "record source byte end precedes its start",
@@ -162,10 +198,23 @@ impl Reader<'_> {
                     });
                 }
             }
-            if let (Some(parse_version), Some(status), Some(parsed_upto)) =
-                (version, status, parsed_upto)
-                && !parse_version.is_empty()
-            {
+            if let Some(parse_version) = state.version().map(str::to_owned) {
+                let parsed_upto = state.parsed_to();
+                // Shown under its own parser version: the trace names the
+                // version that read the record.
+                let status = polylogue_model::chain::status(
+                    &state,
+                    &polylogue_model::chain::ChainFacts {
+                        stored,
+                        repeated_by: None,
+                        own_from: 0,
+                        parser: Some(parse_version.clone()),
+                        finished: false,
+                    },
+                )
+                .name()
+                .as_str()
+                .to_owned();
                 if end > start && parsed_upto < end {
                     card.chain.push(ChainStep::Unavailable{reason:"the current reader checkpoint does not cover this record; its original reader version is unavailable".into()});
                 }
@@ -180,8 +229,47 @@ impl Reader<'_> {
                 });
             }
         }
+        card.chain.extend(matching);
         Ok(Some(card))
     }
+}
+
+fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Vec<ChainStep>> {
+    let mut readings = BTreeMap::<(&str, u64, u64), BTreeSet<i64>>::new();
+    for source in sources {
+        if source.source_end > source.source_start {
+            readings
+                .entry((&source.input, source.source_start, source.source_end))
+                .or_default()
+                .insert(source.chain);
+        }
+    }
+    let mut by_input = BTreeMap::new();
+    let mut steps = Vec::new();
+    for ((input, start, end), read_chains) in readings {
+        let agreements = match by_input.entry(input) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(agreement::recorded(conn, input)?)
+            }
+        };
+        let mut chains = BTreeSet::new();
+        for chain in &read_chains {
+            if !chains.contains(chain) {
+                chains.extend(agreements.matching_through(*chain, end));
+            }
+        }
+        chains.retain(|chain| !read_chains.contains(chain));
+        if !chains.is_empty() {
+            steps.push(ChainStep::MatchingInputBytes {
+                input: input.to_owned(),
+                chains: chains.into_iter().collect(),
+                start,
+                end,
+            });
+        }
+    }
+    Ok(steps)
 }
 
 /// The rows this module declares statements for, for the every-statement test.

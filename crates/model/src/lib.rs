@@ -24,6 +24,7 @@ mod block;
 pub mod bundle;
 pub mod capture;
 pub mod capture_log;
+pub mod chain;
 mod change_position;
 pub mod clock;
 pub mod freshness;
@@ -71,14 +72,14 @@ pub use batch::{
     OrderKey, Output, RecordCounts, RecordOutcome, RepoLookup, StoredField, WireShape,
 };
 pub use block::{
-    Attachment, AttachmentDirection, Block, BlockKind, CallOutcome, ErrorReason, ToolAction,
-    ToolOutcome, UnknownReason,
+    Attachment, AttachmentDirection, AttachmentFailure, Block, BlockKind, CallOutcome, ErrorReason,
+    ToolAction, ToolOutcome, UnknownReason,
 };
 pub use change_position::ChangePosition;
 pub use delivery::{DELIVERY_STATES, DeliveryEvent, DeliveryOutcome, DeliverySender};
 pub use document::{Document, DocumentAuthorship, DocumentPurpose};
 pub use event::{
-    CompactionBoundary, Event, KeptRange, LINK_HOW_NAMES, LINK_KIND_NAMES, Link, LinkKind,
+    CompactionBoundary, Event, KeptRange, LINK_KIND_NAMES, LINK_REASON_NAMES, Link, LinkKind,
     MicrocompactionBoundary, PrefixCopy, PrefixMember, PrefixSource, ReferenceReason,
 };
 pub use id::{BlobHash, DocumentId, IdError, MessageId, NativeId, Origin, RunId, SessionId};

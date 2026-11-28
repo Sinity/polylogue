@@ -20,7 +20,6 @@ mod build_memory;
 #[cfg(feature = "faults")]
 mod changed_files;
 #[cfg(feature = "faults")]
-#[cfg(feature = "faults")]
 mod live_queue;
 #[cfg(feature = "faults")]
 mod planning;
@@ -28,6 +27,39 @@ mod planning;
 mod sampling;
 #[cfg(feature = "faults")]
 mod standings;
+
+#[test]
+fn finished_pass_times_its_work_in_execution_order() {
+    let home = ClaudeHome::new();
+    home.append("timed.jsonl", &claude_user("u1", "timed", "one message"));
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 256);
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert_eq!(pass.messages_written, 1, "{pass:?}");
+    let work: Vec<_> = pass
+        .phases
+        .iter()
+        .map(|(phase, _)| phase.as_str())
+        .collect();
+    assert_eq!(
+        work,
+        [
+            "preparing the pass",
+            "loading source state",
+            "collecting source data",
+            "finding source files",
+            "checking database captures",
+            "planning file reads",
+            "storing and reading new files",
+            "committing changes",
+            "computing session figures",
+        ]
+    );
+    assert_eq!(
+        pass.seconds,
+        pass.phases.iter().map(|(_, seconds)| seconds).sum::<f64>()
+    );
+}
 
 #[test]
 fn extent_checkpoint_survives_a_rewrite_read_failure_before_same_inode_growth() {
@@ -51,7 +83,7 @@ fn failed_rewrite_then_growth(edit_tail: bool) {
         .reads
         .reader()
         .unwrap()
-        .input_progress(&engine.inputs[&path].input_id)
+        .latest_chain(&engine.inputs[&path].input_id)
         .unwrap()
         .unwrap()
         .chain;
@@ -79,7 +111,7 @@ fn failed_rewrite_then_growth(edit_tail: bool) {
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.write_at(b" ", 0).unwrap();
     let now = FileFacts::of(&std::fs::metadata(&path).unwrap());
-    let plan = engine.plan(&path, now).unwrap().unwrap();
+    let plan = engine.plan(&path, now, &mut 0).unwrap().unwrap();
     assert_eq!(plan.change, Change::Rewritten);
     file.write_at(&[first], 0).unwrap();
     drop(file);
@@ -132,12 +164,61 @@ fn failed_rewrite_then_growth(edit_tail: bool) {
         .read_to_end(&mut actual)
         .unwrap();
     assert_eq!(actual, std::fs::read(&path).unwrap());
-    assert_eq!(known.parsed_upto, known.stored);
+    assert_eq!(known.state.parsed_to(), known.stored);
     assert_eq!(
         reader
             .query("SELECT count(DISTINCT chain) AS n FROM a.revision", &[])
             .unwrap()[0]["n"],
         if edit_tail { 2 } else { 1 },
+    );
+}
+
+#[test]
+fn a_growing_native_file_keeps_early_edits_in_a_new_chain() {
+    let home = ClaudeHome::new();
+    let original = claude_user("u1", "edited", "old word")
+        + &claude_user("u2", "edited", &"same suffix ".repeat(450));
+    home.append("edited.jsonl", &original);
+    let path = home.file("edited.jsonl");
+    let inode = std::fs::metadata(&path).unwrap().ino();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
+    let first = engine.run_pass().unwrap();
+    assert!(first.errors.is_empty(), "{first:?}");
+
+    let updated =
+        original.replacen("old word", "new word", 1) + &claude_user("u3", "edited", "new suffix");
+    assert_eq!(
+        &updated.as_bytes()[original.len() - 4096..original.len()],
+        &original.as_bytes()[original.len() - 4096..]
+    );
+    std::fs::write(&path, &updated).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+
+    let input = engine.location_id(&path);
+    let reader = engine.reads.reader().unwrap();
+    let latest = reader.latest_chain(&input).unwrap().unwrap();
+    assert_eq!(latest.chain, 2);
+    assert_eq!(
+        reader
+            .stored_range(&input, 1, 0, original.len() as u64, &engine.blobs)
+            .unwrap(),
+        original.as_bytes()
+    );
+    assert_eq!(
+        reader
+            .stored_range(&input, 2, 0, updated.len() as u64, &engine.blobs)
+            .unwrap(),
+        updated.as_bytes()
+    );
+    assert_eq!(
+        home.texts("edited"),
+        [
+            "new word".to_string(),
+            "same suffix ".repeat(450),
+            "new suffix".to_string()
+        ]
     );
 }
 
@@ -150,10 +231,7 @@ fn open_engine(home: &ClaudeHome) -> (Engine, polylogue_store::ArchiveLock) {
     config.machine = "test-machine".into();
     config.host = "test".into();
     let (archive, lock) = Archive::open_or_create(&home.root).unwrap();
-    (
-        Engine::new(config, archive, polylogue_testkit::stopped_attempt()).unwrap(),
-        lock,
-    )
+    (Engine::new(config, archive).unwrap(), lock)
 }
 
 /// An engine whose clock reads `ahead` past the real time the test files get.
@@ -168,10 +246,7 @@ fn open_engine_ahead(
     config.host = "test".into();
     config.clock = polylogue_model::WallClock::fixed(jiff::Timestamp::now() + ahead);
     let (archive, lock) = Archive::open_or_create(&home.root).unwrap();
-    (
-        Engine::new(config, archive, polylogue_testkit::stopped_attempt()).unwrap(),
-        lock,
-    )
+    (Engine::new(config, archive).unwrap(), lock)
 }
 
 #[test]
@@ -230,10 +305,10 @@ fn unrelated_file_events_do_not_make_a_busy_database_appear_quiet() {
             .reads
             .reader()
             .unwrap()
-            .input_progress(&engine.location_id(&db))
+            .latest_chain(&engine.location_id(&db))
             .unwrap()
             .unwrap()
-            .length
+            .stored
     };
     let before = length(&engine);
     let changed = [db.clone()].into_iter().collect();
@@ -298,7 +373,7 @@ fn first_byte_read_failure_retries_after_restart() {
         origin,
     });
     let now = FileFacts::of(&std::fs::metadata(&path).unwrap());
-    let plan = engine.plan(&path, now).unwrap().unwrap();
+    let plan = engine.plan(&path, now, &mut 0).unwrap().unwrap();
     let held = home.dir.path().join("held-original");
     std::fs::rename(&path, &held).unwrap();
     let mut failed = Pass::default();
@@ -310,9 +385,8 @@ fn first_byte_read_failure_retries_after_restart() {
     assert_eq!(home.count("SELECT count(*) AS n FROM parse_state"), 0);
     let config = engine.config.clone();
     let archive = engine.archive.clone();
-    let attempt = engine.stopped_attempt;
     drop(engine);
-    let mut engine = Engine::new(config, archive, attempt).unwrap();
+    let mut engine = Engine::new(config, archive).unwrap();
     let retried = engine.run_pass().unwrap();
     assert!(retried.errors.is_empty(), "{retried:?}");
     assert!(retried.bytes_stored > 0, "{retried:?}");
@@ -373,7 +447,7 @@ fn unparseable_stored_input_refused_and_pass_continues() {
         .reader()
         .unwrap()
         .query(
-            "SELECT reason FROM parse_state WHERE status = 'refused'",
+            "SELECT failure_detail AS reason FROM parse_state WHERE failure_kind='refused'",
             &[],
         )
         .unwrap();
@@ -434,7 +508,7 @@ fn unparsed_watched_input_is_refused_and_finishes() {
         .reader()
         .unwrap()
         .query(
-            "SELECT reason, at_length FROM parse_state WHERE status = 'refused'",
+            "SELECT failure_detail AS reason, (parsed_to+waiting) AS at_length FROM parse_state WHERE failure_kind='refused'",
             &[],
         )
         .unwrap();

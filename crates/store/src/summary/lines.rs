@@ -9,7 +9,7 @@
 //! before it, and the session's [`LineState`]. A run finds the earliest
 //! line a change at or after the due key can reach, and rebuilds the
 //! session's units (message versions and events, in reading order) from the
-//! last timed message at or before it; lines before that message are not
+//! last message at or before it; lines before that message are not
 //! read. Of the rebuilt units, those equal to the ones already written keep
 //! their lines; a message whose content is unchanged takes its lines from
 //! the stored ones, so only new or changed messages are read from their
@@ -18,11 +18,10 @@
 //! that compose the session changed, `rewrite_version` moves and
 //! outstanding cursors go stale.
 //!
-//! An event that names no message but has a time goes after the last
-//! message at or before its time. To place such events from a suffix alone,
-//! each message's first line keeps the latest message time up to it
-//! (`time_bound`): the events placed at or after a timed message are exactly
-//! those whose time is at least its bound.
+//! Without a displayed anchor, a timed event goes before the first message
+//! with a later clock, or at the end. Each message's first line keeps the
+//! greatest clock up to that message (`time_bound`), so a run can find the
+//! same boundary in already written lines.
 
 use super::fold::Key;
 use crate::encoding::Columns;
@@ -40,7 +39,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// Its key in `summary_state`.
 pub(crate) const NAME: &str = "transcript_lines";
 /// Bumped when the rules change; every session's lines are written again.
-pub(crate) const VERSION: i64 = 1;
+pub(crate) const VERSION: i64 = 2;
 
 row! {
     /// A session's line counters and totals, stored as the `state` of its
@@ -83,8 +82,8 @@ pub(crate) struct Lines {
     /// The first line replaced; `None` when no line changes.
     from: Option<i64>,
     lines: Vec<Line>,
-    /// Kept units' first lines whose rows' keys moved, with the new key.
-    rekeys: Vec<(i64, Vec<u8>)>,
+    /// Kept units' first lines with a changed row key or time bound.
+    updated_heads: Vec<(i64, Vec<u8>, Option<i64>)>,
     state: LineState,
     /// The units the run read from the session's rows.
     pub read: u64,
@@ -122,40 +121,41 @@ struct Head {
 
 /// Writes a run's lines and state; the summary's token check has passed.
 pub(crate) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<()> {
-    let mut rekey = tx.prepare_cached(
-        "UPDATE transcript_line SET row_key = ?3 WHERE session_pk = ?1 AND seq = ?2",
+    let mut update_head = tx.prepare_cached(
+        "UPDATE transcript_line SET row_key = ?3, time_bound = ?4
+         WHERE session_pk = ?1 AND position = ?2",
     )?;
-    for (seq, key) in &lines.rekeys {
-        rekey.execute(params![session_pk, seq, key])?;
+    for (seq, key, bound) in &lines.updated_heads {
+        update_head.execute(params![session_pk, seq, key, bound])?;
     }
-    drop(rekey);
+    drop(update_head);
     if let Some(from) = lines.from {
         let calls: Vec<(String, i64)> = tx
             .prepare_cached(
-                "SELECT call_id, seq FROM transcript_line
-                 WHERE session_pk = ?1 AND seq >= ?2 AND call_id IS NOT NULL",
+                "SELECT call_id, position FROM transcript_line
+                 WHERE session_pk = ?1 AND position >= ?2 AND call_id IS NOT NULL",
             )?
             .query_map(params![session_pk, from], |r| <(String, i64)>::try_from(r))?
             .collect::<rusqlite::Result<_>>()?;
         let mut forget = tx.prepare_cached(
-            "DELETE FROM transcript_call WHERE session_pk = ?1 AND call_id = ?2 AND seq = ?3",
+            "DELETE FROM transcript_call WHERE session_pk = ?1 AND call_id = ?2 AND position = ?3",
         )?;
         for (call, seq) in calls {
             forget.execute(params![session_pk, call, seq])?;
         }
-        tx.prepare_cached("DELETE FROM transcript_line WHERE session_pk = ?1 AND seq >= ?2")?
+        tx.prepare_cached("DELETE FROM transcript_line WHERE session_pk = ?1 AND position >= ?2")?
             .execute(params![session_pk, from])?;
         let mut head = tx.prepare_cached(
-            "INSERT INTO transcript_line(session_pk, seq, unit, message_pk, event_pk, time_bound,
-                                         row_key, entry, class, call_id, counts)
+            "INSERT INTO transcript_line(session_pk, position, source_key, message_pk, event_pk, time_bound,
+                                         row_key, body, class, call_id, counts)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         let mut later = tx.prepare_cached(
-            "INSERT INTO transcript_line(session_pk, seq, entry, class, call_id)
+            "INSERT INTO transcript_line(session_pk, position, body, class, call_id)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         let mut call = tx.prepare_cached(
-            "INSERT INTO transcript_call(session_pk, call_id, seq, class) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO transcript_call(session_pk, call_id, position, class) VALUES (?1, ?2, ?3, ?4)",
         )?;
         for line in &lines.lines {
             match &line.head {
@@ -214,7 +214,7 @@ pub(crate) fn compute(conn: &Connection, session_pk: i64, from: &Key) -> Result<
             before: state.entries,
             from: None,
             lines: Vec::new(),
-            rekeys: Vec::new(),
+            updated_heads: Vec::new(),
             state: if state.links == links {
                 state
             } else {
@@ -250,7 +250,7 @@ struct StartPoint {
     time_bound: Option<i64>,
 }
 
-/// The last timed message line a change at or after `from` cannot reach,
+/// The last message line a change at or after `from` cannot reach,
 /// which the run starts from; `end` is the session's line count.
 fn start(conn: &Connection, session_pk: i64, from: &Key, end: i64) -> Result<Start> {
     // A cause outside the session's rows reached none of them.
@@ -268,7 +268,7 @@ fn start(conn: &Connection, session_pk: i64, from: &Key, end: i64) -> Result<Sta
     // moved or went.
     let reached: Option<i64> = conn
         .prepare_cached(
-            "SELECT min(seq) FROM transcript_line INDEXED BY transcript_line_row
+            "SELECT min(position) FROM transcript_line INDEXED BY transcript_line_row
              WHERE session_pk = ?1 AND row_key >= ?2",
         )?
         .query_row(params![session_pk, from.0], |r| r.get(0))?;
@@ -288,40 +288,36 @@ fn start(conn: &Connection, session_pk: i64, from: &Key, end: i64) -> Result<Sta
         lower(&mut limit, end);
     }
     // Events at or after `from`, placed where they go now.
-    let mut events = conn.prepare_cached(
-        "SELECT e.id, e.session_order, (SELECT m.pk FROM message m WHERE m.id = e.after_message_id),
-                e.at,
-                EXISTS(SELECT 1 FROM message m WHERE m.id = e.after_message_id
-                       AND m.session_pk = e.session_pk AND m.duplicate_of IS NULL)
+    let mut events = conn.prepare_cached(&format!(
+        "SELECT e.id, e.session_order, {EVENT_ANCHOR}, e.at
          FROM event e INDEXED BY event_session_order
-         WHERE e.session_pk = ?1 AND e.session_order >= ?2",
-    )?;
+         WHERE e.session_pk = ?1 AND e.session_order >= ?2"
+    ))?;
     let mut rows = events.query(params![session_pk, order])?;
     // A later time places an event at the same line or a later one, so the
     // earliest time among events placed by time gives the earliest place.
     let mut earliest_timed: Option<i64> = None;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let event_order: String = row.get(1)?;
+        let event_order: Vec<u8> = row.get(1)?;
         if Key::event(&event_order, &id) < *from {
             continue;
         }
         let message: Option<i64> = row.get(2)?;
         let at: Option<i64> = row.get(3)?;
-        let shown: bool = row.get(4)?;
-        match (message, at, shown) {
+        match (message, at) {
             // After the message it follows, which stays as it was unless it
             // changed itself.
-            (Some(message), _, true) => {
+            (Some(message), _) => {
                 if let Some(seq) = header(conn, session_pk, message)? {
                     keep(&mut limit, seq);
                 }
             }
-            (None, Some(at), _) => {
+            (None, Some(at)) => {
                 earliest_timed = Some(earliest_timed.map_or(at, |old| old.min(at)));
             }
             // At the end.
-            _ => lower(&mut limit, end),
+            (None, None) => lower(&mut limit, end),
         }
     }
     drop(rows);
@@ -333,11 +329,11 @@ fn start(conn: &Connection, session_pk: i64, from: &Key, end: i64) -> Result<Sta
     };
     let point = conn
         .prepare_cached(
-            "SELECT i.seq, i.message_pk, i.time_bound FROM transcript_line i
-             JOIN message m ON m.pk = i.message_pk
-             WHERE i.session_pk = ?1 AND i.seq <= ?2 AND i.message_pk IS NOT NULL
-               AND m.at IS NOT NULL
-             ORDER BY i.seq DESC LIMIT 1",
+            "SELECT i.position, i.message_pk, i.time_bound FROM transcript_line i
+             JOIN message m ON m.pk = i.message_pk AND m.session_pk = i.session_pk
+             WHERE i.session_pk = ?1 AND i.position <= ?2 AND i.message_pk IS NOT NULL
+               AND m.duplicate_of IS NULL
+             ORDER BY i.position DESC LIMIT 1",
         )?
         .query_row(params![session_pk, limit], |r| {
             Ok(StartPoint {
@@ -354,25 +350,25 @@ fn start(conn: &Connection, session_pk: i64, from: &Key, end: i64) -> Result<Sta
 fn header(conn: &Connection, session_pk: i64, message_pk: i64) -> Result<Option<i64>> {
     Ok(conn
         .prepare_cached(
-            "SELECT seq FROM transcript_line WHERE message_pk = ?1 AND session_pk = ?2",
+            "SELECT position FROM transcript_line WHERE message_pk = ?1 AND session_pk = ?2",
         )?
         .query_row(params![message_pk, session_pk], |r| r.get(0))
         .optional()?)
 }
 
-/// The line of the last timed message an event at `at` that names no
-/// message cannot precede: the last one whose bound is at most `at`.
+/// The last message header before this event, or -1 when the event goes
+/// before the first message.
 fn timed_place(conn: &Connection, session_pk: i64, at: i64) -> Result<i64> {
     Ok(conn
         .prepare_cached(
-            "SELECT i.seq FROM transcript_line i JOIN message m ON m.pk = i.message_pk
-             WHERE i.session_pk = ?1 AND i.message_pk IS NOT NULL AND m.at IS NOT NULL
-               AND (i.time_bound IS NULL OR i.time_bound <= ?2)
-             ORDER BY i.seq DESC LIMIT 1",
+            "SELECT position FROM transcript_line
+             WHERE session_pk = ?1 AND message_pk IS NOT NULL
+               AND (time_bound IS NULL OR time_bound <= ?2)
+             ORDER BY position DESC LIMIT 1",
         )?
         .query_row(params![session_pk, at], |r| r.get(0))
         .optional()?
-        .unwrap_or(0))
+        .unwrap_or(-1))
 }
 
 /// A unit: a message version or an event, in reading order.
@@ -466,7 +462,7 @@ impl Unit {
 struct MessageRow {
     pk: i64,
     id: String,
-    order: String,
+    order: Vec<u8>,
     content: [u8; 32],
     active: Option<bool>,
     branch_point: bool,
@@ -477,9 +473,9 @@ struct MessageRow {
 struct EventRow {
     pk: i64,
     id: String,
-    order: String,
+    order: Vec<u8>,
     at: Option<i64>,
-    after: Option<i64>,
+    anchor: Option<i64>,
     seq: i64,
     body: EventBody,
 }
@@ -543,18 +539,16 @@ const MESSAGE_COLUMNS: &str = "m.pk, m.id, m.session_order,
                               FROM block b WHERE b.message_pk = m.pk)),
     m.role, m.prompt_kind, m.input_tokens, m.cache_read_tokens, m.cache_write_tokens,
     m.on_active_path, m.at,
-    EXISTS(SELECT 1 FROM message c WHERE c.session_pk = m.session_pk AND c.parent_id = m.id
+    EXISTS(SELECT 1 FROM message c INDEXED BY message_parent
+           WHERE c.session_pk = m.session_pk AND c.parent_id = m.id
            AND c.duplicate_of IS NULL LIMIT 1 OFFSET 1),
-    (SELECT group_concat(o, ',') FROM (SELECT coalesce(CAST(b.ordinal AS INTEGER), b.idx) AS o
-                                      FROM block b WHERE b.message_pk = m.pk ORDER BY b.idx)),
+    (SELECT group_concat(o, ',') FROM (SELECT coalesce(CAST(b.source_position AS INTEGER), b.position) AS o
+                                      FROM block b WHERE b.message_pk = m.pk ORDER BY b.position)),
     m.model";
 
-/// The columns an event is read with. The data a line needs is read only
-/// for the kinds whose line holds it (see [`read_data`]).
-const EVENT_COLUMNS: &str = "e.pk, e.id, e.kind, e.at, e.data_length,
-    (SELECT m.pk FROM message m WHERE m.id = e.after_message_id), e.seq,
-    CASE WHEN e.kind IN ('compaction','microcompaction') THEN e.content_group END,
-    e.content_start + e.content_length, e.data_length, e.session_order";
+/// An anchor has a place only among the messages this transcript shows.
+const EVENT_ANCHOR: &str = "(SELECT m.pk FROM message m WHERE m.id = e.after_message_id
+    AND m.session_pk = e.session_pk AND m.duplicate_of IS NULL)";
 
 fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     let id: String = row.get(1)?;
@@ -627,7 +621,7 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
         pk: row.get(0)?,
         id: row.get(1)?,
         at: row.get(3)?,
-        after: row.get(5)?,
+        anchor: row.get(5)?,
         seq: row.get(6)?,
         order: row.get(10)?,
         body: EventBody::Read {
@@ -662,11 +656,9 @@ fn read_data<'e>(
     Ok(())
 }
 
-/// The session's units in reading order from `point` (from the first
-/// message without one): messages by their place; each event after the
-/// message it follows, a timed event that names no message after the last
-/// message at or before its time, and the rest at the end. `extra` names
-/// changed events to place, in case nothing else finds them.
+/// The session's units in reading order from `point`, or from the start
+/// without one. `extra` names changed events to place, in case nothing
+/// else finds them.
 fn units_from(
     conn: &Connection,
     session_pk: i64,
@@ -699,53 +691,30 @@ fn units_from(
     let mut after: HashMap<i64, Vec<Unit>> = HashMap::new();
     let mut timed: Vec<(i64, Unit)> = Vec::new();
     let mut unplaced = Vec::new();
-    let mut orphaned = Vec::new();
-    let mut shown_before = conn.prepare_cached(
-        "SELECT session_pk = ?2 AND duplicate_of IS NULL FROM message WHERE pk = ?1",
-    )?;
     for event in events {
-        match (event.after, event.at) {
+        match (event.anchor, event.at) {
             (Some(message), _) if loaded.contains(&message) => {
                 after.entry(message).or_default().push(event.unit());
             }
-            (Some(message), _) => {
-                // Shown before the start point: it is placed there, not here.
-                let shown = point.is_some()
-                    && shown_before
-                        .query_row(params![message, session_pk], |row| row.get::<_, bool>(0))
-                        .optional()?
-                        .unwrap_or(false);
-                if !shown {
-                    orphaned.push(event.unit());
-                }
-            }
-            (None, Some(at)) => {
-                if point.is_none_or(|point| point.time_bound.is_none_or(|bound| at >= bound)) {
-                    timed.push((at, event.unit()));
-                }
-            }
+            // An anchor outside the loaded suffix and its events stay put.
+            (Some(_), _) => {}
+            // Written events ahead of the start stay there. Any changed
+            // event whose new time reaches back moves the start with it.
+            (None, Some(at)) => timed.push((at, event.unit())),
             (None, None) => unplaced.push(event.unit()),
         }
     }
-    // An event that names no message (a hook line) goes after the last
-    // message at or before its time, so a later message still appends.
     timed.sort_by_key(|(at, _)| *at);
     let mut timed = timed.into_iter().peekable();
-    // The time of the next message that has one, for each message.
-    let mut next_times = vec![None; rows.len()];
-    for index in (0..rows.len().saturating_sub(1)).rev() {
-        next_times[index] = rows[index + 1].at.or(next_times[index + 1]);
-    }
     let mut out = Vec::with_capacity(rows.len());
     let mut time_bound = point.and_then(|point| point.time_bound);
-    for (index, row) in rows.into_iter().enumerate() {
-        // The start point's bound is stored; the first message's is none.
-        if index > 0 {
-            time_bound = match (time_bound, row.at) {
-                (Some(bound), Some(at)) => Some(bound.max(at)),
-                (bound, at) => bound.or(at),
-            };
+    for row in rows {
+        if let Some(at) = row.at {
+            while timed.peek().is_some_and(|(event_at, _)| *event_at < at) {
+                out.push(timed.next().expect("peeked").1);
+            }
         }
+        time_bound = time_bound.max(row.at);
         let pk = row.pk;
         out.push(Unit::Message {
             pk,
@@ -764,21 +733,9 @@ fn units_from(
         if let Some(events) = after.remove(&pk) {
             out.extend(events);
         }
-        // Timed events before the next timed message belong here; those
-        // after the last timed message go at the end.
-        if let Some(next) = next_times[index] {
-            while timed.peek().is_some_and(|(at, _)| *at < next) {
-                out.push(timed.next().expect("peeked").1);
-            }
-        }
     }
     out.extend(timed.map(|(_, unit)| unit));
-    // Events whose message is not shown (a duplicate, or not stored) keep
-    // their order (by place in their input, then ID) at the end with the
-    // events that name no message; their row keys depend on the order the
-    // rows were written in, so they order nothing.
     out.extend(unplaced);
-    out.extend(orphaned);
     Ok(out)
 }
 
@@ -796,11 +753,17 @@ fn events_from(
     rows: &[MessageRow],
     extra: &BTreeSet<i64>,
 ) -> Result<Vec<EventRow>> {
+    // Read the data only for the event kinds whose line holds it.
+    let columns = format!(
+        "e.pk, e.id, e.kind, e.at, e.data_length, {EVENT_ANCHOR}, e.position,
+         CASE WHEN e.kind IN ('compaction','microcompaction') THEN e.content_group END,
+         e.content_start + e.content_length, e.data_length, e.session_order"
+    );
     let Some(point) = point else {
         let mut events: Vec<EventRow> = conn
             .prepare_cached(&format!(
-                "SELECT {EVENT_COLUMNS} FROM event e INDEXED BY event_session
-                 WHERE e.session_pk = ?1 ORDER BY e.seq, e.id"
+                "SELECT {columns} FROM event e INDEXED BY event_session
+                 WHERE e.session_pk = ?1 ORDER BY e.position, e.id"
             ))?
             .query_map([session_pk], event_row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -809,7 +772,7 @@ fn events_from(
     };
     let mut found: HashMap<i64, EventRow> = HashMap::new();
     let mut following = conn.prepare_cached(&format!(
-        "SELECT {EVENT_COLUMNS} FROM event e INDEXED BY event_after_id
+        "SELECT {columns} FROM event e INDEXED BY event_after_id
          WHERE e.after_message_id = ?1 AND e.session_pk = ?2"
     ))?;
     for row in rows {
@@ -819,7 +782,7 @@ fn events_from(
         }
     }
     let mut by_pk = conn.prepare_cached(&format!(
-        "SELECT {EVENT_COLUMNS} FROM event e WHERE e.pk = ?1 AND e.session_pk = ?2"
+        "SELECT {columns} FROM event e WHERE e.pk = ?1 AND e.session_pk = ?2"
     ))?;
     for &pk in extra {
         if found.contains_key(&pk) {
@@ -835,8 +798,8 @@ fn events_from(
     // Each written event's key, with its stored identity, entry and call ID.
     let written: Vec<(i64, EventBody)> = conn
         .prepare_cached(
-            "SELECT event_pk, unit, entry, call_id FROM transcript_line
-             WHERE session_pk = ?1 AND seq >= ?2 AND event_pk IS NOT NULL",
+            "SELECT event_pk, source_key, body, call_id FROM transcript_line
+             WHERE session_pk = ?1 AND position >= ?2 AND event_pk IS NOT NULL",
         )?
         .query_map(params![session_pk, point.seq], |row| {
             Ok((
@@ -849,11 +812,10 @@ fn events_from(
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut placed = conn.prepare_cached(
-        "SELECT e.id, e.at, (SELECT m.pk FROM message m WHERE m.id = e.after_message_id), e.seq,
-                e.session_order
-         FROM event e INDEXED BY event_placement WHERE e.session_pk = ?1 AND e.pk = ?2",
-    )?;
+    let mut placed = conn.prepare_cached(&format!(
+        "SELECT e.id, e.at, {EVENT_ANCHOR}, e.position, e.session_order
+         FROM event e INDEXED BY event_placement WHERE e.session_pk = ?1 AND e.pk = ?2"
+    ))?;
     for (pk, body) in written {
         if found.contains_key(&pk) || extra.contains(&pk) {
             continue;
@@ -866,7 +828,7 @@ fn events_from(
                     pk,
                     id: row.get(0)?,
                     at: row.get(1)?,
-                    after: row.get(2)?,
+                    anchor: row.get(2)?,
                     seq: row.get(3)?,
                     order: row.get(4)?,
                     body,
@@ -896,7 +858,7 @@ fn reached_events(conn: &Connection, session_pk: i64, from: &Key) -> Result<BTre
     )?;
     let mut rows = now.query(params![session_pk, from.order()])?;
     while let Some(row) = rows.next()? {
-        let order: String = row.get(2)?;
+        let order: Vec<u8> = row.get(2)?;
         if Key::event(&order, &row.get::<_, String>(1)?) >= *from {
             out.insert(row.get(0)?);
         }
@@ -921,6 +883,7 @@ struct Written {
     message_pk: Option<i64>,
     event_pk: Option<i64>,
     row_key: Option<Vec<u8>>,
+    time_bound: Option<i64>,
 }
 
 /// Computes the session's lines from `point` (from its first unit without
@@ -943,8 +906,8 @@ fn rebuild(
     let identities: Vec<Vec<u8>> = units.iter().map(Unit::identity).collect::<Result<_>>()?;
     let written: Vec<Written> = conn
         .prepare_cached(
-            "SELECT seq, unit, message_pk, event_pk, row_key FROM transcript_line
-             WHERE session_pk = ?1 AND seq >= ?2 AND unit IS NOT NULL ORDER BY seq",
+            "SELECT position, source_key, message_pk, event_pk, row_key, time_bound FROM transcript_line
+             WHERE session_pk = ?1 AND position >= ?2 AND source_key IS NOT NULL ORDER BY position",
         )?
         .query_map(params![session_pk, first_seq], |row| {
             Ok(Written {
@@ -953,6 +916,7 @@ fn rebuild(
                 message_pk: row.get(2)?,
                 event_pk: row.get(3)?,
                 row_key: row.get(4)?,
+                time_bound: row.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -970,15 +934,18 @@ fn rebuild(
         .zip(&identities)
         .take_while(|(written, identity)| written.unit == **identity)
         .count();
-    // A kept unit whose row moved in the session's order keeps its lines
-    // and takes its row's new key: a stale key would hide a later change
-    // from the run's start.
-    let rekeys: Vec<(i64, Vec<u8>)> = written
+    // The next run uses the current row key and time bound even when the
+    // unit's visible lines are unchanged.
+    let updated_heads = written
         .iter()
         .zip(&units)
         .take(same)
-        .filter(|(written, unit)| written.row_key.as_deref() != Some(&unit.key().0[..]))
-        .map(|(written, unit)| (written.seq, unit.key().0.clone()))
+        .filter_map(|(written, unit)| {
+            let key = &unit.key().0;
+            let (_, _, bound) = unit.columns();
+            (written.row_key.as_deref() != Some(key.as_slice()) || written.time_bound != bound)
+                .then(|| (written.seq, key.clone(), bound))
+        })
         .collect();
     let pending = units
         .iter()
@@ -1075,7 +1042,7 @@ fn rebuild(
     Ok(Lines {
         from: (!lines.is_empty() || replaced.is_some()).then(|| replaced.unwrap_or(end)),
         lines,
-        rekeys,
+        updated_heads,
         state: LineState {
             append_seq,
             rewrite_version,
@@ -1092,7 +1059,9 @@ fn rebuild(
 /// The counts stored on the unit whose first line is at `seq`.
 fn unit_counts(conn: &Connection, session_pk: i64, seq: i64) -> Result<ItemCounts> {
     let counts: Option<Vec<u8>> = conn
-        .prepare_cached("SELECT counts FROM transcript_line WHERE session_pk = ?1 AND seq = ?2")?
+        .prepare_cached(
+            "SELECT counts FROM transcript_line WHERE session_pk = ?1 AND position = ?2",
+        )?
         .query_row(params![session_pk, seq], |row| row.get(0))
         .optional()?
         .flatten();
@@ -1237,8 +1206,8 @@ fn message_body(conn: &Connection, pk: i64) -> Result<(Message, Vec<u64>)> {
     let mut blocks = Vec::new();
     let mut ordinals = Vec::new();
     let mut statement = conn.prepare_cached(&format!(
-        "SELECT b.pk, coalesce(CAST(b.ordinal AS INTEGER), b.idx), {}
-         FROM block b {} WHERE b.message_pk = ?1 ORDER BY b.idx",
+        "SELECT b.pk, coalesce(CAST(b.source_position AS INTEGER), b.position), {}
+         FROM block b {} WHERE b.message_pk = ?1 ORDER BY b.position",
         crate::ordered_blocks::COLUMNS,
         crate::ordered_blocks::TEXT_JOIN
     ))?;
@@ -1286,9 +1255,9 @@ fn message_body(conn: &Connection, pk: i64) -> Result<(Message, Vec<u64>)> {
 fn links_identity(conn: &Connection, session_pk: i64) -> Result<Vec<u8>> {
     let mut digest = blake3::Hasher::new();
     let mut statement = conn.prepare_cached(
-        "SELECT l.parent_id, l.kind, l.how, coalesce(l.branch_point, ''), coalesce(l.spawning_call, ''), CAST(l.copies_prefix AS TEXT)
+        "SELECT l.parent_id, l.kind, l.reason, coalesce(l.branch_point, ''), coalesce(l.spawning_call, ''), CAST(l.copies_prefix AS TEXT)
          FROM session_link l JOIN session s ON s.id = l.child_id
-         WHERE s.pk = ?1 ORDER BY l.parent_id,l.kind,l.how,l.branch_point,l.spawning_call",
+         WHERE s.pk = ?1 ORDER BY l.parent_id,l.kind,l.reason,l.branch_point,l.spawning_call",
     )?;
     let mut rows = statement.query([session_pk])?;
     while let Some(row) = rows.next()? {
@@ -1301,7 +1270,7 @@ fn links_identity(conn: &Connection, session_pk: i64) -> Result<Vec<u8>> {
             digest.update(b"\0");
         }
     }
-    let mut copies = conn.prepare_cached("SELECT DISTINCT p.parent_id FROM prefix_copy p JOIN session s ON s.id=p.child_id WHERE s.pk=?1 ORDER BY p.parent_id")?;
+    let mut copies = conn.prepare_cached("SELECT DISTINCT p.parent_id FROM shared_prefix p JOIN session s ON s.id=p.child_id WHERE s.pk=?1 ORDER BY p.parent_id")?;
     let parents = copies.query_map([session_pk], |row| row.get::<_, String>(0))?;
     for parent in parents {
         digest.update(b"copied-prefix\0");
@@ -1417,7 +1386,7 @@ pub(crate) type StoredColumns = (
 #[cfg(test)]
 pub(crate) fn stored_columns(conn: &Connection, session_pk: i64) -> Result<StoredColumns> {
     let mut statement = conn.prepare(
-        "SELECT class, call_id, counts FROM transcript_line WHERE session_pk = ?1 ORDER BY seq",
+        "SELECT class, call_id, counts FROM transcript_line WHERE session_pk = ?1 ORDER BY position",
     )?;
     let mut rows = statement.query([session_pk])?;
     let mut out = Vec::new();

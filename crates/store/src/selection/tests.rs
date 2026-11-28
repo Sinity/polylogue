@@ -927,10 +927,6 @@ fn a_selection_failure_carries_the_store_code_every_surface_uses() {
             polylogue_model::Code::Conflict,
         ),
         (
-            StoreError::ReadIndexReplaced,
-            polylogue_model::Code::Conflict,
-        ),
-        (
             StoreError::Stale {
                 reference: "note:1".into(),
                 current: vec!["note:2".into()],
@@ -985,7 +981,7 @@ fn cwd_searches_recorded_directories_and_never_scans_sessions() {
                     program.statements.page(
                         &program.order,
                         program.params.len(),
-                        false,
+                        None,
                         false,
                         crate::query::PageColumns::All,
                     )
@@ -1177,7 +1173,7 @@ fn session_field_uses_session_index() {
                 program.statements.page(
                     &program.order,
                     program.params.len(),
-                    false,
+                    None,
                     false,
                     crate::query::PageColumns::All,
                 )

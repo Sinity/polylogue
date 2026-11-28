@@ -11,7 +11,7 @@ fn fragment(uuid: &str, text: &str) -> String {
 }
 
 #[test]
-fn restart_resumes_response_assembly_without_rereading_provider_prefix() {
+fn restart_resumes_response_assembly_after_checking_the_stored_prefix() {
     let home = ClaudeHome::new();
     home.append(
         "continuation.jsonl",
@@ -27,27 +27,22 @@ fn restart_resumes_response_assembly_without_rereading_provider_prefix() {
         assert!(pass.errors.is_empty(), "{pass:?}");
         let state = engine.inputs.get(&home.file("continuation.jsonl")).unwrap();
         let reader = engine.reads.reader().unwrap();
-        let progress = reader.input_progress(&state.input_id).unwrap().unwrap();
-        let stored = reader
-            .parser_checkpoint(
-                &state.input_id,
-                progress.chain,
-                &state.origin.parse_version(),
-            )
-            .unwrap()
-            .unwrap();
-        let checkpoint = stored.checkpoint.unwrap();
-        assert_eq!(checkpoint.parsed_upto, prefix);
-        assert!(checkpoint.matches(&state.origin.parse_version(), prefix));
+        let progress = reader.latest_chain(&state.input_id).unwrap().unwrap();
+        let stored = reader.chain_state(&state.input_id, progress.chain).unwrap();
+        assert_eq!(stored.parsed_to(), prefix);
+        assert_eq!(
+            stored.version(),
+            Some(state.origin.parse_version().as_str())
+        );
+        assert!(stored.resume().is_some());
     }
-    home.append("continuation.jsonl", &fragment("last", "Final fragment."));
+    let suffix = fragment("last", "Final fragment.");
+    home.append("continuation.jsonl", &suffix);
     let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
-    assert!(
-        pass.bytes_read < prefix,
-        "restart read the provider prefix: {pass:?}"
-    );
+    assert_eq!(pass.bytes_read, prefix + suffix.len() as u64, "{pass:?}");
+    assert_eq!(pass.bytes_stored, suffix.len() as u64, "{pass:?}");
     let session = polylogue_model::SessionId::parse("claude-code:continuation").unwrap();
     let reader = engine.reads.reader().unwrap();
     let messages = reader.messages(&session, false).unwrap();
@@ -65,7 +60,7 @@ fn job(
 ) -> crate::pool::Job {
     crate::pool::Job {
         source_read: None,
-        proven_tail: None,
+        frozen_file: None,
         path: path.to_path_buf(),
         origin,
         input: polylogue_store::InputKey {
@@ -88,7 +83,6 @@ fn job(
         finished: false,
         length: size,
         parser_state: None,
-        stopped_attempt: None,
         parser_chain: None,
         store_only: false,
         priority: crate::pool::Priority::Bulk,
@@ -115,7 +109,7 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
         assert!(done.error.is_none());
         let mut batch = batch.unwrap();
         // A stored source reading whose parser control is unavailable.
-        batch.batch.parse.last_mut().unwrap().checkpoint = None;
+        batch.batch.parse.last_mut().unwrap().resume = None;
         let result = engine.writer.store_group(vec![batch]).unwrap();
         assert_eq!(result.len(), 1);
         assert!(result[0].is_ok());
@@ -134,18 +128,18 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, suffix.len() as u64);
     let reader = engine.reads.reader().unwrap();
-    let progress = reader.input_progress(&input).unwrap().unwrap();
-    assert_eq!(progress.length, prefix + suffix.len() as u64);
+    let progress = reader.latest_chain(&input).unwrap().unwrap();
+    assert_eq!(progress.stored, prefix + suffix.len() as u64);
     // docs/archive.md, Parse versions: without its carried state the
     // chain is read from its start, which gives the same reading.
-    assert_eq!(progress.parsed_upto, prefix + suffix.len() as u64);
+    assert_eq!(progress.state.parsed_to(), prefix + suffix.len() as u64);
     assert_eq!(
         reader
             .stored_range(
                 &input,
                 progress.chain,
                 prefix,
-                progress.length,
+                progress.stored,
                 &engine.blobs
             )
             .unwrap(),
@@ -180,10 +174,10 @@ fn one_call_multiple_capture_steps_only_checkpoints_its_final_cursor() {
     assert!(done.error.is_none(), "{done:?}");
     let steps = batch.unwrap().batch.parse;
     assert_eq!(steps.len(), 2);
-    assert!(steps[0].checkpoint.is_none());
-    let last = steps[1].checkpoint.as_ref().unwrap();
-    assert_eq!(last.parsed_upto, bytes.len() as u64);
-    assert!(last.matches(&origin.parse_version(), bytes.len() as u64));
+    assert!(steps[0].resume.is_none());
+    assert!(steps[1].resume.is_some());
+    assert_eq!(steps[1].parsed_upto, bytes.len() as u64);
+    assert_eq!(steps[1].parse_version, origin.parse_version());
 }
 
 #[test]
@@ -204,24 +198,19 @@ fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_replayi
         }
         let input = engine.location_id(&path);
         let reader = engine.reads.reader().unwrap();
-        let progress = reader.input_progress(&input).unwrap().unwrap();
-        assert_eq!(progress.length, bytes.len() as u64);
-        assert_eq!(progress.parsed_upto, 0);
-        assert!(!progress.parsed);
-        assert!(
-            reader
-                .parser_checkpoint(&input, progress.chain, "")
-                .unwrap()
-                .is_none()
-        );
+        let progress = reader.latest_chain(&input).unwrap().unwrap();
+        assert_eq!(progress.stored, bytes.len() as u64);
+        assert_eq!(progress.state.parsed_to(), 0);
+        assert!((progress.state == polylogue_model::chain::ChainState::Unparsed));
         let rows = reader.query("SELECT count(*) AS n FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk WHERE i.id=?1", &[polylogue_store::read::SqlValue::Text(input)]).unwrap();
         assert_eq!(rows[0]["n"], 0);
         let completeness = reader.completeness(&crate::reading_contracts()).unwrap();
-        assert!(
-            matches!(completeness.parsing, polylogue_model::freshness::CompletenessDimension::Incomplete(ref reasons) if reasons.contains(&polylogue_model::freshness::CompletenessReason::KnownRawOnly))
+        assert_eq!(
+            completeness.parsing,
+            polylogue_model::freshness::CompletenessDimension::Complete
         );
-        assert_eq!(completeness.raw_only_chains, 1);
-        assert!(!completeness.caught_up());
+        assert_eq!(completeness.raw_only_chains, Some(1));
+        assert!(completeness.caught_up());
     }
 }
 
@@ -239,8 +228,8 @@ fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versi
         .completeness(&contracts)
         .unwrap();
     assert_eq!(report.parsing, CompletenessDimension::Complete);
-    assert_eq!(report.raw_only_chains, 0);
-    assert_eq!(report.kept_chains, 0);
+    assert_eq!(report.raw_only_chains, Some(0));
+    assert_eq!(report.kept_chains, Some(0));
     for name in ["pi", "tool-context"] {
         assert!(matches!(
             contracts.iter().find(|contract| contract.origin() == name),
@@ -270,20 +259,138 @@ fn keyed_fragment(uuid: &str, key: &str, text: &str) -> String {
 }
 
 #[test]
+fn a_response_without_uuids_keeps_its_id_across_commits_and_rewrite() {
+    use polylogue_model::{BlobHash, Block, SessionId};
+    use serde_json::json;
+
+    let fragment = |key, blocks| {
+        format!(
+            "{}\n",
+            json!({"type":"assistant","sessionId":"keyed","message":{
+                "id":key,"role":"assistant","content":blocks
+            }})
+        )
+    };
+    let text = || json!([{"type":"text","text":"Equal text."}]);
+    let records = [
+        fragment("a", text()),
+        fragment("a", text()),
+        fragment(
+            "a",
+            json!([{"type":"image","source":{
+                "type":"base64","media_type":"image/png","data":"eA=="
+            }}]),
+        ),
+        fragment("b", text()),
+    ];
+    let first = "claude-code:keyed~assistant-07812b9989ad7367-0";
+    let second = "claude-code:keyed~assistant-07812b9989ad7367-1";
+    let session = SessionId::parse("claude-code:keyed").unwrap();
+    let prefix = records[..3].iter().map(String::len).sum::<usize>();
+    let mut whole = None;
+    for (chunk, cuts) in [
+        (4096, &[4][..]),
+        (196, &[4][..]),
+        (4096, &[1, 4][..]),
+        (4096, &[2, 4][..]),
+        (4096, &[1, 2, 3, 4][..]),
+    ] {
+        let home = ClaudeHome::new();
+        let mut start = 0;
+        for &end in cuts {
+            home.append("keyed.jsonl", &records[start..end].concat());
+            let (mut engine, _lock) = crate::import::tests::engine(&home, chunk);
+            let pass = engine.run_pass().unwrap();
+            assert!(pass.errors.is_empty(), "{cuts:?}: {pass:?}");
+            start = end;
+        }
+
+        let (mut engine, _lock) = crate::import::tests::engine(&home, chunk);
+        {
+            let reader = engine.reads.reader().unwrap();
+            let messages = reader.messages(&session, false).unwrap();
+            assert_eq!(
+                messages
+                    .iter()
+                    .map(|m| m.id.to_string())
+                    .collect::<Vec<_>>(),
+                [first, second],
+                "{cuts:?}"
+            );
+            assert!(matches!(
+                messages[0].blocks.as_slice(),
+                [Block::Text { text: a }, Block::Text { text: b }, Block::Image(image)]
+                if a == "Equal text." && b == a && image.blob == Some(BlobHash::of(b"x"))
+            ));
+            assert_eq!(messages[1].text(), "Equal text.");
+            let rows = reader
+                .query(
+                    "SELECT message_id, response_key, id_kind, source_start, source_length
+                 FROM message_parse WHERE session_id = 'claude-code:keyed' ORDER BY source_start",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                rows,
+                [
+                    json!({"message_id":first,"response_key":"a","id_kind":"content",
+                           "source_start":0,"source_length":prefix-1}),
+                    json!({"message_id":second,"response_key":"b","id_kind":"content",
+                           "source_start":prefix,"source_length":records[3].len()-1}),
+                ]
+            );
+            let aliases = reader
+                .query(
+                    "SELECT name, target, source_start, source_length
+                 FROM message_alias ORDER BY source_start",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(aliases.len(), 2, "{cuts:?}");
+            assert_eq!(aliases[0]["target"], first);
+            assert_eq!(aliases[1]["target"], first);
+            assert_eq!(aliases[0]["source_start"], records[0].len());
+            assert_eq!(
+                aliases[1]["source_start"],
+                records[0].len() + records[1].len()
+            );
+            let observed = (messages, aliases);
+            match &whole {
+                Some(expected) => assert_eq!(&observed, expected, "{cuts:?}"),
+                None => whole = Some(observed),
+            }
+        }
+        if cuts.len() == 4 {
+            std::fs::write(
+                home.file("keyed.jsonl"),
+                keyed_fragment("replacement", "replacement", "Different text."),
+            )
+            .unwrap();
+            let pass = engine.run_pass().unwrap();
+            assert!(pass.errors.is_empty(), "{pass:?}");
+            let reader = engine.reads.reader().unwrap();
+            let messages = reader.messages(&session, false).unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].id.to_string(), "claude-code:replacement");
+        }
+    }
+}
+
+#[test]
 fn a_response_growing_across_appends_is_joined_from_the_chains_rows() {
     let home = ClaudeHome::new();
     let mut length = 0;
     for (uuid, text) in [("first", "one"), ("second", "two"), ("third", "three")] {
-        home.append("keyed.jsonl", &keyed_fragment(uuid, "response-a", text));
+        let suffix = keyed_fragment(uuid, "response-a", text);
+        home.append("keyed.jsonl", &suffix);
         let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
         let pass = engine.run_pass().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
-        assert!(
-            pass.bytes_read < std::fs::metadata(home.file("keyed.jsonl")).unwrap().len()
-                || length == 0,
-            "an append reread the parsed prefix: {pass:?}"
-        );
-        length = std::fs::metadata(home.file("keyed.jsonl")).unwrap().len();
+        if length > 0 {
+            assert_eq!(pass.bytes_read, length + suffix.len() as u64, "{pass:?}");
+            assert_eq!(pass.bytes_stored, suffix.len() as u64, "{pass:?}");
+        }
+        length += suffix.len() as u64;
     }
     let (engine, _lock) = crate::import::tests::engine(&home, 4096);
     let reader = engine.reads.reader().unwrap();
@@ -357,15 +464,20 @@ fn an_append_continues_an_earlier_response_and_resolves_its_alias() {
         let pass = engine.run_pass().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
     }
-    home.append("keyed.jsonl", &keyed_fragment("late", "response-a", "last"));
+    let suffix = keyed_fragment("late", "response-a", "last");
+    home.append("keyed.jsonl", &suffix);
     // The append joins a response stated before it from the chain's rows.
-    let (mut engine, _lock) = crate::import::tests::engine(&home, 128);
+    let chunk = 128;
+    assert!(suffix.len() as u64 > chunk && suffix.len() as u64 <= 2 * chunk);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, chunk);
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
-    assert!(
-        pass.bytes_read < prefix,
-        "restart reread the prefix: {pass:?}"
+    assert_eq!(
+        pass.bytes_read,
+        prefix + chunk + suffix.len() as u64,
+        "one prefix comparison and two reads of the split record"
     );
+    assert_eq!(pass.bytes_stored, suffix.len() as u64, "{pass:?}");
     let reader = engine.reads.reader().unwrap();
     let messages = reader
         .messages(
@@ -501,7 +613,7 @@ fn lost_parser_state_reads_again_keeping_message_sessions() {
         assert!(engine.run_pass().unwrap().errors.is_empty());
         let index = rusqlite::Connection::open(engine.archive.index_db()).unwrap();
         index
-            .execute_batch("UPDATE parse_state SET checkpoint=NULL")
+            .execute_batch("UPDATE parse_state SET resume=NULL")
             .unwrap();
     }
     home.append("keyed.jsonl", &keyed_fragment("late", "response-a", "last"));

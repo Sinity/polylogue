@@ -1,6 +1,6 @@
 //! Validate a whole OTLP document, otherwise account independent JSONL lines.
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 parser_modules! {}
 
@@ -32,7 +32,8 @@ fn document(
                 return Err("span cannot be decoded".into());
             }
         };
-        let key = order_key(&value);
+        let digest = spans::stage(sink, raw.get().as_bytes(), &value)?;
+        let key = order_key(&value, digest);
         sink.push(
             range.start + offset..range.end + offset,
             key,
@@ -47,13 +48,19 @@ fn document(
     }
 }
 
-fn order_key(span: &Json) -> Vec<u8> {
+fn order_key(span: &Json, digest: Option<blake3::Hash>) -> Vec<u8> {
     let at = nanos(span, "startTimeUnixNano");
     let mut key = vec![u8::from(at.is_some())];
     if let Some(at) = at {
         key.extend(at.to_be_bytes());
     }
     key.extend(span.str("spanId").unwrap_or("").as_bytes());
+    key.push(0);
+    key.extend(span.str("traceId").unwrap_or("").as_bytes());
+    if let Some(digest) = digest {
+        key.push(0);
+        key.extend_from_slice(digest.as_bytes());
+    }
     key
 }
 

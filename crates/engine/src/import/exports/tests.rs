@@ -47,7 +47,7 @@ fn array_order_and_parent_sessions_survive_rebuild() {
         assert_eq!(texts(&w, "chatgpt:parent"), ["First", "Second"]);
         assert_eq!(texts(&w, "chatgpt:child"), ["Third"]);
         assert_eq!(
-            w.count("SELECT COUNT(*) AS n FROM link WHERE kind='fork'"),
+            w.count("SELECT COUNT(*) AS n FROM session_link WHERE kind='fork'"),
             1
         );
         let reads = w.reads();
@@ -55,7 +55,7 @@ fn array_order_and_parent_sessions_survive_rebuild() {
         // Three messages are stored: the two shared ones once, and one more.
         let sources = r
             .query(
-                "SELECT s.id AS session, m.source_start, m.source_end \
+                "SELECT s.id AS session, m.source_start, m.source_start + m.source_length AS source_end \
                  FROM message_parse m JOIN session_stated x ON x.stated_id=m.session_id JOIN session s ON s.pk=x.session_pk",
                 &[],
             )
@@ -72,7 +72,10 @@ fn array_order_and_parent_sessions_survive_rebuild() {
             );
         }
         assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
-        assert_eq!(w.count("SELECT SUM(records) AS n FROM parse_state"), 7);
+        assert_eq!(
+            w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
+            7
+        );
     }
     fs::remove_file(&path).unwrap();
     polylogue_testkit::delete_index(&w.root);
@@ -80,7 +83,10 @@ fn array_order_and_parent_sessions_survive_rebuild() {
     assert!(e.run_pass().unwrap().errors.is_empty());
     assert_eq!(texts(&w, "chatgpt:parent"), ["First", "Second"]);
     assert_eq!(texts(&w, "chatgpt:child"), ["Third"]);
-    assert_eq!(w.count("SELECT SUM(records) AS n FROM parse_state"), 7);
+    assert_eq!(
+        w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
+        7
+    );
 }
 
 #[test]
@@ -99,7 +105,10 @@ fn malformed_array_suffix_commits_one_refusal_and_no_prefix_conversations() {
         assert!(report.refused.is_empty(), "{report:?}");
         assert!(report.pass.errors.is_empty(), "{report:?}");
         assert_eq!(w.count("SELECT COUNT(*) AS n FROM message"), 0);
-        assert_eq!(w.count("SELECT SUM(records) AS n FROM parse_state"), 1);
+        assert_eq!(
+            w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
+            1
+        );
         assert_eq!(w.count("SELECT SUM(unreadable) AS n FROM parse_state"), 1);
     }
 }
@@ -109,39 +118,65 @@ fn claude_array_keeps_message_order_separate_from_one_conversation_span() {
     let w = ClaudeHome::new();
     let path = w.dir.path().join("conversations.json");
     let messages = json!([
-        {"uuid":"z","sender":"human","text":"First","created_at":"2026-01-01T00:00:00Z"},
-        {"uuid":"a","sender":"human","text":"Second","created_at":"2026-01-01T00:01:00Z"}]);
+        {"uuid":"z","sender":"human","text":"First","created_at":"2026-01-01T00:02:00Z"},
+        {"sender":"human","text":"Second","created_at":"2026-01-01T00:00:00Z"},
+        {"sender":"human","text":"Second","created_at":"2026-01-01T00:01:00Z"}]);
     let bytes = format!(" [ {{\"uuid\":\"c1\",\"chat_messages\":{messages}}} ] ");
     fs::write(&path, &bytes).unwrap();
+    let sid = polylogue_model::SessionId::parse("claude-ai:c1").unwrap();
+    let ids = || {
+        let reads = w.reads();
+        let r = reads.reader().unwrap();
+        let messages = r.messages(&sid, false).unwrap();
+        assert_eq!(
+            messages.iter().map(|m| m.text()).collect::<Vec<_>>(),
+            ["First", "Second", "Second"]
+        );
+        messages
+            .into_iter()
+            .map(|m| m.id.to_string())
+            .collect::<Vec<_>>()
+    };
+    let before = {
+        let (mut e, _lock) = engine(&w, 8);
+        let report = e.import(std::slice::from_ref(&path)).unwrap();
+        assert!(report.refused.is_empty(), "{report:?}");
+        assert!(report.pass.errors.is_empty(), "{report:?}");
+        let reads = w.reads();
+        let r = reads.reader().unwrap();
+        let locations = r
+            .query(
+                "SELECT m.source_start,m.source_end,s.position AS source_order FROM message m JOIN message_parse s ON s.message_id=m.id AND s.input_pk=m.input_pk AND s.chain=m.source_chain ORDER BY s.position",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(locations.len(), 3);
+        for (i, row) in locations.iter().enumerate() {
+            assert_eq!(row["source_start"], locations[0]["source_start"]);
+            assert_eq!(row["source_end"], locations[0]["source_end"]);
+            assert_eq!(row["source_order"], i as u64);
+        }
+        let from = locations[0]["source_start"].as_u64().unwrap() as usize;
+        let to = locations[0]["source_end"].as_u64().unwrap() as usize;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&bytes[from..to]).unwrap()["uuid"],
+            "c1"
+        );
+        ids()
+    };
+    assert_eq!(before[0], "claude-ai:z");
+    let first = before[1].strip_suffix("-0").unwrap();
+    assert_eq!(before[2], format!("{first}-1"));
+    fs::remove_file(path).unwrap();
+    polylogue_testkit::delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 8);
-    let report = e.import(&[path]).unwrap();
-    assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
-    assert_eq!(texts(&w, "claude-ai:c1"), ["First", "Second"]);
-    let reads = w.reads();
-    let r = reads.reader().unwrap();
-    let locations = r
-        .query(
-            "SELECT m.source_start,m.source_end,s.seq AS source_order FROM message m JOIN message_parse s ON s.message_id=m.id AND s.input_pk=m.input_pk AND s.chain=m.source_chain ORDER BY s.seq",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(locations.len(), 2);
-    assert_eq!(locations[0]["source_start"], locations[1]["source_start"]);
-    assert_eq!(locations[0]["source_end"], locations[1]["source_end"]);
-    assert_eq!(locations[0]["source_order"], 0);
-    assert_eq!(locations[1]["source_order"], 1);
-    let from = locations[0]["source_start"].as_u64().unwrap() as usize;
-    let to = locations[0]["source_end"].as_u64().unwrap() as usize;
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&bytes[from..to]).unwrap()["uuid"],
-        "c1"
-    );
+    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert_eq!(ids(), before);
 }
 
 #[cfg(feature = "faults")]
 #[test]
-fn stopped_array_delivery_replays_stored_bytes_when_the_executable_changes() {
+fn stopped_array_delivery_replays_stored_bytes_when_the_parser_version_changes() {
     let w = ClaudeHome::new();
     let path = w.dir.path().join("conversations.json");
     let bytes = serde_json::to_vec(&vec![
@@ -162,29 +197,33 @@ fn stopped_array_delivery_replays_stored_bytes_when_the_executable_changes() {
         let report = e.import(std::slice::from_ref(&path)).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
         assert_eq!(report.pass.errors.len(), 1, "{report:?}");
-        assert_eq!(w.count("SELECT parsed_upto AS n FROM parse_state"), 0);
+        assert_eq!(w.count("SELECT parsed_to AS n FROM parse_state"), 0);
         assert_eq!(w.count("SELECT COUNT(*) AS n FROM message"), 1);
-        assert_eq!(w.count("SELECT SUM(records) AS n FROM parse_state"), 2);
+        assert_eq!(
+            w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
+            2
+        );
     }
     fs::remove_file(&path).unwrap();
     let (mut e, _lock) = engine(&w, 8);
     let unchanged = e.run_pass().unwrap();
     assert!(unchanged.errors.is_empty(), "{unchanged:?}");
     assert_eq!(unchanged.bytes_read, 0, "{unchanged:?}");
-    assert_eq!(w.count("SELECT SUM(records) AS n FROM parse_state"), 2);
+    assert_eq!(
+        w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
+        2
+    );
     assert!(texts(&w, "chatgpt:new").is_empty());
-    let config = e.config.clone();
-    let archive = e.archive.clone();
-    let mut attempt = e.stopped_attempt;
-    attempt.executable = polylogue_model::BlobHash::of(b"changed export reader executable");
-    drop(e);
-    let mut e = Engine::new(config, archive, attempt).unwrap();
+    polylogue_store::fixture::older_reading(&e.archive, "chatgpt").unwrap();
     let retry = e.run_pass().unwrap();
     assert!(retry.errors.is_empty(), "{:?}", retry.errors);
     assert_eq!(retry.bytes_stored, 0, "{retry:?}");
     assert_eq!(texts(&w, "chatgpt:old"), ["old"]);
     assert_eq!(texts(&w, "chatgpt:new"), ["new"]);
-    assert_eq!(w.count("SELECT SUM(records) AS n FROM parse_state"), 4);
+    assert_eq!(
+        w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
+        4
+    );
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
 }
 
@@ -289,7 +328,7 @@ fn repeated_conversation_markers_follow_logical_order_and_repeated_facts_keep_th
         );
         let reads = w.reads();
         let r = reads.reader().unwrap();
-        let orders = r.query("SELECT m.id,e.seq AS source_order FROM event e JOIN message m ON m.id=e.after_message_id WHERE e.kind='active_leaf' ORDER BY m.id", &[]).unwrap();
+        let orders = r.query("SELECT m.id,e.position AS source_order FROM event e JOIN message m ON m.id=e.after_message_id WHERE e.kind='active_leaf' ORDER BY m.id", &[]).unwrap();
         assert_eq!(orders.len(), 2);
         assert_eq!(orders[0]["id"], "chatgpt:a");
         assert_eq!(orders[0]["source_order"], 3);

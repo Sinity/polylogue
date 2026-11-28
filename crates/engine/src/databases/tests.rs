@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+fn initial_database_capture_takes_one_snapshot_per_origin_before_the_next() {
+    use polylogue_store::fault::{self, Action};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::test_config();
+    config.home = dir.path().join("home");
+    let samples = [
+        (
+            config.home.join(".codex/state_5.sqlite"),
+            "first_codex_snapshot",
+        ),
+        (config.home.join(".hermes/state.db"), "hermes_snapshot"),
+        (
+            config.home.join(".codex/state_6.sqlite"),
+            "second_codex_snapshot",
+        ),
+    ];
+    for (path, table) in &samples {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE {table}(id INTEGER PRIMARY KEY); INSERT INTO {table} VALUES(1)"
+            ))
+            .unwrap();
+    }
+    let start = config.clock.now().as_millisecond();
+    let millis = std::sync::atomic::AtomicI64::new(start + 1);
+    config.clock = polylogue_model::WallClock::new(move || {
+        let next = if std::thread::current().name() == Some("polylogue-databases") {
+            millis.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            start
+        };
+        jiff::Timestamp::from_millisecond(next).unwrap()
+    });
+    let machine = config.machine.clone();
+    let (archive, _lock) = Archive::open_for_serving(&dir.path().join("archive")).unwrap();
+    fault::clear();
+    fault::arm("database.after_row", "snapshot", Action::Record, 0, 3);
+    let mut engine = Engine::new(config, archive.clone()).unwrap();
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    assert_eq!(
+        fault::recorded("database.after_row")
+            .iter()
+            .map(|(table, _)| table.as_str())
+            .collect::<Vec<_>>(),
+        samples.each_ref().map(|(_, table)| *table),
+    );
+    let reads = ReadPool::open(&archive).unwrap();
+    let reader = reads.reader().unwrap();
+    let blobs = archive.blobs().unwrap();
+    let mut previous = start;
+    for (path, table) in &samples {
+        let input = reader
+            .known_input_at(&machine, path.as_os_str().as_encoded_bytes())
+            .unwrap()
+            .unwrap();
+        let bytes = reader
+            .stored_chain(&input.input_id, input.chain.unwrap(), input.stored)
+            .unwrap()
+            .read_range(&blobs, 0, input.stored)
+            .unwrap();
+        let mut records = bytes.split(|&b| b == b'\n');
+        let header: serde_json::Value = serde_json::from_slice(records.next().unwrap()).unwrap();
+        let row: serde_json::Value = serde_json::from_slice(records.next().unwrap()).unwrap();
+        let observed = header["at_ms"].as_i64().unwrap();
+        assert!(observed > previous, "{header:?}");
+        previous = observed;
+        assert_eq!(header["source"]["path"], path.to_str().unwrap());
+        assert_eq!(row["t"], *table);
+        assert_eq!(row["r"]["id"], 1);
+    }
+    fault::clear();
+}
+
+#[test]
 fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state_5.sqlite");
@@ -155,7 +233,7 @@ fn capture_continues_the_input_at_the_observed_path() {
         "source":{"machine":"test-machine","path":db.to_string_lossy()}
     });
     let expected_suffix_length = serde_json::to_vec(&expected_header).unwrap().len() + 1;
-    let mut engine = Engine::new(config, archive, polylogue_testkit::stopped_attempt()).unwrap();
+    let mut engine = Engine::new(config, archive).unwrap();
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(engine.inputs[&db].input_id, "stored-database");
@@ -167,10 +245,10 @@ fn capture_continues_the_input_at_the_observed_path() {
             .unwrap()[0]["n"],
         1
     );
-    let progress = reader.input_progress("stored-database").unwrap().unwrap();
+    let progress = reader.latest_chain("stored-database").unwrap().unwrap();
     assert_eq!(progress.chain, initial_chain);
     assert_eq!(
-        progress.length,
+        progress.stored,
         (bytes.len() + expected_suffix_length) as u64
     );
     let captured = reader
@@ -178,7 +256,7 @@ fn capture_continues_the_input_at_the_observed_path() {
             "stored-database",
             progress.chain,
             0,
-            progress.length,
+            progress.stored,
             &engine.blobs,
         )
         .unwrap();
@@ -209,7 +287,7 @@ fn capture_continues_the_input_at_the_observed_path() {
             .unwrap()[0]["n"],
         1
     );
-    let commit = reader.query("SELECT s.id,r.chain,r.committed FROM session_record r JOIN session s ON s.id=r.session_id JOIN input_ref i ON i.pk=r.input_pk WHERE i.id='stored-database'", &[]).unwrap();
+    let commit = reader.query("SELECT s.id,r.chain,r.committed FROM session_parse r JOIN session s ON s.id=r.session_id JOIN input_ref i ON i.pk=r.input_pk WHERE i.id='stored-database'", &[]).unwrap();
     assert_eq!(commit.len(), 1);
     assert_eq!(
         commit[0]["id"],
@@ -226,13 +304,13 @@ fn capture_continues_the_input_at_the_observed_path() {
     let reader = reads.reader().unwrap();
     assert_eq!(
         reader
-            .input_progress("stored-database")
+            .latest_chain("stored-database")
             .unwrap()
             .unwrap()
-            .length,
-        progress.length
+            .stored,
+        progress.stored
     );
-    assert_eq!(reader.query("SELECT s.id,r.chain,r.committed FROM session_record r JOIN session s ON s.id=r.session_id JOIN input_ref i ON i.pk=r.input_pk WHERE i.id='stored-database'", &[]).unwrap(), commit);
+    assert_eq!(reader.query("SELECT s.id,r.chain,r.committed FROM session_parse r JOIN session s ON s.id=r.session_id JOIN input_ref i ON i.pk=r.input_pk WHERE i.id='stored-database'", &[]).unwrap(), commit);
 }
 
 #[test]
@@ -297,12 +375,12 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
         .reads
         .reader()
         .unwrap()
-        .input_progress(&input)
+        .latest_chain(&input)
         .unwrap()
         .unwrap();
-    assert!(before.parsed && before.waiting);
-    assert_eq!(before.parsed_upto, 0);
-    assert_eq!(before.length, bytes.len() as u64);
+    assert_eq!(before.state.parsed_to(), 0);
+    assert_eq!(before.state.seen_to(), bytes.len() as u64);
+    assert_eq!(before.stored, bytes.len() as u64);
     std::fs::remove_file(&db).unwrap();
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
@@ -314,7 +392,7 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
             .reads
             .reader()
             .unwrap()
-            .input_progress(&input)
+            .latest_chain(&input)
             .unwrap()
             .unwrap(),
         before

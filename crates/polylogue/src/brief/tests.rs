@@ -22,6 +22,16 @@ fn visible_context(text: &str) -> String {
     out
 }
 
+fn section_text(text: &str, heading: &str) -> String {
+    let (_, body) = text
+        .split_once(&format!("\n{heading}\n"))
+        .expect("the brief has the requested section");
+    format!(
+        "{heading}\n{}",
+        visible_context(body.split("\n\n").next().unwrap())
+    )
+}
+
 #[test]
 fn a_checkout_root_joins_the_scope() {
     let dir = tempfile::tempdir().unwrap();
@@ -89,7 +99,7 @@ fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
     .unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let ask = Ask::Recall {
+    let ask = Ask::Words {
         text: "Quokka!".into(),
         cwd: None,
         for_session: None,
@@ -132,6 +142,60 @@ fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
             search_summary.more
         ),
         (2, 1, false)
+    );
+}
+
+#[test]
+fn recall_with_no_exact_hit_says_semantic_search_is_off() {
+    use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new(dir.path()).unwrap();
+    let session = fixture
+        .session(SessionFacts {
+            id: "test:s1",
+            ..Default::default()
+        })
+        .unwrap();
+    fixture
+        .message(
+            session,
+            MessageFacts {
+                id: "m1",
+                role: "user",
+                written_by: "human",
+                text: Some("check the quokka migration"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let brief = prepare(
+        BriefContext {
+            reader: &reader,
+            pending_deliveries: &[],
+            delivery_id: "d1",
+            context: &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
+            ranking_identity: None,
+            near: None,
+        },
+        &SharedScopeIndex::default(),
+        &[],
+        &Ask::Words {
+            text: "wombat".into(),
+            cwd: None,
+            for_session: None,
+            cursor: None,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let search = brief.search_summary.unwrap();
+    assert_eq!(search.indexes, ["prose", "output"]);
+    assert_eq!(search.hits, 0);
+    assert_eq!(
+        brief.text.lines().find(|line| line.contains("semantic")),
+        Some("semantic search is off, so related work under other wording may exist")
     );
 }
 
@@ -194,7 +258,7 @@ fn worked_directory() -> (tempfile::TempDir, polylogue_store::fixture::Fixture) 
             "ok",
             None,
             3_000,
-            None,
+            Some(""),
         ),
         (
             Some("cargo test"),
@@ -323,23 +387,29 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
         start(command_surface::TokenBudget::Tokens(manual_tokens)),
         Err(StoreError::Refused(polylogue_model::Reason::BudgetTooSmall { part })) if part == "the required header"
     ));
-    let visible = visible_context(&p.text);
-    let t = &visible;
     assert!(!p.empty);
-    for expected in [
-        "parser work",
-        "1 commit (abc1234f)",
-        "changed 1 file: a.rs",
-        "claimed pl-1; no close or release observed",
-        "last answer: \"Finished the parser fix; one test still fails.\"",
-        "Bead claims last observed here, with no observed close or release:",
-        "pl-1: last observed claim",
-        "formatting",
-    ] {
-        assert!(t.contains(expected), "missing {expected:?} in:\n{t}");
-    }
-    // A session's own failing commands are not reported.
-    assert!(!t.contains("`cargo test`"), "{t}");
+    assert_eq!(
+        section_text(
+            &p.text,
+            "Bead claims last observed here, with no observed close or release:"
+        ),
+        concat!(
+            "Bead claims last observed here, with no observed close or release:\n",
+            "- pl-1: last observed claim by claude-code:s1; session last active 2026-10-01 12:00 +00:00; no close or release observed; current external state unverified\n",
+        )
+    );
+    assert_eq!(
+        section_text(&p.text, "Recent sessions here, and what they did:"),
+        concat!(
+            "Recent sessions here, and what they did:\n",
+            "fix the parser\n\nStored session/model record:\n",
+            "- 2026-10-01 12:00 +00:00  recorded title: parser work  (3 messages)  claude-code:s1\n",
+            "    did: 1 commit (abc1234f); changed 1 file: a.rs; claimed pl-1; no close or release observed\n",
+            "    last answer: \"Finished the parser fix; one test still fails.\"\n",
+            "- 2026-10-01 11:59 +00:00  recorded title: formatting  (1 messages)  claude-code:s2\n",
+            "    open: a tool call never finished\n",
+        )
+    );
     assert!(p.text.len() <= DEFAULT_BUDGET as usize * 4);
     assert!(p.text.contains(&crate::manual::text()));
     assert!(p.refs.contains(&"session:claude-code:s1".to_owned()));
@@ -386,8 +456,8 @@ fn a_brief_fits_its_budget_and_names_what_it_left_out() {
         let shown = refs.len();
         let cut: usize = left_out
             .iter()
-            .filter(|l| !l.what.contains("shortened"))
-            .map(|l| l.what.split(' ').next().unwrap().parse::<usize>().unwrap())
+            .filter(|l| !l.item.contains("shortened"))
+            .map(|l| l.item.split(' ').next().unwrap().parse::<usize>().unwrap())
             .sum();
         assert_eq!(shown + cut, 80, "budget {budget}");
         if cut > 0 {
@@ -430,7 +500,7 @@ fn recall_pages_continue_by_cursor() {
     let mut cursor = None;
     let mut first_next = None;
     loop {
-        let ask = Ask::Recall {
+        let ask = Ask::Words {
             text: "wombat".into(),
             cwd: None,
             for_session: None,
@@ -466,7 +536,7 @@ fn recall_pages_continue_by_cursor() {
     unique.dedup();
     assert_eq!(unique.len(), 45, "no hit repeats across pages");
     // A cursor belongs to its text.
-    let ask = Ask::Recall {
+    let ask = Ask::Words {
         text: "other".into(),
         cwd: None,
         for_session: None,
@@ -499,60 +569,34 @@ fn scope_of(reader: &Reader<'_>) -> SharedScopeIndex {
 }
 
 /// A brief's archive reads depend on what it reports, not on how much work
-/// happened under its directory: at `/`, under a prefix holding 30,000
-/// sessions and over a million messages, in one of its subdirectories and in
-/// a directory nobody worked in, a brief reads at most 100 pages through a
-/// reader whose page cache starts empty.
+/// happened under its directory (docs/agent-context.md, latency): at `/`,
+/// under a prefix holding every session and in a directory nobody worked
+/// in, the brief reads the same pages over 1,000 and 10,000 sessions, at
+/// most 100, through a reader whose page cache starts empty. Each session
+/// needs only a prompt and an answer. In a subdirectory the brief reports
+/// each session there that fits, and each expansion reads that session's
+/// summary and annotations. Its reads follow the sessions there rather
+/// than the archive, and its content is checked at both sizes.
 #[test]
 fn a_brief_reads_a_bounded_number_of_pages_at_any_directory() {
-    use polylogue_store::fixture::{Fixture, ManySessions};
-    const SESSIONS: usize = 30_000;
-    const MESSAGES: usize = 34;
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    let pks = f
-        .many_sessions(ManySessions {
-            prefix: "/work/dense",
-            sessions: SESSIONS,
-            messages: MESSAGES,
-            answered: 20,
-            last: T0 - 60_000,
-        })
-        .unwrap();
-    const { assert!(SESSIONS * MESSAGES >= 1_000_000) };
-    // Three of the newest are working there now.
-    for &pk in &pks[SESSIONS - 3..] {
-        f.live(pk, "hook_pre_tool_use", T0 - 30_000, None, None)
-            .unwrap();
+    let smaller = brief_page_reads(1_000, 2);
+    let larger = brief_page_reads(10_000, 2);
+    for ((cwd, small), (_, large)) in smaller.into_iter().zip(larger) {
+        if cwd == "/work/dense/d5" {
+            continue;
+        }
+        assert!(large <= 100, "{cwd}: {large} pages read");
+        assert_eq!(large, small, "{cwd}: page reads at 10x the sessions");
     }
-    let scope = scope_of(&f.reads().unwrap().reader().unwrap());
-    let now = Timestamp::from_unix_ms(T0).unwrap();
-    for cwd in ["/", "/work/dense", "/work/dense/d5", "/unvisited/place"] {
-        // A new pool: its connections' page caches start empty.
-        let pool = f.reads().unwrap();
-        let reader = pool.reader().unwrap();
-        reader.take_page_reads().unwrap();
-        let p = prepare(
-            crate::brief::BriefContext {
-                reader: &reader,
-                pending_deliveries: &[],
-                delivery_id: "d1",
-                context: &fixture_context(now),
-                ranking_identity: None,
-                near: None,
-            },
-            &scope,
-            &[],
-            &Ask::SessionStart {
-                cwd: cwd.into(),
-                session: None,
-                source: StartSource::Startup,
-            },
-            Default::default(),
-        )
-        .unwrap();
-        let pages = reader.take_page_reads().unwrap();
-        assert!(pages <= 100, "{cwd}: {pages} pages read\n{}", p.text);
+}
+
+/// The pages a brief reads at each directory of
+/// [`a_brief_reads_a_bounded_number_of_pages_at_any_directory`], after
+/// checking what each brief says.
+fn brief_page_reads(sessions: usize, messages: usize) -> Vec<(&'static str, u64)> {
+    let mut reads = vec![];
+    for (cwd, pages, p) in briefs_at_each_directory(sessions, messages) {
+        reads.push((cwd, pages));
         if cwd == "/unvisited/place" {
             assert!(
                 !p.empty && p.text.contains(&crate::manual::text()),
@@ -561,17 +605,17 @@ fn a_brief_reads_a_bounded_number_of_pages_at_any_directory() {
             );
             continue;
         }
-        let newest = if cwd == "/work/dense/d5" {
-            // The newest session in d5 is the highest n with n % 97 == 5.
-            (0..SESSIONS).rev().find(|n| n % 97 == 5).unwrap()
-        } else {
-            SESSIONS - 1
-        };
+        // Session n works in d<n mod 97>, so d5 holds every n with
+        // n % 97 == 5; the other directories hold every session.
+        let here: Vec<usize> = (0..sessions)
+            .filter(|n| cwd != "/work/dense/d5" || n % 97 == 5)
+            .collect();
+        let newest = *here.last().unwrap();
         for expected in [
             "Recent sessions here, and what they did:".to_owned(),
             format!("test:many-{newest}"),
-            format!("{MESSAGES} messages"),
-            format!("omitted; expand: `polylogue 'cwd:\"{cwd}\"'"),
+            format!("{messages} messages"),
+            "Entry map".to_owned(),
         ] {
             assert!(
                 p.text.contains(&expected),
@@ -579,17 +623,84 @@ fn a_brief_reads_a_bounded_number_of_pages_at_any_directory() {
                 p.text
             );
         }
-        assert!(p.text.contains("Entry map"), "{}", p.text);
-        assert!(
-            p.refs
-                .iter()
-                .filter(|reference| reference.starts_with("session:test:many-"))
-                .count()
-                > 5,
-            "{}",
-            p.text
-        );
+        let shown = p
+            .refs
+            .iter()
+            .filter(|reference| reference.starts_with("session:test:many-"))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert!(shown > 5, "{cwd}: {shown} sessions in\n{}", p.text);
+        // Sessions that did not fit are counted with the line that lists
+        // them all.
+        if shown < here.len() {
+            let pointer = format!("omitted; expand: `polylogue 'cwd:\"{cwd}\"'");
+            assert!(
+                p.text.contains(&pointer),
+                "{cwd}: missing {pointer:?} in\n{}",
+                p.text
+            );
+        } else {
+            assert_eq!(shown, here.len(), "{cwd}: {}", p.text);
+        }
     }
+    reads
+}
+
+/// A brief at `/`, under the prefix every session works in, in one of its
+/// subdirectories and in a directory nobody worked in, with the pages each
+/// read, over an archive of `sessions` sessions of `messages` messages.
+fn briefs_at_each_directory(
+    sessions: usize,
+    messages: usize,
+) -> Vec<(&'static str, u64, crate::brief::Prepared)> {
+    use polylogue_store::fixture::{Fixture, ManySessions};
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
+    let pks = f
+        .many_sessions(ManySessions {
+            prefix: "/work/dense",
+            sessions,
+            messages,
+            answered: 20,
+            last: T0 - 60_000,
+        })
+        .unwrap();
+    // Three of the newest are working there now.
+    for &pk in &pks[sessions - 3..] {
+        f.live(pk, "hook_pre_tool_use", T0 - 30_000, None, None)
+            .unwrap();
+    }
+    let scope = scope_of(&f.reads().unwrap().reader().unwrap());
+    let now = Timestamp::from_unix_ms(T0).unwrap();
+    ["/", "/work/dense", "/work/dense/d5", "/unvisited/place"]
+        .into_iter()
+        .map(|cwd| {
+            // A new pool: its connections' page caches start empty.
+            let pool = f.reads().unwrap();
+            let reader = pool.reader().unwrap();
+            reader.take_page_reads().unwrap();
+            let p = prepare(
+                crate::brief::BriefContext {
+                    reader: &reader,
+                    pending_deliveries: &[],
+                    delivery_id: "d1",
+                    context: &fixture_context(now),
+                    ranking_identity: None,
+                    near: None,
+                },
+                &scope,
+                &[],
+                &Ask::SessionStart {
+                    cwd: cwd.into(),
+                    session: None,
+                    source: StartSource::Startup,
+                },
+                Default::default(),
+            )
+            .unwrap();
+            (cwd, reader.take_page_reads().unwrap(), p)
+        })
+        .collect()
 }
 
 /// A brief that meets its deadline answers with the sections it has, names
@@ -639,7 +750,7 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
         .left_out
         .iter()
         .filter(|l| l.reason == "deadline")
-        .map(|l| l.what.as_str())
+        .map(|l| l.item.as_str())
         .collect();
     assert_eq!(
         late,
@@ -741,7 +852,7 @@ fn takeover_prompt_times_match_records() {
         },
         &SharedScopeIndex::default(),
         &[],
-        &Ask::Takeover {
+        &Ask::Session {
             session: SessionId::parse("codex:synthetic-takeover").unwrap(),
             for_session: None,
         },
@@ -796,7 +907,7 @@ fn named_context_default_budgets_and_tight_budgets_fit() {
     };
     assert_eq!(ask.default_budget_tokens(), 4000);
     assert_eq!(
-        Ask::Takeover {
+        Ask::Session {
             session: polylogue_model::SessionId::parse("claude-code:s1").unwrap(),
             for_session: None
         }
@@ -1046,8 +1157,16 @@ fn older_observed_claims_remain_visible_without_claiming_external_state() {
         Default::default(),
     )
     .unwrap();
-    assert!(visible_context(&p.text).contains("pl-1: last observed claim"));
-    assert!(p.text.contains("current external state unverified"));
+    assert_eq!(
+        section_text(
+            &p.text,
+            "Bead claims last observed here, with no observed close or release:"
+        ),
+        concat!(
+            "Bead claims last observed here, with no observed close or release:\n",
+            "- pl-1: last observed claim by claude-code:s1; session last active 2026-10-01 12:00 +00:00; no close or release observed; current external state unverified\n",
+        )
+    );
     assert!(p.refs.contains(&"session:claude-code:s1".into()));
 }
 
@@ -1079,21 +1198,15 @@ fn contrary_note_comes_before_the_claim_under_a_tight_budget() {
         .chain(links)
         .collect(),
     };
-    let original = fact(
-        "original",
-        "CLAIM THAT MUST NOT APPEAR UNQUALIFIED".into(),
-        vec![],
-    );
+    let original = fact("original", "The parser accepts cedar.".into(), vec![]);
     archive
         .writer
         .archive()
         .restore_annotation(original.clone(), None)
         .unwrap();
-    let correction_text =
-        "Correction: the earlier claim is false; check the current source. ".repeat(1000);
     let correction = fact(
         "correction",
-        correction_text.clone(),
+        "Correction: the parser accepts birch.".into(),
         vec![
             AnnotationLink {
                 role: LinkRole::About,
@@ -1138,12 +1251,21 @@ fn contrary_note_comes_before_the_claim_under_a_tight_budget() {
     );
     let (text, refs, _) = fit.finish("", |_| Ok(None)).unwrap();
     assert!(text.len() <= 1600);
-    let source = visible_context(&text);
-    assert!(source.contains("Correction: the earlier claim is false"));
-    assert!(!source.contains("CLAIM THAT MUST NOT APPEAR UNQUALIFIED"));
-    assert!(refs.contains(&"annotation:correction@correction-v1".into()));
-    assert!(text.contains("judgment:operator-authored"));
-    assert!(text.contains("expand: `polylogue annotation:original@original-v1 read`"));
+    assert_eq!(
+        section_text(&text, "Notes:"),
+        concat!(
+            "Notes:\n",
+            "Contrary note, author:operator via:cli; judgment operator-authored: - [note] Correction: the parser accepts birch. (annotation:original@original-v1, repo:synthetic, 2026-10-01 12:00 +00:00)  annotation:correction@correction-v1\n",
+            "- [note] The parser accepts cedar. (repo:synthetic, 2026-10-01 12:00 +00:00)  annotation:original@original-v1\n",
+        )
+    );
+    assert_eq!(
+        refs,
+        [
+            "annotation:correction@correction-v1",
+            "annotation:original@original-v1"
+        ]
+    );
 }
 
 #[test]
@@ -1441,4 +1563,127 @@ fn unjudged_contrary_bodies_are_counted_without_hiding_the_eligible_claim() {
     assert!(text.contains("accepted by operator"));
     assert!(refs.contains(&"annotation:unjudged-agent@unjudged-agent-v1".into()));
     assert!(text.len() <= 4000);
+}
+
+#[test]
+fn a_morrow_brief_names_an_unloaded_scope_and_an_unrecorded_directory() {
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    let pool = archive.reads();
+    let reader = pool.reader().unwrap();
+    let context = fixture_context(Timestamp::from_unix_ms(T0).unwrap());
+    let ask = Ask::SessionStart {
+        cwd: "/an/unrecorded/dir".into(),
+        session: None,
+        source: StartSource::Startup,
+    };
+    for (scope, expected) in [
+        (
+            SharedScopeIndex::default(),
+            "- live sessions, open Beads, recent sessions: not available (scope index has not loaded); check `polylogue status`",
+        ),
+        (
+            scope_of(&reader),
+            "No session is recorded for this directory: /an/unrecorded/dir.",
+        ),
+    ] {
+        let prepared = prepare(
+            BriefContext {
+                reader: &reader,
+                pending_deliveries: &[],
+                delivery_id: "d1",
+                context: &context,
+                ranking_identity: None,
+                near: None,
+            },
+            &scope,
+            &[],
+            &ask,
+            command_surface::TokenBudget::Unlimited,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.text.lines().find(|line| line.contains(expected)),
+            Some(expected)
+        );
+        assert!(!prepared.text.contains("--deadline none"));
+        assert!(!prepared.empty);
+    }
+    let mut runtime = crate::test_daemon::start_runtime(
+        &archive.root,
+        archive.config(),
+        crate::daemon::service::ArchiveMode::Standalone,
+    )
+    .unwrap();
+    let reply = crate::test_answers::step(crate::test_daemon::call(
+        &runtime.daemon,
+        "rows",
+        serde_json::json!({"steps":[{"verb":"brief", "cwd":"/an/unrecorded/dir"}]}),
+    ));
+    let crate::protocol::line::StepAnswer::Brief(reply) = reply else {
+        panic!("expected a brief");
+    };
+    assert_eq!(
+        reply
+            .prepared
+            .text
+            .lines()
+            .find(|line| line.starts_with("No session is recorded")),
+        Some("No session is recorded for this directory: /an/unrecorded/dir.")
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_morrow_takeover_keeps_its_prompts_when_open_items_cannot_be_read() {
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    let session = polylogue_testkit::session(1);
+    let mut runtime = crate::test_daemon::start_runtime(
+        &archive.root,
+        archive.config(),
+        crate::daemon::service::ArchiveMode::Standalone,
+    )
+    .unwrap();
+    // A malformed stored JSON value makes this section's real SQLite read fail.
+    let index = polylogue_store::archive::open_write(&archive.root.join("index.db"), 1).unwrap();
+    index
+        .execute(
+            "UPDATE session SET live_facts='{' WHERE id=?1",
+            [session.to_string()],
+        )
+        .unwrap();
+    drop(index);
+    let pool = archive.reads();
+    let reader = pool.reader().unwrap();
+    let prompts = reader.prompts(&session.to_string()).unwrap();
+    let reply = crate::test_answers::step(crate::test_daemon::call(
+        &runtime.daemon,
+        "rows",
+        serde_json::json!({"selection":format!("session:{session}"), "steps":[{"verb":"brief"}]}),
+    ));
+    let crate::protocol::line::StepAnswer::Brief(reply) = reply else {
+        panic!("expected a brief");
+    };
+    let prepared = reply.prepared;
+    assert!(!prepared.empty);
+    assert_eq!(
+        prepared
+            .left_out
+            .iter()
+            .find(|item| item.item == "open items")
+            .map(|item| item.reason.as_str()),
+        Some("not available (malformed JSON)")
+    );
+    assert_eq!(
+        prepared
+            .text
+            .lines()
+            .find(|line| line.starts_with("- open items:")),
+        Some("- open items: not available (malformed JSON)")
+    );
+    let visible = visible_context(&prepared.text);
+    for prompt in prompts {
+        assert!(visible.contains(&prompt.text), "{visible}");
+    }
+    assert!(prepared.text.contains("Its last answer:"));
+    runtime.shutdown().unwrap();
 }

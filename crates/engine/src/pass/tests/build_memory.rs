@@ -401,6 +401,9 @@ fn imports_every_100_ms_are_answered_and_the_build_reads_each_byte_once() {
         )
         .unwrap();
         let building = archive.index_build().is_some();
+        // An import is read once: during the rebuild, with no installed
+        // index, it is stored and read after the install.
+        imported_bytes += std::fs::metadata(&path).unwrap().len();
         let (reply, answer) = sync_channel(1);
         let sent = Instant::now();
         if tx
@@ -424,7 +427,13 @@ fn imports_every_100_ms_are_answered_and_the_build_reads_each_byte_once() {
             .expect("the import is answered")
             .unwrap();
         latencies.push(sent.elapsed());
-        imported_bytes += report.pass.bytes_read;
+        if building && !archive.index_files().unwrap().serves() {
+            assert!(
+                matches!(report.readable, crate::Readable::AfterBuild { .. }),
+                "{:?}",
+                report.readable
+            );
+        }
         answered_during_build += u64::from(building && archive.index_build().is_some());
         std::thread::sleep(Duration::from_millis(100));
         if archive.index_build().is_none() {
@@ -445,9 +454,8 @@ fn imports_every_100_ms_are_answered_and_the_build_reads_each_byte_once() {
         "imports answered: {}, {answered_during_build} during the build; slowest {slowest:?}",
         latencies.len()
     );
-    // The writer serves an import between its build steps; a step is a
-    // quarter of a second of release-build work, longer in a debug build on
-    // a shared runner, and one session is composed in one step.
+    // The loop answers an import between the chains it hands the workers
+    // and while the rebuild's own thread runs its later stages.
     assert!(*slowest < Duration::from_secs(20), "{latencies:?}");
     // What the parser read, less the imports' own files: the chain once.
     // A range ends inside a record and the next range starts at that
@@ -469,4 +477,158 @@ fn imports_every_100_ms_are_answered_and_the_build_reads_each_byte_once() {
             "request-{n}"
         );
     }
+}
+
+/// A new archive's first pass stores its files, rebuilds the index from
+/// them and parses each file exactly once, in the rebuild: with no
+/// installed index nothing plans a parse before the install
+/// (docs/architecture.md, one path).
+#[test]
+fn a_first_pass_over_a_new_archive_parses_each_file_once_in_the_rebuild() {
+    let home = ClaudeHome::new();
+    home.append("first.jsonl", &claude_user("one", "first", "first file"));
+    home.append("second.jsonl", &claude_user("two", "second", "second file"));
+    fault::clear();
+    fault::arm("parse", "", Action::Record, 0, 1_000);
+    let (mut engine, _lock) = home.engine(1 << 20);
+    assert!(engine.archive.index_build().is_some());
+    let pass = engine.run_pass().unwrap();
+    let parses = fault::recorded("parse");
+    fault::clear();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    assert!(engine.archive.index_build().is_none());
+    let mut parsed: Vec<String> = parses
+        .iter()
+        .map(|(subject, thread)| {
+            assert!(
+                thread.starts_with("polylogue-build-"),
+                "{subject} on {thread}"
+            );
+            std::path::Path::new(subject)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    parsed.sort();
+    assert_eq!(parsed, ["first.jsonl", "second.jsonl"]);
+    assert_eq!(home.texts("first"), ["first file"]);
+    assert_eq!(home.texts("second"), ["second file"]);
+}
+
+#[test]
+fn serving_restart_reads_recent_sessions_while_resuming_a_private_build() {
+    let home = ClaudeHome::new();
+    let config = || Config {
+        home: home.home.clone(),
+        machine: "test-machine".into(),
+        host: "test".into(),
+        workers: 1,
+        chunk: 1 << 20,
+        ..crate::test_config()
+    };
+    for (session, observed) in [
+        ("older", "2026-10-06T10:00:00Z"),
+        ("recent", "2026-10-06T12:00:00Z"),
+    ] {
+        let name = format!("{session}.jsonl");
+        home.append(&name, &claude_user(session, session, session));
+        let (archive, _lock) = polylogue_store::Archive::open_for_serving(&home.root).unwrap();
+        let mut config = config();
+        config.clock = polylogue_model::WallClock::fixed(observed.parse().unwrap());
+        let mut engine = Engine::new(config, archive).unwrap();
+        assert!(engine.run_pass().unwrap().errors.is_empty());
+    }
+    polylogue_testkit::delete_index(&home.root);
+    fault::clear();
+    {
+        let (mut engine, _lock) = home.engine(1 << 20);
+        engine.config.workers = 1;
+        engine.config.reads_sources = false;
+        fault::arm("index.build.loading", "", Action::Fail, 0, 1);
+        assert!(engine.run_pass().is_err());
+        fault::clear();
+    }
+    assert!(!home.root.join("index.db").exists());
+    let manifest = home
+        .root
+        .join("index-rebuild/parsed/group-00000000/group.json");
+    let saved = std::fs::read(&manifest).unwrap();
+    let (archive, lock) = polylogue_store::Archive::open_for_serving(&home.root).unwrap();
+    assert!(archive.index_build().is_some());
+    assert!(archive.index_files().unwrap().serves());
+    let mut config = config();
+    config.reads_sources = false;
+    let mut engine = Engine::new(config, archive.clone()).unwrap();
+    fault::arm("index.build.loading", "", Action::Hold, 0, 1);
+    fault::arm("parse", "", Action::Record, 0, 10);
+    let running = std::thread::spawn(move || {
+        let result = engine.run_pass();
+        drop(engine);
+        drop(lock);
+        result
+    });
+    let held = fault::wait_held_within(Duration::from_secs(30));
+    let visible = (|| -> polylogue_store::Result<_> {
+        let reads = polylogue_store::ReadPool::serving(&archive, 1, 8 << 20)?;
+        let reader = reads.reader()?;
+        let recent = polylogue_model::SessionId::parse("claude-code:recent").unwrap();
+        let older = polylogue_model::SessionId::parse("claude-code:older").unwrap();
+        Ok((
+            reader.messages(&recent, false)?,
+            reader.messages(&older, false)?,
+        ))
+    })();
+    let reused = std::fs::read(&manifest);
+    let parses = fault::recorded("parse");
+    fault::release();
+    let pass = running.join().unwrap().unwrap();
+    fault::clear();
+
+    assert!(held, "the restarted private load reached its hold");
+    assert_eq!(reused.unwrap(), saved);
+    assert_eq!(parses.len(), 1, "{parses:?}");
+    assert!(parses[0].0.ends_with("recent.jsonl"), "{parses:?}");
+    let (recent, older) = visible.unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].text(), "recent");
+    assert!(older.is_empty());
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert_eq!(home.texts("older"), ["older"]);
+    assert_eq!(home.texts("recent"), ["recent"]);
+}
+
+#[test]
+fn a_live_spool_found_before_index_install_is_planned_for_capture_only() {
+    let home = ClaudeHome::new();
+    let (archive, _lock) = polylogue_store::Archive::open_or_create(&home.root).unwrap();
+    let config = Config {
+        home: home.home.clone(),
+        chunk: 4096,
+        ..crate::test_config()
+    };
+    let mut engine = Engine::new(config, archive).unwrap();
+    let spool = engine
+        .config
+        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    std::fs::create_dir_all(&spool).unwrap();
+    let path = spool.join("42.ndjson");
+    std::fs::write(
+        &path,
+        "{\"at_ns\":\"1767225600000000000\",\"event\":\"Stop\",\"provider\":\"claude-code\",\"session_id\":\"synthetic\",\"payload\":{}}\n",
+    )
+    .unwrap();
+    let plans = engine
+        .plan_live_paths(
+            &[path.clone()].into_iter().collect(),
+            &std::collections::HashSet::new(),
+            &mut Pass::default(),
+        )
+        .unwrap();
+    let [plan] = plans.as_slice() else {
+        panic!("expected one new spool path, got {}", plans.len());
+    };
+    assert_eq!(plan.path, path);
+    assert!(plan.storing_only);
 }

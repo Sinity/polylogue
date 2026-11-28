@@ -14,7 +14,7 @@ fn a_first_read_cannot_see_states_separated_by_two_commits() {
     let reader = pool.reader().unwrap();
     let (reached, gap) = mpsc::channel();
     let (proceed, resume) = mpsc::channel();
-    registration.pause(reader.conn.as_ref().unwrap(), reached, resume);
+    registration.pause(&reader.opened.borrow().as_ref().unwrap().0, reached, resume);
     let location = fixture.archive.clone();
     let writer = std::thread::spawn(move || {
         gap.recv().unwrap();
@@ -133,9 +133,11 @@ fn an_interrupted_first_read_does_not_wait_for_the_lock() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     reader
-        .conn
+        .opened
+        .borrow()
         .as_ref()
         .unwrap()
+        .0
         .get_interrupt_handle()
         .interrupt();
     assert!(
@@ -166,7 +168,7 @@ fn an_unused_slot_on_a_rotated_generation_refuses_while_idle_connections_refresh
     let current = pool.reader().unwrap().change_position().unwrap();
     rotate_observed_state(&fixture.archive);
     let refreshed = pool.reader().unwrap().change_position().unwrap();
-    assert_ne!(current.generation, refreshed.generation);
+    assert_ne!(current.index_instance, refreshed.index_instance);
 }
 
 #[test]
@@ -187,7 +189,7 @@ fn a_started_reader_is_cancelled_when_its_generation_rotates() {
     ));
     drop(reader);
     let current = pool.reader().unwrap().change_position().unwrap();
-    assert_ne!(current.generation, old.generation);
+    assert_ne!(current.index_instance, old.index_instance);
 }
 
 #[test]
@@ -288,7 +290,7 @@ fn reads_answer_promptly_while_the_writer_works_through_a_backlog() {
     while reading.elapsed() < Duration::from_secs(5) {
         let started = Instant::now();
         let reader = pool.reader().unwrap();
-        reader.status().unwrap();
+        reader.status(&[]).unwrap();
         positions.push(reader.change_position().unwrap().archive);
         drop(reader);
         slowest = slowest.max(started.elapsed());

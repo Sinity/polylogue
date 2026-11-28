@@ -225,21 +225,24 @@ fn changes_continue_from_a_feed_position() {
     assert!(sql.contains(".seq > 3) OR ("), "{sql}");
     assert!(sql.contains(".seq > 12) OR"), "{sql}");
     assert!(sql.contains(".changed > 12 OR"), "{sql}");
-    assert!(compile_err("feed where after:12").contains("GENERATION:INDEX:ARCHIVE"));
+    assert!(compile_err("feed where after:12").contains("INDEX_INSTANCE:INDEX:ARCHIVE"));
 }
 
 #[test]
 fn deliveries_take_their_outcome_from_the_latest_event() {
     let p = c("deliveries where sender:signal | sort by at desc");
     let sql = statements(&p);
-    assert!(sql.contains("delivery_event"), "{sql}");
-    assert!(!sql.contains(".outcome"), "{sql}");
+    // The outcome is the latest event's, not a column of the delivery.
+    assert!(
+        sql.contains("SELECT e.outcome FROM source_delivery_event e"),
+        "{sql}"
+    );
 }
 
 #[test]
 fn every_stored_value_can_be_queried() {
     use polylogue_model::{
-        BlockKind, LINK_HOW_NAMES, LINK_KIND_NAMES, LinkKind, PromptKind, Role, SessionKind,
+        BlockKind, LINK_KIND_NAMES, LINK_REASON_NAMES, LinkKind, PromptKind, Role, SessionKind,
     };
     let closed: &[(&str, &[&str])] = &[
         ("sessions where kind:", SessionKind::NAMES),
@@ -247,7 +250,7 @@ fn every_stored_value_can_be_queried() {
         ("messages where prompt_kind:", PromptKind::NAMES),
         ("blocks where kind:", BlockKind::NAMES),
         ("session_links where kind:", LINK_KIND_NAMES),
-        ("session_links where how:", LINK_HOW_NAMES),
+        ("session_links where reason:", LINK_REASON_NAMES),
     ];
     for (query, names) in closed {
         for name in *names {
@@ -326,8 +329,22 @@ fn designed_units_answer_not_built() {
 
 #[test]
 fn a_run_outcome_is_ok_or_error() {
-    assert!(compile("runs where outcome:Error", &opts(&[])).is_ok());
+    for state in ["OK", "Error"] {
+        assert!(compile(&format!("runs where outcome:{state}"), &opts(&[])).is_ok());
+    }
+    assert!(compile_err("runs where outcome:pending").contains("ok, error"));
     assert!(compile_err("runs where outcome:okay").contains("ok, error"));
+}
+
+#[test]
+fn a_session_outcome_accepts_the_note_values_and_absence() {
+    for state in ["solved", "partial", "abandoned", "none"] {
+        let question = format!("sessions where outcome:{state}");
+        assert!(compile(&question, &opts(&[])).is_ok(), "{question}");
+    }
+    assert!(
+        compile_err("sessions where outcome:pending").contains("solved, partial, abandoned, none")
+    );
 }
 
 #[test]
@@ -500,8 +517,8 @@ fn near_builds_only_when_an_answer_needs_ranking() {
             "similar:dates | group by origin | first 1 | count",
         ] {
             let program = compile(text, &options).unwrap();
-            assert_eq!(program.near.is_some(), embeddings, "{text}");
-            assert_eq!(program.incomplete.is_empty(), embeddings, "{text}");
+            assert!(program.near.is_some(), "{text}");
+            assert!(program.incomplete.is_empty(), "{text}");
         }
         for text in [
             "sessions | where similar:dates",

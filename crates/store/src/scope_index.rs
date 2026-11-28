@@ -131,7 +131,7 @@ pub struct ScopeIndex {
 
 fn columns() -> String {
     format!(
-        "pk, id, kind, stub, {}, started_at, last_activity_at, cwd, cwd_json, repo, \
+        "pk, id, kind, has_transcript, {}, started_at, last_active_at, cwd, cwd_json, repo, \
          message_count, live_facts",
         crate::session_sql::display_title("session")
     )
@@ -142,9 +142,9 @@ fn scope_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScopeRow> {
     let id: String = r.get(1)?;
     let session_id: SessionId = r.id(1)?;
     let kind: String = r.get(2)?;
-    let stub: bool = r.get(3)?;
+    let has_transcript: bool = r.get(3)?;
     let session = match kind.as_str() {
-        name if name == SessionKind::Main.as_str() && !stub => {
+        name if name == SessionKind::Main.as_str() && has_transcript => {
             let cwd: Option<String> = r.get(7)?;
             let mut directories: Vec<String> = r
                 .get::<_, Option<String>>(8)?
@@ -204,7 +204,7 @@ impl Reader<'_> {
     /// sessions removed after it.
     pub fn scope_changes(&self, after: Option<&ChangePosition>) -> Result<ScopeChanges> {
         let position = self.change_position()?;
-        let after = after.filter(|after| after.generation == position.generation);
+        let after = after.filter(|after| after.index_instance == position.index_instance);
         let conn = self.conn()?;
         let columns = columns();
         let mut rows = Vec::new();
@@ -219,7 +219,7 @@ impl Reader<'_> {
             }
             Some(since) => {
                 let after = since.index;
-                for changed in ["changed", "live_changed", "derived_changed"] {
+                for changed in ["changed", "live_changed", "summary_changed"] {
                     let mut statement = conn.prepare_cached(&format!(
                         "SELECT {columns} FROM session WHERE {changed} > ?1"
                     ))?;
@@ -254,16 +254,6 @@ impl Reader<'_> {
     }
 }
 
-/// Whether `path` is `dir` or below it, by whole path components.
-fn below(path: &str, dir: &str) -> bool {
-    let base = dir.trim_end_matches('/');
-    path == dir
-        || path == base
-        || (path.len() > base.len()
-            && path.starts_with(base)
-            && path.as_bytes()[base.len()] == b'/')
-}
-
 impl ScopeIndex {
     /// The index of `changes`, which must be a full read.
     pub fn new(changes: ScopeChanges) -> Self {
@@ -281,8 +271,9 @@ impl ScopeIndex {
     /// in the same index generation.
     pub fn is_newer_than(&self, changes: &ScopeChanges) -> bool {
         self.position.as_ref().is_some_and(|stored| {
-            stored.generation == changes.position.generation
-                && stored.index > changes.position.index
+            stored.index_instance == changes.position.index_instance
+                && (stored.index > changes.position.index
+                    || stored.archive > changes.position.archive)
         })
     }
 
@@ -336,22 +327,11 @@ impl ScopeIndex {
     fn recorded_under(&self, dirs: &[String]) -> BTreeSet<i64> {
         let mut out = BTreeSet::new();
         for dir in dirs {
-            let base = dir.trim_end_matches('/');
-            let exact: &[&str] = if dir == base {
-                &[base]
-            } else {
-                &[dir.as_str(), base]
-            };
-            for key in exact {
-                if let Some(pks) = self.by_directory.get(*key) {
-                    out.extend(pks);
-                }
+            let [exact, first, end] = crate::session_sql::directory_bounds(dir);
+            if let Some(pks) = self.by_directory.get(&exact) {
+                out.extend(pks);
             }
-            // Every path that starts with `base/`: '0' follows '/'.
-            for (_, pks) in self
-                .by_directory
-                .range(format!("{base}/")..format!("{base}0"))
-            {
+            for (_, pks) in self.by_directory.range(first..end) {
                 out.extend(pks);
             }
         }
@@ -366,11 +346,10 @@ impl ScopeIndex {
             .into_iter()
             .filter_map(|pk| self.sessions.get(&pk))
             .filter(|s| {
-                s.session
-                    .cwd
-                    .as_deref()
-                    .is_some_and(|cwd| dirs.iter().any(|dir| below(cwd, dir)))
-                    && exclude.is_none_or(|exclude| s.session.id.to_string() != exclude)
+                s.session.cwd.as_deref().is_some_and(|cwd| {
+                    dirs.iter()
+                        .any(|dir| crate::session_sql::path_under(cwd, dir))
+                }) && exclude.is_none_or(|exclude| s.session.id.to_string() != exclude)
             })
             .collect();
         out.sort_by(|a, b| {

@@ -6,6 +6,63 @@ use std::collections::BTreeMap;
 mod preparation;
 pub(crate) use preparation::SavedPreparation;
 
+row! {
+    struct SavedRootRow {
+        root: String,
+    }
+    statements {
+        const MATCHING_NAMES = "SELECT DISTINCT root FROM @source.annotation
+            WHERE kind='saved_query' AND key IN (SELECT value FROM json_each(?1)) ORDER BY root";
+    }
+}
+
+row! {
+    struct NamedRevisionRow {
+        id: String,
+    }
+    statements {
+        const CURRENT_OF_NAME = "SELECT a.id FROM @source.annotation a JOIN @source.revision_state r ON r.id=a.id
+            WHERE a.kind=?1 AND a.key=?2 AND r.current=1 AND r.withdrawn=0 ORDER BY a.id";
+        const CURRENT_OF_ROOT = "SELECT a.id FROM @source.annotation a JOIN @source.revision_state r ON r.id=a.id
+            WHERE a.kind='saved_query' AND a.root=?1 AND r.current=1 AND r.withdrawn=0 ORDER BY a.id";
+        const HISTORY_OF_NAME = "SELECT id FROM @source.annotation WHERE kind='saved_query' AND root IN
+            (SELECT root FROM @source.annotation WHERE kind='saved_query' AND key=?1) ORDER BY id";
+    }
+}
+
+row! {
+    struct SavedNameRow {
+        key: String,
+    }
+    statements {
+        const MATCHING_HASHES = "SELECT DISTINCT a.key FROM @source.annotation a JOIN @source.revision_state r ON r.id=a.id
+            WHERE a.kind='saved_query' AND r.current=1 AND r.withdrawn=0
+            AND json_extract(a.value,'$.hash') IN (SELECT value FROM json_each(?1)) ORDER BY a.key";
+    }
+}
+
+row! {
+    struct KeptSummaryRow {
+        id: String,
+        rows: Option<u64>,
+        ran_at: i64,
+    }
+    statements {
+        const OF_NAME = "SELECT id,json_array_length(rows_json,'$.rows') AS rows,ran_at
+            FROM @source.saved_rows WHERE name=?1 ORDER BY ran_at DESC,id DESC";
+    }
+}
+
+row! {
+    struct DependentQueryRow {
+        query: String,
+    }
+    statements {
+        const OF_QUERIES = "SELECT DISTINCT query FROM @source.query_edge
+            WHERE uses IN (SELECT value FROM json_each(?1)) ORDER BY query";
+    }
+}
+
 pub(crate) enum SavedInput<'a> {
     Text {
         text: &'a str,
@@ -117,13 +174,11 @@ pub(crate) fn saved_query_snapshot<'a>(
         return Ok(definitions);
     }
     let source = Source::reading(conn)?;
-    let roots = conn
-        .prepare_cached(&source.sql(
-            "SELECT DISTINCT root FROM @source.annotation WHERE kind='saved_query' AND key IN (SELECT value FROM json_each(?1)) ORDER BY root",
-        ))?
-        .query_map([serde_json::to_string(&names)?], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for root in roots {
+    let roots = conn.all(
+        &SavedRootRow::MATCHING_NAMES.at_source(source),
+        [serde_json::to_string(&names)?],
+    )?;
+    for SavedRootRow { root } in roots {
         let family = saved_family(conn, &root)?;
         for (name, mut family) in family.definitions {
             if names.contains(&name.as_str()) {
@@ -145,20 +200,17 @@ pub(crate) fn named_current(
     name: &str,
 ) -> Result<Vec<Annotation>> {
     let source = Source::reading(conn)?;
-    let ids = conn
-        .prepare_cached(&source.sql(
-            "SELECT a.id FROM @source.annotation a JOIN @source.revision_state r ON r.id=a.id
-         WHERE a.kind=?1 AND a.key=?2 AND r.current=1 AND r.withdrawn=0 ORDER BY a.id",
-        ))?
-        .query_map(params![kind.as_str(), name], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let ids = conn.all(
+        &NamedRevisionRow::CURRENT_OF_NAME.at_source(source),
+        params![kind.as_str(), name],
+    )?;
     rows_by_id(conn, ids)
 }
 
 /// The stored rows of these annotation ids, in order.
-fn rows_by_id(conn: &Connection, ids: Vec<String>) -> Result<Vec<Annotation>> {
+fn rows_by_id(conn: &Connection, ids: Vec<NamedRevisionRow>) -> Result<Vec<Annotation>> {
     ids.into_iter()
-        .map(|id| get(conn, &id)?.ok_or_else(|| StoreError::NotFound(id)))
+        .map(|row| get(conn, &row.id)?.ok_or(StoreError::NotFound(row.id)))
         .collect()
 }
 
@@ -289,13 +341,7 @@ fn numbered_revisions(
 
 fn numbered_named_revisions(conn: &Connection, name: &str) -> Result<Vec<(u32, Annotation)>> {
     let source = Source::reading(conn)?;
-    let ids = conn
-        .prepare_cached(&source.sql(
-            "SELECT id FROM @source.annotation WHERE kind='saved_query' AND root IN
-         (SELECT root FROM @source.annotation WHERE kind='saved_query' AND key=?1) ORDER BY id",
-        ))?
-        .query_map([name], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let ids = conn.all(&NamedRevisionRow::HISTORY_OF_NAME.at_source(source), [name])?;
     numbered_revisions(conn, rows_by_id(conn, ids)?)
 }
 
@@ -344,11 +390,7 @@ pub(crate) fn named_revision(
         None => numbered_named_revisions(conn, name)?,
         Some(root) => {
             let source = Source::reading(conn)?;
-            let ids = conn.prepare_cached(&source.sql(
-                "SELECT a.id FROM @source.annotation a JOIN @source.revision_state r ON r.id=a.id
-                 WHERE a.kind='saved_query' AND a.root=?1 AND r.current=1 AND r.withdrawn=0 ORDER BY a.id",
-            ))?.query_map([root], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let ids = conn.all(&NamedRevisionRow::CURRENT_OF_ROOT.at_source(source), [root])?;
             numbered_revisions(conn, rows_by_id(conn, ids)?)?
         }
     };
@@ -408,12 +450,12 @@ impl crate::Reader<'_> {
             .collect::<Result<Vec<_>>>()?;
         let conn = self.conn()?;
         let source = Source::reading(conn)?;
-        let names = conn.prepare_cached(&source.sql(
-            "SELECT DISTINCT a.key FROM @source.annotation a JOIN @source.revision_state r ON r.id=a.id WHERE a.kind='saved_query' AND r.current=1 AND r.withdrawn=0 AND json_extract(a.value,'$.hash') IN (SELECT value FROM json_each(?1)) ORDER BY a.key",
-        ))?.query_map([serde_json::to_string(&hashes)?], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let names = conn.all(
+            &SavedNameRow::MATCHING_HASHES.at_source(source),
+            [serde_json::to_string(&hashes)?],
+        )?;
         let mut definitions = Vec::new();
-        for name in names {
+        for SavedNameRow { key: name } in names {
             let current = named_current(conn, AnnotationKind::SavedQuery, &name)?;
             if let [row] = current.as_slice() {
                 let (_, definition) = saved_definition(&row.fact, &[])?
@@ -457,27 +499,18 @@ impl crate::Reader<'_> {
             });
         }
         let source = Source::reading(conn)?;
-        let mut kept_statement = conn.prepare_cached(&source.sql(
-            "SELECT id,json_array_length(rows_json,'$.rows'),ran_at FROM @source.kept_result WHERE name=?1 ORDER BY ran_at DESC,id DESC",
-        ))?;
-        let kept = kept_statement
-            .query_map([name], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<u64>>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?
-            .map(|row| {
-                let (id, rows, at) = row?;
-                Ok(KeptSummary {
-                    result: format!("result:{id}"),
-                    rows: rows.ok_or_else(|| StoreError::stored_data("kept result has no rows"))?,
-                    at: Timestamp::from_unix_ms(at)
-                        .ok_or_else(|| StoreError::stored_data("kept time is out of range"))?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut kept = Vec::new();
+        let _ = conn.each(&KeptSummaryRow::OF_NAME.at_source(source), [name], |row| {
+            kept.push(KeptSummary {
+                result: format!("result:{}", row.id),
+                rows: row
+                    .rows
+                    .ok_or_else(|| StoreError::stored_data("kept result has no rows"))?,
+                at: Timestamp::from_unix_ms(row.ran_at)
+                    .ok_or_else(|| StoreError::stored_data("kept time is out of range"))?,
+            });
+            Ok(ControlFlow::Continue(()))
+        })?;
         let watches = named_current(conn, AnnotationKind::Signal, name)?;
         let watch = match watches.as_slice() {
             [] => None,
@@ -492,22 +525,30 @@ impl crate::Reader<'_> {
                 });
             }
         };
-        let mut dependent_statement = conn.prepare_cached(&source.sql(
-            "SELECT DISTINCT query FROM @source.query_edge WHERE uses IN (SELECT value FROM json_each(?1)) ORDER BY query",
-        ))?;
-        let dependents = dependent_statement
-            .query_map([serde_json::to_string(&hashes)?], |row| {
-                row.get::<_, String>(0)
-            })?
-            .map(|row| row.map(|id| format!("query:{id}")))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let dependents = conn
+            .all(
+                &DependentQueryRow::OF_QUERIES.at_source(source),
+                [serde_json::to_string(&hashes)?],
+            )?
+            .into_iter()
+            .map(|row| format!("query:{}", row.query))
+            .collect();
         self.check()?;
         Ok(Some(SavedQueryRecord {
             name: name.into(),
             revisions,
-            kept,
+            saved_rows: kept,
             watch,
             dependents,
         }))
     }
+}
+
+#[cfg(test)]
+pub(super) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<SavedRootRow>();
+    check.row::<NamedRevisionRow>();
+    check.row::<SavedNameRow>();
+    check.row::<KeptSummaryRow>();
+    check.row::<DependentQueryRow>();
 }

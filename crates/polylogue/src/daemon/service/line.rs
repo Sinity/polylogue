@@ -4,19 +4,18 @@
 //! once). A failing step stops the line; earlier steps keep their effects.
 //! A selection with no steps is the listing; a line ending in a streamed
 //! read streams.
-use super::{Failure, answers, handlers, query_targets};
+use super::{Failure, answers, query_targets};
 use crate::commands::ToolAccess;
 use crate::daemon::handler::{Bound, Call, Operation, Policy};
 use crate::daemon::verbs::{
-    self, Given, RowRule, Selection, StepCall, read::LineReads, refused_pick, rows_rule,
+    self, Given, RowRule, Selection, StepCall, StepDone, read::LineReads, refused_pick,
 };
 use crate::protocol::line::{
-    LineAnswer, LineExplanation, Resolved, Rows, SelectionForm, Step, StepExplanation, StepOutcome,
-    StepReport, StepsAnswer,
+    LineAnswer, LineExplanation, Resolved, Rows, SelectionForm, Step, StepAnswer, StepExplanation,
+    StepOutcome, StepReport, StepsAnswer,
 };
 use command_surface::{Answer, Envelope, Outcome, TextStyle};
 use polylogue_model::authorship::Channel;
-use polylogue_model::read::ReadDelivery;
 use polylogue_model::user::UserWrite;
 use polylogue_model::{Code, Reference};
 use polylogue_reading::operation::Context;
@@ -34,6 +33,22 @@ impl Operation for Line {
     fn failure(line: &LineAnswer) -> Option<command_surface::FailureKind> {
         line.failed_step().map(|failure| failure.kind)
     }
+    /// Each read pages instead of streaming or following.
+    fn without_stream(rows: &Rows) -> Option<Rows> {
+        if !streams(rows) {
+            return None;
+        }
+        let mut paged = rows.clone();
+        for step in &mut paged.steps {
+            if let Step::Read(read) = step {
+                read.follow = false;
+                read.delivery = polylogue_model::read::ReadDelivery::Page;
+            }
+        }
+        Some(paged)
+    }
+    const MODEL_TEXT: Option<crate::daemon::handler::ModelText<LineAnswer>> =
+        Some(crate::mcp::line_text);
     /// A line's access is its highest step's. It changes the archive when a
     /// step writes or acts, or a brief records its delivery to a model or a
     /// hook; a line with a streamed read takes only a deadline its caller
@@ -45,7 +60,9 @@ impl Operation for Line {
         Ok(Policy {
             access: rows.access(),
             changes_archive,
-            bound: if streams(rows) {
+            // A waiting listing is bounded by its wait, like a stream by
+            // its caller: the default read deadline would end it early.
+            bound: if streams(rows) || rows.wait.is_some() {
                 Bound::CallerOnly
             } else if changes_archive {
                 Bound::UntilHandOver
@@ -112,7 +129,7 @@ impl Operation for Line {
                 .map(|(index, step)| {
                     let request_id = step_request(call.request_id, index);
                     let step_call = StepCall::new(call, &request_id);
-                    let outcome = match verbs::would(step, &selection, &step_call) {
+                    let outcome = match step.would(&selection, &step_call) {
                         Ok(would) => StepOutcome::WouldDo {
                             would,
                             refusal: None,
@@ -148,7 +165,7 @@ pub(crate) fn streams(rows: &Rows) -> bool {
         && !rows.dry_run
         && rows.steps.iter().any(|step| {
             matches!(step,
-        Step::Read(read) if read.follow || read.delivery == ReadDelivery::Stream)
+        Step::Read(read) if read.follow || read.delivery.streams())
         })
 }
 
@@ -160,6 +177,12 @@ fn query_selection(rows: &Rows) -> Option<&str> {
     }
 }
 
+fn parse_selection_reference(text: &str) -> Result<Reference, polylogue_model::ReferenceError> {
+    Reference::parse_with_origins(text.trim(), |kind| {
+        polylogue_sources::origin::by_name(kind).is_some()
+    })
+}
+
 /// A reference that names rows one by one: a session, message, block,
 /// annotation, alternate, attachment, page, role, tool call or kept result,
 /// or a provider conversation URL, which names its web-chat session whether
@@ -169,8 +192,9 @@ fn named(text: &str) -> Option<Reference> {
     if let Some(session) = polylogue_sources::origin::conversation_session(text) {
         return Some(Reference::Session(session));
     }
-    Reference::parse(text.trim()).ok().filter(|reference| {
+    parse_selection_reference(text).ok().filter(|reference| {
         polylogue_query::catalog::reference_unit(reference).is_some()
+            || matches!(reference, Reference::Span { container, .. } if matches!(container.as_ref(), Reference::ToolCall(..)))
             || matches!(
                 reference,
                 Reference::Result { .. }
@@ -211,7 +235,7 @@ fn given(rows: &Rows) -> Result<Given, Failure> {
         (None, []) => Ok(Given::None),
         (None, references) => references
             .iter()
-            .map(|text| Reference::parse(text.trim()).map_err(Failure::bad_value))
+            .map(|text| parse_selection_reference(text).map_err(Failure::bad_value))
             .collect::<Result<_, _>>()
             .map(Given::References),
         (Some(text), []) => Ok(match named(text) {
@@ -388,7 +412,7 @@ fn prepare(rows: &Rows, given: Given, call: &Call<'_>) -> Result<Selection, Fail
         Some(UserWrite::ResolveLine {
             resolved, retained, ..
         }) => Selection {
-            question: match &given {
+            query: match &given {
                 Given::Query(text) => Some(text.clone()),
                 _ => None,
             },
@@ -497,7 +521,7 @@ fn resolve(
             Failure::not_found(format!("no current authored saved query query:{name}"))
         })?;
         let mut selection = resolve(Given::Reference(target), steps, return_selection, call)?;
-        selection.question = Some(text.clone());
+        selection.query = Some(text.clone());
         selection.given = given;
         return Ok(selection);
     }
@@ -521,14 +545,21 @@ fn resolve(
             Given::None => None,
         };
         if let Some(text) = text {
-            let (retained, query_rows) = retain_selection(&text, call)?;
+            let (retained, query_rows) = retain_selection(
+                &text,
+                matches!(
+                    given,
+                    Given::Query(_) | Given::Reference(Reference::Query { .. })
+                ),
+                call,
+            )?;
             if return_selection && query_rows.is_none() {
                 return Err(Failure::bad_request(
                     "pick needs archive rows with native identities",
                 ));
             }
             if query_rows.is_none()
-                && let Some(step) = steps.iter().find(|step| rows_rule(step) != RowRule::Any)
+                && let Some(step) = steps.iter().find(|step| step.rows() != RowRule::Any)
             {
                 return Err(Failure::bad_request(format!(
                     "{} needs archive rows; the selection is grouped or measured",
@@ -543,7 +574,7 @@ fn resolve(
             };
             return Ok(Selection {
                 given,
-                question,
+                query: question,
                 resolved,
                 retained: Some(Box::new(retained)),
             });
@@ -552,7 +583,7 @@ fn resolve(
     let needed = steps.len() > 1
         || steps
             .iter()
-            .any(|step| step.access() > ToolAccess::Read || rows_rule(step) == RowRule::One);
+            .any(|step| step.access() > ToolAccess::Read || step.rows() == RowRule::One);
     let resolved = match &given {
         Given::None => None,
         Given::Reference(reference) => Some(vec![reference.clone()]),
@@ -562,7 +593,7 @@ fn resolve(
             let reader = call.reader()?;
             if selects_rows(call, &reader, text)? {
                 Some(query_targets(call.daemon, &reader, text, call.invocation)?)
-            } else if let Some(step) = steps.iter().find(|step| rows_rule(step) != RowRule::Any) {
+            } else if let Some(step) = steps.iter().find(|step| step.rows() != RowRule::Any) {
                 return Err(Failure::bad_request(format!(
                     "{} needs archive rows; the selection is grouped or measured",
                     step.verb()
@@ -575,7 +606,7 @@ fn resolve(
     Ok(Selection {
         given,
         resolved,
-        question,
+        query: question,
         retained: None,
     })
 }
@@ -584,6 +615,7 @@ fn resolve(
 /// line population. Only derived relation values remain in the journal.
 fn retain_selection(
     text: &str,
+    record_history: bool,
     call: &Call<'_>,
 ) -> Result<(polylogue_model::user::LineSelection, Option<Vec<Reference>>), Failure> {
     let reader = call.reader()?;
@@ -607,6 +639,7 @@ fn retain_selection(
                     near: Some(near),
                     fields: &[],
                 },
+                record_history.then_some(call),
             )
         },
     )
@@ -638,7 +671,7 @@ fn selects_rows(
 fn summary(selection: &Selection) -> Option<Resolved> {
     let resolved = selection.resolved.as_ref()?;
     Some(Resolved {
-        question: selection.question.clone(),
+        query: selection.query.clone(),
         count: resolved.len() as u64,
         named: !matches!(selection.given, Given::Query(_)),
         first: resolved.iter().take(20).map(ToString::to_string).collect(),
@@ -652,7 +685,7 @@ fn attach_population(answer: &mut Answer<StepsAnswer>, selection: &Selection, ca
     let population = (|| {
         let reader = call.reader()?;
         let text = selection
-            .question
+            .query
             .clone()
             .or_else(|| selection.query_text())
             .ok_or_else(|| Failure::bad_request("pick needs a selection"))?;
@@ -724,36 +757,25 @@ impl Stream<'_> {
         read: &crate::protocol::steps::ReadStep,
         selection: &Selection,
         call: &StepCall<'_>,
-    ) -> Result<verbs::StepDone, Failure> {
-        let target = verbs::read::target(selection)?;
+    ) -> Result<StepDone, Failure> {
         if read.follow {
-            if read.until_idle {
-                return Err(verbs::not_built("read", "until-idle"));
-            }
-            let marks =
-                super::follow::run(call.call.daemon, self.context, &target, None, self.output)?;
-            return verbs::delegated(Answer::ok(marks), |marks| {
-                crate::protocol::line::StepAnswer::Followed(Box::new(marks))
-            });
+            let target = verbs::read::target(selection)?;
+            let marks = super::follow::run(&call.call, self.context, &target, None, self.output)?;
+            return Ok(Answer::ok(StepAnswer::Followed(Box::new(marks))).into());
         }
-        let call = Call {
-            cursor: read.cursor.as_deref(),
-            ..call.call.copy()
-        };
-        let answer = super::read::stream(
-            verbs::read::arguments(read, target)?,
-            &call,
+        let answer = verbs::read::stream(
+            verbs::read::request(read.clone(), selection)?,
+            &call.call,
             self.context,
             self.output,
             &LineReads {
-                daemon: call.daemon,
+                daemon: call.call.daemon,
                 accepted: self.context.accepted_request(),
             },
-            selection.resolved.as_deref(),
         )?;
-        verbs::delegated(answer, |complete| {
-            crate::protocol::line::StepAnswer::Streamed(Box::new(complete))
-        })
+        Ok(answer
+            .map(|complete| StepAnswer::Streamed(Box::new(complete)))
+            .into())
     }
 }
 
@@ -770,6 +792,7 @@ fn execute_steps(
     let mut envelope = Envelope::default();
     let mut outcome = Outcome::Empty(());
     let mut failed = false;
+    let mut after_write = None;
     for (index, step) in steps.into_iter().enumerate() {
         let verb = step.verb();
         if failed {
@@ -781,38 +804,48 @@ fn execute_steps(
             continue;
         }
         let request_id = step_request(call.request_id, index);
-        let step_call = StepCall::new(call, &request_id);
+        let mut step_call = StepCall::new(call, &request_id);
+        step_call.call.after_write = after_write;
         let work = || {
             if let Some(limit) = limit {
                 limit.check()?;
             }
             match (&mut stream, &step) {
-                (Some(stream), Step::Read(read))
-                    if read.follow || read.delivery == ReadDelivery::Stream =>
-                {
+                (Some(stream), Step::Read(read)) if read.follow || read.delivery.streams() => {
                     stream.reports(selection, &mut reports, &mut envelope)?;
-                    stream.read(read, selection, &step_call)
+                    stream
+                        .read(read, selection, &step_call)
+                        .and_then(StepDone::checked)
                 }
-                _ => verbs::run_step(step, selection, &step_call),
+                _ => step.run(selection, &step_call),
             }
         };
         // Each step inherits the original line deadline. A preceding writer
-        // handoff must not remove that bound from later required reads.
+        // hand-over must not remove that bound from later required reads.
         let result = match limit {
             Some(limit) => limit.scope(work),
             None => work(),
         };
         let reported = match result {
             Ok(done) => {
-                verbs::merge_outcome(&mut outcome, done.outcome);
-                envelope.notes.extend(done.envelope.notes);
-                if !done.envelope.next.is_empty() {
-                    envelope.next = done.envelope.next;
+                verbs::merge_outcome(&mut outcome, done.outcome());
+                let StepDone {
+                    answer,
+                    undo,
+                    position,
+                } = done;
+                after_write = after_write.max(position);
+                envelope.notes.extend(answer.envelope.notes);
+                if !answer.envelope.next.is_empty() {
+                    envelope.next = answer.envelope.next;
                 }
-                StepOutcome::Done {
-                    reply: done.reply,
-                    undo: done.undo,
-                }
+                let reply = match answer.outcome {
+                    Outcome::Ok(reply)
+                    | Outcome::Empty(reply)
+                    | Outcome::Degraded { value: reply, .. } => reply,
+                    Outcome::Error(_) => unreachable!("a failed step answer is its failure"),
+                };
+                StepOutcome::Done { reply, undo }
             }
             Err(failure) => {
                 failed = true;
@@ -829,7 +862,10 @@ fn execute_steps(
             request_id: Some(request_id),
             outcome: reported,
         });
-        if let Some(stream) = &mut stream {
+        if !failed
+            && limit.is_none_or(|limit| limit.check().is_ok())
+            && let Some(stream) = &mut stream
+        {
             stream.reports(selection, &mut reports, &mut envelope)?;
         }
     }
@@ -840,10 +876,6 @@ fn execute_steps(
         }),
         envelope,
     })
-}
-
-fn listing_answer(answer: Answer<crate::protocol::query::Answer>) -> Answer<LineAnswer> {
-    answer.map(|found| LineAnswer::Listing(Box::new(found)))
 }
 
 /// How long a `--wait` waits: over MCP at most 50 seconds, which a model
@@ -859,25 +891,90 @@ pub(super) fn listing_wait(wait: &str, channel: Channel) -> Result<Duration, Fai
     })
 }
 
+/// The listing's page of rows, with the ranking the archive's settings
+/// allow, and whether an empty page should wait for another read. Only
+/// a terminal page hands over to the optional count.
+fn rows_page<'daemon>(
+    call: &Call<'daemon>,
+    rows: &Rows,
+    query: &str,
+    waiting: Option<&mut Option<crate::daemon::query::history::StartedQuery<'daemon>>>,
+) -> Result<polylogue_reading::execution::Completed<(Answer<LineAnswer>, bool)>, Failure> {
+    let reader = call.reader()?;
+    let context = call.context()?;
+    let d = call.daemon;
+    let freshness = d.freshness(&reader)?;
+    crate::daemon::query::with_ranking(
+        &reader,
+        &d.warm,
+        &d.config,
+        |embeddings, ranking_identity, near| {
+            let ask = crate::daemon::query::Ask {
+                text: query,
+                cursor: call.cursor,
+                page_size: rows.page_size.map(std::num::NonZeroU64::get),
+                why: rows.why,
+                session: None,
+                context: std::sync::Arc::clone(&context),
+                embeddings,
+                ranking_identity,
+                near: Some(near),
+                fields: &rows.fields,
+            };
+            let may_wait = waiting.is_some();
+            crate::daemon::query::listing(&reader, ask, call, waiting, |prepared| {
+                let wait_again = may_wait
+                    && prepared.is_empty()
+                    && (freshness.up_to_date() || freshness.catching_up());
+                let answer = if wait_again {
+                    prepared.without_count()
+                } else {
+                    call.hand_over("optional query count")?;
+                    prepared.complete_within(call.limit)?
+                };
+                let next = answer
+                    .value
+                    .next()
+                    .zip(context.accepted_request())
+                    .map(|(cursor, request)| {
+                        let mut request = request.clone();
+                        request.cursor = Some(cursor.to_owned());
+                        d.ready_call(&request).map_err(|error| Failure { error })
+                    })
+                    .transpose()?;
+                let count = answer.value.count();
+                let exact = count.is_some()
+                    && freshness.up_to_date()
+                    && answer.outcome != crate::daemon::query::Outcome::Incomplete;
+                Ok(polylogue_reading::execution::Completed {
+                    value: (
+                        super::query_outcome(answer, &freshness)
+                            .map(|found| LineAnswer::Listing(Box::new(found))),
+                        wait_again,
+                    ),
+                    count,
+                    exact,
+                    next,
+                })
+            })
+        },
+    )
+}
+
 /// The selection alone: its rows, a page at a time.
 fn listing(rows: Rows, given: Given, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
     let query = Selection {
         given,
         resolved: None,
-        question: None,
+        query: None,
         retained: None,
     }
     .query_text()
-    .ok_or_else(|| Failure::bad_request("a listing needs a selection"))?;
-    let arguments = crate::protocol::query::Arguments {
-        query,
-        limit: rows.page_size.map(std::num::NonZeroU64::get),
-        why: rows.why,
-        session: None,
-        fields: rows.fields.clone(),
-    };
+    .ok_or_else(|| Failure::refusal(polylogue_model::Reason::ListingNeedsSelection {}))?;
     let Some(wait) = rows.wait.as_deref() else {
-        return handlers::Query::run(arguments, call).map(listing_answer);
+        call.runs_query(&query);
+        crate::daemon::query::prefetch_ranking(call, &query);
+        return rows_page(call, &rows, &query, None).map(|completed| completed.value.0);
     };
     let mut duration = listing_wait(wait, call.caller.channel())?;
     let limit = ReadLimit::current();
@@ -885,6 +982,8 @@ fn listing(rows: Rows, given: Given, call: &Call<'_>) -> Result<Answer<LineAnswe
         duration = duration.min(left.saturating_sub(super::follow::REPLY_MARGIN));
     }
     let until = Instant::now() + duration;
+    // Subscribe before starting the run. A recheck only reads, so even waits
+    // over the run history cannot generate further commits by waking each other.
     let commits = call
         .daemon
         .writes
@@ -899,18 +998,23 @@ fn listing(rows: Rows, given: Given, call: &Call<'_>) -> Result<Answer<LineAnswe
         }
         _ => None,
     };
-    loop {
+    let mut started = None;
+    let observed = (|| loop {
         super::accepting(call.daemon)?;
         if let Some(limit) = &limit {
             limit.check()?;
         }
-        let answer = listing_answer(handlers::waiting_query(&arguments, call)?);
-        if !matches!(answer.outcome, command_surface::Outcome::Empty(_)) {
-            return Ok(answer);
+        let mut completed = rows_page(call, &rows, &query, Some(&mut started))?;
+        if !completed.value.1 {
+            return Ok(completed);
         }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Ok(answer.with_next("wait again", repeated(&rows, call)?));
+            completed.value.0 = completed
+                .value
+                .0
+                .with_next("wait again", repeated(&rows, call)?);
+            return Ok(completed);
         }
         let left = limit
             .as_ref()
@@ -923,7 +1027,12 @@ fn listing(rows: Rows, given: Given, call: &Call<'_>) -> Result<Answer<LineAnswe
             }
             None => std::thread::sleep(left),
         }
-    }
+    })();
+    let completed = match started {
+        Some(started) => started.finish(observed)?,
+        None => observed?,
+    };
+    Ok(completed.value.0)
 }
 
 /// How the line is read and what each step would do; nothing resolves.
@@ -946,7 +1055,7 @@ fn explain(rows: &Rows, given: Given, call: &Call<'_>) -> Result<Answer<LineAnsw
         _ => None,
     };
     let selection = Selection {
-        question: match &given {
+        query: match &given {
             Given::Query(text) => Some(text.clone()),
             _ => None,
         },
@@ -964,10 +1073,10 @@ fn explain(rows: &Rows, given: Given, call: &Call<'_>) -> Result<Answer<LineAnsw
             let plain = || format!("would {} {}", step.verb(), selection.described());
             // A step that acts on rows one by one cannot look at a query's
             // rows here, which are not resolved.
-            let would = if selection.question.is_some() && rows_rule(step) != RowRule::Any {
+            let would = if selection.query.is_some() && step.rows() != RowRule::Any {
                 plain()
             } else {
-                verbs::would(step, &selection, &step_call)
+                step.would(&selection, &step_call)
                     .unwrap_or_else(|failure| format!("{}; refused: {}", plain(), failure.message))
             };
             StepExplanation {

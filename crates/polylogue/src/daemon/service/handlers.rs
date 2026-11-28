@@ -1,7 +1,7 @@
-//! The handlers of the archive's own operations: queries and their
-//! conveniences, reads of state, authored writes and prepared context. Acts
-//! on live sessions live in `acts`, the browser extension's in `browser`,
-//! and reads in `read`.
+//! The handlers of the archive's own commands: reads of state, authored
+//! writes, imports and the advisory. The verbs of a line are in
+//! `daemon::verbs`, acts on live sessions in `acts`, the browser extension's
+//! in `browser`.
 use super::{
     Failure, advisory_silence, context, delivery_event, error, ok, query_targets_in,
     repeated_request, status, store_error, write, write_from_read,
@@ -11,111 +11,17 @@ use crate::cli::print;
 use crate::commands::ToolAccess;
 use crate::daemon::handler::{Bound, Call, Lane, Late, Operation, Policy};
 use crate::protocol;
-use command_surface::{Answer, TextStyle};
+use command_surface::{Answer, JsonSchema, TextStyle};
 use polylogue_model::authorship::Channel;
 use polylogue_model::user::UserWrite;
+use polylogue_store::{archive::writer::Committed, user_writes::WriteResult};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::mpsc::sync_channel;
 
 /// The answer when the engine loop no longer takes requests.
 fn loop_stopped<T>() -> Answer<T> {
     error(polylogue_model::Code::Internal, "the loop has stopped")
-}
-
-/// What a query convenience asks for.
-struct QueryInput<'a> {
-    text: &'a str,
-    page_size: Option<u64>,
-    why: bool,
-    session: Option<String>,
-    fields: &'a [String],
-}
-
-impl<'a> QueryInput<'a> {
-    fn of(arguments: &'a protocol::query::Arguments) -> Self {
-        Self {
-            text: &arguments.query,
-            page_size: arguments.limit,
-            why: arguments.why,
-            session: arguments.session.clone(),
-            fields: &arguments.fields,
-        }
-    }
-}
-
-/// Runs one query with the ranking the archive's settings allow.
-fn run_query(
-    call: &Call<'_>,
-    input: QueryInput<'_>,
-) -> Result<Answer<protocol::query::Answer>, Failure> {
-    query_reply(call, input, true)
-}
-
-fn query_reply(
-    call: &Call<'_>,
-    input: QueryInput<'_>,
-    finish_reads: bool,
-) -> Result<Answer<protocol::query::Answer>, Failure> {
-    let reader = call.reader()?;
-    let context = call.context()?;
-    let d = call.daemon;
-    let freshness = d.freshness(&reader)?;
-    Ok(super::super::query::with_ranking(
-        &reader,
-        &d.warm,
-        &d.config,
-        |embeddings, ranking_identity, near| {
-            let ask = super::super::query::Ask {
-                text: input.text,
-                cursor: call.cursor,
-                page_size: input.page_size,
-                why: input.why,
-                session: input.session,
-                context,
-                embeddings,
-                ranking_identity,
-                near: Some(near),
-                fields: input.fields,
-            };
-            match super::super::query::prepare(&reader, ask).and_then(|prepared| {
-                if finish_reads || !prepared.is_empty() || !freshness.up_to_date() {
-                    call.hand_over("optional query count")?;
-                    prepared.complete_within(call.limit)
-                } else {
-                    prepared.complete()
-                }
-            }) {
-                Ok(answer) => super::query_outcome(answer, &freshness),
-                Err(failure) => failure.answer(),
-            }
-        },
-    ))
-}
-
-pub(crate) struct Query;
-impl Operation for Query {
-    type Arguments = protocol::query::Arguments;
-    type Reply = protocol::query::Answer;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = print::query;
-    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
-        Ok(Policy {
-            pages: true,
-            ..Policy::READ
-        })
-    }
-    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
-        call.runs_query(&arguments.query);
-        super::super::query::prefetch_ranking(call, &arguments.query);
-        run_query(call, QueryInput::of(&arguments))
-    }
-}
-
-/// A listing that keeps the wait's read phase open while it has no answer.
-pub(super) fn waiting_query(
-    arguments: &protocol::query::Arguments,
-    call: &Call<'_>,
-) -> Result<Answer<protocol::query::Answer>, Failure> {
-    query_reply(call, QueryInput::of(arguments), false)
 }
 
 pub(crate) struct Sql;
@@ -140,7 +46,76 @@ impl Operation for Sql {
     }
 }
 
-/// Grammar completions at a UTF-8 byte offset in the full query text.
+pub(crate) struct ImportStatus;
+impl Operation for ImportStatus {
+    type Arguments = protocol::import::StatusArguments;
+    type Reply = protocol::import::Status;
+
+    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
+        Ok(Policy::READ)
+    }
+
+    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
+        use polylogue_model::chain::{ChainFacts, ChainStatus, status};
+        use polylogue_store::ReadingContract;
+
+        if arguments.inputs.is_empty() {
+            return Err(Failure::bad_request("name at least one imported input"));
+        }
+        let reader = call.reader()?;
+        let position = reader.change_position()?;
+        let input_names = arguments
+            .inputs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let summaries_due = reader.import_inputs_with_pending_summaries(&input_names)?;
+        let contracts = polylogue_engine::reading_contracts();
+        let mut inputs = Vec::with_capacity(input_names.len());
+        for (input, name) in arguments.inputs.into_iter().zip(input_names) {
+            let stored = if let Some((origin, chain)) = reader.imported_input(&name)? {
+                let parser_version = contracts.iter().find_map(|contract| match contract {
+                    ReadingContract::Expected {
+                        origin: expected,
+                        version,
+                    } if origin == *expected => Some(version.clone()),
+                    _ => None,
+                });
+                let state = status(
+                    &chain.state,
+                    &ChainFacts {
+                        stored: chain.stored,
+                        repeated_by: None,
+                        own_from: 0,
+                        parser: parser_version.clone(),
+                        finished: true,
+                    },
+                );
+                let counts = chain.state.counts();
+                let records = reader.import_record_outcomes(&name, chain.chain, counts)?;
+                Some(protocol::import::StoredInputStatus {
+                    origin,
+                    chain: chain.chain,
+                    bytes: chain.stored,
+                    parser_version,
+                    checkpoint_version: chain.state.version().map(str::to_owned),
+                    readable: state == ChainStatus::Done
+                        && counts.unreadable == 0
+                        && !summaries_due.contains(&name),
+                    state: state.name(),
+                    records,
+                })
+            } else {
+                None
+            };
+            inputs.push(protocol::import::InputStatus { input, stored });
+        }
+        Ok(Answer::ok(protocol::import::Status { position, inputs }))
+    }
+}
+
+/// Completions at a UTF-8 byte offset in the full query text, with the
+/// archive's values; or a setting's keys or values.
 pub(crate) struct Complete;
 impl Operation for Complete {
     type Arguments = protocol::complete::Arguments;
@@ -168,20 +143,22 @@ impl Operation for Complete {
                 "completion position must be a UTF-8 byte boundary within the query",
             ));
         }
-        let d = call.daemon;
-        let token = match d.archive.scope_token() {
-            Ok(token) => token,
-            Err(error) => return Ok(store_error(&error)),
+        let reader = call.reader()?;
+        let candidates = if arguments.setting {
+            let machine = call.daemon.config.requests.machine();
+            let authored = match reader.completion_setting_keys() {
+                Ok(keys) => keys,
+                Err(error) => return Ok(store_error(&error)),
+            };
+            crate::completion::settings(arguments.key.as_deref(), &text, &authored, |key| {
+                reader.setting_current(key, machine).ok()
+            })
+        } else {
+            match crate::completion::complete(&reader, &text, position) {
+                Ok(candidates) => candidates,
+                Err(error) => return Ok(store_error(&error)),
+            }
         };
-        let candidates = crate::completion_catalog::complete_file(
-            &d.completion_path,
-            &crate::runtime_dir::archive_key(&d.archive.root),
-            &text,
-            position,
-        );
-        if let Err(error) = token.check() {
-            return Ok(store_error(&error));
-        }
         Ok(if candidates.is_empty() {
             Answer::empty(candidates)
         } else {
@@ -217,8 +194,8 @@ impl Operation for Status {
                 "--wait cannot be combined with --watch or --verify",
             ));
         }
-        if arguments.after.is_some() && arguments.wait.is_none() {
-            return Err(Failure::bad_request("--after needs --wait"));
+        if arguments.after_changes.is_some() && arguments.wait.is_none() {
+            return Err(Failure::bad_request("--after-changes needs --wait"));
         }
         if arguments.watch && (arguments.line || arguments.verify) {
             return Err(Failure::bad_request(
@@ -244,6 +221,7 @@ impl Operation for Status {
         } else if arguments.wait.is_some() {
             Policy {
                 bound: Bound::CallerOnly,
+                pin_scope: false,
                 lane: Lane::Interactive,
                 ..Policy::READ
             }
@@ -276,11 +254,16 @@ impl Operation for Status {
         let mut status = match &arguments.wait {
             Some(wait) => {
                 let wait = super::line::listing_wait(wait, call.caller.channel())?;
-                status::wait(call, wait, arguments.after, || {
-                    status::answer(call.daemon, vectors.clone(), arguments.log)
+                status::wait(call, wait, arguments.after_changes, || {
+                    status::answer(
+                        call.daemon,
+                        vectors.clone(),
+                        arguments.log,
+                        arguments.details,
+                    )
                 })?
             }
-            None => status::answer(call.daemon, vectors, arguments.log),
+            None => status::answer(call.daemon, vectors, arguments.log, arguments.details),
         };
         if arguments.verify
             && status
@@ -321,26 +304,19 @@ impl Operation for Help {
         )
     };
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Value>, Failure> {
-        if arguments.to.is_some() || arguments.format.is_some() {
-            let option = if arguments.to.is_some() {
-                "to"
-            } else {
-                "format"
-            };
-            return Ok(error(
-                polylogue_model::Code::NotBuilt,
-                format!("help --{option} is not built yet"),
-            ));
-        }
         if arguments.all {
             return Ok(ok(serde_json::json!({"manual": crate::manual::text()})));
         }
         let topic = arguments.topic.as_deref().unwrap_or("");
         let subject = match topic {
-            "units" | "fields" | "transforms" => topic,
+            "units" | "fields" | "transforms" | "capabilities" => topic,
             "query" => "syntax",
+            "unbuilt" => return Ok(ok(serde_json::json!({"manual": crate::unbuilt::text()}))),
+            "views" | "kinds" | "keys" | "saved" => {
+                return Err(crate::unbuilt::refusal("help", topic).into());
+            }
             _ => {
-                let steps = crate::protocol::steps::declarations();
+                let steps = crate::daemon::verbs::declarations();
                 if let Some(verb) = steps.verbs().iter().find(|verb| verb.verb() == topic) {
                     return Ok(ok(serde_json::json!({
                         "verb": topic,
@@ -352,10 +328,12 @@ impl Operation for Help {
                 if let Some(line) = crate::explain::removed_word(topic) {
                     return Ok(ok(serde_json::json!({ "manual": line })));
                 }
-                return Ok(error(
-                    polylogue_model::Code::NotBuilt,
-                    format!("help {topic} is not built yet"),
-                ));
+                if crate::commands::is_cli_command(topic) {
+                    return Err(crate::unbuilt::refusal("help", "COMMAND").into());
+                }
+                return Err(Failure::bad_value(format!(
+                    "help {topic}: no such topic, verb or command; topics: query, units, fields, transforms, capabilities, unbuilt"
+                )));
             }
         };
         crate::explain::answer(
@@ -471,69 +449,107 @@ impl Operation for Import {
             return super::browser::import_provider(call, &arguments, provider)
                 .map(|answer| answer.map(protocol::import::Answer::Provider));
         }
-        if let Some((_, option)) = [
-            (arguments.since.is_some(), "--since"),
-            (arguments.cancel, "--cancel"),
-            (arguments.wait.is_some(), "--wait"),
-        ]
-        .into_iter()
-        .find(|(used, _)| *used)
-        {
-            return Err(Failure::bad_request(format!(
-                "{option} is for a provider import (`polylogue import chatgpt {option}`), not for files"
-            )));
+        let answer = import_files(arguments, call).unwrap_or_else(Failure::answer);
+        if let Some(error) = answer.failure() {
+            let code = error.code.as_deref().unwrap_or(error.kind.name());
+            polylogue_store::log!(
+                error,
+                "import failed ({code}): {}",
+                error.message.replace('\n', " | ")
+            );
         }
-        if arguments.withdraw_missing {
-            return Ok(error(
-                polylogue_model::Code::NotBuilt,
-                "import --withdraw-missing is not built yet",
-            ));
-        }
-        let paths = arguments
-            .paths
-            .iter()
-            .map(|path| call.path(path, "import path"))
-            .collect::<Result<Vec<_>, _>>()?;
-        let d = call.daemon;
-        let invocation = call.invocation;
-        let (reply, wait) = sync_channel(1);
-        let Ok(tx) = d.loop_tx.lock() else {
-            return Ok(loop_stopped());
-        };
-        if let Err(error) = invocation.check_parent_lifetime() {
-            return Ok(store_error(&error));
-        }
-        let sent = tx
-            .send(polylogue_engine::LoopMsg::Import {
-                paths,
-                format: arguments.origin.clone(),
-                dry_run: arguments.dry_run,
-                authorship: invocation.authorship.clone(),
-                parent: invocation.parent_lifetime(),
-                reply,
-            })
-            .is_ok();
-        drop(tx);
-        if !sent {
-            return Ok(loop_stopped());
-        }
-        Ok(match wait.recv() {
-            Ok(Ok(report)) => {
-                super::import_answer(report).map(|r| protocol::import::Answer::Files(Box::new(r)))
-            }
-            Ok(Err(polylogue_engine::ImportFailure::Parent(error))) => store_error(&error),
-            Ok(Err(polylogue_engine::ImportFailure::Import(
-                polylogue_engine::EngineError::Store(error),
-            ))) => store_error(&error),
-            Ok(Err(polylogue_engine::ImportFailure::Import(
-                polylogue_engine::EngineError::Stopped,
-            ))) => store_error(&polylogue_store::StoreError::Stopped),
-            Ok(Err(polylogue_engine::ImportFailure::Import(error))) => {
-                super::error(polylogue_model::Code::Import, error)
-            }
-            Err(_) => loop_stopped(),
-        })
+        Ok(answer)
     }
+}
+
+fn import_files(
+    arguments: protocol::import::Arguments,
+    call: &Call<'_>,
+) -> Result<Answer<protocol::import::Answer>, Failure> {
+    if let Some((_, option)) = [
+        (arguments.since.is_some(), "--since"),
+        (arguments.cancel, "--cancel"),
+        (arguments.wait.is_some(), "--wait"),
+    ]
+    .into_iter()
+    .find(|(used, _)| *used)
+    {
+        return Err(Failure::bad_request(format!(
+            "{option} is for a provider import (`polylogue import chatgpt {option}`), not for files"
+        )));
+    }
+    if let Some(origin) = &arguments.origin
+        && origin != "python-vectors"
+    {
+        use polylogue_sources::origin::{ORIGINS, Support};
+        let importable = ORIGINS.iter().filter(|spec| {
+            spec.support == Support::Parsed
+                || (spec.support == Support::NoParser && !spec.capture.is_row_dump())
+        });
+        if !importable.clone().any(|spec| spec.name == origin.as_str()) {
+            let known = importable
+                .map(|spec| spec.name)
+                .chain(["python-vectors"])
+                .collect();
+            return Err(Failure::refusal(polylogue_model::Reason::UnknownChoice {
+                field: "--origin".into(),
+                value: origin.clone(),
+                known,
+            }));
+        }
+    }
+    let paths = arguments
+        .paths
+        .iter()
+        .map(|path| call.path(path, "import path"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let d = call.daemon;
+    let invocation = call.invocation;
+    let (reply, wait) = sync_channel(1);
+    let Ok(tx) = d.loop_tx.lock() else {
+        return Ok(loop_stopped());
+    };
+    if let Err(error) = invocation.check_parent_lifetime() {
+        return Ok(store_error(&error));
+    }
+    let sent = tx
+        .send(polylogue_engine::LoopMsg::Import {
+            paths,
+            format: arguments.origin,
+            dry_run: arguments.dry_run,
+            authorship: invocation.authorship.clone(),
+            parent: invocation.parent_lifetime(),
+            reply,
+        })
+        .is_ok();
+    drop(tx);
+    if !sent {
+        return Ok(loop_stopped());
+    }
+    Ok(match wait.recv() {
+        Ok(Ok(report)) => super::import_answer(report, arguments.dry_run)
+            .map(|r| protocol::import::Answer::Files(Box::new(r))),
+        Ok(Err(polylogue_engine::ImportFailure::Parent(error))) => store_error(&error),
+        Ok(Err(polylogue_engine::ImportFailure::Import(polylogue_engine::EngineError::Store(
+            error,
+        )))) => store_error(&error),
+        Ok(Err(polylogue_engine::ImportFailure::Import(
+            polylogue_engine::EngineError::Stopped,
+        ))) => store_error(&polylogue_store::StoreError::Stopped),
+        Ok(Err(polylogue_engine::ImportFailure::Import(error))) => {
+            use polylogue_model::{Caused, Code};
+            let code = match &error {
+                polylogue_engine::EngineError::Io(io)
+                    if io.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    Code::NotFound
+                }
+                _ => error.code(),
+            };
+            super::error(code, error)
+        }
+        Err(_) => loop_stopped(),
+    })
 }
 
 /// Submit the complete Save as one authored write and one retry receipt.
@@ -542,7 +558,7 @@ pub(crate) fn save_selection(
     query: String,
     selection: &crate::daemon::verbs::Selection,
     call: &Call<'_>,
-) -> Result<Answer<(protocol::line::SaveReport, Vec<polylogue_model::Reference>)>, Failure> {
+) -> Result<Answer<Committed<WriteResult>>, Failure> {
     let (d, invocation) = (call.daemon, call.invocation);
     let request_id: String = call.request_id.into();
     let reader = call.reader()?;
@@ -552,7 +568,7 @@ pub(crate) fn save_selection(
         query,
         denominator: step.denominator,
         rows_json: String::new(),
-        read_at: String::new(),
+        read_position: String::new(),
         outcomes: None,
         watch: step.watch.then_some(polylogue_model::user::SaveWatch {
             hold: step.hold,
@@ -560,15 +576,6 @@ pub(crate) fn save_selection(
         }),
     };
     let intended = UserWrite::Save(Box::new(save.clone()));
-    let present = |receipt: polylogue_store::user_writes::WriteResult| {
-        let mut report = receipt
-            .save
-            .expect("Save transaction returns its resolved outcomes");
-        let written = receipt.written;
-        report.pending = receipt.outcome.pending;
-        report.repeat |= receipt.outcome.repeat;
-        (report, written)
-    };
     match repeated_request(&reader, &request_id, &intended, invocation) {
         Ok(Some(previous)) => {
             drop(reader);
@@ -578,7 +585,6 @@ pub(crate) fn save_selection(
                 request_id,
                 previous,
                 Some(selected_scope),
-                present,
             ));
         }
         Err(failure) => return Err(failure),
@@ -613,18 +619,25 @@ pub(crate) fn save_selection(
             )
         },
     );
-    let kept = kept?;
+    let mut kept = kept?;
+    if let Some(run) = selection
+        .retained
+        .as_ref()
+        .and_then(|selection| selection.run.clone())
+    {
+        kept["run"] = serde_json::json!(polylogue_model::Reference::Run(run));
+    }
     drop(reader);
-    let read_at = serde_json::json!({ "now": kept["now"], "position":kept["read_at"] }).to_string();
+    let read_position =
+        serde_json::json!({ "now": kept["now"], "position":kept["read_position"] }).to_string();
     save.rows_json = kept.to_string();
-    save.read_at = read_at;
+    save.read_position = read_position;
     Ok(super::answers::submit_result(
         d,
         invocation,
         request_id,
         UserWrite::Save(Box::new(save)),
         Some(selected_scope),
-        present,
     ))
 }
 
@@ -716,36 +729,6 @@ impl Operation for Setting {
     }
 }
 
-/// With a session, its resume commands; without, the sessions in a
-/// directory worth resuming.
-pub(crate) struct Continue;
-impl Operation for Continue {
-    type Arguments = protocol::resume::Arguments;
-    type Reply = protocol::resume::Answer;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = print::resume;
-    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
-        Ok(Policy::READ)
-    }
-    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
-        let reader = call.reader()?;
-        if let Some(session) = arguments.session {
-            return Ok(match crate::resume::plan(&reader, &session) {
-                Ok(plan) => Answer::ok(protocol::resume::Answer::Plan(plan)),
-                Err(e) => store_error(&e),
-            });
-        }
-        let cwd = call.directory(arguments.cwd.as_deref())?;
-        let context = call.context()?;
-        let sessions =
-            crate::resume::resumable(&reader, &cwd, arguments.limit.unwrap_or(10), &context)?;
-        Ok(if sessions.is_empty() {
-            Answer::empty(protocol::resume::Answer::Sessions(sessions))
-        } else {
-            Answer::ok(protocol::resume::Answer::Sessions(sessions))
-        })
-    }
-}
-
 /// Previews embedding work, or builds it when the caller confirms.
 pub(crate) struct Embed;
 impl Operation for Embed {
@@ -802,7 +785,7 @@ fn context_policy(channel: Channel) -> Policy {
 pub(crate) fn prepare_context(
     call: &Call<'_>,
     ask: Ask,
-) -> Result<Answer<protocol::context::Answer>, Failure> {
+) -> Result<Answer<crate::brief::BriefReply>, Failure> {
     let advisory = matches!(ask, Ask::Advisory { .. });
     match call.reader() {
         Ok(reader) => drop(reader),
@@ -822,37 +805,26 @@ pub(crate) fn prepare_context(
     ))
 }
 
-pub(crate) struct Brief;
-impl Operation for Brief {
-    type Arguments = protocol::context::Brief;
-    type Reply = protocol::context::Answer;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = print::context;
-    fn policy(_: &Self::Arguments, channel: Channel) -> Result<Policy, Failure> {
-        Ok(Policy {
-            lane: Lane::Interactive,
-            budgeted: true,
-            ..context_policy(channel)
-        })
-    }
-    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
-        let cwd = call.directory(arguments.cwd.as_deref())?;
-        prepare_context(
-            call,
-            Ask::SessionStart {
-                cwd,
-                session: arguments.session,
-                source: arguments.source,
-            },
-        )
-    }
+/// What `internal advisory` asks about: the prompt a session is about to
+/// run.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdvisoryArguments {
+    /// The prompt naming a file
+    #[schemars(extend("argument_form" = "words"))]
+    pub prompt: String,
+    /// The directory (default: the caller's working directory)
+    pub cwd: Option<std::path::PathBuf>,
+    /// The receiving session
+    pub session: polylogue_model::SessionId,
 }
 
 /// One operator-judged file pointer, silent when unavailable within its cap.
 pub(crate) struct Advisory;
 impl Operation for Advisory {
-    type Arguments = protocol::context::Advisory;
-    type Reply = protocol::context::Answer;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = print::context;
+    type Arguments = AdvisoryArguments;
+    type Reply = crate::brief::BriefReply;
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = print::brief;
     fn policy(_: &Self::Arguments, channel: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
             late: Late::AnswerEmpty,
@@ -872,58 +844,19 @@ impl Operation for Advisory {
     }
 }
 
-pub(crate) struct Takeover;
-impl Operation for Takeover {
-    type Arguments = protocol::context::Takeover;
-    type Reply = protocol::context::Answer;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = print::context;
-    fn policy(_: &Self::Arguments, channel: Channel) -> Result<Policy, Failure> {
-        Ok(Policy {
-            budgeted: true,
-            ..context_policy(channel)
-        })
-    }
-    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
-        prepare_context(
-            call,
-            Ask::Takeover {
-                session: arguments.session,
-                for_session: arguments.for_session,
-            },
-        )
-    }
-}
-
-pub(crate) struct Recall;
-impl Operation for Recall {
-    type Arguments = protocol::context::Recall;
-    type Reply = protocol::context::Answer;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = print::context;
-    fn policy(_: &Self::Arguments, channel: Channel) -> Result<Policy, Failure> {
-        Ok(Policy {
-            pages: true,
-            budgeted: true,
-            ..context_policy(channel)
-        })
-    }
-    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
-        call.runs_query(&arguments.query);
-        prepare_context(
-            call,
-            Ask::Recall {
-                text: arguments.query,
-                cwd: call.directory(arguments.cwd.as_deref()).ok(),
-                for_session: arguments.for_session,
-                cursor: call.cursor.map(str::to_owned),
-            },
-        )
-    }
+/// What a hook reports about a delivery it was handed.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeliveryEventArguments {
+    pub delivery: String,
+    pub outcome: polylogue_model::DeliveryOutcome,
+    pub detail: Option<String>,
 }
 
 /// What happened to a delivery after it was handed out; queued at once.
 pub(crate) struct DeliveryEvent;
 impl Operation for DeliveryEvent {
-    type Arguments = protocol::act::DeliveryEvent;
+    type Arguments = DeliveryEventArguments;
     type Reply = Value;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy::write(ToolAccess::Write))
@@ -935,7 +868,7 @@ impl Operation for DeliveryEvent {
             call.request_id.into(),
             UserWrite::DeliveryEvent {
                 delivery: arguments.delivery,
-                what: arguments.what,
+                outcome: arguments.outcome,
                 detail: arguments.detail,
             },
         ))
@@ -955,32 +888,21 @@ impl Operation for SelectionNote {
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
         let (d, invocation) = (call.daemon, call.invocation);
-        let input = crate::browser::notes::SelectionNote {
-            request_id: call.request_id.into(),
-            body: arguments.body,
-            quote: arguments.quote,
-            source: crate::browser::notes::Source {
-                provider: arguments.provider,
-                conversation_id: arguments.conversation_id,
-                message_id: arguments.message_id,
-                page_url: arguments.page_url,
-                selected_at: arguments.selected_at,
-            },
-        };
-        let (session, message_id) = input.references()?;
+        let input = arguments;
+        let (session, message_id) = input.references(call.request_id)?;
         let reader = call.reader()?;
         let message = polylogue_model::Reference::Message(message_id.clone());
         let intended = UserWrite::Assert {
             annotations: vec![input.annotation(session.clone(), message.clone())],
         };
         let selected_scope = reader.scope_token();
-        match repeated_request(&reader, &input.request_id, &intended, invocation) {
+        match repeated_request(&reader, call.request_id, &intended, invocation) {
             Ok(Some(previous)) => {
                 drop(reader);
                 return Ok(write_from_read(
                     d,
                     invocation,
-                    input.request_id,
+                    call.request_id.into(),
                     previous,
                     selected_scope,
                 ));
@@ -1005,7 +927,7 @@ impl Operation for SelectionNote {
         Ok(write_from_read(
             d,
             invocation,
-            input.request_id,
+            call.request_id.into(),
             intended,
             selected_scope,
         ))

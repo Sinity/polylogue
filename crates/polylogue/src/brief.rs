@@ -1,5 +1,5 @@
 //! Context and briefings. This module is the one scheduler for context
-//! Polylogue puts in front of a model: every brief, takeover and recall is
+//! Polylogue puts in front of a model: every brief (of a directory, a session or search words) is
 //! prepared here, and the daemon records each one it hands out as a delivery
 //! with its exact text.
 //!
@@ -45,8 +45,8 @@ use serde_json::Value;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-/// Hits a recall returns per page.
-const RECALL_PAGE: u64 = 20;
+/// Hits a search brief returns per page.
+const SEARCH_PAGE: u64 = 20;
 /// The default named-context budget in tokens.
 pub const DEFAULT_BUDGET: u32 = 10_000;
 const RESUME_BUDGET: u32 = 4_000;
@@ -94,13 +94,13 @@ pub enum Ask {
         session: SessionId,
     },
     /// Taking over from another session named by its ID or a pasted session link.
-    Takeover {
+    Session {
         session: SessionId,
         #[serde(default)]
         for_session: Option<SessionId>,
     },
     /// Three or more sessions named together: one line each, never a
-    /// takeover of each.
+    /// brief of each.
     Sessions {
         sessions: Vec<SessionId>,
         #[serde(default)]
@@ -108,7 +108,7 @@ pub enum Ask {
     },
     /// Past work relevant to a text, with a summary of how it was found.
     /// `cursor` continues from a previous page's `next`.
-    Recall {
+    Words {
         text: String,
         #[serde(default)]
         cwd: Option<PathBuf>,
@@ -134,19 +134,30 @@ impl Ask {
         match self {
             Self::SessionStart { session, .. } => session.as_ref(),
             Self::Advisory { session, .. } => Some(session),
-            Self::Takeover { for_session, .. }
+            Self::Session { for_session, .. }
             | Self::Sessions { for_session, .. }
-            | Self::Recall { for_session, .. } => for_session.as_ref(),
+            | Self::Words { for_session, .. } => for_session.as_ref(),
         }
     }
 
     pub fn cwd(&self) -> Option<&Path> {
         match self {
             Self::SessionStart { cwd, .. } | Self::Advisory { cwd, .. } => Some(cwd),
-            Self::Recall { cwd, .. } => cwd.as_deref(),
-            Self::Takeover { .. } | Self::Sessions { .. } => None,
+            Self::Words { cwd, .. } => cwd.as_deref(),
+            Self::Session { .. } | Self::Sessions { .. } => None,
         }
     }
+}
+
+/// The context prepared for a brief step or a hook, with the delivery that
+/// records its outcome.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BriefReply {
+    /// The delivery's ID, which the hook reports the outcome of; none when no
+    /// delivery was queued
+    pub delivery: Option<String>,
+    pub prepared: Prepared,
 }
 
 /// Prepared context, not yet delivered.
@@ -157,17 +168,17 @@ pub struct Prepared {
     /// References included, in order.
     pub refs: Vec<String>,
     pub left_out: Vec<LeftOut>,
-    /// Recall only: how it searched.
+    /// A search brief only: how it searched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_summary: Option<SearchSummary>,
     /// Nothing worth sending: the caller sends nothing.
     pub empty: bool,
-    /// Recall only: the cursor of the next page, when there is one.
+    /// A search brief only: the cursor of the next page, when there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
 }
 
-/// How a recall searched, so a reader can judge what it may have missed.
+/// How a search brief searched, so a reader can judge what it may have missed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SearchSummary {
     pub words: Vec<String>,
@@ -227,7 +238,7 @@ fn repo_names(dirs: &[String], recorded: Vec<String>) -> Vec<String> {
 }
 
 /// The deliveries that set the point a resume or compaction brief reports
-/// changes since, once delivered: takeovers, messages and other hand-overs to
+/// changes since, once delivered: session briefs, messages and other hand-overs to
 /// the session do not.
 pub(crate) const BRIEF_EVENTS: [polylogue_model::DeliveryEvent; 3] = [
     polylogue_model::DeliveryEvent::SessionStart,
@@ -255,7 +266,7 @@ impl LastBrief {
 
 pub struct BriefContext<'a, 'reader> {
     pub reader: &'a Reader<'reader>,
-    pub pending_deliveries: &'a [polylogue_store::archive::writer::PendingDelivery],
+    pub pending_deliveries: &'a [polylogue_model::user::UserRequest],
     pub delivery_id: &'a str,
     pub context: &'a std::sync::Arc<polylogue_reading::operation::Context>,
     pub ranking_identity: Option<&'a str>,
@@ -264,7 +275,7 @@ pub struct BriefContext<'a, 'reader> {
 
 /// Prepares the context `ask` wants. `delivery_id` goes in the text, so a
 /// reader of the transcript can find the delivery record. `scope` is the
-/// daemon's scope index. `near` ranks a recall by similarity when vectors exist.
+/// daemon's scope index. `near` ranks a search brief by similarity when vectors exist.
 pub fn prepare(
     brief: BriefContext<'_, '_>,
     scope: &SharedScopeIndex,
@@ -301,13 +312,15 @@ pub fn prepare(
             pending_advice,
             context,
         ),
-        Ask::Takeover { session, .. } => takeover(reader, session, budget, delivery_id, context),
+        Ask::Session { session, .. } => {
+            session_brief(reader, session, budget, delivery_id, context)
+        }
         Ask::Sessions { sessions, .. } => {
             session_index(reader, sessions, budget, delivery_id, context)
         }
-        Ask::Recall {
+        Ask::Words {
             text, cwd, cursor, ..
-        } => recall(&brief, text, cwd.as_deref(), cursor.as_deref(), budget),
+        } => search_brief(&brief, text, cwd.as_deref(), cursor.as_deref(), budget),
     }
 }
 /// Notes a brief carries: the operator's, and agents' the operator
@@ -781,7 +794,7 @@ impl Fitter {
                             },
                         );
                         self.left_out.push(LeftOut {
-                            what: format!("details of {}", item.refs.join(" ")),
+                            item: format!("details of {}", item.refs.join(" ")),
                             reason: format!("not available ({error})"),
                         });
                         Item {
@@ -802,7 +815,7 @@ impl Fitter {
                 } else {
                     unavailable[section_index].push("budget");
                     self.left_out.push(LeftOut {
-                        what: format!("details of {}", item.refs.join(" ")),
+                        item: format!("details of {}", item.refs.join(" ")),
                         reason: format!(
                             "budget cannot fit source attribution; expand: {}",
                             section.pull
@@ -861,13 +874,13 @@ impl Fitter {
             );
             if omitted > 0 {
                 self.left_out.push(LeftOut {
-                    what: format!("{omitted} {}", section.what),
+                    item: format!("{omitted} {}", section.what),
                     reason: format!("budget {} tokens; expand: {}", self.budget, section.pull),
                 });
             }
             if shortened > 0 {
                 self.left_out.push(LeftOut {
-                    what: format!("{shortened} shortened {}", section.what),
+                    item: format!("{shortened} shortened {}", section.what),
                     reason: format!(
                         "source tails omitted for budget {} tokens; expand: {}",
                         self.budget, section.pull
@@ -895,6 +908,7 @@ impl Fitter {
 /// so that no archive read happens under its lock.
 struct Here {
     repos: Vec<String>,
+    no_sessions: bool,
     /// Lightweight scope metadata after the last brief, newest first. Bodies
     /// and session annotations are read only for fitted expansions.
     recent: Vec<ScopeSession>,
@@ -910,14 +924,17 @@ impl Here {
         now: i64,
         after: Option<Timestamp>,
     ) -> Self {
-        let recent = index
-            .sessions_under(dirs, me)
+        let sessions = index.sessions_under(dirs, None);
+        let no_sessions = sessions.is_empty();
+        let recent = sessions
             .into_iter()
+            .filter(|s| me.is_none_or(|me| s.session.id.to_string() != me))
             .filter(|s| after.is_none_or(|p| s.session.last_activity.is_some_and(|t| t > p)))
             .cloned()
             .collect();
         Self {
             repos: index.repos_under(dirs),
+            no_sessions,
             recent,
             live: index
                 .live_under(dirs, me, now)
@@ -936,6 +953,7 @@ impl Here {
 #[derive(Default)]
 struct Deadline {
     late: Vec<&'static str>,
+    failed: Vec<LeftOut>,
 }
 
 impl Deadline {
@@ -944,14 +962,28 @@ impl Deadline {
         reader: &Reader<'_>,
         what: &'static str,
         work: impl FnOnce() -> Result<T, StoreError>,
-    ) -> Result<Option<T>, StoreError> {
+    ) -> Option<T> {
         match reader.check().and_then(|()| work()) {
-            Ok(value) => Ok(Some(value)),
+            Ok(value) => Some(value),
             Err(StoreError::ReadDeadlineExceeded) => {
                 self.late.push(what);
-                Ok(None)
+                None
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.failed.push(LeftOut {
+                    item: what.into(),
+                    reason: format!("not available ({error})"),
+                });
+                None
+            }
+        }
+    }
+
+    fn show_failures(&mut self, fit: &mut Fitter) {
+        for failure in self.failed.drain(..) {
+            fit.pointers
+                .push(format!("{}: {}", failure.item, failure.reason));
+            fit.left_out.push(failure);
         }
     }
 }
@@ -1125,8 +1157,8 @@ fn session_start(
             let pending = brief.pending_deliveries;
             let delivered = |id: &str| {
                 pending.iter().any(|request| {
-                    matches!(&request.request.write, UserWrite::DeliveryEvent {
-                        delivery, what: polylogue_model::DeliveryOutcome::Delivered, ..
+                    matches!(&request.write, UserWrite::DeliveryEvent {
+                        delivery, outcome: polylogue_model::DeliveryOutcome::Delivered, ..
                     } if delivery == id)
                 })
             };
@@ -1140,23 +1172,24 @@ fn session_start(
                 })
                 .map(|delivery| LastBrief {
                     at: delivery.at,
-                    seq: delivery.seq,
+                    // A delivery written before its read position was
+                    // recorded counts from its own commit.
+                    seq: delivery.prepared_position.unwrap_or(delivery.seq),
                 });
             let mut previous = committed;
-            for pending in pending.iter().rev() {
-                let request = &pending.request;
+            for request in pending.iter().rev() {
                 if let UserWrite::Deliver(delivery) = &request.write
                     && delivery.recipient_id.as_deref() == Some(recipient.as_str())
                     && BRIEF_EVENTS.contains(&delivery.event)
                     && delivered(&request.id)
-                    && let Some(prepared_at) = pending.prepared_at
+                    && let Some(prepared_position) = delivery.prepared_position
                     && !stored.iter().any(|delivery| delivery.id == request.id)
                 {
                     previous = LastBrief::newest(
                         previous,
                         Some(LastBrief {
                             at: request.at,
-                            seq: prepared_at,
+                            seq: prepared_position,
                         }),
                     );
                     break;
@@ -1167,8 +1200,7 @@ fn session_start(
         _ => None,
     };
     let mut deadline = Deadline::default();
-    let stop = polylogue_store::read::limit::ReadLimit::current().and_then(|l| l.deadline());
-    let found = scope.read(stop, |index| {
+    let found = scope.read(Some(std::time::Instant::now()), |index| {
         Here::of(
             index,
             &dirs,
@@ -1183,12 +1215,16 @@ fn session_start(
     if let Some(s) = session {
         targets.push(Reference::Session(s.clone()));
     }
+    let scope_loaded = found.is_some();
+    let no_sessions = found.as_ref().is_some_and(|h| h.no_sessions);
     let (recent, live, beads) = match found {
         Some(h) => (h.recent, Some(h.live), Some(h.beads)),
         None => {
-            deadline
-                .late
-                .extend(["live sessions", "open Beads", "recent sessions"]);
+            deadline.failed.push(LeftOut {
+                item: "live sessions, open Beads, recent sessions".into(),
+                reason: "not available (scope index has not loaded); check `polylogue status`"
+                    .into(),
+            });
             (Vec::new(), None, None)
         }
     };
@@ -1232,7 +1268,9 @@ fn session_start(
     if source == StartSource::Compact
         && let Some(s) = &me
     {
-        let prompts = reader.prompts(s)?;
+        let prompts = deadline
+            .section(reader, "operator prompts", || reader.prompts(s))
+            .unwrap_or_default();
         if !prompts.is_empty() {
             let _ = writeln!(
                 protected_prompts,
@@ -1254,7 +1292,7 @@ fn session_start(
     let notes = deadline
         .section(reader, "operator notes", || {
             operator_note_ids(reader, targets.clone(), previous.map(|p| p.seq), context)
-        })?
+        })
         .unwrap_or_default();
 
     let with_manual = matches!(
@@ -1267,6 +1305,9 @@ fn session_start(
         header.push('\n');
     }
     header.push_str(&protected_prompts);
+    if scope_loaded && no_sessions {
+        let _ = writeln!(header, "No session is recorded for this directory: {here}.");
+    }
     let mut fit = Fitter::new(budget, header)?;
     fit.refs.extend(prompt_refs);
 
@@ -1284,7 +1325,7 @@ fn session_start(
     if let Some(live) = live.filter(|live| !live.is_empty())
         && let Some(items) = deadline.section(reader, "live sessions", || {
             live_items(reader, &live, now.unix_ms(), context.clock.day.zone())
-        })?
+        })
     {
         fit.section(
             "Other agents working here now:",
@@ -1337,11 +1378,11 @@ fn session_start(
     );
     let notices = deadline.section(reader, "notices", || {
         reader.pending_notice_candidates(&dirs, me.as_deref())
-    })?;
+    });
     let (notices, inspect_count) = notices.unwrap_or_default();
     if inspect_count > 0 {
         fit.left_out.push(LeftOut {
-            what: format!("{inspect_count} signal records"),
+            item: format!("{inspect_count} signal records"),
             reason: "recipient/directory scope or historical effect state requires inspection"
                 .into(),
         });
@@ -1364,29 +1405,37 @@ fn session_start(
     let other_annotations = deadline
         .section(reader, "annotations by other authors", || {
             unjudged_other_annotations(reader, &targets, context)
-        })?
+        })
         .unwrap_or(0);
     if other_annotations > 0 {
         fit.left_out.push(LeftOut {
-            what: format!("{other_annotations} annotations by other authors"),
+            item: format!("{other_annotations} annotations by other authors"),
             reason: "an annotation by another author needs an eligible operator judgment before injection".into(),
         });
         fit.pointers.push(format!(
             "{other_annotations} annotations by other authors, not yet accepted: `{other_annotations_command}`"
         ));
     }
+    deadline.show_failures(&mut fit);
     if !deadline.late.is_empty() {
         for what in &deadline.late {
             fit.left_out.push(LeftOut {
-                what: (*what).into(),
+                item: (*what).into(),
                 reason: "deadline".into(),
             });
         }
-        fit.late = Some(format!(
-            "Not available before the deadline: {}; the whole brief: `polylogue brief --cwd {} --deadline none`",
-            deadline.late.join(", "),
-            polylogue_render::shell_quote(&here)
-        ));
+        fit.late = Some(if scope_loaded {
+            format!(
+                "Not available before the deadline: {}; the whole brief: `polylogue brief --cwd {} --deadline none`",
+                deadline.late.join(", "),
+                polylogue_render::shell_quote(&here)
+            )
+        } else {
+            format!(
+                "Not available before the deadline: {}; check `polylogue status` while the scope index loads",
+                deadline.late.join(", ")
+            )
+        });
     }
     let no_candidates = fit.refs.is_empty()
         && fit.sections.is_empty()
@@ -1484,12 +1533,12 @@ fn session_index(
         let id = session.to_string();
         let harness = session.origin().to_string();
         let text = match reader.session(session)? {
-            None => format!("not in the archive · {harness}"),
+            None => missing_session(session),
             Some(found) => {
                 let live = reader.live_state(&id, now)?;
                 let last = live
                     .as_ref()
-                    .and_then(|live| live.last_activity_at)
+                    .and_then(|live| live.last_active_at)
                     .and_then(Timestamp::from_unix_ms);
                 format!(
                     "{} · {harness} · {} · last active {} · {}",
@@ -1542,7 +1591,17 @@ fn session_index(
     })
 }
 
-fn takeover(
+fn missing_session(session: &SessionId) -> String {
+    let mut text = format!("session {session} is not in the archive (yet)");
+    if let Some(origin) = polylogue_sources::origin::by_name(session.origin().as_str())
+        && origin.web.is_some()
+    {
+        let _ = write!(text, "; capture it with `polylogue import {}`", origin.name);
+    }
+    text
+}
+
+fn session_brief(
     reader: &Reader<'_>,
     session: &SessionId,
     budget: u64,
@@ -1551,15 +1610,31 @@ fn takeover(
 ) -> Result<Prepared, StoreError> {
     let id = session.to_string();
     let Some(s) = reader.session(session)? else {
-        return Err(StoreError::NotFound(format!("session {session}")));
+        return Ok(Prepared {
+            event: DeliveryEvent::SessionBrief,
+            text: missing_session(session),
+            refs: vec![format!("session:{session}")],
+            left_out: Vec::new(),
+            search_summary: None,
+            empty: false,
+            next: None,
+        });
     };
-    let prompts = reader.prompts(&id)?;
-    let selected = reader.select_messages(session, true)?;
-    let mut messages = Vec::new();
-    selected.visit(Default::default(), |message| {
-        messages.push(message);
-        std::ops::ControlFlow::Continue(())
-    })?;
+    let mut deadline = Deadline::default();
+    let prompts = deadline
+        .section(reader, "operator prompts", || reader.prompts(&id))
+        .unwrap_or_default();
+    let (messages, parent_issues) = deadline
+        .section(reader, "session messages", || {
+            let selected = reader.select_messages(session, true)?;
+            let mut messages = Vec::new();
+            selected.visit(Default::default(), |message| {
+                messages.push(message);
+                std::ops::ControlFlow::Continue(())
+            })?;
+            Ok((messages, selected.parents().issues.clone()))
+        })
+        .unwrap_or_default();
     // The newest assistant message that has text: a trailing tool-only
     // message does not hide the answer before it.
     let last_answer = messages.iter().rev().find_map(|m| {
@@ -1577,16 +1652,26 @@ fn takeover(
             .join("\n");
         (!text.trim().is_empty()).then_some(text)
     });
-    let notes = operator_notes(
-        reader,
-        vec![Reference::Session(session.clone())],
-        None,
-        context,
-    )?;
+    let notes = deadline
+        .section(reader, "operator notes", || {
+            operator_notes(
+                reader,
+                vec![Reference::Session(session.clone())],
+                None,
+                context,
+            )
+        })
+        .unwrap_or_default();
     let session_reference = Reference::Session(session.clone());
-    let other_annotations =
-        unjudged_other_annotations(reader, std::slice::from_ref(&session_reference), context)?;
-    let open_items = reader.open_items(&id)?.unwrap_or_default();
+    let other_annotations = deadline
+        .section(reader, "annotations by other authors", || {
+            unjudged_other_annotations(reader, std::slice::from_ref(&session_reference), context)
+        })
+        .unwrap_or_default();
+    let open_items = deadline
+        .section(reader, "open items", || reader.open_items(&id))
+        .flatten()
+        .unwrap_or_default();
 
     let mut text = format!("[polylogue takeover delivery:{delivery_id}: refs in entry map]\n");
     let mut refs = vec![format!("session:{id}")];
@@ -1602,8 +1687,8 @@ fn takeover(
     }
     let _ = writeln!(text, "Messages available: {}", messages.len());
     let mut left_out = vec![LeftOut {
-        what: "tool calls and their output".into(),
-        reason: "a takeover carries prompts, notes and the last answer".into(),
+        item: "tool calls and their output".into(),
+        reason: "a session brief carries prompts, notes and the last answer".into(),
     }];
     if other_annotations > 0 {
         let _ = writeln!(
@@ -1616,24 +1701,28 @@ fn takeover(
             ))
         );
         left_out.push(LeftOut {
-            what: format!("{other_annotations} annotations by other authors"),
+            item: format!("{other_annotations} annotations by other authors"),
             reason: "an annotation by another author needs an eligible operator judgment before injection".into(),
         });
     }
-    for issue in &selected.parents().issues {
+    for issue in &parent_issues {
         let _ = writeln!(text, "Parents incomplete: {issue}");
         left_out.push(LeftOut {
-            what: "inherited session content".into(),
+            item: "inherited session content".into(),
             reason: issue.to_string(),
         });
     }
     if open_items.any() {
         let _ = writeln!(text, "Left open: {}.", open_items.phrases().join("; "));
     }
-    let note_items = notes
-        .iter()
-        .map(|note| annotation_item(reader, note, context))
-        .collect::<Result<Vec<_>, StoreError>>()?;
+    let note_items = deadline
+        .section(reader, "operator note text", || {
+            notes
+                .iter()
+                .map(|note| annotation_item(reader, note, context))
+                .collect::<Result<Vec<_>, StoreError>>()
+        })
+        .unwrap_or_default();
     let correction_prefix = note_items
         .iter()
         .map(|item| item.text.as_str())
@@ -1649,6 +1738,15 @@ fn takeover(
         .collect::<Vec<_>>()
         .join("; ");
     let mut fit = Fitter::new(budget, text)?;
+    deadline.show_failures(&mut fit);
+    for what in deadline.late {
+        fit.pointers
+            .push(format!("{what}: not available (deadline)"));
+        fit.left_out.push(LeftOut {
+            item: what.into(),
+            reason: "deadline".into(),
+        });
+    }
     fit.refs.append(&mut refs);
     fit.left_out.append(&mut left_out);
     let pull = format!("polylogue {id} read");
@@ -1711,7 +1809,7 @@ fn takeover(
     })
 }
 
-/// One message a recall found.
+/// One message a search brief found.
 struct Hit {
     session: String,
     message: String,
@@ -1720,12 +1818,12 @@ struct Hit {
     snippet: Option<String>,
 }
 
-/// A recall's query: messages with every word in prose, every word in
+/// A search brief's query: messages with every word in prose, every word in
 /// tool output and, with `similarity`, every message ranked by similarity
 /// to the whole text, ranked together by reciprocal rank fusion; with
 /// `directory`, sessions there rank in one more list. Also the name of
 /// each list, in `found_in`'s numbering.
-fn recall_query(
+fn search_query(
     words: &[String],
     text: &str,
     similarity: bool,
@@ -1763,7 +1861,7 @@ fn recall_query(
     Some((query, lists.iter().map(|(name, _)| *name).collect()))
 }
 
-fn recall(
+fn search_brief(
     brief: &BriefContext<'_, '_>,
     text_in: &str,
     cwd: Option<&Path>,
@@ -1784,7 +1882,7 @@ fn recall(
     let mut similarity = near.is_some() && !text.is_empty();
     let mut similarity_failed = None;
     let found = loop {
-        let Some((query, indexes)) = recall_query(&words, text, similarity, directory.as_deref())
+        let Some((query, indexes)) = search_query(&words, text, similarity, directory.as_deref())
         else {
             break None;
         };
@@ -1793,7 +1891,7 @@ fn recall(
             crate::daemon::query::Ask {
                 text: &query,
                 cursor,
-                page_size: Some(RECALL_PAGE),
+                page_size: Some(SEARCH_PAGE),
                 why: false,
                 session: None,
                 context: std::sync::Arc::clone(context),
@@ -1810,7 +1908,7 @@ fn recall(
                 let rows = page
                     .value
                     .into_rows()
-                    .map_err(|f| recall_failure(&query, &f))?;
+                    .map_err(|f| search_failure(&query, &f))?;
                 break Some((rows, indexes));
             }
             // The provider could not embed the text: the words still search.
@@ -1818,7 +1916,7 @@ fn recall(
                 similarity = false;
                 similarity_failed = Some(f.error.message);
             }
-            Err(f) => return Err(recall_failure(&query, &f)),
+            Err(f) => return Err(search_failure(&query, &f)),
         }
     };
     let mut page: Vec<Hit> = Vec::new();
@@ -1893,7 +1991,7 @@ fn recall(
         if !similarity && similarity_failed.is_none() {
             let _ = writeln!(
                 out,
-                "No exact matches; semantic search is not enabled, so related work under other wording may exist."
+                "semantic search is off, so related work under other wording may exist"
             );
         }
     }
@@ -2016,14 +2114,14 @@ fn recall(
 #[cfg(test)]
 mod tests;
 
-/// A recall query's failure keeps the code it failed with.
-fn recall_failure(query: &str, failure: &command_surface::Failure) -> StoreError {
+/// A search brief query's failure keeps the code it failed with.
+fn search_failure(query: &str, failure: &command_surface::Failure) -> StoreError {
     StoreError::Selection {
         code: failure
             .code
             .as_deref()
             .and_then(polylogue_model::Code::from_name)
             .unwrap_or(polylogue_model::Code::Internal),
-        message: format!("recall query {query:?}: {}", failure.message),
+        message: format!("search brief query {query:?}: {}", failure.message),
     }
 }

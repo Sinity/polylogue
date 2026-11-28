@@ -8,6 +8,29 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[test]
+fn browser_install_writes_the_invoking_wrapper_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let wrapper = directory.path().join("polylogue");
+    std::os::unix::fs::symlink(crate::BIN, &wrapper).unwrap();
+    let output = crate::command(directory.path())
+        .env("PATH", directory.path())
+        .args(["install", "chrome", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(manifest["path"], wrapper.to_string_lossy().as_ref());
+    assert_eq!(
+        manifest["allowed_origins"],
+        serde_json::json!(["chrome-extension://pcfmanpibdomhkfjiginenedmjjfgned/"])
+    );
+}
+
 /// Execute the typed continuation as supplied by the daemon. CLI formatting
 /// and execution are tested in the binary through its actual declarations.
 fn follow(
@@ -199,7 +222,7 @@ fn serving(mut command: Command) -> Daemon {
 /// written file) waits here first. While `ready` does not hold for a
 /// caught-up status, the change the test made has not reached the daemon
 /// yet, and the next wait is for a status that caught up after a later
-/// change (`--after`): each answer follows something the daemon did, and
+/// change (`--after-changes`): each answer follows something the daemon did, and
 /// nothing is polled.
 pub(super) fn wait_status(
     env: &crate::Fixture,
@@ -212,7 +235,7 @@ pub(super) fn wait_status(
         // instead of turning it into a timeout.
         let mut args = vec!["--deadline", "none", "--json", "status", "--wait", &wait];
         if let Some(after) = &after {
-            args.extend(["--after", after]);
+            args.extend(["--after-changes", after]);
         }
         let out = cli(env, &args);
         let answer: command_surface::Answer<serde_json::Value> =
@@ -756,13 +779,15 @@ fn the_hook_spools_in_the_captured_xdg_state_directory() {
     let spool = elsewhere.join("polylogue/hooks");
     let spool_files: Vec<_> = std::fs::read_dir(&spool)
         .unwrap_or_else(|e| panic!("{}: {e}", spool.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "ndjson"))
         .collect();
     assert_eq!(spool_files.len(), 1);
     assert!(
         !home.join(".local/state/polylogue/hooks").exists(),
         "captured XDG state must not spill into the HOME default"
     );
-    let record = std::fs::read_to_string(spool_files[0].as_ref().unwrap().path()).unwrap();
+    let record = std::fs::read_to_string(&spool_files[0]).unwrap();
     let record: serde_json::Value = serde_json::from_str(record.trim()).unwrap();
     assert_eq!(record["session_id"], "s1");
     assert_eq!(record["event"], "Stop");
@@ -779,6 +804,7 @@ mod stored_text;
 mod search_snippets;
 
 mod hook_errors;
+mod live_acts;
 
 mod grok_export;
 
@@ -793,44 +819,12 @@ mod hermes_events;
 
 #[cfg(target_os = "linux")]
 mod attachments;
+mod import_outcomes;
 
 #[cfg(target_os = "linux")]
 mod read_bench;
 
 mod python;
-
-#[test]
-fn killed_daemon_runtime_files_are_removed_with_its_fixture() {
-    let dir = tempfile::tempdir().unwrap();
-    let archive = dir.path().join("archive");
-    let home = dir.path().join("home");
-    let config = dir.path().join("config");
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let daemon = start_daemon(&env);
-    wait_status(&env, |_| true);
-    let runtime = dir.path().join("runtime/polylogue");
-    // Readiness of the socket precedes the HTTP listener's access files.
-    let started = std::time::Instant::now();
-    loop {
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "the daemon never wrote its HTTP access files"
-        );
-        if runtime.exists()
-            && std::fs::read_dir(&runtime).unwrap().any(|entry| {
-                let path = entry.unwrap().path();
-                path.join("port").exists() && path.join("token").exists()
-            })
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    drop(daemon);
-    assert!(runtime.exists());
-    dir.close().unwrap();
-    assert!(!runtime.exists());
-}
 
 mod query_surfaces;
 
@@ -848,6 +842,8 @@ mod entry;
 #[cfg(target_os = "linux")]
 #[test]
 fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let archive = dir.path().join("archive");
@@ -857,7 +853,23 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
     // The record names no working directory.
     std::fs::write(project.join("s1.jsonl"), line("u1", "s1", "no directory")).unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\n: > \"${0%/*}/called\"\nprintf '2.1.0\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut daemon = env.command();
+    daemon.env("PATH", &path);
+    let _daemon = start_daemon_with(&env, daemon);
     wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(1));
 
     use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
@@ -868,6 +880,7 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
     let terminal = std::fs::File::from(ioctl_tiocgptpeer(&master, flags).unwrap());
     let out = env
         .command()
+        .env("PATH", path)
         .args(["session:claude-code:s1", "resume"])
         .stdin(terminal.try_clone().unwrap())
         .stdout(terminal)
@@ -879,6 +892,10 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "{stderr}");
     assert!(stderr.contains("directory_unknown"), "{stderr}");
+    assert!(
+        !bin.join("called").exists(),
+        "a refused resume ran the harness"
+    );
     let fallback = stderr
         .lines()
         .find_map(|line| {
@@ -1014,14 +1031,16 @@ fn verb_alone_refused_off_terminal_with_lines() {
         .expect("a verb without a choice is refused off terminal");
     assert_eq!(output.status.code(), Some(i32::from(answer.exit_code())));
     assert_eq!(failure.code.as_deref(), Some("ambiguous"));
-    let hint = failure.hint.as_deref().unwrap();
-    assert!(
-        hint.lines().any(|line| line == "polylogue latest read"),
-        "{hint}"
-    );
-    assert!(
-        hint.lines().any(|line| line == "polylogue SESSION read"),
-        "{hint}"
+    let mut candidates = failure.candidates().to_vec();
+    candidates.sort();
+    assert_eq!(
+        candidates,
+        [
+            "polylogue SESSION read",
+            "polylogue latest read",
+            "polylogue session:claude-code:s1 read",
+            "polylogue session:claude-code:s2 read"
+        ]
     );
     let output = cli(&env, &["--json", "sessions | sort by id", "pick", "read"]);
     let answer: command_surface::Answer<serde_json::Value> =
@@ -1029,8 +1048,11 @@ fn verb_alone_refused_off_terminal_with_lines() {
     let failure = answer.failure().expect("a picker needs a terminal");
     assert_eq!(failure.code.as_deref(), Some("ambiguous"));
     assert_eq!(
-        failure.hint.as_deref().unwrap().trim(),
-        "polylogue session:claude-code:s1 read\npolylogue session:claude-code:s2 read"
+        failure.candidates(),
+        [
+            "polylogue session:claude-code:s1 read",
+            "polylogue session:claude-code:s2 read"
+        ]
     );
 }
 
@@ -1650,8 +1672,8 @@ fn saved_query_retry_and_printed_undo_keep_immutable_results() {
     assert_eq!(report["saved"]["id"], "save-cli-1.1");
     assert_eq!(report["saved"]["revision"], 1);
     assert_eq!(report["watch"]["id"], "save-cli-1.2");
-    assert_eq!(report["kept"]["result"], "result:save-cli-1");
-    assert_eq!(report["kept"]["rows"], 1);
+    assert_eq!(report["saved_rows"]["result"], "result:save-cli-1");
+    assert_eq!(report["saved_rows"]["rows"], 1);
     let undo = step["outcome"]["undo"].as_array().unwrap();
     assert_eq!(undo.len(), 1, "{first}");
     let retry = cli(&env, &args);
@@ -1709,15 +1731,19 @@ fn saved_query_retry_and_printed_undo_keep_immutable_results() {
 #[test]
 fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
     let sources = home.join(".claude/projects/-resume");
-    let here = dir.path().join("work");
-    let elsewhere = dir.path().join("elsewhere");
+    let here = root.join("work");
+    let logical_here = root.join("logical-work");
+    let elsewhere = root.join("elsewhere");
     for path in [&sources, &here, &elsewhere] {
         std::fs::create_dir_all(path).unwrap();
     }
+    std::os::unix::fs::symlink(&here, &logical_here).unwrap();
     for (id, cwd, closed) in [
-        ("open", &here, false),
+        ("open", &logical_here, false),
+        ("open-physical", &here, false),
         ("closed", &here, true),
         ("elsewhere", &elsewhere, false),
     ] {
@@ -1737,16 +1763,13 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
         }
         std::fs::write(sources.join(format!("{id}.jsonl")), input).unwrap();
     }
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"));
     let _daemon = start_daemon(&env);
-    wait_status(&env, |status| status["store"]["messages"] == 4);
+    wait_status(&env, |status| status["store"]["messages"] == 5);
     let run = |args: &[&str]| {
         command(&env)
             .current_dir(&here)
+            .env("PWD", &logical_here)
             .args(args)
             .output()
             .unwrap()
@@ -1757,9 +1780,23 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
     let would = automatic["reply"]["steps"][0]["outcome"]["would"]
         .as_str()
         .unwrap();
-    assert!(would.contains("claude-code:open"), "{automatic}");
+    assert!(would.contains("claude-code:open  "), "{automatic}");
+    assert!(would.contains("claude-code:open-physical  "), "{automatic}");
     assert!(!would.contains("claude-code:closed"), "{automatic}");
     assert!(!would.contains("claude-code:elsewhere"), "{automatic}");
+    let stale_pwd = command(&env)
+        .current_dir(&here)
+        .env("PWD", &elsewhere)
+        .args(["--json", "--dry-run", "resume"])
+        .output()
+        .unwrap();
+    assert!(stale_pwd.status.success(), "{stale_pwd:?}");
+    let stale_pwd = json(&stale_pwd);
+    let would = stale_pwd["reply"]["steps"][0]["outcome"]["would"]
+        .as_str()
+        .unwrap();
+    assert!(would.contains("claude-code:open-physical  "), "{stale_pwd}");
+    assert!(!would.contains("claude-code:elsewhere"), "{stale_pwd}");
     let explicit = run(&[
         "--json",
         "--dry-run",
@@ -1773,4 +1810,61 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
         .unwrap();
     assert!(would.contains("claude-code:closed"), "{explicit}");
     assert!(would.contains("--resume"), "{explicit}");
+}
+
+#[test]
+fn grammar_and_feed_failures_show_the_correction_and_exit_two() {
+    let (_dir, env, _daemon) = two_session_cli();
+    let output = cli(&env, &["read", "claude-code:ID"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        concat!(
+            "polylogue: not_a_verb: \"claude-code:ID\" is not a verb; read takes no words\n",
+            "polylogue: try: polylogue claude-code:ID read\n"
+        )
+    );
+    let output = cli(&env, &["dev", "feed", "--after", "bogus"]);
+    assert_eq!(output.status.code(), Some(2));
+    let answer: command_surface::Answer<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).unwrap();
+    let failure = answer.failure().unwrap();
+    assert_eq!(failure.code.as_deref(), Some("bad_value"));
+    assert_eq!(failure.kind, command_surface::FailureKind::BadValue);
+    assert_eq!(
+        failure.message,
+        "after takes a position INDEX_INSTANCE:INDEX:ARCHIVE"
+    );
+}
+
+#[test]
+fn streamed_read_deadline_prints_its_hint_and_next_command() {
+    let (_dir, env, _daemon) = two_session_cli();
+    let output = cli(
+        &env,
+        &[
+            "session:claude-code:s1",
+            "read",
+            "--follow",
+            "--deadline",
+            "200",
+            "--request-id",
+            "follow-deadline",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(7));
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        text.lines()
+            .find(|line| line.starts_with("polylogue: hint:")),
+        Some("polylogue: hint: rerun with `--deadline none`, or narrow to one session")
+    );
+    let next = text
+        .lines()
+        .find_map(|line| line.strip_prefix("polylogue: complete without a deadline: "))
+        .unwrap();
+    assert_eq!(
+        next,
+        "polylogue --why=false --all=false --dry-run=false --explain=false --request-id follow-deadline --deadline none -- session:claude-code:s1 read --follow"
+    );
 }

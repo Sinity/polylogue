@@ -13,7 +13,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 8;
 
 parser_modules! {}
 
@@ -22,13 +22,12 @@ use crate::document::{Sink, first_key, message_id, session_id, time_of};
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{ExtractedBlob, MessageRow, Output, Parse};
+use crate::parse::{MessageRow, Output, Parse};
 use crate::{RecordOutcome, Records};
-use base64::Engine as _;
 use polylogue_model::{
-    Attachment, AttachmentDirection, BlobHash, Block, ErrorReason, Event, IdKind, Json, Link,
-    LinkKind, Message, PromptKind, Role, Session, SessionKind, TitleSource, ToolAction,
-    ToolOutcome, UnknownReason, Usage,
+    Attachment, AttachmentDirection, Block, ErrorReason, Event, IdKind, Json, Link, LinkKind,
+    Message, PromptKind, Role, Session, SessionKind, TitleSource, ToolAction, ToolOutcome,
+    UnknownReason, Usage,
 };
 use std::path::Path;
 
@@ -51,7 +50,18 @@ fn is_listing(path: &Path) -> bool {
 }
 
 /// A prompt document starts with one of its three top-level keys.
-pub fn recognize(path: &Path, head: &[u8]) -> bool {
+///
+/// Read whole, a prompt is the object holding a `chunkedPrompt`.
+pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
+    use crate::document::{Kind, ShapeKey};
+    if head.shape.is_some()
+        && !is_listing(path)
+        && head.top() == Some(Kind::Object)
+        && head.holds(ShapeKey::ChunkedPrompt, Kind::Object)
+    {
+        return true;
+    }
+    let head = head.bytes;
     if is_listing(path) {
         return first_byte(head) == Some(b'{') && first_key(head) == Some("files");
     }
@@ -209,6 +219,7 @@ static CHUNK_FIELDS: Fields = Fields::new(
         ("inlineFile.mimeType", Rule::Read(T::String)),
         ("inlineFile.name", Rule::Read(T::String)),
         ("youtubeVideo.id", Rule::Read(T::String)),
+        ("youtubeVideo.url", Rule::Read(T::String)),
         ("role", Rule::Read(T::String)),
         ("author", Rule::Read(T::String)),
         ("id", Rule::Read(T::String)),
@@ -268,12 +279,14 @@ static CHUNK_FIELDS: Fields = Fields::new(
             Rule::Kept("complete code result in tool block"),
         ),
         ("errorMessage", Rule::Read(T::String)),
+        ("citations", Rule::Kept("citations supplied by this chunk")),
         ("grounding", Rule::Kept("search grounding sources")),
         (
             "branchParent",
             Rule::Kept("AI Studio branch marker in message attributes"),
         ),
         ("branchParent.promptId", Rule::Read(T::String)),
+        ("branchParent.id", Rule::Read(T::String)),
         (
             "branchChildren",
             Rule::Kept("other prompts branched from here"),
@@ -436,7 +449,6 @@ impl ExportParser for AiStudio {
                         });
                         self.state.previous = Some(id);
                     }
-                    message.parent = self.state.previous.clone();
                     sink.records.record("prompt", &RecordOutcome::Used);
                     self.state.emitted = true;
                 }
@@ -450,6 +462,12 @@ impl ExportParser for AiStudio {
                     sink.out.sessions.push(session);
                     self.state.started = true;
                 }
+                message.parent = chunk
+                    .pointer("/branchParent/id")
+                    .and_then(Json::as_str)
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| message_id(ORIGIN, &message_key(&self.native, "id", id)))
+                    .or_else(|| self.state.previous.clone());
                 self.state.previous = Some(message.id.clone());
                 let offset = sink.position();
                 sink.out.messages.push(MessageRow {
@@ -473,7 +491,7 @@ impl ExportParser for AiStudio {
                 sink.out.links.push(Link {
                     kind: LinkKind::Fork,
                     copies_prefix: false,
-                    how: None,
+                    reason: None,
                     parent,
                     child: sid.clone(),
                     branch_point: None,
@@ -647,7 +665,6 @@ impl AiStudio {
         for field in ["executableCode", "codeExecutionResult"] {
             message.attrs.remove(field);
         }
-        message.parent = self.state.previous.clone();
         let (at, accuracy) = crate::time::parts(chunk.get("createTime").and_then(time_of));
         message
             .set_time(at, accuracy)
@@ -773,32 +790,20 @@ fn text_blocks(chunk: &Json, thought: bool) -> Vec<Block> {
 }
 
 /// Stores the base64 `data` of an inline part as a blob and names it on the
-/// attachment. A value that is not base64 leaves the attachment without a blob.
+/// attachment, or records a failure for a malformed byte claim.
 fn store_inline_bytes(a: &mut Attachment, inline: &Json, sink: &mut Sink<'_>) {
-    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-    let Some(data) = inline.str("data").filter(|s| !s.is_empty()) else {
+    let data = inline.get("data").filter(|value| !value.is_null());
+    if data.is_none() || data.and_then(Json::as_str) == Some("") {
         return;
-    };
-    // Clients wrap base64 across lines, drop the padding or use the URL-safe
-    // alphabet; all of them state the same bytes.
-    let data: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let Some(bytes) = STANDARD
-        .decode(&data)
-        .or_else(|_| STANDARD_NO_PAD.decode(&data))
-        .or_else(|_| URL_SAFE.decode(&data))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(&data))
-        .ok()
-    else {
-        return;
-    };
-    let hash = BlobHash::of(&bytes);
-    a.size = Some(bytes.len() as u64);
-    a.blob = Some(hash);
-    sink.out.blobs.push(ExtractedBlob {
-        hash,
-        size: bytes.len() as u64,
-        bytes,
-    });
+    }
+    match crate::inline_bytes::decode_wrapped(data.and_then(Json::as_str)) {
+        Ok(bytes) => {
+            let (hash, size) = crate::inline_bytes::keep(bytes, &mut sink.out.blobs);
+            a.size = Some(size);
+            a.blob = Some(hash);
+        }
+        Err(failure) => a.failure = Some(failure),
+    }
 }
 
 /// Inline bytes (`{mimeType, data}`), stored as a blob: an image when the
@@ -903,12 +908,21 @@ fn media_blocks(chunk: &Json, role: Role, sink: &mut Sink<'_>) -> Vec<Block> {
             });
         }
     }
-    if let Some(id) = chunk.pointer("/youtubeVideo/id").and_then(Json::as_str) {
+    if let Some(video) = chunk.get("youtubeVideo") {
+        let id = video.str("id").filter(|id| !id.is_empty());
+        let url = video
+            .str("url")
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+            .or_else(|| id.map(|id| format!("https://www.youtube.com/watch?v={id}")));
+        if url.is_none() {
+            return blocks;
+        }
         blocks.push(Block::File(Attachment {
-            name: Some(format!("YouTube {id}")),
+            name: id.map(|id| format!("YouTube {id}")),
             media_type: Some("video/youtube".into()),
-            url: Some(format!("https://www.youtube.com/watch?v={id}")),
-            source_id: Some(id.to_owned()),
+            url,
+            source_id: id.map(str::to_owned),
             direction,
             ..Attachment::default()
         }));

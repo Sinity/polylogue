@@ -77,7 +77,7 @@ fn search_thread(
     wake: &Receiver<()>,
     cache_mib: i64,
 ) {
-    let mut conn: Option<Connection> = None;
+    let mut opened: Option<(Connection, String)> = None;
     loop {
         match wake.recv_timeout(std::time::Duration::from_secs(1)) {
             Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -86,20 +86,29 @@ fn search_thread(
         if !ready.load(std::sync::atomic::Ordering::Acquire) {
             continue;
         }
-        if conn.is_none() {
-            match crate::archive::open_read(index_db).and_then(|c| {
-                c.pragma_update(None, "cache_size", -(cache_mib * 1024))?;
-                Ok(c)
-            }) {
-                Ok(c) => conn = Some(c),
+        if opened
+            .as_ref()
+            .is_none_or(|(_, generation)| !queue.published.is_generation(generation))
+        {
+            opened.take();
+            let reads = crate::archive::index_build::Reads::Serving;
+            match queue
+                .location
+                .open_index_connection(index_db, reads)
+                .and_then(|c| {
+                    c.pragma_update(None, "cache_size", -(cache_mib * 1024))?;
+                    let generation = index_generation(&c)?;
+                    Ok((c, generation))
+                }) {
+                Ok(c) => opened = Some(c),
                 Err(e) => {
                     crate::log!(warning, "search thread: open the index: {e}");
                     continue;
                 }
             }
         }
-        if let Some(c) = &conn {
-            match drain(c, queue) {
+        if let Some((conn, generation)) = &opened {
+            match drain(conn, generation, queue) {
                 Ok(()) | Err(StoreError::WriterGone) => {}
                 Err(e) => crate::log!(warning, "search thread: {e}"),
             }
@@ -108,14 +117,16 @@ fn search_thread(
 }
 
 /// Computes and sends batches until the queue reads empty.
-fn drain(conn: &Connection, queue: &WriterQueue) -> Result<()> {
-    loop {
+fn drain(conn: &Connection, generation: &str, queue: &WriterQueue) -> Result<()> {
+    while queue.published.is_generation(generation) {
+        crate::fault::check("search.read_queue", "")?;
         let entries = crate::text_rows::pending_entries(conn, crate::text_rows::SEARCH_BYTES)?;
         if entries.is_empty() {
             return Ok(());
         }
         // A batch the writer settled before applying it writes nothing; the
         // next read no longer sees its queue rows.
-        queue.ask(|reply| Msg::SearchWrite(Box::new(entries), reply))?;
+        queue.ask(|reply| Msg::SearchWrite(generation.to_owned(), Box::new(entries), reply))?;
     }
+    Ok(())
 }

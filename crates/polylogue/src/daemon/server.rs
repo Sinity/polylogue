@@ -187,7 +187,11 @@ impl Clients {
 pub(crate) fn peer(
     stream: &UnixStream,
     supplied: &command_surface::CallerEvidence,
-) -> std::io::Result<(command_surface::CallerEvidence, command_surface::Via)> {
+) -> std::io::Result<(
+    command_surface::CallerEvidence,
+    command_surface::Via,
+    Option<PathBuf>,
+)> {
     use std::os::unix::ffi::OsStringExt as _;
     let pid = rustix::net::sockopt::socket_peercred(stream)?
         .pid
@@ -216,7 +220,21 @@ pub(crate) fn peer(
     if via == command_surface::Via::Mcp && supplied.tool_call_id.is_some() {
         details.tool_call_id = supplied.tool_call_id.clone();
     }
-    Ok((details, via))
+    let cwd = std::fs::read_link(root.join("cwd"))
+        .ok()
+        .map(|cwd| verified_directory(cwd, variable("PWD").map(PathBuf::from)));
+    Ok((details, via, cwd))
+}
+
+/// The shell may spell its working directory through a symlink. Use that
+/// spelling only when it names the directory observed by the kernel.
+fn verified_directory(physical: PathBuf, logical: Option<PathBuf>) -> PathBuf {
+    logical
+        .filter(|path| {
+            path.is_absolute()
+                && (*path == physical || path.canonicalize().is_ok_and(|p| p == physical))
+        })
+        .unwrap_or(physical)
 }
 
 /// The socket peer's working directory, against which relative paths in its
@@ -302,10 +320,15 @@ fn serve_client(stream: UnixStream, shared: &Shared) {
             caller,
             parent_deadline_ms,
         } = incoming;
-        let (evidence, via) =
-            peer(&out, &caller).unwrap_or_else(|_| (Default::default(), command_surface::Via::Cli));
+        let (evidence, via, cwd) = peer(&out, &caller).unwrap_or_else(|_| {
+            (
+                Default::default(),
+                command_surface::Via::Cli,
+                working_directory(&out).ok(),
+            )
+        });
         let mut caller = Caller::from_peer(&d.callers, &evidence, via, cancellation.child());
-        caller.cwd = working_directory(&out).ok();
+        caller.cwd = cwd;
         caller.outer_deadline = parent_deadline_ms.and_then(|deadline| {
             Instant::now().checked_add(super::execution::remaining(Some(deadline)))
         });
@@ -379,11 +402,19 @@ pub fn serve(
         engine,
         startup.mode.clone(),
         run.lifetime,
-        startup.stopped_attempt,
+        supervisor.progress(),
     )
     .map_err(Failed::Start)?;
     let idle = runtime.idle();
+    let mut steps = supervisor
+        .progress()
+        .steps(super::lifecycle::Phase::Opening);
+    steps.next("binding the socket");
     let server = Server::start(Arc::clone(&runtime.daemon)).map_err(Failed::Start)?;
+    if let Some(path) = &startup.client.mcp_socket {
+        crate::socket::publish_mcp_link(path, &runtime.daemon.archive.socket())
+            .map_err(Failed::Start)?;
+    }
     polylogue_store::log!(
         info,
         "serving {} on {}{}",
@@ -395,6 +426,7 @@ pub fn serve(
             ", reading no sources"
         }
     );
+    steps.next("starting the web reader");
     let web = match crate::web::start(Arc::clone(&runtime.daemon)) {
         Ok(web) => {
             polylogue_store::log!(info, "web reader on http://127.0.0.1:{}/", web.port);
@@ -405,6 +437,7 @@ pub fn serve(
             None
         }
     };
+    steps.finish();
     supervisor.run(runtime, server, web).map_err(Failed::Run)?;
     let summary = idle.borrow().clone();
     Ok(summary)

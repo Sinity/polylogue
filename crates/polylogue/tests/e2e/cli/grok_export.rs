@@ -146,7 +146,30 @@ fn grok_native_ids_blank_content_and_unknown_shapes_are_visible() {
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     std::fs::write(&source, serde_json::to_vec(&value).unwrap()).unwrap();
     let imported = cli(&env, &["--json", "import", source.to_str().unwrap()]);
-    let _ = import_report(&imported);
+    assert_eq!(imported.status.code(), Some(5), "{imported:?}");
+    let report = json(&imported);
+    assert_eq!(report["imported"], json!([source]));
+    assert_eq!(report["packages"][0]["sessions"], 1);
+    assert_eq!(report["refused"], json!([]));
+    assert_eq!(report["pass"]["errors"], json!([]));
+    assert_eq!(
+        report["readable"],
+        json!({"when":"incomplete", "pending":[], "failed":[]})
+    );
+    assert_eq!(
+        report["record_outcomes"],
+        json!([{
+            "path": source,
+            "used": 6,
+            "skipped": 1,
+            "unreadable": 2,
+            "skipped_reasons": {"response: unrecognized Grok sender; authorship was not assigned": 1},
+            "unreadable_reasons": {
+                "response: Grok message is not a supplied string": 1,
+                "response: Grok response is not an object": 1,
+            },
+        }])
+    );
     let messages = messages(&env, "grok:native-account");
     assert_eq!(messages.len(), 4);
     assert_eq!(messages[0]["id"], "grok:native-user");
@@ -197,15 +220,18 @@ fn grok_metadata_before_the_shared_recognition_prefix_requires_the_standard_file
     let renamed = dir.path().join("renamed-metadata-first.json");
     std::fs::write(&renamed, &bytes).unwrap();
     let unsupported = cli(&env, &["--json", "import", renamed.to_str().unwrap()]);
-    assert!(unsupported.status.success(), "{unsupported:?}");
-    let report: polylogue_engine::ImportReport =
-        serde_json::from_value(json(&unsupported)).unwrap();
-    assert_eq!(report.refused.len(), 1);
-    assert!(report.imported.is_empty());
-    assert_eq!(report.members.len(), 1);
-    assert_eq!(report.members[0].class, "refused");
-    assert_eq!(report.members[0].origin, None);
-    assert!(report.pass.errors.is_empty());
+    assert_eq!(unsupported.status.code(), Some(2), "{unsupported:?}");
+    let answer: command_surface::Answer<serde_json::Value> =
+        serde_json::from_slice(&unsupported.stdout).unwrap();
+    let failure = answer.failure().unwrap();
+    assert_eq!(failure.kind, command_surface::FailureKind::BadValue);
+    assert_eq!(
+        failure.message,
+        format!(
+            "no files were stored\nrefused {}: no declared structure matched",
+            renamed.display()
+        )
+    );
     let standard = dir.path().join("prod-grok-backend.json");
     std::fs::write(&standard, &bytes).unwrap();
     let imported = cli(&env, &["--json", "import", standard.to_str().unwrap()]);

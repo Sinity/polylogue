@@ -1,6 +1,6 @@
 //! The daemon's scope index ([`ScopeIndex`]): read in full when the daemon
-//! starts and brought forward after every committed write, on a worker of
-//! its own, so a brief or a resume list never reads it from the archive.
+//! starts and brought forward after content or authored changes, on a worker
+//! of its own, so a brief never reads it from the archive.
 //! The same worker reads the status snapshot from the same reader, so a
 //! status request never reads the archive either.
 //! A caller copies what it needs out under the lock and reads the archive
@@ -8,7 +8,7 @@
 
 use polylogue_model::LockExt as _;
 use polylogue_store::completion::CommitSubscription;
-use polylogue_store::{Reader, Result, ScopeIndex};
+use polylogue_store::{ReadScopeToken, Reader, Result, ScopeIndex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -20,8 +20,19 @@ const TERMINATED: &str = "scope worker terminated";
 /// The scope index and a signal for its first full read.
 #[derive(Default)]
 pub struct SharedScopeIndex {
-    index: Mutex<Option<ScopeIndex>>,
+    index: Mutex<Option<CachedScope>>,
     loaded: Condvar,
+}
+
+struct CachedScope {
+    token: ReadScopeToken,
+    index: ScopeIndex,
+}
+
+impl CachedScope {
+    fn current(&self) -> bool {
+        self.token.check().is_ok()
+    }
 }
 
 impl SharedScopeIndex {
@@ -32,15 +43,27 @@ impl SharedScopeIndex {
             .index
             .locked()
             .as_ref()
-            .and_then(|index| index.position().cloned());
+            .filter(|cached| cached.current())
+            .and_then(|cached| cached.index.position().cloned());
         // Read without the lock: briefs keep answering from the last state.
         let changes = reader.scope_changes(after.as_ref())?;
         let mut held = self.index.locked();
+        polylogue_store::fault::check("scope_index.apply", "")?;
+        let token = reader.scope_token();
+        token.check()?;
         match held.as_mut() {
             // Another refresh already applied a newer snapshot.
-            Some(index) if index.is_newer_than(&changes) => {}
-            Some(index) => index.apply(changes),
-            None => *held = Some(ScopeIndex::new(changes)),
+            Some(cached) if cached.index.is_newer_than(&changes) && cached.current() => {}
+            Some(cached) => {
+                cached.index.apply(changes);
+                cached.token = token;
+            }
+            None => {
+                *held = Some(CachedScope {
+                    index: ScopeIndex::new(changes),
+                    token,
+                });
+            }
         }
         self.loaded.notify_all();
         Ok(())
@@ -48,7 +71,7 @@ impl SharedScopeIndex {
 
     /// Whether the first full read has finished.
     pub fn is_loaded(&self) -> bool {
-        self.index.locked().is_some()
+        self.try_read(|_| ()).is_some()
     }
 
     /// Optional hints never wait for a scope change or its lock.
@@ -59,7 +82,9 @@ impl SharedScopeIndex {
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        index.as_ref().map(read)
+        let cached = index.as_ref().filter(|cached| cached.current())?;
+        let value = read(&cached.index);
+        cached.current().then_some(value)
     }
 
     /// Runs `read` over the index, waiting for its first full read until
@@ -69,8 +94,11 @@ impl SharedScopeIndex {
         until: Option<Instant>,
         read: impl FnOnce(&ScopeIndex) -> T,
     ) -> Option<T> {
+        if until.is_some_and(|until| until <= Instant::now()) {
+            return self.try_read(read);
+        }
         let mut held = self.index.locked();
-        while held.is_none() {
+        while !held.as_ref().is_some_and(CachedScope::current) {
             match until {
                 Some(until) => {
                     let left = until.saturating_duration_since(Instant::now());
@@ -84,7 +112,9 @@ impl SharedScopeIndex {
                 }
             }
         }
-        held.as_ref().map(read)
+        let cached = held.as_ref()?;
+        let value = read(&cached.index);
+        cached.current().then_some(value)
     }
 }
 
@@ -116,31 +146,34 @@ impl ScopeWorker {
                 TERMINATED,
                 Some(Arc::clone(&completed)),
             );
-            let expected = polylogue_store::follow::follow(
-                "scope index",
-                subscription.as_ref(),
-                &stopped,
-                || daemon.config.requests.now(),
-                || daemon.status.changed(),
-                || {
-                    let commits_read = daemon
-                        .writes
-                        .as_ref()
-                        .map_or(0, polylogue_store::WriterSender::commits_made);
-                    let result = daemon.reads.reader().and_then(|reader| {
-                        daemon.scope.refresh(&reader)?;
-                        daemon
-                            .status_snapshot
-                            .refresh(&daemon, &reader, commits_read);
+            let archive_stop = daemon.archive.stop();
+            let expected = polylogue_store::cancellation::under(archive_stop, || {
+                polylogue_store::follow::follow(
+                    "scope index",
+                    subscription.as_ref(),
+                    &stopped,
+                    || daemon.config.requests.now(),
+                    || daemon.status.changed(),
+                    || {
+                        let commits_read = daemon
+                            .writes
+                            .as_ref()
+                            .map_or(0, polylogue_store::WriterSender::commits_made);
+                        let result = daemon.reads.reader().and_then(|reader| {
+                            daemon.scope.refresh(&reader)?;
+                            daemon
+                                .status_snapshot
+                                .refresh(&daemon, &reader, commits_read);
+                            Ok(())
+                        });
+                        if matches!(result, Err(polylogue_store::StoreError::IndexBuilding(_))) {
+                            daemon.status_snapshot.clear(&daemon);
+                        }
+                        result?;
                         Ok(())
-                    });
-                    if matches!(result, Err(polylogue_store::StoreError::IndexBuilding(_))) {
-                        daemon.status_snapshot.clear(&daemon);
-                    }
-                    result?;
-                    Ok(())
-                },
-            );
+                    },
+                )
+            });
             completed.store(expected, Ordering::Release);
         })?;
         Ok(Self {

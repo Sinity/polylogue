@@ -1,6 +1,112 @@
 use super::*;
 
 #[test]
+fn imported_ai_studio_branches_and_video_survive_index_rebuild() {
+    const BRANCHES: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/sources/ai-studio/python-branching-session/input.json"
+    ));
+    const CURRENT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/sources/ai-studio/python-current-export/input.json"
+    ));
+    for (name, source) in [("branches", BRANCHES), ("current", CURRENT)] {
+        let w = ClaudeHome::new();
+        let path = w.dir.path().join(format!("{name}.json"));
+        let reordered;
+        let source = if name == "branches" {
+            let mut prompt: serde_json::Value = serde_json::from_slice(source).unwrap();
+            prompt["chunkedPrompt"]["chunks"]
+                .as_array_mut()
+                .unwrap()
+                .swap(1, 2);
+            reordered = serde_json::to_vec(&prompt).unwrap();
+            reordered.as_slice()
+        } else {
+            source
+        };
+        fs::write(&path, source).unwrap();
+
+        for rebuild in [false, true] {
+            if rebuild {
+                polylogue_testkit::delete_index(&w.root);
+            }
+            let (mut e, _lock) = engine(&w, 8);
+            if rebuild {
+                let pass = e.run_pass().unwrap();
+                assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+            } else {
+                let report = e.import(std::slice::from_ref(&path)).unwrap();
+                assert_eq!(report.imported.as_slice(), std::slice::from_ref(&path));
+                assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+                fs::remove_file(&path).unwrap();
+            }
+            let reader = e.reads.reader().unwrap();
+            let sessions = reader
+                .query("SELECT id FROM session ORDER BY id", &[])
+                .unwrap();
+            assert_eq!(sessions.len(), 1);
+            let sid =
+                polylogue_model::SessionId::parse(sessions[0]["id"].as_str().unwrap()).unwrap();
+            let messages = reader.messages(&sid, false).unwrap();
+            let metadata = reader
+                .events(&sid)
+                .unwrap()
+                .into_iter()
+                .find(|event| event.kind == "prompt_metadata")
+                .unwrap();
+            if name == "branches" {
+                let by_id = |id: &str| {
+                    messages
+                        .iter()
+                        .find(|message| message.id.native().as_str().ends_with(id))
+                        .unwrap()
+                };
+                let parent = &by_id(":chunk-user-1").id;
+                for (id, url, title) in [
+                    (
+                        ":chunk-model-edit-1",
+                        "https://example.invalid/first-answer",
+                        "First answer source",
+                    ),
+                    (
+                        ":chunk-model-edit-2",
+                        "https://example.invalid/second-answer",
+                        "Second answer source",
+                    ),
+                ] {
+                    let answer = by_id(id);
+                    assert_eq!(answer.parent.as_ref(), Some(parent));
+                    assert_eq!(answer.attrs["branchParent"], json!({"id":"chunk-user-1"}));
+                    assert_eq!(
+                        answer.attrs["citations"],
+                        json!([{"uri":url,"title":title}])
+                    );
+                }
+                assert_eq!(
+                    metadata.data["citations"],
+                    json!([{"uri":"https://example.invalid/prompt-reference","title":"Prompt reference"}]),
+                );
+            } else {
+                assert_eq!(messages.len(), 16);
+                let video = messages
+                    .iter()
+                    .find(|message| {
+                        matches!(&message.blocks[..], [polylogue_model::Block::File(attachment)]
+                            if attachment.url.as_deref() == Some("https://example.invalid/synthetic"))
+                    })
+                    .unwrap();
+                assert_eq!(video.attrs["videoMetadata"], json!({"startOffset":"0s"}));
+                assert_eq!(
+                    metadata.data["citations"],
+                    json!([{"uri":"https://example.invalid/synthetic-citation"}]),
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn stored_ai_studio_chunks_survive_source_deletion_and_index_rebuild() {
     let w = ClaudeHome::new();
     let path = w.dir.path().join("Electrons.json");
@@ -63,11 +169,14 @@ fn stored_ai_studio_chunks_survive_source_deletion_and_index_rebuild() {
         assert!(
             matches!(&messages[3].blocks[1],polylogue_model::Block::Image(a) if a.blob.is_some())
         );
-        assert_eq!(w.count("SELECT SUM(records) AS n FROM parse_state"), 4);
+        assert_eq!(
+            w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
+            4
+        );
         assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
         let source_rows = r
             .query(
-                "SELECT source_start,source_end FROM message_parse WHERE source_start>0 \
+                "SELECT source_start,source_start+source_length AS source_end FROM message_parse WHERE source_start>0 \
                  ORDER BY source_start",
                 &[],
             )
@@ -184,7 +293,10 @@ fn an_appended_ai_studio_suffix_reuses_the_stored_prefix_without_duplicate_bytes
         w.count("SELECT SUM(length) AS n FROM a.extent"),
         full.len() as i64
     );
-    assert_eq!(w.count("SELECT SUM(records) AS n FROM parse_state"), 2);
+    assert_eq!(
+        w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
+        2
+    );
 }
 
 fn watched_input(engine: &Engine, path: &Path) -> (String, i64, u64) {
@@ -218,7 +330,7 @@ fn checked_export_append_stores_only_the_delta() {
     let full =
         serde_json::to_vec(&json!({"chunkedPrompt":{"chunks":[{"role":"user","text":text}]}}))
             .unwrap();
-    assert!(full.len() > 2 * read::TAIL);
+    assert!(full.len() > 2 * 4096);
     fs::write(&path, &full[..full.len() - 1]).unwrap();
     let (mut e, _lock) = engine(&w, 8);
     let first = e.run_pass().unwrap();
@@ -233,8 +345,7 @@ fn checked_export_append_stores_only_the_delta() {
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, 1);
-    // One archived full scan plus the provider prefix and delta. The
-    // cached tail alone is too short to satisfy this independent IO bound.
+    // One archived full scan plus the provider prefix and delta.
     assert!(pass.bytes_read >= 2 * full.len() as u64, "{pass:?}");
     let (_, chain, length) = watched_input(&e, &path);
     assert_eq!(chain, old_chain);
@@ -265,8 +376,8 @@ fn early_rewrite_with_an_unchanged_tail_keeps_both_export_chains() {
     current[at..at + 3].copy_from_slice(b"new");
     let incomplete = &original[..original.len() - 1];
     assert_eq!(
-        &current[current.len() - 1 - read::TAIL..current.len() - 1],
-        &incomplete[incomplete.len() - read::TAIL..]
+        &current[current.len() - 1 - 4096..current.len() - 1],
+        &incomplete[incomplete.len() - 4096..]
     );
     fs::write(&path, incomplete).unwrap();
     let (mut e, _lock) = engine(&w, 8);
@@ -323,25 +434,10 @@ fn missing_stored_export_prefix_captures_a_full_rewrite() {
     fs::write(&path, full).unwrap();
     let facts = FileFacts::of(&fs::metadata(&path).unwrap());
     let origin = polylogue_sources::origin::by_name("ai-studio").unwrap();
-    let mut plan = Plan::stored(
-        path.clone(),
-        origin,
-        InputKey {
-            id: input.clone(),
-            format: origin.name.into(),
-            route: origin.route,
-        },
-        Change::Appended { from: old_length },
-        Some(facts),
-        full.len() as u64,
-        0,
-        pool::Bytes::File,
-        8,
-        true,
-    );
-    plan.stored_upto = old_length;
-    plan.observation = Some(e.observation(&path, Some(facts)));
     fs::rename(&segment, &held).unwrap();
+    let mut bytes_read = 0;
+    let mut plan = e.plan(&path, facts, &mut bytes_read).unwrap().unwrap();
+    assert_eq!(plan.change, Change::Rewritten);
     let mut pass = Pass::default();
     let result = e.store_plan(&mut plan, &mut pass);
     // Restore the synthetic segment's name before decoding either stored body.
@@ -375,7 +471,7 @@ fn replacement_during_prefix_comparison_is_refused() {
     let mut file = fs::File::open(&path).unwrap();
     let expected = FileFacts::of(&file.metadata().unwrap());
     let mut moved = false;
-    let result = prefix_matches(
+    let result = read::prefix_matches(
         &mut file,
         &path,
         expected,
@@ -498,7 +594,7 @@ fn ai_studio_rows(w: &ClaudeHome) -> serde_json::Value {
         "sessions": rows("SELECT id FROM session WHERE origin='ai-studio' ORDER BY id"),
         "messages": rows(
             "SELECT s.id AS session, m.id AS message,
-                    (SELECT COUNT(*) FROM shown_message_parse v WHERE v.message_pk=m.pk) AS readings
+                    (SELECT COUNT(*) FROM assembled_message_parse v WHERE v.message_pk=m.pk) AS readings
              FROM message m JOIN session s ON s.pk=m.session_pk ORDER BY s.id, m.id"
         ),
         "events": rows(

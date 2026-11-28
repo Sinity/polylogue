@@ -1,58 +1,16 @@
 //! Local-image references in session files are read when observed. Recorded directories
 //! alone resolve relative paths; coverage facts survive with the captured bytes.
 use crate::*;
-use polylogue_model::{Json, JsonExt};
+use polylogue_model::Json;
+use polylogue_sources::origin::LocalReferences;
+use polylogue_store::index::rebuild::LocalFileScan;
 use std::io::{BufRead, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
-fn visit(value: &Json, emit: &mut impl FnMut(&str) -> std::io::Result<()>) -> std::io::Result<()> {
-    match value {
-        Json::Object(o) => {
-            if let Some(images) = value.array("local_images") {
-                for image in images {
-                    // A typed entry is emitted once by the recursion below.
-                    let path = image.as_str().or_else(|| {
-                        image
-                            .str("path")
-                            .filter(|_| image.str("type") != Some("local_image"))
-                    });
-                    if let Some(path) = path {
-                        emit(path)?;
-                    }
-                }
-            }
-            if value.str("type") == Some("local_image")
-                && let Some(path) = value.str("path")
-            {
-                emit(path)?;
-            }
-            if matches!(value.str("type"), Some("input_image" | "image"))
-                && let Some(path) = o
-                    .get("image_url")
-                    .or_else(|| o.get("url"))
-                    .and_then(Json::as_str)
-                    .filter(|p| p.starts_with("file://"))
-            {
-                emit(path)?;
-            }
-            for value in o.values() {
-                visit(value, emit)?;
-            }
-        }
-        Json::Array(values) => {
-            for value in values {
-                visit(value, emit)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 /// Whether a record refers to a local file by a relative path.
-fn has_relative_reference(value: &Json) -> bool {
+fn has_relative_reference(references: LocalReferences, value: &Json) -> bool {
     let mut relative = false;
-    let _ = visit(value, &mut |raw| {
+    let _ = (references.each)(value, &mut |raw| {
         relative |= !Path::new(raw.strip_prefix("file://").unwrap_or(raw)).is_absolute();
         Ok(())
     });
@@ -62,6 +20,7 @@ fn has_relative_reference(value: &Json) -> bool {
 /// The working directory the last record before `start` recorded: read
 /// backwards from `start` in windows, whole lines only.
 fn directory_before(
+    references: LocalReferences,
     stored: &polylogue_store::blobs::StoredChain,
     blobs: &polylogue_store::blobs::Blobs,
     start: u64,
@@ -88,7 +47,7 @@ fn directory_before(
         };
         for line in bytes[first_line_end..].split(|b| *b == b'\n').rev() {
             if let Ok(value) = serde_json::from_slice::<Json>(line)
-                && let Some(cwd) = polylogue_sources::codex::recorded_directory(&value)
+                && let Some(cwd) = (references.directory)(&value)
             {
                 return Ok(Some(PathBuf::from(cwd)));
             }
@@ -106,74 +65,104 @@ impl Engine {
         &mut self,
         plan: &crate::plan::Plan,
         pass: &mut Pass,
-    ) -> Result<(), EngineError> {
+        saved: Option<LocalFileScan>,
+    ) -> Result<Option<LocalFileScan>, EngineError> {
         // A loop without sources reads no file outside the archive, a
         // referenced image included.
-        if !self.config.reads_sources
-            || plan.origin.name != "codex"
-            || plan.input.route.is_imported()
-        {
-            return Ok(());
+        let Some(references) = plan.origin.local_references else {
+            return Ok(None);
+        };
+        if !self.config.reads_sources || plan.input.route.is_imported() {
+            return Ok(None);
         }
         let Change::Reparse { chain } = plan.change else {
-            return Ok(());
+            return Ok(None);
         };
+        if let Some(saved) = saved {
+            match saved {
+                LocalFileScan::Empty => return Ok(Some(saved)),
+                LocalFileScan::Manifest { hash, retry } => {
+                    let id = hash.to_string();
+                    let progress = self.reads.reader()?.latest_chain(&id)?;
+                    if let Some(progress) = progress {
+                        if retry {
+                            let chain = self.reads.reader()?.stored_chain(
+                                &id,
+                                progress.chain,
+                                progress.stored,
+                            )?;
+                            let input =
+                                std::io::BufReader::new(chain.reader(Arc::clone(&self.blobs)));
+                            self.retry_local_files(input, &plan.input.id, pass)?;
+                        }
+                        return Ok(Some(saved));
+                    }
+                    // A restored archive may end before the observation manifest.
+                }
+            }
+        }
         let stored = self
             .reads
-            .read_current(|reader| reader.stored_chain(&plan.input.id, chain, plan.size))?;
+            .reader()
+            .and_then(|reader| reader.stored_chain(&plan.input.id, chain, plan.size))?;
         // Only the records this reading parses are looked at: an append's
         // records, or every record when the reading starts again.
         let start = plan.parse_pos.min(plan.size);
         let blobs = Arc::clone(&self.blobs);
-        let mut before = || directory_before(&stored, &blobs, start);
+        let mut before = || directory_before(references, &stored, &blobs, start);
         if start == 0 {
-            return self.capture_local_files(
-                std::io::BufReader::new(stored.reader(Arc::clone(&self.blobs))),
-                0,
-                &mut before,
-                &plan.input.id,
-                pass,
-            );
+            return self
+                .capture_local_files(
+                    std::io::BufReader::new(stored.reader(Arc::clone(&self.blobs))),
+                    references,
+                    0,
+                    &mut before,
+                    &plan.input.id,
+                    pass,
+                )
+                .map(Some);
         }
         let appended = stored.read_range(&self.blobs, start, plan.size)?;
         self.capture_local_files(
             std::io::Cursor::new(appended),
+            references,
             start,
             &mut before,
             &plan.input.id,
             pass,
         )
+        .map(Some)
     }
 
     pub(crate) fn capture_local_files(
         &mut self,
         mut source: impl BufRead,
+        references: LocalReferences,
         start: u64,
         directory_before: &mut dyn FnMut() -> Result<Option<PathBuf>, EngineError>,
         transcript: &str,
         pass: &mut Pass,
-    ) -> Result<(), EngineError> {
-        let mut manifest = tempfile::tempfile_in(self.archive.staging_dir())?;
+    ) -> Result<LocalFileScan, EngineError> {
+        let mut manifest = None;
         let mut directory: Option<PathBuf> = None;
         // The directory recorded before `start`, looked up only when a
         // relative reference needs it.
         let mut looked_before = start == 0;
         let mut line = Vec::new();
         let mut offset = start;
-        let mut references = 0u64;
+        let mut retry = false;
         while source.read_until(b'\n', &mut line)? > 0 {
             if let Ok(value) = serde_json::from_slice::<Json>(&line) {
-                if let Some(cwd) = polylogue_sources::codex::recorded_directory(&value) {
+                if let Some(cwd) = (references.directory)(&value) {
                     // A relative recorded cwd is insufficient to resolve a ref.
                     directory = Some(PathBuf::from(cwd));
                 }
-                let relative = has_relative_reference(&value);
+                let relative = has_relative_reference(references, &value);
                 if relative && directory.is_none() && !looked_before {
                     looked_before = true;
                     directory = directory_before()?;
                 }
-                visit(&value, &mut |raw| {
-                    references += 1;
+                (references.each)(&value, &mut |raw| {
                     let path = PathBuf::from(raw.strip_prefix("file://").unwrap_or(raw));
                     let resolved = if path.is_absolute() {
                         Some(path)
@@ -185,73 +174,134 @@ impl Engine {
                     };
                     let mut record = serde_json::json!({"type":"polylogue.local_reference","transcript":transcript,"source_start":offset,"source_end":offset+line.len() as u64,"reference":raw,"cwd":directory.as_ref().map(|p|p.to_string_lossy()),"path":resolved.as_ref().map(|p|p.to_string_lossy())});
                     if let Some(path) = resolved {
-                        match self.capture_local_file(&path, pass) {
-                            Ok(Some(hash)) => {
-                                record["status"] = "collected".into();
-                                record["input"] = hash.into();
-                            }
-                            Ok(None) => record["status"] = "missing".into(),
-                            Err(error) => {
-                                record["status"] = "unreadable".into();
-                                record["reason"] = error.to_string().into();
-                            }
-                        }
+                        self.observe_local_file(&path, &mut record, pass);
+                        retry |= record["status"] != "collected";
                     } else {
                         record["status"] = "unresolved".into();
                         record["reason"] = "relative reference has no recorded absolute cwd".into();
                     }
-                    serde_json::to_writer(&mut manifest, &record)?;
-                    manifest.write_all(b"\n")?;
+                    if manifest.is_none() {
+                        manifest = Some(tempfile::tempfile_in(self.archive.staging_dir())?);
+                    }
+                    let output = manifest
+                        .as_mut()
+                        .expect("opened for the first local reference");
+                    serde_json::to_writer(&mut *output, &record)?;
+                    output.write_all(b"\n")?;
                     Ok(())
                 })?;
             }
             offset += line.len() as u64;
             line.clear();
         }
-        if references > 0 {
-            manifest.rewind()?;
-            let prepared = self.archive.prepare_bytes(&mut manifest)?;
-            let id = prepared.hash().to_string();
-            if self.reads.reader()?.input_progress(&id)?.is_none() {
-                let origin =
-                    polylogue_sources::origin::by_name("tool-context").expect("declared origin");
-                let observation = self.observation(
-                    Path::new(&format!("codex-local-references/{transcript}.jsonl")),
-                    None,
-                );
-                let batch = polylogue_store::Batch {
-                    input: InputKey {
-                        id,
-                        format: origin.name.into(),
-                        route: polylogue_model::Route::Copy,
-                    },
-                    change: Change::First,
-                    observation: Some(observation),
-                    continues: false,
-                    new_blob: Some(polylogue_store::NewBlob::whole(
-                        prepared.hash(),
-                        prepared.len(),
-                    )),
-                    blobs: Vec::new(),
-                    length: prepared.len(),
-                    parse: vec![polylogue_store::ParseStep::without_parser(
-                        0..prepared.len(),
-                        true,
-                        origin.parse_version(),
-                    )],
-                    capture_read: None,
-                    release: Default::default(),
-                };
-                self.writer
-                    .store_group(vec![polylogue_store::staging::PreparedBatch {
-                        batch,
-                        files: vec![prepared],
-                    }])?
-                    .pop()
-                    .expect("coverage result")?;
+        match manifest {
+            Some(file) => self.store_reference_manifest(file, transcript, retry),
+            None => Ok(LocalFileScan::Empty),
+        }
+    }
+
+    fn observe_local_file(&mut self, path: &Path, record: &mut Json, pass: &mut Pass) {
+        match self.capture_local_file(path, pass) {
+            Ok(Some(hash)) => {
+                record["status"] = "collected".into();
+                record["input"] = hash.into();
+            }
+            Ok(None) => record["status"] = "missing".into(),
+            Err(error) => {
+                record["status"] = "unreadable".into();
+                record["reason"] = error.to_string().into();
             }
         }
+    }
+
+    /// Collected bytes already belong to the archive. Retry paths whose bytes
+    /// were missing without opening the original transcript or collected files.
+    fn retry_local_files(
+        &mut self,
+        input: impl BufRead,
+        transcript: &str,
+        pass: &mut Pass,
+    ) -> Result<(), EngineError> {
+        let mut updates = tempfile::tempfile_in(self.archive.staging_dir())?;
+        let mut changed = false;
+        let mut retry = false;
+        for line in input.lines() {
+            let line = line?;
+            let mut record: Json = serde_json::from_str(&line).map_err(std::io::Error::from)?;
+            if matches!(record["status"].as_str(), Some("missing" | "unreadable")) {
+                let path = record["path"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        EngineError::internal(
+                            "local reference manifest is missing its recorded path",
+                        )
+                    })?
+                    .to_owned();
+                let old = record.clone();
+                if let Some(object) = record.as_object_mut() {
+                    object.remove("reason");
+                }
+                self.observe_local_file(Path::new(&path), &mut record, pass);
+                changed |= record != old;
+                retry |= record["status"] != "collected";
+            }
+            serde_json::to_writer(&mut updates, &record).map_err(std::io::Error::from)?;
+            updates.write_all(b"\n")?;
+        }
+        if changed {
+            self.store_reference_manifest(updates, transcript, retry)?;
+        }
         Ok(())
+    }
+
+    fn store_reference_manifest(
+        &mut self,
+        mut manifest: std::fs::File,
+        transcript: &str,
+        retry: bool,
+    ) -> Result<LocalFileScan, EngineError> {
+        manifest.rewind()?;
+        let prepared = self.archive.prepare_bytes(&mut manifest)?;
+        let hash = prepared.hash();
+        let id = hash.to_string();
+        if self.reads.reader()?.latest_chain(&id)?.is_none() {
+            let origin =
+                polylogue_sources::origin::by_name(polylogue_sources::origin::TOOL_CONTEXT)
+                    .expect("declared origin");
+            let observation = self.observation(
+                Path::new(&format!("codex-local-references/{transcript}.jsonl")),
+                None,
+            );
+            let batch = polylogue_store::Batch {
+                input: InputKey {
+                    id,
+                    format: origin.name.into(),
+                    route: polylogue_model::Route::Copy,
+                },
+                change: Change::First,
+                observation: Some(observation),
+                continues: false,
+                new_blob: Some(polylogue_store::NewBlob::whole(
+                    prepared.hash(),
+                    prepared.len(),
+                )),
+                blobs: Vec::new(),
+                length: prepared.len(),
+                // A local file is kept, not parsed: it has no parse state.
+                parse: Vec::new(),
+                capture_read: None,
+                release: Default::default(),
+            };
+            self.writer
+                .store_group(vec![polylogue_store::staging::PreparedBatch {
+                    batch,
+                    files: vec![prepared],
+                }])?
+                .pop()
+                .expect("coverage result")?;
+        }
+
+        Ok(LocalFileScan::Manifest { hash, retry })
     }
 
     fn capture_local_file(
@@ -299,7 +349,7 @@ impl Engine {
         }
         let id = prepared.hash().to_string();
         pass.bytes_read += prepared.len();
-        let exists = self.reads.reader()?.input_progress(&id)?.is_some();
+        let exists = self.reads.reader()?.latest_chain(&id)?.is_some();
         let observation = self.observation(path, Some(facts));
         let source_read = context.finish(
             polylogue_store::capture_read::RawRange {

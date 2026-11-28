@@ -37,7 +37,9 @@ const fn origin(open: fn(&Path) -> Option<Parse>) -> OriginSpec {
             version: 1,
         }],
         name: "claude-code",
-        harness_prefixes: &[],
+        import: polylogue_sources::origin::Import::LAYOUT,
+        compressed_form_of: None,
+        local_references: None,
         support: Support::Parsed,
         arrival: Arrival::Live,
         route: polylogue_model::Route::Live,
@@ -84,7 +86,7 @@ fn engine(w: &ClaudeHome) -> (Engine, polylogue_store::ArchiveLock) {
         live_every: Duration::from_secs(2),
         reads_sources: true,
     };
-    let engine = Engine::new(config, archive, polylogue_testkit::stopped_attempt()).unwrap();
+    let engine = Engine::new(config, archive).unwrap();
     (engine, _lock)
 }
 
@@ -106,7 +108,6 @@ fn chains_parse_together_and_continue_while_the_writer_is_blocked() {
         .unwrap()
         .chains_behind_index(
             &[("claude-code".into(), "before".into())],
-            polylogue_store::StoppedChains::Finished,
             polylogue_store::RevisionChains::All,
             None,
         )
@@ -127,15 +128,13 @@ fn chains_parse_together_and_continue_while_the_writer_is_blocked() {
                     format: "claude-code".into(),
                     route: polylogue_model::Route::Live,
                 },
-                Change::Reparse {
-                    chain: chain.progress.chain,
-                },
+                Change::Reparse { chain: chain.chain },
                 None,
-                chain.progress.length,
+                chain.stored,
                 0,
                 pool::Bytes::Unloaded {
-                    chain: chain.progress.chain,
-                    length: chain.progress.length,
+                    chain: chain.chain,
+                    length: chain.stored,
                     decoded: true,
                 },
                 64 << 20,
@@ -178,7 +177,11 @@ fn chains_parse_together_and_continue_while_the_writer_is_blocked() {
     }
     w.append("a.jsonl", &claude_user("later", "a", "later text"));
     let live = engine
-        .live_plans(&HashSet::new(), &mut Pass::default())
+        .plan_live_paths(
+            &[w.file("a.jsonl")].into_iter().collect(),
+            &HashSet::new(),
+            &mut Pass::default(),
+        )
         .unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].path, w.file("a.jsonl"));
@@ -195,13 +198,21 @@ fn a_nested_live_scan_does_not_reschedule_a_reading_in_progress() {
     w.append("live.jsonl", &claude_user("two", "live", "second"));
     assert!(
         engine
-            .live_plans(&HashSet::new(), &mut Pass::default())
+            .plan_live_paths(
+                &[path.clone()].into_iter().collect(),
+                &HashSet::new(),
+                &mut Pass::default(),
+            )
             .unwrap()
             .is_empty()
     );
     engine.reparsing.remove(&path);
     let live = engine
-        .live_plans(&HashSet::new(), &mut Pass::default())
+        .plan_live_paths(
+            &[path.clone()].into_iter().collect(),
+            &HashSet::new(),
+            &mut Pass::default(),
+        )
         .unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].path, path);
@@ -253,13 +264,14 @@ fn a_committed_live_path_can_append_while_another_chain_is_still_parsing() {
     }
     let (mut engine, _lock) = engine(&w);
     assert!(engine.run_pass().unwrap().errors.is_empty());
+    engine.watcher =
+        Some(watch::Roots::new(&engine.config, crossbeam_channel::unbounded().0).unwrap());
     let behind = engine
         .reads
         .reader()
         .unwrap()
         .chains_behind_index(
             &[("claude-code".into(), "before".into())],
-            polylogue_store::StoppedChains::Finished,
             polylogue_store::RevisionChains::All,
             None,
         )
@@ -284,15 +296,13 @@ fn a_committed_live_path_can_append_while_another_chain_is_still_parsing() {
                     format: "claude-code".into(),
                     route: polylogue_model::Route::Live,
                 },
-                Change::Reparse {
-                    chain: chain.progress.chain,
-                },
+                Change::Reparse { chain: chain.chain },
                 *facts,
-                chain.progress.length,
+                chain.stored,
                 0,
                 pool::Bytes::Unloaded {
-                    chain: chain.progress.chain,
-                    length: chain.progress.length,
+                    chain: chain.chain,
+                    length: chain.stored,
                     decoded: true,
                 },
                 64 << 20,
@@ -379,6 +389,8 @@ fn live_append_commits_before_waiting_chain_replacements() {
     }
     let (mut engine, _lock) = engine(&w);
     assert!(engine.run_pass().unwrap().errors.is_empty());
+    engine.watcher =
+        Some(watch::Roots::new(&engine.config, crossbeam_channel::unbounded().0).unwrap());
     engine.config.workers = 2;
     engine.config.live_every = Duration::ZERO;
     let behind = engine
@@ -387,7 +399,6 @@ fn live_append_commits_before_waiting_chain_replacements() {
         .unwrap()
         .chains_behind_index(
             &[("claude-code".into(), "before".into())],
-            polylogue_store::StoppedChains::Finished,
             polylogue_store::RevisionChains::All,
             None,
         )
@@ -413,15 +424,13 @@ fn live_append_commits_before_waiting_chain_replacements() {
                     format: "claude-code".into(),
                     route: polylogue_model::Route::Live,
                 },
-                Change::Reparse {
-                    chain: chain.progress.chain,
-                },
+                Change::Reparse { chain: chain.chain },
                 *facts,
-                chain.progress.length,
+                chain.stored,
                 0,
                 pool::Bytes::Unloaded {
-                    chain: chain.progress.chain,
-                    length: chain.progress.length,
+                    chain: chain.chain,
+                    length: chain.stored,
                     decoded: true,
                 },
                 64 << 20,
@@ -451,9 +460,9 @@ fn live_append_commits_before_waiting_chain_replacements() {
                     if reads
                         .reader()
                         .unwrap()
-                        .input_progress(&live_input)
+                        .latest_chain(&live_input)
                         .unwrap()
-                        .is_some_and(|progress| progress.parsed_upto == length)
+                        .is_some_and(|progress| progress.state.parsed_to() == length)
                     {
                         return Some(());
                     }
@@ -505,11 +514,11 @@ fn live_append_commits_while_an_oversized_chain_waits_for_its_reply() {
         .reads
         .reader()
         .unwrap()
-        .input_progress(&input.id)
+        .latest_chain(&input.id)
         .unwrap()
         .unwrap();
     let budget = 1024;
-    assert!(progress.length > budget);
+    assert!(progress.stored > budget);
     let plan = Plan::stored(
         path,
         state.origin,
@@ -518,11 +527,11 @@ fn live_append_commits_while_an_oversized_chain_waits_for_its_reply() {
             chain: progress.chain,
         },
         state.facts,
-        progress.length,
+        progress.stored,
         0,
         pool::Bytes::Unloaded {
             chain: progress.chain,
-            length: progress.length,
+            length: progress.stored,
             decoded: true,
         },
         1024,
@@ -537,7 +546,6 @@ fn live_append_commits_while_an_oversized_chain_waits_for_its_reply() {
         engine.archive.clone(),
         done,
         pool::ChainSettings {
-            stopped_attempt: engine.stopped_attempt,
             read_memory: engine.config.reader_memory_bytes,
             yielding: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
@@ -552,14 +560,18 @@ fn live_append_commits_while_an_oversized_chain_waits_for_its_reply() {
     let commits = engine.writer.completion_commits();
     w.append("live.jsonl", &claude_user("later", "live", "live append"));
     let mut live = engine
-        .live_plans(&HashSet::new(), &mut Pass::default())
+        .plan_live_paths(
+            &[w.file("live.jsonl")].into_iter().collect(),
+            &HashSet::new(),
+            &mut Pass::default(),
+        )
         .unwrap();
     assert_eq!(live.len(), 1);
     let mut live = live.pop().unwrap();
     let id = live.input.id.clone();
     let length = live.size;
     assert!(engine.load_stored(&mut live).unwrap());
-    let job = live.next_job(&engine.stopped_attempt);
+    let job = live.next_job();
     assert!(job.end - job.start <= budget);
     let room = pool.has_room(job.end - job.start);
     let committed = if paused && room {
@@ -569,9 +581,9 @@ fn live_append_commits_while_an_oversized_chain_waits_for_its_reply() {
                 .reads
                 .reader()
                 .unwrap()
-                .input_progress(&id)
+                .latest_chain(&id)
                 .unwrap()
-                .is_some_and(|progress| progress.parsed_upto == length)
+                .is_some_and(|progress| progress.state.parsed_to() == length)
             {
                 break true;
             }

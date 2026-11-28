@@ -15,13 +15,14 @@
 //! settling already made as the same entry.
 
 use super::{folded_text, groups, write_entry};
+use crate::cancellation::{Cancellation, CancellationWake};
 use crate::row::{Rows as _, row};
 use crate::search::files::{FILES, file_of};
 use crate::{Result, StoreError};
+use crossbeam_channel::{Receiver, Select, Sender, TryRecvError, bounded, unbounded};
 use polylogue_model::LockExt as _;
 use rusqlite::{Connection, OpenFlags};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -87,6 +88,15 @@ enum Work {
     Members(Vec<(i64, u8)>),
     /// Composition has ended and every text's membership is set: settle.
     Settle,
+    /// A queued batch released memory, or the build was stopped.
+    Wake,
+}
+
+fn wake_on_stop(stop: &Cancellation, work: &Sender<Work>) -> CancellationWake {
+    let wake = work.clone();
+    stop.on_cancel(move || {
+        let _ = wake.send(Work::Wake);
+    })
 }
 
 /// What a file's thread writes.
@@ -112,10 +122,25 @@ fn batch_bytes(batch: &[Entry]) -> usize {
 /// folded ahead of their files' threads, split between those waiting for a
 /// thread and the next ones being read (a text longer than that is held
 /// alone).
-#[derive(Clone)]
 struct Held {
     queued: Arc<AtomicUsize>,
     memory: usize,
+}
+
+/// A file's in-flight batch holds its bytes until it is written or dropped.
+struct Queued {
+    entries: Vec<Entry>,
+    bytes: usize,
+    held: Arc<AtomicUsize>,
+    wake: Sender<Work>,
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        drop(std::mem::take(&mut self.entries));
+        self.held.fetch_sub(self.bytes, Ordering::AcqRel);
+        let _ = self.wake.send(Work::Wake);
+    }
 }
 
 /// The reports of the writer's trigger, gathered.
@@ -141,7 +166,8 @@ pub(crate) struct SearchFill {
     feed: Arc<Mutex<Feed>>,
     work: Option<Sender<Work>>,
     done: Receiver<Result<()>>,
-    stop: Arc<AtomicBool>,
+    stop: Cancellation,
+    _wake: CancellationWake,
     coordinator: Option<JoinHandle<()>>,
 }
 
@@ -149,7 +175,7 @@ impl SearchFill {
     /// Starts filling the full-text files of the build file `index` (the
     /// writer's connection to it), following the blocks it inserts, holding
     /// at most about `memory` bytes of texts at once.
-    pub(crate) fn start(index: &Connection, memory: usize) -> Result<Self> {
+    pub(crate) fn start(index: &Connection, memory: usize, parent: &Cancellation) -> Result<Self> {
         let build = index
             .path()
             .filter(|path| !path.is_empty())
@@ -157,7 +183,7 @@ impl SearchFill {
             .ok_or_else(|| StoreError::Invalid("a build file has no path".into()))?;
         let paths = crate::search::files::paths(index)?
             .ok_or_else(|| StoreError::Invalid("a build file names no full-text files".into()))?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = parent.child();
         let mut entered = [Keys::default(), Keys::default()];
         let mut files = Vec::with_capacity(FILES);
         for path in &paths {
@@ -171,6 +197,8 @@ impl SearchFill {
             file.pragma_update(None, "synchronous", "off")?;
             file.pragma_update(None, "cache_size", -16_384)?;
             file.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+            let cancelled = stop.clone();
+            crate::cancellation::interrupt_on(&file, move || cancelled.check())?;
             // A build started again in this process keeps what an earlier
             // start entered.
             for (bit, table) in [(0, "text_fts"), (1, "output_fts")] {
@@ -193,16 +221,22 @@ impl SearchFill {
         // The writer's transactions, an index creation among them, hold the
         // build file for as long as they run.
         reader.busy_timeout(Duration::from_secs(3600))?;
-        let (work, work_rx) = std::sync::mpsc::channel();
-        let (done_tx, done) = std::sync::mpsc::sync_channel(1);
+        let cancelled = stop.clone();
+        crate::cancellation::interrupt_on(&reader, move || cancelled.check())?;
+        let (work, work_rx) = unbounded();
+        let (done_tx, done) = bounded(1);
+        let wake = wake_on_stop(&stop, &work);
         let coordinator = {
-            let stop = Arc::clone(&stop);
+            let stop = stop.clone();
+            let wake = work.clone();
             polylogue_model::spawn_named("polylogue-search-fill", move || {
                 let held = Held {
                     queued: Arc::new(AtomicUsize::new(0)),
                     memory,
                 };
-                let _ = done_tx.send(coordinate(reader, files, entered, &work_rx, &stop, held));
+                let _ = done_tx.send(coordinate(
+                    reader, files, entered, &work_rx, wake, stop, held,
+                ));
             })?
         };
         let feed = Arc::new(Mutex::new(Feed {
@@ -238,6 +272,7 @@ impl SearchFill {
             work: Some(work),
             done,
             stop,
+            _wake: wake,
             coordinator: Some(coordinator),
         })
     }
@@ -258,26 +293,23 @@ impl SearchFill {
         Ok(())
     }
 
-    /// Waits up to `limit` for the fill to end: true once every entry is
-    /// written and the files are closed.
-    pub(crate) fn wait(&mut self, limit: Duration) -> Result<bool> {
-        let result = match self.done.recv_timeout(limit) {
-            Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(false),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(StoreError::internal(
+    /// Waits for the fill to end and the files to close.
+    pub(crate) fn wait(&mut self) -> Result<()> {
+        let result = self.done.recv().unwrap_or_else(|_| {
+            Err(StoreError::internal(
                 "the full-text fill ended without an answer",
-            )),
-        };
+            ))
+        });
         if let Some(coordinator) = self.coordinator.take() {
             let _ = coordinator.join();
         }
-        result.map(|()| true)
+        result
     }
 }
 
 impl Drop for SearchFill {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.cancel();
         self.feed.locked().work = None;
         self.work = None;
         if let Some(coordinator) = self.coordinator.take() {
@@ -343,19 +375,20 @@ fn coordinate(
     files: Vec<Connection>,
     entered: [Keys; 2],
     work: &Receiver<Work>,
-    stop: &AtomicBool,
+    wake: Sender<Work>,
+    stop: Cancellation,
     held: Held,
 ) -> Result<()> {
     let mut senders = Vec::with_capacity(files.len());
     let mut threads = Vec::with_capacity(files.len());
     for (n, file) in files.into_iter().enumerate() {
-        let (sender, batches) = std::sync::mpsc::sync_channel::<Vec<Entry>>(FILE_QUEUE);
+        let (sender, batches) = bounded(FILE_QUEUE);
         senders.push(sender);
         threads.push(polylogue_model::spawn_named(
             format!("polylogue-search-file-{n}"),
             {
-                let queued = Arc::clone(&held.queued);
-                move || fill_file(file, &batches, &queued)
+                let stop = stop.clone();
+                move || fill_file(file, &batches, &stop)
             },
         )?);
     }
@@ -364,10 +397,12 @@ fn coordinate(
         reader,
         entered,
         files: senders,
+        wake,
+        stop,
         wanted: Vec::new(),
         settle: false,
     };
-    let result = coordinator.run(work, stop);
+    let result = coordinator.run(work);
     // The files' threads commit and end once their queues close.
     drop(coordinator);
     let mut outcome = result;
@@ -387,7 +422,9 @@ struct Coordinator {
     reader: Connection,
     /// The (text, index) entries handed to the files' threads.
     entered: [Keys; 2],
-    files: Vec<SyncSender<Vec<Entry>>>,
+    files: Vec<Sender<Queued>>,
+    wake: Sender<Work>,
+    stop: Cancellation,
     /// Entries newly reported, still to read.
     wanted: Vec<(i64, u8)>,
     /// The writer asked to settle.
@@ -395,11 +432,9 @@ struct Coordinator {
 }
 
 impl Coordinator {
-    fn run(&mut self, work: &Receiver<Work>, stop: &AtomicBool) -> Result<()> {
+    fn run(&mut self, work: &Receiver<Work>) -> Result<()> {
         loop {
-            if stop.load(Ordering::Acquire) {
-                return Ok(());
-            }
+            self.stop.check()?;
             if self.settle {
                 return self.settle_entries(work);
             }
@@ -436,39 +471,47 @@ impl Coordinator {
                 }
             }
             Work::Settle => self.settle = true,
+            Work::Wake => {}
         }
     }
 
     /// Hands `batch` to file `n`'s thread. While it is full, the writer's
     /// reports are taken in, so they never wait on a file.
-    fn send(&mut self, n: usize, mut batch: Vec<Entry>, work: &Receiver<Work>) -> Result<()> {
+    fn send(&mut self, n: usize, batch: Vec<Entry>, work: &Receiver<Work>) -> Result<()> {
         // Half of what the fill may hold waits for the files' threads.
         let bytes = batch_bytes(&batch);
         loop {
+            self.stop.check()?;
             let queued = self.held.queued.load(Ordering::Acquire);
-            if queued == 0 || queued + bytes <= self.held.memory / 2 {
+            if queued == 0 || queued.saturating_add(bytes) <= self.held.memory / 2 {
                 break;
             }
-            while let Ok(next) = work.try_recv() {
-                self.take(next);
-            }
-            std::thread::sleep(Duration::from_millis(1));
+            let next = work.recv().map_err(|_| StoreError::WriterGone)?;
+            self.take(next);
         }
         self.held.queued.fetch_add(bytes, Ordering::AcqRel);
+        let batch = Queued {
+            entries: batch,
+            bytes,
+            held: Arc::clone(&self.held.queued),
+            wake: self.wake.clone(),
+        };
         loop {
-            match self.files[n].try_send(batch) {
-                Ok(()) => return Ok(()),
-                Err(TrySendError::Full(back)) => {
-                    batch = back;
-                    while let Ok(next) = work.try_recv() {
-                        self.take(next);
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
+            self.stop.check()?;
+            let next = {
+                let mut select = Select::new();
+                let file = &self.files[n];
+                let send = select.send(file);
+                select.recv(work);
+                let operation = select.select();
+                if operation.index() == send {
+                    return operation
+                        .send(file, batch)
+                        .map_err(|_| StoreError::internal("a full-text file's thread stopped"));
                 }
-                Err(TrySendError::Disconnected(_)) => {
-                    return Err(StoreError::internal("a full-text file's thread stopped"));
-                }
-            }
+                operation.recv(work).map_err(|_| StoreError::WriterGone)?
+            };
+            self.take(next);
         }
     }
 
@@ -476,6 +519,7 @@ impl Coordinator {
     fn fetch(&mut self, work: &Receiver<Work>) -> Result<()> {
         let _doing = crate::activity::doing("reading texts for the search index");
         while !self.wanted.is_empty() {
+            self.stop.check()?;
             crate::activity::progressed();
             let started = Instant::now();
             let take = self.wanted.len().min(FETCH_TEXTS);
@@ -644,15 +688,15 @@ impl Coordinator {
 
 /// A full-text file's thread: writes each batch it is handed, committing
 /// every [`COMMIT_ENTRIES`] entries or [`COMMIT_TIME`].
-fn fill_file(file: Connection, batches: &Receiver<Vec<Entry>>, queued: &AtomicUsize) -> Result<()> {
+fn fill_file(file: Connection, batches: &Receiver<Queued>, stop: &Cancellation) -> Result<()> {
     file.execute_batch("BEGIN")?;
     let mut written = 0usize;
     let mut since = Instant::now();
     while let Ok(batch) = batches.recv() {
+        stop.check()?;
         let _doing = crate::activity::doing("writing search entries");
-        let bytes = batch_bytes(&batch);
         let started = Instant::now();
-        for entry in &batch {
+        for entry in &batch.entries {
             match entry {
                 Entry::Write { id, bits, folded } => {
                     for (bit, table) in [(1u8, "text_fts"), (2, "output_fts")] {
@@ -667,9 +711,8 @@ fn fill_file(file: Connection, batches: &Receiver<Vec<Entry>>, queued: &AtomicUs
                 }
             }
         }
-        written += batch.len();
+        written += batch.entries.len();
         drop(batch);
-        queued.fetch_sub(bytes, Ordering::AcqRel);
         if written >= COMMIT_ENTRIES || since.elapsed() >= COMMIT_TIME {
             file.execute_batch("COMMIT; BEGIN")?;
             written = 0;
@@ -686,4 +729,43 @@ fn fill_file(file: Connection, batches: &Receiver<Vec<Entry>>, queued: &AtomicUs
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<TextPlace>();
     check.row::<TextMembership>();
+}
+
+#[cfg(test)]
+#[test]
+fn stopping_wakes_search_fill_even_while_a_file_holds_its_batch() {
+    for held in [0, 32] {
+        let parent = Cancellation::default();
+        let stop = parent.child();
+        let (wake, work) = unbounded();
+        let _wake = wake_on_stop(&stop, &wake);
+        let (file, _blocked) = bounded(0);
+        let (result, done) = bounded(1);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut coordinator = Coordinator {
+                    held: Held {
+                        queued: Arc::new(AtomicUsize::new(held)),
+                        memory: 64,
+                    },
+                    reader: Connection::open_in_memory().unwrap(),
+                    entered: Default::default(),
+                    files: vec![file],
+                    wake,
+                    stop,
+                    wanted: Vec::new(),
+                    settle: false,
+                };
+                let entry = Entry::Remove { id: 1, bit: 1 };
+                result
+                    .send(coordinator.send(0, vec![entry], &work))
+                    .unwrap();
+            });
+            parent.cancel();
+            assert!(matches!(
+                done.recv_timeout(Duration::from_secs(10)).unwrap(),
+                Err(StoreError::ReadCancelled)
+            ));
+        });
+    }
 }

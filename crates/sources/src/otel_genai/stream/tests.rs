@@ -33,7 +33,8 @@ impl Input for CheckedInput {
 #[derive(Default)]
 struct Counter {
     accepted: u64,
-    checkpoint: Option<u64>,
+    metadata: u64,
+    checkpoint: Option<(u64, u64)>,
     fail_at: Option<u64>,
 }
 impl ItemSink for Counter {
@@ -50,9 +51,13 @@ impl ItemSink for Counter {
         }
         Ok(())
     }
+    fn stage_metadata(&mut self, _: &str, _: &[u8], _: &[u8]) -> Result<(), String> {
+        self.metadata += 1;
+        Ok(())
+    }
     fn begin(&mut self) -> Result<(), String> {
         assert!(self.checkpoint.is_none());
-        self.checkpoint = Some(self.accepted);
+        self.checkpoint = Some((self.accepted, self.metadata));
         Ok(())
     }
     fn commit(&mut self) -> Result<(), String> {
@@ -60,7 +65,7 @@ impl ItemSink for Counter {
         Ok(())
     }
     fn rollback(&mut self) -> Result<(), String> {
-        self.accepted = self.checkpoint.take().unwrap();
+        (self.accepted, self.metadata) = self.checkpoint.take().unwrap();
         Ok(())
     }
 }

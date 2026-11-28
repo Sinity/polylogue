@@ -9,75 +9,106 @@
 //! the end. A restarted extension claims its job again and continues from
 //! the reported position.
 
+use crate::row::{Rows as _, row};
+use crate::source::Source;
 use crate::{Reader, Result, StoreError};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use polylogue_model::user::{
     ImportJob, ImportJobCounts, ImportJobEvent, ImportJobReport, ImportJobStatus, NewImportJob,
     import_job_report_status,
 };
 
+row! {
+    struct ImportJobIdRow {
+        id: String,
+    }
+    statements {
+        const ALL = "SELECT id FROM @source.import_job ORDER BY created_at, id";
+        const LIVE_OF_PROVIDER = "SELECT id FROM @source.import_job
+            WHERE provider = ?1 AND execution='live' ORDER BY created_at, id";
+        const LIVE = "SELECT id FROM @source.import_job WHERE execution='live' ORDER BY created_at, id";
+    }
+}
+
+row! {
+    struct ImportJobRow {
+        provider: String,
+        since: Option<i64>,
+        created_at: i64,
+        execution: String,
+    }
+    statements {
+        const OF_ID = "SELECT provider, since, created_at, execution FROM @source.import_job WHERE id = ?1";
+    }
+}
+
+row! {
+    struct ImportJobEventRow {
+        at: i64,
+        kind: String,
+        by: Option<String>,
+        provider_position: Option<String>,
+        listed: u64,
+        captured: u64,
+        unchanged: u64,
+        failed: u64,
+        detail: Option<String>,
+        request: String,
+    }
+    statements {
+        const OF_JOB = "SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
+            FROM @source.import_job_event WHERE job = ?1 ORDER BY position";
+    }
+}
+
 impl Reader<'_> {
     /// Every import job, oldest first.
     pub fn import_jobs(&self) -> Result<Vec<ImportJob>> {
         let conn = self.conn()?;
-        let ids: Vec<String> = conn
-            .prepare_cached("SELECT id FROM source_import_job ORDER BY created_at, id")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        ids.iter()
-            .map(|id| {
-                read(conn, "source_", id)?
-                    .ok_or_else(|| StoreError::NotFound(format!("import job {id}")))
+        conn.all(&ImportJobIdRow::ALL.at_source(Source::Cache), [])?
+            .into_iter()
+            .map(|row| {
+                read(conn, Source::Cache, &row.id)?
+                    .ok_or_else(|| StoreError::NotFound(format!("import job {}", row.id)))
             })
             .collect()
     }
 
     pub fn import_job(&self, id: &str) -> Result<Option<ImportJob>> {
-        read(self.conn()?, "source_", id)
+        read(self.conn()?, Source::Cache, id)
     }
 }
 
-/// One import job from the archive tables, whose names start with `table_prefix`
-/// (`source_` on the cache connection, empty on a standalone archive).
-pub(crate) fn read(conn: &Connection, table_prefix: &str, id: &str) -> Result<Option<ImportJob>> {
-    let row = conn
-        .prepare_cached(&format!(
-            "SELECT provider, since, created_at, execution FROM {table_prefix}import_job WHERE id = ?1"
-        ))?
-        .query_row([id], |r| <(String, Option<i64>, i64, String)>::try_from(r))
-        .optional()?;
-    let Some((provider, since, created_at, execution)) = row else {
+/// One import job and its events in order.
+pub(crate) fn read(conn: &Connection, source: Source, id: &str) -> Result<Option<ImportJob>> {
+    let Some(row) = conn.maybe(&ImportJobRow::OF_ID.at_source(source), [id])? else {
         return Ok(None);
     };
     let events = conn
-        .prepare_cached(&format!(
-            "SELECT at, kind, by, position, listed, captured, unchanged, failed, detail, request
-             FROM {table_prefix}import_job_event WHERE job = ?1 ORDER BY n"
-        ))?
-        .query_map([id], |r| {
-            Ok(ImportJobEvent {
-                request: r.get(9)?,
-                at: r.get(0)?,
-                kind: r.get(1)?,
-                by: r.get(2)?,
-                position: r.get(3)?,
-                counts: ImportJobCounts {
-                    listed: r.get(4)?,
-                    captured: r.get(5)?,
-                    unchanged: r.get(6)?,
-                    failed: r.get(7)?,
-                },
-                detail: r.get(8)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+        .all(&ImportJobEventRow::OF_JOB.at_source(source), [id])?
+        .into_iter()
+        .map(|event| ImportJobEvent {
+            request: event.request,
+            at: event.at,
+            kind: event.kind,
+            by: event.by,
+            position: event.provider_position,
+            counts: ImportJobCounts {
+                listed: event.listed,
+                captured: event.captured,
+                unchanged: event.unchanged,
+                failed: event.failed,
+            },
+            detail: event.detail,
+        })
+        .collect();
     Ok(Some(ImportJob {
         id: id.to_owned(),
-        provider,
-        since,
-        created_at,
-        execution: polylogue_model::authored::RunsHere::from_name(&execution)
+        provider: row.provider,
+        since: row.since,
+        created_at: row.created_at,
+        execution: polylogue_model::authored::RunsHere::from_name(&row.execution)
             .ok_or_else(|| StoreError::stored(3, "unknown execution eligibility"))?,
         events,
     }))
@@ -98,15 +129,13 @@ pub(crate) fn start(
     seq: i64,
     request: &str,
 ) -> Result<String> {
-    let source = crate::source::Source::of(tx)?;
-    let ids: Vec<String> = tx
-        .prepare_cached(&source.sql(
-            "SELECT id FROM @source.import_job WHERE provider = ?1 AND execution='live' ORDER BY created_at, id",
-        ))?
-        .query_map([&new.provider], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for id in ids {
-        let Some(job) = read(tx, source.prefix(), &id)? else {
+    let source = Source::of(tx)?;
+    let ids = tx.all(
+        &ImportJobIdRow::LIVE_OF_PROVIDER.at_source(source),
+        [&new.provider],
+    )?;
+    for ImportJobIdRow { id } in ids {
+        let Some(job) = read(tx, source, &id)? else {
             continue;
         };
         match job.status(at).0 {
@@ -150,16 +179,11 @@ pub(crate) fn start(
 
 /// Hands `by` the job it already holds, or the oldest waiting one.
 pub(crate) fn claim(tx: &Connection, by: &str, at: i64, seq: i64, request: &str) -> Result<String> {
-    let source = crate::source::Source::of(tx)?;
-    let ids: Vec<String> = tx
-        .prepare_cached(&source.sql(
-            "SELECT id FROM @source.import_job WHERE execution='live' ORDER BY created_at, id",
-        ))?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let source = Source::of(tx)?;
+    let ids = tx.all(&ImportJobIdRow::LIVE.at_source(source), [])?;
     let mut next = None;
-    for id in ids {
-        let Some(job) = read(tx, source.prefix(), &id)? else {
+    for ImportJobIdRow { id } in ids {
+        let Some(job) = read(tx, source, &id)? else {
             continue;
         };
         match job.status(at) {
@@ -193,8 +217,8 @@ pub(crate) fn report(
     seq: i64,
     request: &str,
 ) -> Result<()> {
-    let source = crate::source::Source::of(tx)?;
-    let job = read(tx, source.prefix(), id)?.ok_or_else(|| refused("unknown_import_job"))?;
+    let source = Source::of(tx)?;
+    let job = read(tx, source, id)?.ok_or_else(|| refused("unknown_import_job"))?;
     if import_job_report_status(&report.kind).is_none() {
         return Err(refused("unknown_report"));
     }
@@ -219,8 +243,8 @@ pub(crate) fn report(
 
 /// The operator stops a job.
 pub(crate) fn cancel(tx: &Connection, id: &str, at: i64, seq: i64, request: &str) -> Result<()> {
-    let source = crate::source::Source::of(tx)?;
-    let job = read(tx, source.prefix(), id)?.ok_or_else(|| refused("unknown_import_job"))?;
+    let source = Source::of(tx)?;
+    let job = read(tx, source, id)?.ok_or_else(|| refused("unknown_import_job"))?;
     if job.status(at).0.ended() {
         return Err(refused("job_ended"));
     }
@@ -238,12 +262,12 @@ pub(crate) fn cancel(tx: &Connection, id: &str, at: i64, seq: i64, request: &str
 }
 
 fn add_event(tx: &Connection, id: &str, e: &ImportJobEvent, seq: i64) -> Result<()> {
-    let source = crate::source::Source::of(tx)?;
+    let source = Source::of(tx)?;
     tx.execute(
         &source.sql(
-            "INSERT INTO @source.import_job_event(job, n, at, kind, by, position, listed, captured,
+            "INSERT INTO @source.import_job_event(job, position, at, kind, by, provider_position, listed, captured,
              unchanged, failed, detail, request, commit_seq)
-         VALUES (?1, (SELECT COALESCE(max(n), 0) + 1 FROM @source.import_job_event WHERE job = ?1),
+         VALUES (?1, (SELECT COALESCE(max(position), 0) + 1 FROM @source.import_job_event WHERE job = ?1),
                  ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         ),
         params![
@@ -262,6 +286,13 @@ fn add_event(tx: &Connection, id: &str, e: &ImportJobEvent, seq: i64) -> Result<
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<ImportJobIdRow>();
+    check.row::<ImportJobRow>();
+    check.row::<ImportJobEventRow>();
 }
 
 #[cfg(test)]

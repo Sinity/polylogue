@@ -17,7 +17,7 @@ pub const DEEP: &[&str] = &["roles", "written_by", "block_kinds", "actions", "fl
 
 pub(super) fn tags_sql() -> String {
     format!("SELECT DISTINCT s.pk,lower(CASE WHEN json_extract(n.value,'$.value') IS NULL THEN n.key ELSE n.key||':'||json_extract(n.value,'$.value') END) AS value
-        FROM session s JOIN source_annotation_link nt ON nt.ref='session:'||s.id AND nt.role='about' JOIN source_annotation n ON n.id=nt.record
+        FROM session s JOIN source_annotation_link nt ON nt.ref='session:'||s.id AND nt.role='about' JOIN source_annotation n ON n.id=nt.annotation
         WHERE n.kind='tag' AND {}",crate::annotations::sql::current_annotation("n"))
 }
 
@@ -55,9 +55,9 @@ pub fn query(selection_sql: &str, population_sql: &str, options: &str) -> Result
         let sql=match family {
             "origins"=>"SELECT pk,origin AS value FROM session".into(),
             "models"=>format!("SELECT DISTINCT m.session_pk AS pk,m.model AS value FROM message m WHERE {own} AND m.written_by='model'"),
-            "repositories"=>"SELECT pk,coalesce(repo_root,repo) AS value FROM session
+            "repositories"=>format!("SELECT pk,coalesce(repo_root,repo) AS value FROM session
                 UNION SELECT s.pk,coalesce(json_extract(rl.root_commits,'$[0]'),rl.remote) FROM session s JOIN json_each(s.cwd_json) cwd
-                JOIN repo_lookup rl ON rl.path=(SELECT r.path FROM repo_lookup r WHERE r.path=cwd.value OR substr(cwd.value,1,length(r.path)+1)=r.path||'/' ORDER BY length(r.path) DESC LIMIT 1)".into(),
+                JOIN repo_lookup rl ON rl.path=(SELECT r.path FROM repo_lookup r WHERE {} ORDER BY length(r.path) DESC LIMIT 1)", session_sql::path_under_column("cwd.value", "r.path")),
             "tags"=>tags_sql(),
             "months"=>"SELECT pk,pl_month(started_at) AS value FROM session".into(),
             "ends_with"=>format!("SELECT s.pk,{} AS value FROM session s",session_sql::span("s","ends_with")),

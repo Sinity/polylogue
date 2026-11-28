@@ -50,13 +50,11 @@ fn a_message_is_written_as_its_session_role_content_and_position() {
 }
 
 #[test]
-fn a_settled_id_gives_back_its_content_name() {
+fn a_settled_id_uses_its_occurrence() {
     let name = expected_name("s", "user", r#"["user",["same"]]"#);
     let id = numbered("grok-cli", &name, 3).unwrap();
     assert_eq!(id.native().as_str(), format!("{name}-3"));
-    assert_eq!(settled_name(id.native().as_str()), Some(name.as_str()));
     assert_eq!(as_written(&id), None);
-    assert_eq!(settled_name("toolu_01-7"), None);
 }
 
 #[test]

@@ -253,6 +253,78 @@ fn rate_limits_are_stored_independently_when_they_change() {
     );
 }
 
+/// Rate limits that return to an earlier reading are a new report at their
+/// own time: A, B, A at three times are three reports, in order.
+#[test]
+fn a_reading_that_returns_is_a_new_report_in_its_place() {
+    let limits = |used: f64| {
+        json!({"type": "token_count", "info": null,
+               "rate_limits": {"primary": {"used_percent": used, "window_minutes": 300}}})
+    };
+    let records = [
+        meta(json!({})),
+        env(2, "event_msg", limits(12.0)),
+        env(3, "event_msg", limits(40.0)),
+        env(4, "event_msg", limits(12.0)),
+    ];
+    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&records), 0).unwrap();
+    let reports: Vec<(Option<i64>, Json)> = step
+        .output
+        .events
+        .iter()
+        .filter(|e| e.kind == "quota_report")
+        .map(|e| (e.at.map(|at| at.unix_ms()), e.data["reading"].clone()))
+        .collect();
+    let at = |second: i64| Some(1_772_359_200_000 + second * 1_000);
+    assert_eq!(
+        reports.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+        [at(2), at(3), at(4)]
+    );
+    assert_eq!(reports[0].1, reports[2].1);
+    assert_ne!(reports[0].1, reports[1].1);
+    // Each report is named by BLAKE3 of the hand-written canonical JSON of
+    // its record's time and its reading (`content_ids::untagged_hash`).
+    let named = |second: u32, used: &str| {
+        blake3::hash(
+            format!(
+                r#"["2026-03-01T10:00:{second:02}Z",{{"windows":[{{"limit":"codex","minutes":300,"used_percent":{used}}}]}}]"#
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string()
+    };
+    let ids: Vec<&str> = step
+        .output
+        .events
+        .iter()
+        .filter(|e| e.kind == "quota_report")
+        .filter_map(|e| e.data["report_id"].as_str())
+        .collect();
+    assert_eq!(ids, [named(2, "12.0"), named(3, "40.0"), named(4, "12.0")]);
+}
+
+/// The quota report of the `turn-with-command` golden is named from its
+/// record's time and its reading, written out here by hand.
+#[test]
+fn the_golden_quota_report_is_named_by_its_time_and_reading() {
+    let input = include_bytes!("../../../../examples/sources/codex/turn-with-command/input.jsonl");
+    let step = run(&rollout(), &mut ParserState::default(), input, 0).unwrap();
+    let ids: Vec<&str> = step
+        .output
+        .events
+        .iter()
+        .filter(|e| e.kind == "quota_report")
+        .filter_map(|e| e.data["report_id"].as_str())
+        .collect();
+    let expected = blake3::hash(
+        br#"["2026-03-01T10:00:09Z",{"windows":[{"limit":"codex","minutes":300,"resets_at":"2026-03-01T13:00:00Z","used_percent":4.0}]}]"#,
+    )
+    .to_hex()
+    .to_string();
+    assert_eq!(ids, [expected.as_str()]);
+}
+
 #[test]
 fn the_thread_item_gives_the_call_its_exit_code_and_duration() {
     let mut parser_state = ParserState::default();
@@ -523,6 +595,82 @@ fn spawned_agents_are_linked_from_the_call() {
         l.child.native().as_str(),
         "019a0000-0000-7000-8000-0000000000bb"
     );
+}
+
+#[test]
+fn only_starting_a_subagent_states_a_spawn() {
+    let child = "019a0000-0000-7000-8000-0000000000cc";
+    let activity = |ordinal: u64, id: &str, kind: Option<&str>, other: &str| {
+        let mut item = json!({"type": "SubAgentActivity", "id": id, "agent_thread_id": other});
+        if let Some(kind) = kind {
+            item["kind"] = json!(kind);
+        }
+        env(
+            ordinal,
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": THREAD, "turn_id": "t1",
+            "item": item, "completed_at_ms": 1}),
+        )
+    };
+    let records = [
+        meta(json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": PARENT}}}})),
+        activity(2, "act_parent", Some("interacted"), PARENT),
+        activity(3, "act_child", Some("interacted"), child),
+        activity(4, "act_start", Some("started"), child),
+        activity(5, "act_duplicate", Some("started"), child),
+        activity(6, "act_complete", Some("completed"), child),
+        activity(7, "act_unspecified", None, PARENT),
+    ];
+    let assert_activity = |steps: &[Step]| {
+        let links = steps
+            .iter()
+            .flat_map(|step| &step.output.links)
+            .collect::<Vec<_>>();
+        let [parent, spawn] = links.as_slice() else {
+            panic!("unexpected links: {links:?}");
+        };
+        assert_eq!(parent.kind, LinkKind::Spawn);
+        assert_eq!(parent.parent.native().as_str(), PARENT);
+        assert_eq!(parent.child.native().as_str(), THREAD);
+        assert_eq!(spawn.kind, LinkKind::Spawn);
+        assert_eq!(spawn.parent.native().as_str(), THREAD);
+        assert_eq!(spawn.child.native().as_str(), child);
+        assert_eq!(spawn.call_id.as_deref(), Some("act_start"));
+        let events = steps
+            .iter()
+            .flat_map(|step| &step.output.events)
+            .filter(|event| event.kind == "subagent_activity")
+            .map(|event| {
+                event
+                    .data
+                    .pointer("/item/id")
+                    .and_then(Json::as_str)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                "act_parent",
+                "act_child",
+                "act_start",
+                "act_duplicate",
+                "act_complete",
+                "act_unspecified"
+            ]
+        );
+    };
+    let mut parser_state = ParserState::default();
+    let whole = run(&rollout(), &mut parser_state, &jsonl(&records), 0).unwrap();
+    assert_activity(&[whole]);
+    let bytes = jsonl(&records);
+    let split = jsonl(&records[..4]).len();
+    let mut parser_state = ParserState::default();
+    let first = run(&rollout(), &mut parser_state, &bytes[..split], 0).unwrap();
+    let parser_state_json = serde_json::to_string(&parser_state).unwrap();
+    let mut parser_state: ParserState = serde_json::from_str(&parser_state_json).unwrap();
+    let rest = run(&rollout(), &mut parser_state, &bytes[split..], split as u64).unwrap();
+    assert_activity(&[first, rest]);
 }
 
 #[test]
@@ -1014,16 +1162,31 @@ fn unknown_retained_and_realtime_payloads_name_what_could_not_be_read() {
 fn a_rollout_is_named_by_its_header_in_either_shape() {
     let bare = format!(r#"{{"id":"{THREAD}","timestamp":"2025-08-11T16:59:28.000Z"}}"#);
     assert_eq!(
-        rollout_id(bare.as_bytes()).unwrap().as_deref(),
-        Some(THREAD)
+        rollout_id(bare.as_bytes()).unwrap(),
+        RecordedId::Named(THREAD.into())
     );
     let meta = format!(r#"{{"type":"session_meta","payload":{{"id":"{THREAD}"}}}}"#);
     assert_eq!(
-        rollout_id(meta.as_bytes()).unwrap().as_deref(),
-        Some(THREAD)
+        rollout_id(meta.as_bytes()).unwrap(),
+        RecordedId::Named(THREAD.into())
     );
-    let item = r#"{"type":"message","id":"m1","role":"user"}"#;
-    assert_eq!(rollout_id(item.as_bytes()).unwrap(), None);
+    let item = b"{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\"}\n";
+    assert_eq!(
+        rollout_id(item.as_slice()).unwrap(),
+        RecordedId::Unrecognized
+    );
+    assert_eq!(
+        rollout_id(&item[..item.len() - 1]).unwrap(),
+        RecordedId::Unrecognized
+    );
+    assert_eq!(
+        rollout_id(&b"{\"type\":\"session_meta\""[..]).unwrap(),
+        RecordedId::Incomplete
+    );
+    assert_eq!(
+        rollout_id(&b"not json\n"[..]).unwrap(),
+        RecordedId::Unrecognized
+    );
 }
 
 #[test]

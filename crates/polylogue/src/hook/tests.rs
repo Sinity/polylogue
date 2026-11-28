@@ -14,6 +14,20 @@ pub(super) fn startup() -> Startup {
     Startup::for_test(engine, Path::new("/synthetic/archive"))
 }
 
+pub(super) fn spool_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "ndjson"))
+        .collect()
+}
+
+pub(super) fn one_spool_file(dir: &Path) -> PathBuf {
+    let files = spool_files(dir);
+    assert_eq!(files.len(), 1, "{files:?}");
+    files.into_iter().next().unwrap()
+}
+
 #[test]
 fn hook_spool_files_get_one_line_per_event() {
     let dir = tempfile::tempdir().unwrap();
@@ -35,9 +49,7 @@ fn hook_spool_files_get_one_line_per_event() {
         &startup(),
     )
     .unwrap();
-    let file = dir
-        .path()
-        .join(format!("{}.ndjson", std::os::unix::process::parent_id()));
+    let file = one_spool_file(dir.path());
     let text = std::fs::read_to_string(file).unwrap();
     let lines: Vec<Value> = text
         .lines()
@@ -53,6 +65,130 @@ fn hook_spool_files_get_one_line_per_event() {
     assert_eq!(lines[1]["event"], "SessionEnd");
     assert_eq!(lines[1]["provider"], "codex");
     assert_eq!(lines[1]["session_id"], "b");
+}
+
+#[test]
+fn the_next_hook_after_a_large_event_reads_only_its_new_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("archive");
+    let config = crate::test_daemon::engine_config(dir.path().join("home"));
+    let startup = Startup::for_test(config.clone(), &archive_path);
+    let spool = config.spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let (archive, _lock) = Archive::open_or_create(&archive_path).unwrap();
+    let mut engine = polylogue_engine::Engine::new(config, archive).unwrap();
+    let record = |payload: Value| {
+        append_to_spool(
+            &spool,
+            Harness::ClaudeCode,
+            "PreToolUse",
+            &payload,
+            &json!({}),
+            &startup,
+        )
+        .unwrap()
+    };
+    let first = record(json!({
+        "session_id": "capture",
+        "tool_use_id": "large",
+        "tool_input": "x".repeat(256 << 10),
+    }));
+    let original = one_spool_file(&spool);
+    let original_bytes = std::fs::read(&original).unwrap();
+    assert!(original_bytes.len() > spool::SEGMENT_BYTES as usize);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+
+    let next = record(json!({"session_id": "capture", "tool_use_id": "small"}));
+    let newer: Vec<_> = spool_files(&spool)
+        .into_iter()
+        .filter(|path| path != &original)
+        .collect();
+    assert_eq!(newer.len(), 1);
+    let new_bytes = std::fs::read(&newer[0]).unwrap();
+    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert_eq!(pass.bytes_read, new_bytes.len() as u64, "{pass:?}");
+
+    let reads = polylogue_store::ReadPool::open(&engine.archive).unwrap();
+    let reader = reads.reader().unwrap();
+    let mut event_ids = std::collections::BTreeSet::new();
+    reader
+        .visit_events_by_kind("hook_pre_tool_use", |event| {
+            if let Some(id) = event.data.str("event_id") {
+                event_ids.insert(id.to_owned());
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(event_ids, [first, next].into_iter().collect());
+}
+
+#[test]
+fn concurrent_hooks_rotate_without_splitting_or_reordering_each_writers_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let record_count = 12;
+    std::thread::scope(|scope| {
+        for writer in 0..4 {
+            let directory = dir.path();
+            scope.spawn(move || {
+                for sequence in 0..record_count {
+                    let line = format!(
+                        "{}\n",
+                        json!({"writer": writer, "sequence": sequence, "body": "x".repeat(4096)})
+                    );
+                    spool::append(directory, 42, line.as_bytes()).unwrap();
+                }
+            });
+        }
+    });
+    let mut files = spool_files(dir.path());
+    assert!(files.len() > 1);
+    files.sort();
+    let mut count = [0; 4];
+    for path in files {
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.len() <= spool::SEGMENT_BYTES as usize);
+        assert!(text.ends_with('\n'));
+        for line in text.lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let writer = event["writer"].as_u64().unwrap() as usize;
+            assert_eq!(event["body"].as_str().unwrap().len(), 4096);
+            assert_eq!(event["sequence"].as_u64(), Some(count[writer]));
+            count[writer] += 1;
+        }
+    }
+    assert_eq!(count, [record_count; 4]);
+}
+
+#[test]
+fn a_lost_writer_cursor_advances_past_retained_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let mut oversized = vec![b'x'; spool::SEGMENT_BYTES as usize];
+        oversized.push(b'\n');
+        spool::append(dir.path(), 42, &oversized).unwrap();
+    }
+    std::fs::remove_file(spool::path(dir.path(), 42, 0)).unwrap();
+    let retained = std::fs::read(spool::path(dir.path(), 42, 1)).unwrap();
+    let cursor = dir.path().join(".writers/42");
+    for (state, next) in [(Some("torn state"), 2), (None, 3)] {
+        if let Some(state) = state {
+            std::fs::write(&cursor, state).unwrap();
+        } else {
+            std::fs::remove_file(&cursor).unwrap();
+        }
+        spool::append(dir.path(), 42, b"new line\n").unwrap();
+        assert_eq!(spool::current(dir.path(), 42), Some(next));
+        assert_eq!(
+            std::fs::read(spool::path(dir.path(), 42, next)).unwrap(),
+            b"new line\n"
+        );
+    }
+    assert!(!spool::path(dir.path(), 42, 0).exists());
+    assert_eq!(
+        std::fs::read(spool::path(dir.path(), 42, 1)).unwrap(),
+        retained
+    );
 }
 
 #[test]
@@ -73,9 +209,7 @@ fn a_hermes_turn_keeps_its_event_without_the_conversation() {
         &startup(),
     )
     .unwrap();
-    let file = dir
-        .path()
-        .join(format!("{}.ndjson", std::os::unix::process::parent_id()));
+    let file = one_spool_file(dir.path());
     let line: Value = serde_json::from_str(std::fs::read_to_string(file).unwrap().trim()).unwrap();
     assert_eq!(line["provider"], "hermes");
     assert!(
@@ -168,7 +302,11 @@ fn context_uses_the_configured_archive_socket_and_clock() {
     peer.join().unwrap();
     assert_eq!(
         reply,
-        Some(("context-1".into(), "configured archive".into()))
+        Some(HookContext {
+            deliveries: "context-1".into(),
+            text: "configured archive".into(),
+            session_start: true
+        })
     );
 }
 
@@ -179,14 +317,14 @@ fn pasted_and_search_briefs_use_rows() {
     let recipient = SessionId::parse("codex:receiving-session").unwrap();
     for (ask, expected) in [
         (
-            Ask::Takeover {
+            Ask::Session {
                 session: SessionId::parse("claude-code:parser-session").unwrap(),
                 for_session: Some(recipient.clone()),
             },
             json!({"selection":"session:claude-code:parser-session", "steps":[{"verb":"brief", "for":"codex:receiving-session"}]}),
         ),
         (
-            Ask::Recall {
+            Ask::Words {
                 text: "date parser".into(),
                 cwd: Some("/synthetic/project".into()),
                 for_session: Some(recipient.clone()),
@@ -320,7 +458,15 @@ fn install_writes_a_file_and_refuses_symlinks() {
     assert!(text.contains("polylogue internal hook SessionStart"));
     let link = dir.path().join("linked.json");
     std::os::unix::fs::symlink(&path, &link).unwrap();
-    assert!(install(&link, Harness::ClaudeCode, || None, true).is_err());
+    assert_eq!(
+        install(&link, Harness::ClaudeCode, || None, true)
+            .unwrap_err()
+            .to_string(),
+        format!(
+            "{} is a symlink to a managed file; configure its source instead",
+            link.display()
+        )
+    );
 }
 
 #[test]
@@ -590,12 +736,7 @@ fn context_output_records_a_parsable_emission() {
                 assert_eq!(harness, Harness::ClaudeCode);
                 assert_eq!(event, "SessionStart");
                 assert_eq!(text, "context text is not an attribution marker");
-                let path = std::fs::read_dir(dir.path())
-                    .unwrap()
-                    .next()
-                    .unwrap()
-                    .unwrap()
-                    .path();
+                let path = one_spool_file(dir.path());
                 assert_eq!(
                     std::fs::read_to_string(path).unwrap().lines().count(),
                     1,
@@ -605,12 +746,7 @@ fn context_output_records_a_parsable_emission() {
             },
         );
         assert_eq!(emitted, printed);
-        let path = std::fs::read_dir(dir.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+        let path = one_spool_file(dir.path());
         let bytes = std::fs::read(&path).unwrap();
         assert!(polylogue_sources::hook_spool::open(&path).is_some());
         let step = polylogue_sources::parse::run(
@@ -781,7 +917,7 @@ fn a_context_timeout_emits_an_unreferenced_notice_and_names_only_the_original_pr
             outcome["arguments"]["delivery"],
             format!("{}-1", prepare["request_id"].as_str().unwrap())
         );
-        assert_eq!(outcome["arguments"]["what"], "not_sent");
+        assert_eq!(outcome["arguments"]["outcome"], "not_sent");
         assert_eq!(outcome["arguments"]["detail"], "timeout");
         write!(
             stream,
@@ -867,7 +1003,7 @@ fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
         if timed_out {
             assert!(result.is_none(), "optional timeout must emit no notice");
         } else {
-            assert_eq!(result.unwrap().1, "one pointer");
+            assert_eq!(result.unwrap().text, "one pointer");
         }
         assert_eq!(
             listener.accept().unwrap_err().kind(),
@@ -950,7 +1086,14 @@ fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
         &startup,
         until,
     );
-    assert_eq!(result, Some((String::new(), TIMEOUT_NOTICE.into())));
+    assert_eq!(
+        result,
+        Some(HookContext {
+            deliveries: String::new(),
+            text: TIMEOUT_NOTICE.into(),
+            session_start: false
+        })
+    );
     assert!(claim(&startup, &SessionId::parse("codex:turn-1").unwrap(), until).is_none());
     permission(
         &startup,
@@ -974,7 +1117,14 @@ fn expired_multi_session_context_emits_one_unreferenced_notice() {
         &startup,
         Instant::now(),
     );
-    assert_eq!(result, Some((String::new(), TIMEOUT_NOTICE.into())));
+    assert_eq!(
+        result,
+        Some(HookContext {
+            deliveries: String::new(),
+            text: TIMEOUT_NOTICE.into(),
+            session_start: false
+        })
+    );
 }
 
 /// docs/agent-context.md: three or more pasted sessions inject one index,
@@ -1020,7 +1170,7 @@ fn three_pasted_sessions_give_one_index() {
         let mut rest = String::new();
         assert_eq!(BufReader::new(&stream).read_line(&mut rest).unwrap_or(0), 0);
     });
-    let reply = takeovers(
+    let reply = pasted_sessions(
         Harness::Codex,
         &json!({"session_id": "receiving"}),
         "compare claude-code:s1, claude-code:s2 and claude-code:s3",
@@ -1074,4 +1224,304 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
         "{cause}"
     );
     answering.join().unwrap();
+}
+
+#[test]
+fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_start() {
+    use crate::daemon::{server::Server, service::ArchiveMode};
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    let startup = Startup::for_test(archive.config(), &archive.root);
+    let spool = startup
+        .engine
+        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let previous = spool_files(&spool);
+    let new_spool = || {
+        let new: Vec<_> = spool_files(&spool)
+            .into_iter()
+            .filter(|path| !previous.contains(path))
+            .collect();
+        let [path] = new.as_slice() else {
+            panic!("expected one new hook segment, got {new:?}");
+        };
+        std::fs::read_to_string(path).unwrap()
+    };
+    let session = polylogue_testkit::session(1);
+    let payload =
+        json!({"session_id":session.native(), "cwd":"/home/op/morrow", "source":"startup"});
+    assert_eq!(
+        run_event(
+            Harness::ClaudeCode,
+            "SessionStart",
+            payload.clone(),
+            &startup,
+            Instant::now() + CONTEXT_BUDGET,
+            |_, _, _| panic!("no context to emit")
+        ),
+        ExitCode::SUCCESS
+    );
+    let mut runtime =
+        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
+            .unwrap();
+    let mut server = Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
+    runtime
+        .daemon
+        .status
+        .wait_for(Instant::now() + Duration::from_secs(5), |status| {
+            status.passes > 0 && !status.busy
+        })
+        .expect("the first capture finished");
+    let status = crate::protocol::into_value(crate::test_daemon::call(
+        &runtime.daemon,
+        "status",
+        json!({"wait":"5s"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        status["session_starts_without_context"],
+        json!({
+            "since":"2026-10-07T10:00:00Z", "causes":{"daemon_unreachable":1}
+        })
+    );
+    let rows = crate::protocol::into_value(crate::test_answers::listing(crate::test_daemon::call(
+        &runtime.daemon,
+        "rows",
+        json!({"selection":"events where kind:hook_session_context", "fields":["data", "session"]}),
+    )))
+    .unwrap();
+    assert_eq!(rows["count"], 1, "{rows}");
+    assert_eq!(rows["rows"][0]["session"], session.to_string());
+    let data = &rows["rows"][0]["data"];
+    assert_eq!(data["outcome"], "not_given");
+    assert_eq!(data["cause"], "daemon_unreachable");
+    assert_eq!(data["cwd"], "/home/op/morrow");
+    assert!(
+        data["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("the daemon is not running (")
+    );
+    for (reference, expected) in [
+        (
+            "claude-code:absent",
+            "session claude-code:absent is not in the archive (yet)",
+        ),
+        (
+            "https://chatgpt.com/c/absent",
+            "session chatgpt:absent is not in the archive (yet); capture it with `polylogue import chatgpt`",
+        ),
+    ] {
+        let reply = respond(
+            Harness::ClaudeCode,
+            "UserPromptSubmit",
+            &json!({"session_id":session.native(), "prompt":reference}),
+            &startup,
+            Instant::now() + CONTEXT_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(reply.text, expected);
+    }
+    let mut text = String::new();
+    assert_eq!(
+        run_event(
+            Harness::Hermes,
+            "pre_llm_call",
+            json!({"session_id":"starting", "extra":{"is_first_turn":true,"user_message":"claude-code:absent"}}),
+            &startup,
+            Instant::now() + CONTEXT_BUDGET,
+            |_, _, context| {
+                text = context.into();
+                true
+            }
+        ),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        text,
+        "session claude-code:absent is not in the archive (yet)"
+    );
+    let text = new_spool();
+    let starts: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["provider"] == "hermes" && line["event"] == "SessionContext")
+        .collect();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0]["payload"],
+        json!({"outcome":"not_given", "cause":"directory", "detail":"the hook payload names no working directory"})
+    );
+    assert_eq!(
+        context(
+            &startup,
+            Ask::SessionStart {
+                cwd: "/home/op/morrow".into(),
+                session: Some(session.clone()),
+                source: StartSource::Startup,
+            },
+            Some(1),
+            Instant::now() + CONTEXT_BUDGET
+        ),
+        None
+    );
+    let text = new_spool();
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(last["event"], "SessionContext");
+    assert_eq!(last["payload"]["outcome"], "not_given");
+    assert_eq!(last["payload"]["cause"], "refusal");
+    let mut config = archive.config();
+    config.clock = polylogue_model::WallClock::fixed("2026-10-07T10:00:01Z".parse().unwrap());
+    let startup = Startup::for_test(config, &archive.root);
+    let mut text = String::new();
+    assert_eq!(
+        run_event(
+            Harness::ClaudeCode,
+            "SessionStart",
+            payload.clone(),
+            &startup,
+            Instant::now() + CONTEXT_BUDGET,
+            |_, _, context| {
+                text = context.into();
+                true
+            }
+        ),
+        ExitCode::SUCCESS
+    );
+    assert!(
+        text.contains("Polylogue brief for /home/op/morrow"),
+        "{text}"
+    );
+    server.shutdown().unwrap();
+    runtime.shutdown().unwrap();
+    let mut runtime =
+        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
+            .unwrap();
+    runtime
+        .daemon
+        .status
+        .wait_for(Instant::now() + Duration::from_secs(5), |status| {
+            status.passes > 0 && !status.busy
+        })
+        .expect("the first capture finished");
+    let status = crate::protocol::into_value(crate::test_daemon::call(
+        &runtime.daemon,
+        "status",
+        json!({"wait":"5s"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        status["session_starts_without_context"],
+        json!({"since":null, "causes":{}})
+    );
+    runtime.shutdown().unwrap();
+    let mut config = archive.config();
+    config.clock =
+        polylogue_model::WallClock::fixed("2026-10-07T10:00:01.000000001Z".parse().unwrap());
+    let startup = Startup::for_test(config, &archive.root);
+    let mut text = String::new();
+    assert_eq!(
+        run_event(
+            Harness::ClaudeCode,
+            "SessionStart",
+            payload,
+            &startup,
+            Instant::now(),
+            |_, _, context| {
+                text = context.into();
+                true
+            }
+        ),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(text, TIMEOUT_NOTICE);
+    let mut runtime =
+        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
+            .unwrap();
+    runtime
+        .daemon
+        .status
+        .wait_for(Instant::now() + Duration::from_secs(5), |status| {
+            status.passes > 0 && !status.busy
+        })
+        .expect("the first capture finished");
+    let status = crate::protocol::into_value(crate::test_daemon::call(
+        &runtime.daemon,
+        "status",
+        json!({"wait":"5s"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        status["session_starts_without_context"],
+        json!({"since":"2026-10-07T10:00:01.000000001Z", "causes":{"timeout":1}})
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_session_start_names_a_wrong_archive_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let startup = Startup::for_test(
+        crate::test_daemon::engine_config(dir.path().join("home")),
+        &dir.path().join("absent"),
+    );
+    assert_eq!(
+        respond(
+            Harness::Codex,
+            "SessionStart",
+            &json!({"session_id":"s1", "cwd":"/home/op/morrow"}),
+            &startup,
+            Instant::now() + CONTEXT_BUDGET
+        ),
+        None
+    );
+    let spool = startup
+        .engine
+        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let path = one_spool_file(&spool);
+    let text = std::fs::read_to_string(path).unwrap();
+    let record: Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(record["event"], "SessionContext");
+    assert_eq!(record["payload"]["cause"], "archive_path");
+    assert_eq!(
+        record["payload"]["detail"],
+        format!(
+            "no archive at {}; check the archive path",
+            startup.config.archive.display()
+        )
+    );
+}
+
+#[test]
+fn a_failed_spool_write_leaves_the_harness_running() {
+    use crate::daemon::{server::Server, service::ArchiveMode};
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    let mut runtime =
+        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
+            .unwrap();
+    let mut server = Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
+    let startup = Startup::for_test(
+        crate::test_daemon::engine_config(archive.dir.path().join("blocked-home")),
+        &archive.root,
+    );
+    let spool = startup
+        .engine
+        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    std::fs::create_dir_all(spool.parent().unwrap()).unwrap();
+    std::fs::write(&spool, "synthetic unwritable spool").unwrap();
+    assert_eq!(
+        run_event(
+            Harness::Codex,
+            "SessionStart",
+            json!({"session_id":"s1", "cwd":"/home/op/morrow"}),
+            &startup,
+            Instant::now() + CONTEXT_BUDGET,
+            |_, _, _| panic!("no context to emit after a failed spool write")
+        ),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        std::fs::read_to_string(spool).unwrap(),
+        "synthetic unwritable spool"
+    );
+    server.shutdown().unwrap();
+    runtime.shutdown().unwrap();
 }

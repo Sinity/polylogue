@@ -1,5 +1,6 @@
 //! Opening the archive and owning application workers.
 use super::{Daemon, ModeState, acts};
+use crate::daemon::lifecycle::{Phase, Progress};
 use polylogue_engine::{Config, Engine, Lifetime, LoopStatus, RunSummary, SharedLoopStatus};
 use polylogue_store::{Archive, ReadPool, WriterSender};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,14 +23,15 @@ pub struct Runtime {
     live_events: Option<JoinHandle<std::io::Result<()>>>,
     /// Records hosted-connection outcomes and runs resumes.
     acts: Option<JoinHandle<()>>,
-    completion: Option<crate::completion_catalog::publisher::Publisher>,
     scope: Option<crate::daemon::scope::ScopeWorker>,
-    completion_scope: Option<polylogue_store::ScopeInvalidation>,
     pub(super) engine: Option<JoinHandle<(std::io::Result<()>, Engine)>>,
+    storage: Option<(polylogue_store::cancellation::Cancellation, JoinHandle<()>)>,
     lock: Option<polylogue_store::ArchiveLock>,
     pub(super) worker_events: tokio::sync::watch::Sender<Option<&'static str>>,
     /// Set once by a loop run until idle, when it ends.
     idle: Arc<tokio::sync::watch::Sender<Option<RunSummary>>>,
+    /// Where opening and stopping steps are reported.
+    pub(crate) progress: Progress,
 }
 
 impl Runtime {
@@ -132,26 +134,21 @@ impl Runtime {
         if self.acts.as_ref().is_some_and(JoinHandle::is_finished) {
             return Some("acts worker terminated");
         }
-        self.completion
-            .as_ref()
-            .and_then(|worker| worker.worker_failure())
+        None
     }
 
     pub fn shutdown(&mut self) -> std::io::Result<()> {
         self.stop_accepting();
+        let mut steps = self.progress.steps(Phase::Stopping);
         // Transports have stopped; queued requests are refused and running
         // ones end (the closed reader pool ends any still waiting for a read).
         // Work that ignores its cancellation is left behind after the bound,
         // so a stop never hangs on it.
-        let started = self.engine.as_ref().map(|_| Instant::now());
-        let running = self.daemon.requests.wait(STOP_WAIT);
-        if let Some(started) = started {
-            polylogue_store::log!(
-                info,
-                "shutdown request drain finished in {:?}",
-                started.elapsed()
-            );
+        // A second call (from drop, after the stop) has nothing left to report.
+        if self.lock.is_some() {
+            steps.next("waiting for running requests");
         }
+        let running = self.daemon.requests.wait(STOP_WAIT);
         if running > 0 {
             polylogue_store::log!(
                 warning,
@@ -160,22 +157,18 @@ impl Runtime {
             );
         }
         let mut failure = None;
-        if let Some(completion) = self.completion.as_mut()
-            && let Err(error) = completion.shutdown()
-        {
-            failure = Some(error);
-        }
-        self.completion.take();
-        if let Some(scope) = self.scope.as_mut()
-            && let Err(error) = scope.shutdown()
-        {
-            failure.get_or_insert(error);
+        if let Some(scope) = self.scope.as_mut() {
+            steps.next("scope worker");
+            if let Err(error) = scope.shutdown() {
+                failure.get_or_insert(error);
+            }
         }
         self.scope.take();
         if let Some(stop) = self.live_events_stop.take() {
             let _ = stop.send(());
         }
         if let Some(worker) = self.live_events.take() {
+            steps.next("live event worker");
             let result = worker
                 .join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("live event worker panicked")));
@@ -184,12 +177,14 @@ impl Runtime {
             }
         }
         if let Some(worker) = self.acts.take() {
+            steps.next("acts worker");
             self.daemon.acts.stop_reports();
             if worker.join().is_err() {
                 failure.get_or_insert_with(|| std::io::Error::other("acts worker panicked"));
             }
         }
         if let Some(signals) = self.signals.take() {
+            steps.next("signal worker");
             let result = signals
                 .join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("signal worker panicked")));
@@ -198,28 +193,31 @@ impl Runtime {
             }
         }
         if let Some(engine) = self.engine.take() {
-            let started = Instant::now();
-            polylogue_store::log!(info, "shutdown engine drain started");
+            steps.next("engine drain");
             match engine.join() {
                 Ok((result, engine)) => {
                     if let Err(error) = result {
                         failure.get_or_insert(error);
                     }
                     // Engine owns the writer. Its final acknowledgments precede close.
+                    steps.next("writer drain");
                     drop(engine);
                 }
                 Err(_) => {
                     failure.get_or_insert_with(|| std::io::Error::other("loop thread panicked"));
                 }
             }
-            polylogue_store::log!(
-                info,
-                "shutdown engine drain finished in {:?}",
-                started.elapsed()
-            );
         }
+        if let Some((stop, watcher)) = self.storage.take() {
+            // A write already handed over can fail its sync during the drain.
+            steps.next("storage watcher");
+            stop.cancel();
+            if watcher.join().is_err() {
+                failure.get_or_insert_with(|| std::io::Error::other("storage watcher panicked"));
+            }
+        }
+        steps.finish();
         self.daemon.reads.close();
-        self.completion_scope.take();
         self.lock.take();
         failure.map_or(Ok(()), Err)
     }
@@ -250,17 +248,6 @@ pub enum ArchiveMode {
     },
 }
 
-impl ArchiveMode {
-    pub(crate) fn needs_engine(&self) -> bool {
-        match self {
-            Self::Standalone => true,
-            #[cfg(feature = "sinex")]
-            Self::Primary => true,
-            Self::Blocked { .. } => false,
-        }
-    }
-}
-
 /// Primary mode is not built in this version (`docs/primary-mode.md`).
 #[cfg(feature = "sinex")]
 fn primary_not_built() -> std::io::Error {
@@ -279,24 +266,18 @@ pub fn start(
     config: Config,
     mode: ArchiveMode,
     lifetime: Lifetime,
-    stopped_attempt: Option<polylogue_model::batch::StoppedAttempt>,
+    progress: &Progress,
 ) -> std::io::Result<Runtime> {
+    let mut steps = progress.steps(Phase::Opening);
+    steps.next("opening the archive");
     let root = deployment.archive.as_path();
     if let Some(stopped) = crate::daemon::storage_stop::this_boot(&deployment.paths, root) {
         return Err(std::io::Error::other(stopped));
     }
-    let completion_path = deployment.paths.completion_catalog(root);
     let to_io = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
-    let pointer = polylogue_store::completion::CatalogPointer::new(completion_path.clone());
-    let invalidate = move || pointer.invalidate();
     let budget = config.memory_budget;
     let config = config.with_memory_budget(budget);
     let settings = config.clone();
-    let attempt = || {
-        stopped_attempt.ok_or_else(|| {
-            std::io::Error::other("the executable identity is required to start the Engine")
-        })
-    };
     // An archive recorded as primary is refused before anything opens it,
     // so it is left as it was.
     #[cfg(feature = "sinex")]
@@ -305,34 +286,33 @@ pub fn start(
     {
         return Err(primary_not_built());
     }
-    let (archive, lock, mode, engine, completion_scope) = match mode {
+    let (archive, lock, mode, engine) = match mode {
         ArchiveMode::Standalone => {
-            let attempt = attempt()?;
-            let (archive, lock, scope) = Archive::open_or_create_with_invalidator(root, invalidate)
-                .map_err(std::io::Error::other)?;
+            let (archive, lock) = Archive::open_for_serving(root).map_err(std::io::Error::other)?;
             let archive = archive.with_memory_budget(settings.memory_budget);
-            let engine = Engine::new(config, archive.clone(), attempt).map_err(|e| to_io(&e))?;
-            (archive, lock, ModeState::Standalone, Some(engine), scope)
+            steps.next("starting the writer");
+            let engine = Engine::new(config, archive.clone()).map_err(|e| to_io(&e))?;
+            (archive, lock, ModeState::Standalone, Some(engine))
         }
         ArchiveMode::Blocked {
             configured,
             path,
             error,
         } => {
-            let (archive, lock, scope) = Archive::open_blocked_with_invalidator(root, invalidate)
-                .map_err(std::io::Error::other)?;
+            let (archive, lock) = Archive::open_blocked(root).map_err(std::io::Error::other)?;
             let archive = archive.with_memory_budget(settings.memory_budget);
             let state = ModeState::Blocked {
                 configured,
                 path,
                 error,
             };
-            (archive, lock, state, None, scope)
+            (archive, lock, state, None)
         }
         #[cfg(feature = "sinex")]
         ArchiveMode::Primary => return Err(primary_not_built()),
     };
     let mut engine = engine;
+    steps.next("opening the readers");
     let writes = engine.as_ref().map(Engine::writer);
     let per_reader = settings
         .reader_memory_per_connection()
@@ -358,7 +338,6 @@ pub fn start(
         archive,
         reads,
         requests: Default::default(),
-        completion_path,
         callers: crate::hook::open_calls::OpenCalls::new(
             settings.spool_dir(polylogue_sources::hook_spool::ORIGIN),
         ),
@@ -385,6 +364,7 @@ pub fn start(
         mode,
         loop_tx: Mutex::new(tx.clone()),
         status: Arc::clone(&status),
+        captures_sources: settings.reads_sources && engine.is_some(),
         started: Instant::now(),
         signals: Mutex::new(serde_json::Value::Null),
         idle_gate: crate::daemon::schema::IdleGate::default(),
@@ -397,7 +377,8 @@ pub fn start(
     };
     // Hosted sessions outlive a daemon restart: their hosts, or Codex's
     // app-server, kept them running; connect to each again.
-    daemon.acts.reattach();
+    steps.next("reattaching hosted sessions");
+    acts::recover_host_submissions(&daemon);
     // Messages and notices left pending raise their running sessions' mailbox
     // flags; those to sessions no longer running are closed.
     acts::finish_ended(&daemon, daemon.config.requests.now().unix_ms(), true);
@@ -408,49 +389,24 @@ pub fn start(
         live_events_stop: None,
         live_events: None,
         acts: Some(acts_worker),
-        completion: None,
         scope: None,
-        completion_scope: Some(completion_scope),
         engine: None,
+        storage: None,
         lock: Some(lock),
         worker_events: tokio::sync::watch::channel(None).0,
         idle: Arc::new(tokio::sync::watch::channel(None).0),
+        progress: progress.clone(),
     };
-    // Subscribe before the initial snapshot or starting the ingest loop.
-    let completion_commits = runtime
-        .daemon
-        .writes
-        .as_ref()
-        .map(WriterSender::completion_commits);
-    // The first status snapshot is read before any request is served, so
-    // status says it is warming only while no index can be read yet.
-    let commits_read = runtime
-        .daemon
-        .writes
-        .as_ref()
-        .map_or(0, WriterSender::commits_made);
-    if let Ok(reader) = runtime.daemon.reads.reader() {
-        runtime
-            .daemon
-            .status_snapshot
-            .refresh(&runtime.daemon, &reader, commits_read);
-    }
+    steps.next("starting the scope worker");
     runtime.scope = Some(crate::daemon::scope::ScopeWorker::start(
         Arc::clone(&runtime.daemon),
         runtime
             .daemon
             .writes
             .as_ref()
-            .map(WriterSender::completion_commits),
+            .map(WriterSender::content_and_authored_commits),
         runtime.worker_events.clone(),
     )?);
-    if !runtime.daemon.mode.blocked() {
-        runtime.completion = Some(crate::completion_catalog::publisher::Publisher::start(
-            Arc::clone(&runtime.daemon),
-            completion_commits,
-            runtime.worker_events.clone(),
-        )?);
-    }
     let Some(mut engine) = engine.take() else {
         // Without a loop (writes paused) there is no work to wait for.
         if lifetime == Lifetime::UntilIdle {
@@ -461,10 +417,15 @@ pub fn start(
     // A failed register sync stops the writer; the daemon then stops too,
     // with its storage exit code.
     let storage_events = runtime.worker_events.clone();
-    polylogue_model::spawn_named("polylogue-storage", move || {
-        polylogue_store::storage_failure::wait();
-        storage_events.send_replace(Some("the register failed a disk sync"));
+    let storage_stop = polylogue_store::cancellation::Cancellation::default();
+    let stopped = storage_stop.clone();
+    let storage = polylogue_model::spawn_named("polylogue-storage", move || {
+        if polylogue_store::storage_failure::wait(&stopped).is_some() {
+            storage_events.send_replace(Some("the register failed a disk sync"));
+        }
     })?;
+    runtime.storage = Some((storage_stop, storage));
+    steps.next("starting the loop and watching its sources");
     let (ready, wait) = sync_channel(1);
     let worker_events = runtime.worker_events.clone();
     let idle = Arc::clone(&runtime.idle);
@@ -500,6 +461,7 @@ pub fn start(
     wait.recv()
         .map_err(|_| std::io::Error::other("loop thread exited during startup"))?
         .map_err(std::io::Error::other)?;
+    steps.next("starting the signal and live event workers");
     runtime.start_signals()?;
     let (stop, stopped) = channel();
     runtime.live_events_stop = Some(stop);

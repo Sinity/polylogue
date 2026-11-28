@@ -4,6 +4,30 @@ use crate::{
     bundle::fragments::seek::{SourceTextBody, SourceTextPiece, SourceTextPosition, TextField},
 };
 
+#[test]
+fn run_outcomes_keep_their_tagged_wire_shape() {
+    let cases = [
+        (RunOutcome::Ok, r#"{"state":"ok"}"#),
+        (
+            RunOutcome::Error {
+                kind: "query".into(),
+            },
+            r#"{"state":"error","kind":"query"}"#,
+        ),
+    ];
+    for (outcome, wire) in cases {
+        assert_eq!(serde_json::to_string(&outcome).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<RunOutcome>(wire).unwrap(), outcome);
+    }
+    for wire in [
+        r#"{"state":"pending"}"#,
+        r#"{"state":"error"}"#,
+        r#"{"state":"error","kind":"query","extra":true}"#,
+    ] {
+        assert!(serde_json::from_str::<RunOutcome>(wire).is_err(), "{wire}");
+    }
+}
+
 fn resolved() -> NormalizedReadSpan {
     let original = Reference::parse("span:message:codex:synthetic#c=1-3").unwrap();
     NormalizedReadSpan::new(
@@ -61,7 +85,12 @@ fn normalized_span_round_trips_without_copying_source() {
             .as_object_mut()
             .unwrap()
             .insert(field.into(), serde_json::json!("untrusted copied value"));
-        assert!(serde_json::from_value::<NormalizedReadSpan>(copied).is_err());
+        assert_eq!(
+            serde_json::from_value::<NormalizedReadSpan>(copied)
+                .unwrap_err()
+                .to_string(),
+            format!("unknown field `{field}`, expected one of `origin`, `version`, `seek`")
+        );
     }
 }
 
@@ -113,7 +142,12 @@ fn fragment_binding_keeps_membership_without_seek() {
         .as_object_mut()
         .unwrap()
         .insert("seek".into(), serde_json::json!({"start":0,"end":0}));
-    assert!(serde_json::from_value::<ReadSpanBinding>(invented).is_err());
+    assert_eq!(
+        serde_json::from_value::<ReadSpanBinding>(invented)
+            .unwrap_err()
+            .to_string(),
+        "unknown field `seek`, expected one of `origin`, `version`, `membership`"
+    );
 }
 
 #[test]
@@ -123,7 +157,7 @@ fn absent_here_and_seen_options_preserve_the_recorded_execution_shape() {
         "why":false,"ranking_identity":null,
     });
     let decoded: super::QueryExecutionOptions = serde_json::from_value(original.clone()).unwrap();
-    assert!(decoded.here.is_none());
-    assert!(decoded.seen_marks_of.is_none());
+    assert_eq!(decoded.here, None);
+    assert_eq!(decoded.seen_marks_of, None);
     assert_eq!(serde_json::to_value(decoded).unwrap(), original);
 }

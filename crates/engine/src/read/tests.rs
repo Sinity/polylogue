@@ -53,18 +53,11 @@ fn stored_bytes_are_opened_at_their_first_read() {
 }
 
 #[test]
-fn detects_a_changed_tail() {
+fn reads_the_selected_file_range() {
     let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join("f");
-    std::fs::write(&p, b"hello world\nmore\n").unwrap();
-    assert!(tail_intact(&p, 12, b"world\n").unwrap());
-    assert!(!tail_intact(&p, 12, b"WORLD\n").unwrap());
-    assert_eq!(read_range(&p, 6, 11).unwrap(), b"world");
-    assert_eq!(tail_of(b"abc"), b"abc");
-    // Longer than the tail: only the last 4096 bytes are kept.
-    let long: Vec<u8> = (0..4096 + 5).map(|i| (i % 251) as u8).collect();
-    assert_eq!(tail_of(&long), long[5..].to_vec());
-    assert_eq!(tail_of(&long).len(), 4096);
+    let path = dir.path().join("native");
+    std::fs::write(&path, b"hello world\nmore\n").unwrap();
+    assert_eq!(read_range(&path, 6, 11).unwrap(), b"world");
 }
 
 #[test]
@@ -186,15 +179,16 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
     polylogue_testkit::delete_index(&home.root);
     let (engine, _lock) = crate::import::tests::engine(&home, CHUNK as u64);
     // The pool writes through upkeep: the index is installed empty first.
-    engine.writer.build(Vec::new()).unwrap();
+    polylogue_store::fixture::install_empty_rebuild(&engine.archive, &engine.writer.sender())
+        .unwrap();
     let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
     let mut plans = Vec::new();
     for (path, ..) in &expected {
         let input = engine.location_id(path);
         let reader = engine.reads.reader().unwrap();
-        let progress = reader.input_progress(&input).unwrap().unwrap();
+        let progress = reader.latest_chain(&input).unwrap().unwrap();
         let stored = reader
-            .stored_chain(&input, progress.chain, progress.length)
+            .stored_chain(&input, progress.chain, progress.stored)
             .unwrap();
         plans.push(Plan::stored(
             path.clone(),
@@ -208,7 +202,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
                 chain: progress.chain,
             },
             None,
-            progress.length,
+            progress.stored,
             0,
             Bytes::Import(Arc::new(Mutex::new(Imported::from_chain(
                 stored,
@@ -227,7 +221,6 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
         engine.archive.clone(),
         done,
         crate::pool::ChainSettings {
-            stopped_attempt: engine.stopped_attempt,
             read_memory: engine.config.reader_memory_per_connection().unwrap(),
             yielding: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
@@ -235,7 +228,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
     // Match the scheduler's read-ahead: kept plans are not advanced while
     // their completed jobs release the byte budget and later inputs enter.
     for plan in &mut plans {
-        assert!(pool.submit(plan.next_job(&polylogue_testkit::stopped_attempt())));
+        assert!(pool.submit(plan.next_job()));
     }
     drop(pool);
     engine.writer.flush().unwrap();
@@ -285,13 +278,12 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
         engine.archive.clone(),
         done,
         crate::pool::ChainSettings {
-            stopped_attempt: engine.stopped_attempt,
             read_memory: engine.config.reader_memory_per_connection().unwrap(),
             yielding: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
     );
     for plan in &mut plans {
-        assert!(pool.submit(plan.next_job(&polylogue_testkit::stopped_attempt())));
+        assert!(pool.submit(plan.next_job()));
     }
     drop(pool);
     engine.writer.flush().unwrap();
@@ -368,9 +360,9 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
     for (path, span) in paths.iter().zip(spans) {
         let input = engine.location_id(path);
         let reader = engine.reads.reader().unwrap();
-        let progress = reader.input_progress(&input).unwrap().unwrap();
+        let progress = reader.latest_chain(&input).unwrap().unwrap();
         let stored = reader
-            .stored_chain(&input, progress.chain, progress.length)
+            .stored_chain(&input, progress.chain, progress.stored)
             .unwrap();
         let mut plan = Plan::stored(
             path.clone(),
@@ -384,7 +376,7 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
                 chain: progress.chain,
             },
             None,
-            progress.length,
+            progress.stored,
             0,
             Bytes::Import(Arc::new(Mutex::new(Imported::from_chain(
                 stored,
@@ -393,7 +385,7 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
             span as u64,
             false,
         );
-        jobs.push(plan.next_job(&polylogue_testkit::stopped_attempt()));
+        jobs.push(plan.next_job());
     }
     let [started, queued, waiting] = <[_; 3]>::try_from(jobs).ok().unwrap();
     let (done, received) = channel();
@@ -406,7 +398,6 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
         engine.archive.clone(),
         done,
         crate::pool::ChainSettings {
-            stopped_attempt: engine.stopped_attempt,
             read_memory: engine.config.reader_memory_per_connection().unwrap(),
             yielding: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
@@ -466,14 +457,14 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
     let reads = polylogue_store::ReadPool::open(&engine.archive.reopened()).unwrap();
     let reader = reads.reader().unwrap();
     let input = engine.location_id(&paths[0]);
-    let progress = reader.input_progress(&input).unwrap().unwrap();
-    assert_eq!(progress.parsed_upto, 0);
-    assert!(!progress.parsed);
+    let progress = reader.latest_chain(&input).unwrap().unwrap();
+    assert_eq!(progress.state.parsed_to(), 0);
+    assert!((progress.state == polylogue_model::chain::ChainState::Unparsed));
     let source = reader
-        .stored_chain(&input, progress.chain, progress.length)
+        .stored_chain(&input, progress.chain, progress.stored)
         .unwrap();
     let bytes = source
-        .read_range(&engine.blobs, 0, progress.length)
+        .read_range(&engine.blobs, 0, progress.stored)
         .unwrap();
     let body = "x".repeat(CHUNK);
     let original = polylogue_testkit::claude_user("first-0", "room-0", &body)
@@ -492,7 +483,7 @@ fn source_range_binds_opened_file_and_rejects_swaps() {
     std::fs::write(&path, b"original body").unwrap();
     let metadata = std::fs::metadata(&path).unwrap();
     let facts = polylogue_store::FileFacts::of(&metadata);
-    let (bytes, observed) = read_source_range(&path, 0, facts.size, Some(facts), None).unwrap();
+    let (bytes, observed) = read_source_range(&path, 0, facts.size, Some(facts)).unwrap();
     assert_eq!(bytes, b"original body");
     {
         use polylogue_store::capture_read::{FileSnapshot, FileTime};
@@ -517,73 +508,30 @@ fn source_range_binds_opened_file_and_rejects_swaps() {
     let replacement = dir.path().join("replacement");
     std::fs::write(&replacement, b"different body").unwrap();
     std::fs::rename(replacement, &path).unwrap();
-    assert!(read_source_range(&path, 0, facts.size, Some(facts), None).is_err());
+    assert!(read_source_range(&path, 0, facts.size, Some(facts)).is_err());
 }
 
-/// A file that only grew since its read was planned is read up to the
-/// planned length (docs/capture.md, one file never fails a pass).
 #[test]
-fn source_range_reads_a_grown_file_to_its_sampled_length() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("native");
-    std::fs::write(&path, b"stored line\nplanned line\n").unwrap();
-    let facts = polylogue_store::FileFacts::of(&std::fs::metadata(&path).unwrap());
-    let proven = ProvenTail {
-        end: 12,
-        bytes: b"stored line\n".to_vec(),
-    };
-    {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        file.write_all(b"appended after planning\n").unwrap();
-    }
-    let (bytes, _) = read_source_range(&path, 12, facts.size, Some(facts), Some(&proven)).unwrap();
-    assert_eq!(bytes, b"planned line\n");
-}
-
-/// A same-inode file that changed other than by growing since its read was
-/// planned is refused: shorter, rewritten at the same size, or grown over a
-/// changed tail of what the reader already holds.
-#[test]
-fn source_range_refuses_a_file_changed_other_than_by_growing() {
+fn source_range_refuses_a_file_changed_since_planning() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("native");
     let original = b"stored line\nplanned line\n";
-    let proven = ProvenTail {
-        end: 12,
-        bytes: b"stored line\n".to_vec(),
-    };
-    let rewrites: [&[u8]; 3] = [
+    let rewrites: [&[u8]; 4] = [
         b"stored line\n",
         b"STORED LINE\nplanned line\n",
         b"STORED LINE\nplanned line\nand more after it\n",
+        b"stored line\nplanned line\nand more after it\n",
     ];
     for rewrite in rewrites {
         std::fs::write(&path, original).unwrap();
-        let facts = polylogue_store::FileFacts::of(&std::fs::metadata(&path).unwrap());
-        // Rewritten in place: the same inode, later times.
+        let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(10));
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&path)
-                .unwrap();
-            file.write_all(rewrite).unwrap();
-        }
-        let now = polylogue_store::FileFacts::of(&std::fs::metadata(&path).unwrap());
+        std::fs::write(&path, rewrite).unwrap();
+        let now = FileFacts::of(&std::fs::metadata(&path).unwrap());
         assert_eq!(now.inode, facts.inode);
-        let refused = read_source_range(&path, 12, facts.size, Some(facts), Some(&proven))
-            .expect_err("a file changed other than by growing is refused");
-        assert!(
-            crate::EngineError::from(refused).source_changed(),
-            "{}",
-            String::from_utf8_lossy(rewrite)
-        );
+        let refused = read_source_range(&path, 12, facts.size, Some(facts))
+            .expect_err("a changed source must be compared again");
+        assert!(crate::EngineError::from(refused).source_changed());
     }
 }
 
@@ -618,7 +566,7 @@ fn new_empty_file_has_body_and_eof_without_progress() {
         !plan.finished(),
         "an unrecorded observation is still local capture work"
     );
-    let mut job = plan.next_job(&polylogue_testkit::stopped_attempt());
+    let mut job = plan.next_job();
     assert_eq!(job.store_from, Some(0));
     let mut context = engine.source_read_context(
         &path,
@@ -646,9 +594,9 @@ fn new_empty_file_has_body_and_eof_without_progress() {
     let hash = hashed_blobs::Hash(*blake3::hash(b"").as_bytes());
     assert_eq!(engine.blobs.extent(&hash).unwrap().decoded_len, 0);
     let reader = engine.reads.reader().unwrap();
-    let progress = reader.input_progress(&input.id).unwrap().unwrap();
-    assert_eq!(progress.length, 0);
-    assert!(!progress.parsed);
+    let progress = reader.latest_chain(&input.id).unwrap().unwrap();
+    assert_eq!(progress.stored, 0);
+    assert!((progress.state == polylogue_model::chain::ChainState::Unparsed));
 }
 
 #[test]
@@ -681,17 +629,17 @@ fn malformed_middle_is_unreadable_and_later_facts_stay() {
             )
             .unwrap()
             .unwrap();
-        let progress = reader.input_progress(&known.input_id).unwrap().unwrap();
-        assert_eq!(progress.length, bytes.len() as u64);
-        assert_eq!(progress.parsed_upto, bytes.len() as u64);
-        assert!(progress.parsed);
+        let progress = reader.latest_chain(&known.input_id).unwrap().unwrap();
+        assert_eq!(progress.stored, bytes.len() as u64);
+        assert_eq!(progress.state.parsed_to(), bytes.len() as u64);
+        assert!((progress.state != polylogue_model::chain::ChainState::Unparsed));
         assert_eq!(
             reader
                 .stored_range(
                     &known.input_id,
                     progress.chain,
                     0,
-                    progress.length,
+                    progress.stored,
                     &engine.blobs
                 )
                 .unwrap(),
@@ -700,16 +648,10 @@ fn malformed_middle_is_unreadable_and_later_facts_stay() {
         let version = polylogue_sources::origin::by_name("claude-code")
             .unwrap()
             .parse_version();
-        let checkpoint = reader
-            .parser_checkpoint(&known.input_id, progress.chain, &version)
-            .unwrap()
-            .unwrap();
-        assert!(
-            checkpoint
-                .checkpoint
-                .unwrap()
-                .matches(&version, bytes.len() as u64)
-        );
+        let state = reader.chain_state(&known.input_id, progress.chain).unwrap();
+        assert_eq!(state.version(), Some(version.as_str()));
+        assert_eq!(state.parsed_to(), bytes.len() as u64);
+        assert!(state.resume().is_some());
         let session = polylogue_model::SessionId::parse("claude-code:raw-error").unwrap();
         assert_eq!(
             reader
@@ -729,7 +671,10 @@ fn malformed_middle_is_unreadable_and_later_facts_stay() {
         }
         commit = Some(current);
         drop(reader);
-        assert_eq!(home.count("SELECT sum(records) AS n FROM parse_state"), 3);
+        assert_eq!(
+            home.count("SELECT sum(used+skipped+unreadable) AS n FROM parse_state"),
+            3
+        );
         assert_eq!(
             home.count("SELECT sum(unreadable) AS n FROM parse_state"),
             1
@@ -759,7 +704,9 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
         let (mut engine, lock) = crate::import::tests::engine(&home, first.len() as u64);
         fault::clear();
         // The real pool failure boundary is before provider parsing and after
-        // byte preparation. Reopen retries that same failing parser boundary.
+        // byte preparation. The failure stands at the stored length, so a
+        // reopen reads nothing of the chain again (docs/archive.md, parse
+        // versions).
         fault::arm(
             "parse",
             &home.file("failed.jsonl").to_string_lossy(),
@@ -770,12 +717,17 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
         let result = engine.run_pass();
         fault::clear();
         let pass = result.unwrap();
-        assert!(
-            pass.errors
-                .iter()
-                .any(|error| error.to_string().contains("injected panic at parse")),
-            "attempt {attempt}: {pass:?}"
-        );
+        if attempt == 0 {
+            assert!(
+                pass.errors
+                    .iter()
+                    .any(|error| error.to_string().contains("injected panic at parse")),
+                "attempt {attempt}: {pass:?}"
+            );
+        } else {
+            assert!(pass.errors.is_empty(), "attempt {attempt}: {pass:?}");
+            assert_eq!(pass.bytes_read, 0, "attempt {attempt}: {pass:?}");
+        }
         if attempt == 1 {
             assert_eq!(pass.bytes_stored, 0);
         }
@@ -787,18 +739,20 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
             )
             .unwrap()
             .unwrap();
-        let progress = reader.input_progress(&known.input_id).unwrap().unwrap();
-        assert_eq!(progress.length, bytes.len() as u64);
-        assert_eq!(progress.parsed_upto, first.len() as u64);
-        assert!(progress.parsed, "the valid prefix keeps its reading");
-        assert!(!progress.waiting);
+        let progress = reader.latest_chain(&known.input_id).unwrap().unwrap();
+        assert_eq!(progress.stored, bytes.len() as u64);
+        assert_eq!(progress.state.parsed_to(), first.len() as u64);
+        assert!(
+            (progress.state != polylogue_model::chain::ChainState::Unparsed),
+            "the valid prefix keeps its reading"
+        );
         assert_eq!(
             reader
                 .stored_range(
                     &known.input_id,
                     progress.chain,
                     0,
-                    progress.length,
+                    progress.stored,
                     &engine.blobs
                 )
                 .unwrap(),
@@ -807,18 +761,13 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
         let version = polylogue_sources::origin::by_name("claude-code")
             .unwrap()
             .parse_version();
-        let checkpoint = reader
-            .parser_checkpoint(&known.input_id, progress.chain, &version)
-            .unwrap()
-            .unwrap();
-        assert_eq!(checkpoint.parsed_upto, first.len() as u64);
-        assert!(
-            checkpoint
-                .checkpoint
-                .as_ref()
-                .unwrap()
-                .matches(&version, first.len() as u64)
-        );
+        let checkpoint = reader.chain_state(&known.input_id, progress.chain).unwrap();
+        assert_eq!(checkpoint.version(), Some(version.as_str()));
+        assert_eq!(checkpoint.parsed_to(), first.len() as u64);
+        assert!(matches!(
+            checkpoint,
+            polylogue_model::chain::ChainState::Failed { .. }
+        ));
         if let Some(previous) = &kept_checkpoint {
             assert_eq!(&checkpoint, previous);
         }
@@ -852,13 +801,16 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
             polylogue_store::wire_shapes::CoverageStatus::Failed
         );
         drop(reader);
-        assert_eq!(home.count("SELECT sum(records) AS n FROM parse_state"), 1);
+        assert_eq!(
+            home.count("SELECT sum(used+skipped+unreadable) AS n FROM parse_state"),
+            1
+        );
         assert_eq!(
             home.count("SELECT sum(unreadable) AS n FROM parse_state"),
             0
         );
         assert_eq!(
-            home.count("SELECT count(*) AS n FROM parse_state WHERE status='failed' AND reason LIKE '%injected panic at parse%'"),
+            home.count("SELECT count(*) AS n FROM parse_state WHERE state='failed' AND failure_detail LIKE '%injected panic at parse%'"),
             1
         );
         drop(engine);

@@ -3,6 +3,8 @@
 //! and spilled as zstd-compressed runs; a k-way merge reads the runs
 //! forward in key order. Memory is the budget plus one reader per run
 //! merged, whatever the number of records.
+use polylogue_model::BlobHash;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -47,17 +49,17 @@ fn read_varint(r: &mut dyn Read) -> io::Result<Option<u64>> {
 }
 
 /// A sequential, compressed record file.
-pub(crate) struct RecordWriter(zstd::stream::write::Encoder<'static, BufWriter<File>>);
+struct RecordWriter<W: Write>(zstd::stream::write::Encoder<'static, BufWriter<W>>);
 
-impl RecordWriter {
-    pub(crate) fn create(path: &Path) -> io::Result<Self> {
-        let file = BufWriter::with_capacity(1 << 20, File::create(path)?);
+impl<W: Write> RecordWriter<W> {
+    fn new(output: W) -> io::Result<Self> {
+        let file = BufWriter::with_capacity(1 << 20, output);
         let mut encoder = zstd::stream::write::Encoder::new(file, 1)?;
         encoder.window_log(WINDOW_LOG)?;
         Ok(Self(encoder))
     }
 
-    pub(crate) fn record(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
+    fn record(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
         let mut head = Vec::with_capacity(20);
         put_varint(&mut head, key.len() as u64);
         put_varint(&mut head, value.len() as u64);
@@ -66,8 +68,65 @@ impl RecordWriter {
         self.0.write_all(value)
     }
 
-    pub(crate) fn finish(self) -> io::Result<()> {
-        self.0.finish()?.flush()
+    fn finish(self) -> io::Result<W> {
+        let mut output = self.0.finish()?;
+        output.flush()?;
+        Ok(output.into_parts().0)
+    }
+}
+
+/// The compressed bytes of a run retained for a later rebuild attempt.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunChecksum {
+    pub(crate) length: u64,
+    pub(crate) hash: BlobHash,
+}
+
+impl RunChecksum {
+    pub(crate) fn matches(
+        &self,
+        path: &Path,
+        stop: &crate::cancellation::Cancellation,
+    ) -> crate::Result<bool> {
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != self.length {
+            return Ok(false);
+        }
+        let mut buffer = [0; FILE_BUFFER];
+        let mut hash = blake3::Hasher::new();
+        loop {
+            stop.check()?;
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                return Ok(hash.finalize().as_bytes() == &self.hash.0);
+            }
+            hash.update(&buffer[..n]);
+        }
+    }
+}
+
+struct ChecksummedFile {
+    file: File,
+    hash: blake3::Hasher,
+    length: u64,
+}
+
+impl Write for ChecksummedFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        self.hash.update(&bytes[..written]);
+        self.length += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
@@ -117,6 +176,7 @@ pub(crate) struct Sorter {
     /// (offset, key length, value length) of each buffered record.
     index: Vec<(usize, u32, u32)>,
     runs: Vec<PathBuf>,
+    checksums: Option<Vec<RunChecksum>>,
 }
 
 impl Sorter {
@@ -128,6 +188,14 @@ impl Sorter {
             arena: Vec::new(),
             index: Vec::new(),
             runs: Vec::new(),
+            checksums: None,
+        }
+    }
+
+    pub(crate) fn with_checksums(dir: &Path, name: String, budget: usize) -> Self {
+        Self {
+            checksums: Some(Vec::new()),
+            ..Self::new(dir, name, budget)
         }
     }
 
@@ -153,12 +221,24 @@ impl Sorter {
         let path = self
             .dir
             .join(format!("{}-{:05}.run", self.name, self.runs.len()));
-        let mut w = RecordWriter::create(&path)?;
-        for &(at, k, v) in &self.index {
-            let (k, v) = (k as usize, v as usize);
-            w.record(&arena[at..at + k], &arena[at + k..at + k + v])?;
+        let file = File::create(&path)?;
+        if let Some(checksums) = &mut self.checksums {
+            let file = write_run(
+                ChecksummedFile {
+                    file,
+                    hash: blake3::Hasher::new(),
+                    length: 0,
+                },
+                arena,
+                &self.index,
+            )?;
+            checksums.push(RunChecksum {
+                length: file.length,
+                hash: BlobHash(*file.hash.finalize().as_bytes()),
+            });
+        } else {
+            write_run(file, arena, &self.index)?;
         }
-        w.finish()?;
         self.runs.push(path);
         self.arena.clear();
         self.index.clear();
@@ -170,6 +250,24 @@ impl Sorter {
         self.spill()?;
         Ok(self.runs)
     }
+
+    pub(crate) fn finish_with_checksums(mut self) -> io::Result<Vec<(PathBuf, RunChecksum)>> {
+        self.spill()?;
+        let checksums = self
+            .checksums
+            .ok_or_else(|| io::Error::other("the sorter did not record checksums"))?;
+        debug_assert_eq!(self.runs.len(), checksums.len());
+        Ok(self.runs.into_iter().zip(checksums).collect())
+    }
+}
+
+fn write_run<W: Write>(output: W, arena: &[u8], index: &[(usize, u32, u32)]) -> io::Result<W> {
+    let mut writer = RecordWriter::new(output)?;
+    for &(at, key, value) in index {
+        let (key, value) = (key as usize, value as usize);
+        writer.record(&arena[at..at + key], &arena[at + key..at + key + value])?;
+    }
+    writer.finish()
 }
 
 /// K-way merge over sorted runs. Equal keys come out in run order.
@@ -198,7 +296,7 @@ impl Merger {
                 MERGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             let mut merged = Merger::open(group.clone(), dir, memory)?;
-            let mut w = RecordWriter::create(&path)?;
+            let mut w = RecordWriter::new(File::create(&path)?)?;
             while let Some((k, v)) = merged.next()? {
                 w.record(k, v)?;
             }
@@ -224,6 +322,29 @@ impl Merger {
             m.sift_down(i);
         }
         Ok(m)
+    }
+
+    /// Writes the unread suffix as one immutable, synced run.
+    pub(crate) fn seal(
+        &mut self,
+        path: &Path,
+        stop: &crate::cancellation::Cancellation,
+    ) -> crate::Result<RunChecksum> {
+        let mut writer = RecordWriter::new(ChecksummedFile {
+            file: File::create(path)?,
+            hash: blake3::Hasher::new(),
+            length: 0,
+        })?;
+        while let Some((key, value)) = self.next()? {
+            stop.check()?;
+            writer.record(key, value)?;
+        }
+        let ChecksummedFile { file, hash, length } = writer.finish()?;
+        file.sync_all()?;
+        Ok(RunChecksum {
+            length,
+            hash: BlobHash(*hash.finalize().as_bytes()),
+        })
     }
 
     /// What the runs still being read hold.

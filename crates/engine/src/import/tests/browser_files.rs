@@ -26,6 +26,54 @@ fn append(path: &Path, bytes: &[u8]) {
 }
 
 #[test]
+fn claude_ai_keeps_the_first_message_in_each_capture_and_uses_the_latest_capture() {
+    fn capture(text: &str, at: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "polylogue_capture_kind":"browser_llm_session", "schema_version":1,
+            "provenance":{"captured_at":at},
+            "session":{"provider":"claude-ai", "provider_session_id":"repeated-message"},
+            "raw_provider_payload":{"uuid":"repeated-message", "chat_messages":[
+                {"uuid":"turn", "sender":"human", "text":text, "created_at":at},
+                {"uuid":"turn", "sender":"human", "text":"conflicting second statement", "created_at":"2026-10-25T00:00:00Z"}
+            ]}
+        }))
+        .unwrap()
+    }
+
+    let home = ClaudeHome::new();
+    let path = home
+        .config(1 << 20)
+        .spool_dir("browser-capture")
+        .join("claude-ai/repeated-message.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let session = SessionId::parse("claude-ai:repeated-message").unwrap();
+    let texts = || {
+        home.read(|reader| reader.messages(&session, false))
+            .iter()
+            .map(polylogue_model::Message::text)
+            .collect::<Vec<_>>()
+    };
+    let (mut engine, lock) = engine(&home, 1 << 20);
+    for (text, at) in [
+        ("first capture", "2026-10-27T00:00:00Z"),
+        ("later capture", "2026-10-27T00:01:00Z"),
+    ] {
+        append(&path, &capture(text, at));
+        let report = engine.run_pass().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(texts(), [text]);
+    }
+    drop(engine);
+    drop(lock);
+    std::fs::remove_file(path).unwrap();
+    polylogue_testkit::delete_index(&home.root);
+    let (mut engine, _lock) = super::engine(&home, 1 << 20);
+    let report = engine.run_pass().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(texts(), ["later capture"]);
+}
+
+#[test]
 fn pending_files_survive_a_restart_and_known_hashes_can_be_reused() {
     let w = ClaudeHome::new();
     let path = w

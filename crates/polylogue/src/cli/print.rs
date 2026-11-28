@@ -124,12 +124,10 @@ pub fn line(answer: &protocol::line::LineAnswer, style: TextStyle) -> String {
                 undo.extend(lines);
             }
             StepOutcome::Failed { error } => {
-                let _ = writeln!(
-                    out,
-                    "{} failed: {}",
-                    step.verb,
-                    polylogue_render::terminal::escape(&error.message)
-                );
+                out.push_str(&failure(
+                    &command_surface::Answer::error(error.clone()),
+                    style == TextStyle::Ansi,
+                ));
             }
             StepOutcome::NotRun => {
                 let _ = writeln!(out, "{} not run", step.verb);
@@ -137,11 +135,10 @@ pub fn line(answer: &protocol::line::LineAnswer, style: TextStyle) -> String {
             StepOutcome::WouldDo { would, refusal } => {
                 let _ = writeln!(out, "{}", polylogue_render::terminal::escape(would));
                 if let Some(refusal) = refusal {
-                    let _ = writeln!(
-                        out,
-                        "  refused: {}",
-                        polylogue_render::terminal::escape(&refusal.message)
-                    );
+                    out.push_str(&failure(
+                        &command_surface::Answer::error(refusal.clone()),
+                        style == TextStyle::Ansi,
+                    ));
                 }
             }
         }
@@ -158,9 +155,11 @@ pub fn step_reply(reply: &protocol::line::StepAnswer, verb: &str, style: TextSty
     match reply {
         StepAnswer::Read(page) => read(page, style),
         StepAnswer::Streamed(_) | StepAnswer::Followed(_) => String::new(),
-        StepAnswer::Brief(prepared) => context(prepared, style),
+        StepAnswer::Brief(prepared) => brief(prepared, style),
         StepAnswer::Resume(found) => resume(found, style),
         StepAnswer::Saved(report) => saved(report, style),
+        StepAnswer::Sent(report) => sent(report, style),
+        StepAnswer::Acted(acted) => acted.iter().map(|one| act(one, style)).collect(),
         StepAnswer::WroteEach(report) => wrote_each(report, verb),
         other => json(other, style),
     }
@@ -212,7 +211,7 @@ pub fn saved(report: &protocol::line::SaveReport, _style: TextStyle) -> String {
     let _ = write!(
         text,
         "kept    {} ({} rows, {})",
-        report.kept.result, report.kept.rows, report.kept.at
+        report.saved_rows.result, report.saved_rows.rows, report.saved_rows.at
     );
     if let Some(saved) = &report.saved {
         let _ = write!(text, ", now result:{}", saved.name);
@@ -235,9 +234,203 @@ pub fn saved(report: &protocol::line::SaveReport, _style: TextStyle) -> String {
     polylogue_render::terminal::escape(&text)
 }
 
-/// A prepared brief, takeover or recall.
-pub fn context(answer: &protocol::context::Answer, _style: TextStyle) -> String {
+/// A prepared brief, of a directory, a session or search words.
+pub fn brief(answer: &crate::brief::BriefReply, _style: TextStyle) -> String {
     polylogue_render::terminal::escape(&answer.prepared.text)
+}
+
+/// One session's delivery of an act: where it went and what came of it.
+fn delivered(out: &mut String, act: &str, delivered: &protocol::acts::Delivered) {
+    let _ = write!(out, "{act} {}", delivered.session);
+    if let Some(delivery) = &delivered.delivery {
+        let _ = write!(out, " (delivery:{delivery})");
+    }
+    let _ = write!(out, ": {}", name_of(&delivered.outcome));
+    if let Some(channel) = &delivered.channel {
+        let _ = write!(out, " through {}", name_of(channel));
+    }
+    if let Some(role) = &delivered.started {
+        let _ = write!(out, ", a new instance of the role {role}");
+    }
+    if let Some(reason) = &delivered.reason {
+        let _ = write!(out, "; {reason}");
+    }
+    if let Some(note) = &delivered.note {
+        let _ = write!(out, "; {note}");
+    }
+    out.push('\n');
+}
+
+/// A web chat's turn, held as a chat action.
+fn chat_turn(out: &mut String, act: &str, answer: &protocol::browser::ChatAnswer) {
+    let _ = writeln!(
+        out,
+        "{act} a web chat turn: {}",
+        polylogue_render::terminal::json(
+            &serde_json::to_value(answer).expect("typed answer serializes"),
+            false
+        )
+    );
+}
+
+/// `send`: each session reached and each skipped, with its line.
+pub fn sent(report: &protocol::acts::SendReport, _style: TextStyle) -> String {
+    use protocol::acts::Reached;
+    let mut out = String::new();
+    for reached in &report.reached {
+        match reached {
+            Reached::Session(sent) => {
+                for one in &sent.deliveries {
+                    use protocol::acts::ActOutcome::*;
+                    let action = match one.outcome {
+                        Delivered => "sent to",
+                        Started => "started a run for",
+                        Prepared | Queued => "held message for",
+                        NotSent => "could not send to",
+                        Unknown => "could not confirm delivery to",
+                        Cancelled => "cancelled message to",
+                    };
+                    delivered(&mut out, action, one);
+                }
+                if let Some(message) = &sent.message {
+                    let _ = writeln!(out, "message annotation:{message}");
+                }
+                let _ = writeln!(out, "undo: {}", sent.undo);
+            }
+            Reached::WebChat(answer) => chat_turn(&mut out, "sent", answer),
+        }
+    }
+    for skipped in &report.skipped {
+        let reason = match skipped.reason {
+            protocol::acts::SkipReason::SessionMissing => "session missing",
+            protocol::acts::SkipReason::SessionNotRunning { state } => state.as_str(),
+        };
+        let _ = writeln!(
+            out,
+            "skipped {} ({reason}): {}",
+            skipped.session, skipped.line
+        );
+    }
+    polylogue_render::terminal::escape(&out)
+}
+
+/// What `answer`, `interrupt` or `resume --in` did to one session.
+pub fn act(acted: &protocol::acts::Acted, _style: TextStyle) -> String {
+    use protocol::acts::Acted;
+    let mut out = String::new();
+    match acted {
+        Acted::Answered(answered) => {
+            let _ = write!(
+                out,
+                "answered {} (delivery:{}): {} through {}",
+                answered.request,
+                answered.delivery,
+                name_of(&answered.outcome),
+                name_of(&answered.channel)
+            );
+            if let Some(cancellation) = &answered.cancellation {
+                let _ = write!(
+                    out,
+                    "; no matching permission option (offered: {})",
+                    if cancellation.options.is_empty() {
+                        "none".into()
+                    } else {
+                        cancellation.options.join(", ")
+                    }
+                );
+            }
+            if let Some(note) = &answered.note {
+                let _ = write!(out, "; {note}");
+            }
+            let _ = writeln!(out, "\nundo: {}", answered.undo);
+        }
+        Acted::Interrupted(interrupted) => {
+            let _ = writeln!(
+                out,
+                "interrupted {} (delivery:{}): {} through {}\nundo: {}",
+                interrupted.session,
+                interrupted.delivery,
+                name_of(&interrupted.outcome),
+                name_of(&interrupted.channel),
+                interrupted.undo
+            );
+        }
+        Acted::Continued(continued) => {
+            let _ = write!(
+                out,
+                "continued {} in {} (delivery:{}), hosted",
+                continued.briefed_from, continued.session, continued.delivery
+            );
+            if let Some(at) = &continued.at {
+                let _ = write!(out, ", from {at}");
+            }
+            out.push('\n');
+            match continued.stop_source.as_ref().map(|answer| &answer.outcome) {
+                Some(command_surface::Outcome::Ok(interrupted)) => {
+                    let _ = writeln!(out, "interrupted {}", interrupted.session);
+                }
+                Some(command_surface::Outcome::Error(error)) => {
+                    let _ = writeln!(
+                        out,
+                        "interrupting {} failed: {}",
+                        continued.briefed_from, error.message
+                    );
+                }
+                _ => {}
+            }
+            let _ = writeln!(out, "undo: {}", continued.undo);
+        }
+        Acted::WebChat(answer) => chat_turn(&mut out, "answered", answer),
+    }
+    polylogue_render::terminal::escape(&out)
+}
+
+/// `start`: the session started, or the web chat's new conversation.
+pub fn start(reply: &protocol::acts::StartReply, _style: TextStyle) -> String {
+    use protocol::acts::StartReply;
+    let mut out = String::new();
+    match reply {
+        StartReply::Hosted(started) => {
+            let _ = write!(
+                out,
+                "started {} (delivery:{}), hosted through {}",
+                started.session,
+                started.delivery,
+                name_of(&started.channel)
+            );
+            if let Some(role) = &started.role {
+                let _ = write!(out, " as the role {role}");
+            }
+            let _ = writeln!(out, "\nundo: {}", started.undo);
+        }
+        StartReply::WebChat(answer) => chat_turn(&mut out, "started", answer),
+    }
+    polylogue_render::terminal::escape(&out)
+}
+
+/// `internal mail-claim`: the deliveries a hook took.
+pub fn claimed(claimed: &protocol::acts::Claimed, _style: TextStyle) -> String {
+    let mut out = String::new();
+    for delivery in &claimed.deliveries {
+        let _ = writeln!(out, "delivery:{}\n{}", delivery.id, delivery.text);
+    }
+    polylogue_render::terminal::escape(&out)
+}
+
+/// `internal permission`: the decision given ahead, if any applies.
+pub fn decided(decided: &protocol::acts::Decided, _style: TextStyle) -> String {
+    let mut out = match &decided.decision {
+        Some(decision) => decision.clone(),
+        None => "no decision given ahead".to_owned(),
+    };
+    if let Some(text) = &decided.text {
+        let _ = write!(out, ": {text}");
+    }
+    if let Some(delivery) = &decided.delivery {
+        let _ = write!(out, " (delivery:{delivery})");
+    }
+    out.push('\n');
+    polylogue_render::terminal::escape(&out)
 }
 
 /// `continue`: the sessions worth resuming here, or one session's plan.
@@ -302,10 +495,33 @@ fn plan(found: &crate::resume::Plan) -> String {
     out
 }
 
-/// `import`: the files report as JSON; a provider import as its job's line.
+/// `import`: stored paths or the provider job.
 pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
     match answer {
-        protocol::import::Answer::Files(report) => json(report, style),
+        protocol::import::Answer::Files(report) => {
+            if report.python_import.is_some()
+                || (report.imported.is_empty() && report.already_stored.is_empty())
+            {
+                return json(report, style);
+            }
+            let mut out = String::new();
+            for (paths, label) in [
+                (
+                    &report.imported,
+                    match report.readable {
+                        polylogue_engine::Readable::Now => "stored",
+                        polylogue_engine::Readable::AfterBuild { .. } => "stored, not yet readable",
+                        polylogue_engine::Readable::Incomplete { .. } => "stored",
+                    },
+                ),
+                (&report.already_stored, "already stored"),
+            ] {
+                for path in paths {
+                    let _ = writeln!(out, "{label}: {}", path.display());
+                }
+            }
+            polylogue_render::terminal::escape(&out)
+        }
         protocol::import::Answer::Provider(job) => import_job_answer(job, style),
     }
 }
@@ -344,6 +560,43 @@ fn import_jobs_text(jobs: &[crate::browser::import_job::JobSummary]) -> String {
         }
     }
     out
+}
+
+/// A failure with every correction, next line and note carried by its reply.
+pub(crate) fn failure(answer: &command_surface::Answer<Value>, color: bool) -> String {
+    let mut text = String::new();
+    if let Some(failure) = answer.failure() {
+        let code = failure.code.as_deref().unwrap_or(failure.kind.name());
+        text.push_str(&diagnostic(
+            code,
+            &failure.message,
+            crate::protocol::suggestion_text(failure).as_deref(),
+            color,
+        ));
+        if let Some(hint) = &failure.hint {
+            text.push_str(&diagnostic("hint", hint, None, color));
+        }
+        for candidate in failure.candidates() {
+            let _ = writeln!(text, "  {}", polylogue_render::terminal::escape(candidate));
+        }
+    }
+    for next in &answer.envelope.next {
+        let line = crate::commands::declarations()
+            .cli_command(&next.request)
+            .unwrap_or_else(|_| {
+                format!(
+                    "polylogue --request {}",
+                    polylogue_render::shell_quote(
+                        &serde_json::to_string(&next.request).expect("request serializes")
+                    )
+                )
+            });
+        text.push_str(&diagnostic(&next.label, &line, None, color));
+    }
+    for note in crate::protocol::notes(answer) {
+        text.push_str(&diagnostic("note", note, None, color));
+    }
+    text
 }
 
 /// One escaped diagnostic for local and remote CLI failures. JSON uses its own encoder.

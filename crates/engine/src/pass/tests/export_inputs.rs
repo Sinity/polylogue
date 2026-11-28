@@ -79,9 +79,7 @@ fn gemini_cli_and_hermes_files_are_read_and_so_are_their_changes_found_during_a_
     let home = ClaudeHome::new();
     let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
     engine.config.workers = 1;
-    // The pool looks for changed live inputs on every turn, so the Gemini
-    // CLI and Hermes changes are found there while it reads the Claude Code
-    // file.
+    // Read watcher changes while the pool works on the Claude Code file.
     engine.config.live_every = Duration::ZERO;
     let filler = "synthetic filler ".repeat(200);
     let claude_lines = |from: u32, to: u32| {
@@ -134,7 +132,7 @@ fn gemini_cli_and_hermes_files_are_read_and_so_are_their_changes_found_during_a_
             .reader()
             .unwrap()
             .query(
-                "SELECT count(*) AS n FROM parse_state WHERE status<>'done'",
+                "SELECT count(*) AS n FROM parse_state WHERE NOT (state='parsed' AND waiting=0)",
                 &[],
             )
             .unwrap()[0]["n"]
@@ -150,12 +148,20 @@ fn gemini_cli_and_hermes_files_are_read_and_so_are_their_changes_found_during_a_
     // The CLI rewrites its session with a new turn and Hermes appends a
     // record while the pool reads the Claude Code file's append: the pool
     // finds both changes itself.
+    engine.watcher =
+        Some(watch::Roots::new(&engine.config, crossbeam_channel::unbounded().0).unwrap());
     home.append("big.jsonl", &claude_lines(20, 40));
     std::fs::write(&gemini, gemini_turns(2)).unwrap();
     append(&atof, &atof_mark(3));
+    let watcher = engine.watcher.as_ref().unwrap();
+    let expiry = Instant::now() + Duration::from_secs(10);
+    while !watcher.saw(&gemini) || !watcher.saw(&atof) {
+        assert!(Instant::now() < expiry, "both changes reach the watcher");
+        std::thread::yield_now();
+    }
     let claude = home.file("big.jsonl");
     let facts = FileFacts::of(&std::fs::metadata(&claude).unwrap());
-    let claude_plan = engine.plan(&claude, facts).unwrap().unwrap();
+    let claude_plan = engine.plan(&claude, facts, &mut 0).unwrap().unwrap();
     let mut live = Pass::default();
     engine
         .execute_pool(vec![claude_plan], Vec::new(), &[], &mut live)

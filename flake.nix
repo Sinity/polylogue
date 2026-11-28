@@ -32,14 +32,18 @@
       };
     in
     {
+      # The linker flags of the development shell and the hosted check, which
+      # reads them with `nix eval --raw .#lib.rustflags`.
+      lib.rustflags = import ./nix/rustflags.nix;
       packages.${system} = build.packages // {
         # The programs the hosted check's Rust jobs run beside the toolchain,
-        # at the versions the development shell has.
+        # at the versions the development shell has, with the linker it names.
         check-tools = pkgs.buildEnv {
           name = "polylogue-check-tools";
           paths = [
             pkgs.cargo-nextest
             pkgs.cargo-hakari
+            pkgs.mold
             pkgs.zsh
             pkgs.fish
             pkgs.zip
@@ -50,6 +54,7 @@
       checks.${system} = build.checks // {
         modules = import ./nix/checks/modules.nix {
           inherit pkgs nixpkgs;
+          inherit (build.packages) polylogue-extension;
           homeManager = home-manager;
           inherit (self) homeModules nixosModules;
         };
@@ -66,6 +71,13 @@
       nixosModules.polylogue = import ./nix/module.nix {
         packageFor = target: self.packages.${target};
       };
+      lib.browserHostManifest =
+        pkgs:
+        (import ./nix/lib/deployment.nix {
+          inherit pkgs;
+          inherit (pkgs) lib;
+          packageFor = target: self.packages.${target};
+        }).browserHostManifest;
       formatter.${system} = pkgs.nixfmt-tree;
       apps.${system} = {
         polylogue = {

@@ -3,7 +3,9 @@
 //! fixes the origins of its members before any bytes are committed.
 
 use super::*;
+use polylogue_model::chain::{ChainFacts, ChainState, ChainStatus, Due};
 use polylogue_sources::origin::Arrival;
+use polylogue_store::staging::StoredInput;
 use std::collections::BTreeSet;
 
 mod assets;
@@ -13,6 +15,12 @@ pub(crate) mod exports;
 mod package;
 pub(crate) mod python_polylogue;
 mod recognition;
+
+struct StoredImport {
+    path: PathBuf,
+    origin: &'static OriginSpec,
+    stored: StoredInput,
+}
 
 impl Engine {
     /// Imports immutable content identified by the BLAKE3 of its original
@@ -50,6 +58,7 @@ impl Engine {
             report.pass.seconds = started.elapsed().as_secs_f64();
             return Ok(report);
         }
+        let mut stored_packages = Vec::new();
         for path in paths {
             let members = match package::stage(path, &self.archive, options.origin.as_deref()) {
                 Ok(members) => members,
@@ -58,7 +67,7 @@ impl Engine {
                     continue;
                 }
             };
-            self.import_members(path, members, options, &mut report)?;
+            stored_packages.push(self.import_members(path, members, options, &mut report)?);
         }
         if options.dry_run {
             report.pass.seconds = started.elapsed().as_secs_f64();
@@ -67,25 +76,102 @@ impl Engine {
         report.user_state.applied += report.pass.authored.applied;
         report.user_state.present += report.pass.authored.present;
         report.user_state.pending += report.pass.authored.pending;
-        self.refresh_import_assets(&mut report.pass)?;
-        let changed = !report.imported.is_empty()
-            || report.pass.bytes_stored != 0
-            || report.pass.inputs_seen != 0
-            || report.pass.inputs_changed != 0
-            || report.pass.bytes_read != 0
-            || report.pass.messages_written != 0
-            || report.pass.readings_copied != 0
-            || report.user_state.applied != 0;
-        if changed || self.archive.index_build().is_some() {
-            report.pass.sessions_derived = self.derive()?;
-        } else {
-            report.pass.derivation_pending = self.writer.derive_in_background()?;
-        }
-        if let Some(build) = self.archive.index_build() {
-            report.readable = Readable::AfterBuild { build };
+        self.refresh_import_assets(&mut report.pass, None)?;
+        report.position = self.writer.archive().committed_position();
+        if stored_packages.iter().any(|package| !package.is_empty()) {
+            match self.read_import_receipt(&stored_packages, &mut report) {
+                Ok(()) => match self.writer.derive_in_background() {
+                    Ok(pending) => report.pass.derivation_pending = pending,
+                    Err(error) => report.pass.errors.push(polylogue_model::Failure::new(
+                        "starting background derivation",
+                        &error,
+                    )),
+                },
+                Err(polylogue_store::StoreError::IndexBuilding(build)) => {
+                    report.readable = Readable::AfterBuild { build: *build };
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         report.pass.seconds = started.elapsed().as_secs_f64();
         Ok(report)
+    }
+
+    fn read_import_receipt(
+        &self,
+        packages: &[Vec<StoredImport>],
+        report: &mut ImportReport,
+    ) -> polylogue_store::Result<()> {
+        let reader = self.import_reads.reader()?;
+        let inputs = packages
+            .iter()
+            .flatten()
+            .filter(|member| member.origin.support == Support::Parsed)
+            .map(|member| member.stored.input.clone())
+            .collect::<Vec<_>>();
+        report.pass.sessions_derived = reader.derive_import_summaries(&inputs)?;
+
+        // Summary writes end the earlier read. All evidence for the receipt
+        // comes from one subsequent snapshot of the installed index.
+        let archive_position = reader.change_position()?.archive;
+        let includes_import =
+            u64::try_from(archive_position).is_ok_and(|position| position >= report.position.0);
+        let summaries_pending = reader.import_inputs_with_pending_summaries(&inputs)?;
+        let mut pending = Vec::new();
+        let mut failed = Vec::new();
+        for (package, members) in report.packages.iter_mut().zip(packages) {
+            let inputs = members
+                .iter()
+                .map(|member| member.stored.input.clone())
+                .collect::<Vec<_>>();
+            let counts = reader.import_counts(&inputs)?;
+            package.sessions = counts.sessions;
+            package.documents = counts.documents;
+            for member in members
+                .iter()
+                .filter(|member| member.origin.support == Support::Parsed)
+            {
+                let input = &member.stored.input;
+                let state = reader.chain_state(input, member.stored.chain)?;
+                let facts = import_chain_facts(member.origin, &member.stored);
+                let outcomes = state.counts();
+                if includes_import
+                    && state.version() == facts.parser.as_deref()
+                    && (outcomes.skipped != 0 || outcomes.unreadable != 0)
+                {
+                    report.record_outcomes.push(ImportRecordOutcome {
+                        path: member.path.clone(),
+                        records: reader.import_record_outcomes(
+                            input,
+                            member.stored.chain,
+                            outcomes,
+                        )?,
+                    });
+                }
+                match polylogue_model::chain::status(&state, &facts) {
+                    ChainStatus::Done if includes_import && !summaries_pending.contains(input) => {}
+                    ChainStatus::Refused { .. } | ChainStatus::Failed { .. } if includes_import => {
+                        if let ChainState::Failed { failure, .. } = state {
+                            failed.push(polylogue_model::Failure::new(
+                                member.path.display(),
+                                &failure,
+                            ));
+                        }
+                    }
+                    _ => pending.push(member.path.clone()),
+                }
+            }
+        }
+        if !pending.is_empty()
+            || !failed.is_empty()
+            || report
+                .record_outcomes
+                .iter()
+                .any(|outcome| outcome.records.counts.unreadable > 0)
+        {
+            report.readable = Readable::Incomplete { pending, failed };
+        }
+        Ok(())
     }
 
     fn import_members(
@@ -94,15 +180,15 @@ impl Engine {
         members: Vec<package::Member>,
         options: &ImportOptions,
         report: &mut ImportReport,
-    ) -> Result<(), EngineError> {
+    ) -> Result<Vec<StoredImport>, EngineError> {
         let mut package = ImportPackage {
             path: path.to_path_buf(),
             ..Default::default()
         };
-        let mut ids = Vec::new();
         let mut authored_records = Vec::new();
         let mut items = Vec::new();
         let mut hashes = std::collections::BTreeMap::new();
+        let mut original = None;
         let classify_only = options.dry_run;
         let import_id = import_identity(
             &self.config.machine,
@@ -130,6 +216,9 @@ impl Engine {
             if classify_only {
                 continue;
             }
+            if member.parent.is_none() && member.path == path {
+                original = Some(member.bytes.hash());
+            }
             let authored_bytes = (origin.name == polylogue_sources::polylogue_bundle::ORIGIN)
                 .then(|| member.bytes.clone());
             let mut captured = Captured {
@@ -139,7 +228,6 @@ impl Engine {
                 #[cfg(test)]
                 head: Vec::new(),
             };
-            ids.push(captured.prepared.hash().to_string());
             hashes.insert(index, captured.prepared.hash().to_string());
             captured.member = Some(import_member(
                 path,
@@ -170,29 +258,38 @@ impl Engine {
             }
             items.push((member.path, origin, None, captured));
         }
-        if !classify_only {
-            let executed = self.store_import_group(items, report)?;
+        let stored = if classify_only {
+            Vec::new()
+        } else {
+            let imported_before = report.imported.len();
+            let stored_before = report.already_stored.len();
+            let (executed, stored) = self.store_import_group(items, report)?;
+            if report.imported[imported_before..]
+                .iter()
+                .chain(&report.already_stored[stored_before..])
+                .any(|stored| stored == path)
+            {
+                package.original = original;
+            }
             for (at, id, bytes) in authored_records {
                 if executed.contains(&id) {
                     continue;
                 }
-                if self.reads.reader()?.input_progress(&id)?.is_some() {
+                if self.reads.reader()?.latest_chain(&id)?.is_some() {
                     self.restore_bundle_authored(&at, &mut bytes.reader()?, report)?;
                 }
             }
-            let counts = self.reads.reader()?.import_counts(&ids)?;
-            package.sessions = counts.sessions;
-            package.documents = counts.documents;
-        }
+            stored
+        };
         report.packages.push(package);
-        Ok(())
+        Ok(stored)
     }
 
     fn store_import_group(
         &mut self,
         items: Vec<(PathBuf, &'static OriginSpec, Option<FileFacts>, Captured)>,
         report: &mut ImportReport,
-    ) -> Result<BTreeSet<String>, EngineError> {
+    ) -> Result<(BTreeSet<String>, Vec<StoredImport>), EngineError> {
         // Every explicit import reaches the writer, including stored bytes:
         // it checks the format and records this receiver's observation.
         // The blob writer deduplicates bytes within the same transaction.
@@ -223,7 +320,7 @@ impl Engine {
             });
         }
         if group.is_empty() {
-            return Ok(BTreeSet::new());
+            return Ok((BTreeSet::new(), Vec::new()));
         }
         let outcomes = self.writer.store_group(group)?;
         self.finish_import_group(metadata, outcomes, report)
@@ -232,18 +329,20 @@ impl Engine {
     fn finish_import_group(
         &mut self,
         metadata: Vec<(PathBuf, &'static OriginSpec, Option<FileFacts>, InputKey)>,
-        outcomes: Vec<polylogue_store::Result<polylogue_store::staging::StoredInput>>,
+        outcomes: Vec<polylogue_store::Result<StoredInput>>,
         report: &mut ImportReport,
-    ) -> Result<BTreeSet<String>, EngineError> {
+    ) -> Result<(BTreeSet<String>, Vec<StoredImport>), EngineError> {
         let mut executed = BTreeSet::new();
-        // Retain the raw group before feeding independent line streams to the
-        // pool. Repeated inputs or paths need the preceding parse checkpoint.
-        // Other formats keep their authored and document execution order.
+        let mut accepted = Vec::new();
+        // Retain the raw group before feeding independent line streams (any
+        // input its origin reads line by line) to the pool. Repeated inputs
+        // or paths need the preceding parse checkpoint. Other formats keep
+        // their authored and document execution order.
         const LINE_PLANS: usize = 128;
         let mut lines: Vec<Plan> = Vec::with_capacity(LINE_PLANS);
         for ((at, origin, facts, input), outcome) in metadata.into_iter().zip(outcomes) {
-            let batch_lines = matches!(origin.name, "hook-spool" | "codex" | "claude-code")
-                && matches!((origin.open)(&at), Some(polylogue_sources::Parse::Lines(_)));
+            let batch_lines =
+                matches!((origin.open)(&at), Some(polylogue_sources::Parse::Lines(_)));
             if !batch_lines
                 || outcome.is_err()
                 || lines.len() == LINE_PLANS
@@ -269,9 +368,13 @@ impl Engine {
             } else {
                 report.imported.push(at.clone());
                 report.pass.bytes_stored += stored.length;
-                self.import_stored.push((at.clone(), stored.length));
             }
             let plan = self.stored_import_plan(&at, origin, input, &stored, facts);
+            accepted.push(StoredImport {
+                path: at,
+                origin,
+                stored,
+            });
             if plan.is_err() {
                 self.execute(std::mem::take(&mut lines), &mut report.pass)?;
             }
@@ -285,7 +388,7 @@ impl Engine {
             }
         }
         self.execute(lines, &mut report.pass)?;
-        Ok(executed)
+        Ok((executed, accepted))
     }
 
     pub(crate) fn restore_captured_authored(
@@ -296,14 +399,12 @@ impl Engine {
         if plan.origin.name != polylogue_sources::polylogue_bundle::ORIGIN {
             return Ok(());
         }
-        // A build installed while an import is answered replaces the index
-        // under this read; the bundle is read from the installed one.
-        let stored = self.reads.read_current(|reader| {
+        let stored = self.reads.reader().and_then(|reader| {
             let chain = match plan.change {
                 Change::Reparse { chain } => chain,
                 _ => {
                     reader
-                        .input_progress(&plan.input.id)?
+                        .latest_chain(&plan.input.id)?
                         .ok_or_else(|| {
                             polylogue_store::StoreError::internal(
                                 "a stored bundle has no committed source revision",
@@ -476,45 +577,35 @@ impl Engine {
         path: &Path,
         origin: &'static OriginSpec,
         input: InputKey,
-        stored: &polylogue_store::staging::StoredInput,
+        stored: &StoredInput,
         facts: Option<FileFacts>,
     ) -> Result<Option<Plan>, EngineError> {
         let size = stored.length;
         if origin.support != Support::Parsed {
             return Ok(None);
         }
-        let reader = self.reads.reader()?;
-        let progress = reader
-            .input_progress(&input.id)?
-            .ok_or_else(|| EngineError::internal("a stored import has no revision"))?;
-        let version = origin.parse_version();
-        let reading = reader.parser_progress(&input.id, stored.chain)?;
-        // An import does not grow, so a reading that waits on its last
-        // record is unfinished and is read again; a recorded stop at its
-        // length stays final for the same program.
-        if progress.parsed
-            && reading.as_ref().is_some_and(|reading| {
-                reading.parse_version == version
-                    && if reading.progress.stopped() {
-                        reading.progress.at_length() == Some(size)
-                            && reading.stopped_attempt == Some(self.stopped_attempt)
-                    } else {
-                        progress.parsed_upto == size
-                    }
-            })
-        {
+        let reader = match self.import_reads.reader() {
+            Ok(reader) => reader,
+            Err(polylogue_store::StoreError::IndexBuilding(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let state = reader.chain_state(&input.id, stored.chain)?;
+        let due = polylogue_model::chain::due(&state, &import_chain_facts(origin, stored));
+        if due == Due::No {
             return Ok(None);
         }
-        let reading = reader.parser_checkpoint(&input.id, stored.chain, &version)?;
         let parser = (origin.open)(path);
-        let interrupted_lines = matches!(parser.as_ref(), Some(polylogue_sources::Parse::Lines(_)))
-            && reading.as_ref().is_some_and(|reading| {
-                reading.parse_version == version
-                    && reading.parsed_upto == progress.parsed_upto
-                    && (1..size).contains(&reading.parsed_upto)
-                    && reading.progress == polylogue_model::batch::ParseProgress::Parsing
-                    && reading.checkpoint.is_some()
-            });
+        // A line import interrupted at a record boundary goes on from there.
+        let resume_from = match due {
+            Due::Extend { from }
+                if matches!(parser.as_ref(), Some(polylogue_sources::Parse::Lines(_)))
+                    && (1..size).contains(&from) =>
+            {
+                from
+            }
+            _ => 0,
+        };
+        let interrupted_lines = resume_from > 0;
         let source = if interrupted_lines {
             // The ordinary stored-input loader reopens this checkpoint and
             // starts range reads at its confirmed cursor.
@@ -541,7 +632,7 @@ impl Engine {
             Change::Unchanged,
             facts,
             size,
-            0,
+            resume_from,
             source,
             self.config.chunk,
             false,
@@ -551,6 +642,16 @@ impl Engine {
         // The operator is waiting on an import.
         plan.priority = Priority::Live;
         Ok(Some(plan))
+    }
+}
+
+fn import_chain_facts(origin: &OriginSpec, stored: &StoredInput) -> ChainFacts {
+    ChainFacts {
+        stored: stored.length,
+        repeated_by: None,
+        own_from: 0,
+        parser: Some(origin.parse_version()),
+        finished: true,
     }
 }
 

@@ -32,11 +32,11 @@ fn record() -> MessageRecord {
 fn stated_attachments_keep_message_and_sparse_positions() {
     let original = record();
     let message_hash = original.message.content_hash().unwrap();
-    assert!(original.validate().is_ok());
+    assert_eq!(original.validate(), Ok(()));
     let mut sparse = original.clone();
     sparse.message.blocks.remove(0);
     sparse.block_ordinals.remove(0);
-    assert!(sparse.validate().is_ok());
+    assert_eq!(sparse.validate(), Ok(()));
     let restored: MessageRecord =
         serde_json::from_slice(&serde_json::to_vec(&sparse).unwrap()).unwrap();
     assert_eq!(restored, sparse);
@@ -49,12 +49,7 @@ fn stated_attachments_keep_message_and_sparse_positions() {
     without.bindings.clear();
     assert_eq!(without.validate(), Ok(()));
     assert_eq!(without.source_version, message_hash);
-    assert!(
-        serde_json::to_value(without)
-            .unwrap()
-            .get("bindings")
-            .is_none()
-    );
+    assert_eq!(serde_json::to_value(without).unwrap().get("bindings"), None);
 }
 
 #[test]
@@ -144,7 +139,7 @@ fn conflicting_candidates_keep_every_stated_source() {
     let mut other = value.bindings[0].candidates[0].clone();
     other.sources[0].input = "another-historical-input".into();
     value.bindings[0].candidates.push(other);
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
     let restored: MessageRecord =
         serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
     assert_eq!(restored.bindings[0].candidates.len(), 2);
@@ -154,11 +149,16 @@ fn conflicting_candidates_keep_every_stated_source() {
     );
     let mut raw = serde_json::to_value(&value).unwrap();
     raw["bindings"][0]["available"] = json!(true);
-    assert!(serde_json::from_value::<MessageRecord>(raw).is_err());
+    assert_eq!(
+        serde_json::from_value::<MessageRecord>(raw)
+            .unwrap_err()
+            .to_string(),
+        "unknown field `available`, expected one of `source_version`, `namespace`, `exported_from`, `prior_exports`, `block`, `attachment`, `source_id`, `candidates`"
+    );
     value.bindings[0].candidates[0].sources.clear();
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
     value.bindings[0].candidates.clear();
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn tool_result_binding_indexes_inside_its_block() {
     value.source_version = value.message.content_hash().unwrap();
     value.bindings[0].source_version = value.source_version;
     value.bindings[0].attachment = 1;
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
     value.bindings[0].attachment = 0;
     assert_eq!(value.validate(), Err(BundleError::InvalidAttachmentBinding));
 }
@@ -201,7 +201,7 @@ fn namespaces_keep_conflicting_bindings_for_one_slot() {
         another.candidates[0].hash = BlobHash::of(b"conflicting bytes");
         another.candidates[0].size = 17;
         value.bindings.push(another);
-        assert!(value.validate().is_ok(), "{difference}");
+        assert_eq!(value.validate(), Ok(()), "{difference}");
         let restored: MessageRecord =
             serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(restored, value);
@@ -216,7 +216,7 @@ fn unknown_candidates_keep_namespace_and_unknown_sources() {
     let mut value = record();
     let namespace = value.bindings[0].namespace.clone();
     value.bindings[0].candidates[0].sources[0].namespace = None;
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
     let restored: MessageRecord =
         serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
     assert_eq!(restored.bindings[0].namespace, namespace);
@@ -228,7 +228,7 @@ fn unknown_candidates_keep_namespace_and_unknown_sources() {
     let mut another = value.bindings[0].clone();
     another.namespace.import_id = "another-unknown-import".into();
     value.bindings.push(another);
-    assert!(value.validate().is_ok());
+    assert_eq!(value.validate(), Ok(()));
     let restored: MessageRecord =
         serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
     assert_eq!(restored, value);
@@ -247,7 +247,12 @@ fn unknown_candidates_keep_namespace_and_unknown_sources() {
         .as_object_mut()
         .unwrap()
         .remove("namespace");
-    assert!(serde_json::from_value::<MessageRecord>(raw).is_err());
+    assert_eq!(
+        serde_json::from_value::<MessageRecord>(raw)
+            .unwrap_err()
+            .to_string(),
+        "missing field `namespace`"
+    );
 }
 
 #[test]
@@ -263,7 +268,7 @@ fn binding_identity_keeps_conflicts_and_export_contexts() {
             _ => unreachable!(),
         }
         value.bindings.push(another);
-        assert!(value.validate().is_ok(), "{difference}");
+        assert_eq!(value.validate(), Ok(()), "{difference}");
         let restored: MessageRecord =
             serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(restored, value);
@@ -285,7 +290,7 @@ fn binding_identity_keeps_conflicts_and_export_contexts() {
     let mut another = unknown.bindings[0].clone();
     another.exported_from.import_id = "another-unknown-export".into();
     unknown.bindings.push(another);
-    assert!(unknown.validate().is_ok());
+    assert_eq!(unknown.validate(), Ok(()));
     let restored: MessageRecord =
         serde_json::from_slice(&serde_json::to_vec(&unknown).unwrap()).unwrap();
     assert_eq!(restored, unknown);

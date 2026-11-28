@@ -43,7 +43,7 @@ pub(super) fn assert_matches_rows(w: &TestArchive, session: &str) {
         let conn = reader.conn().unwrap();
         let mut statement = conn
             .prepare(
-                "SELECT unit IS NOT NULL FROM transcript_line WHERE session_pk = ?1 ORDER BY seq",
+                "SELECT source_key IS NOT NULL FROM transcript_line WHERE session_pk = ?1 ORDER BY position",
             )
             .unwrap();
         statement
@@ -140,7 +140,7 @@ fn equal_length_context_boundary_changes_refresh_typed_event_items() {
         input.parse[0].output.events[0].data = after;
         input.parse[0].parse_version = "synthetic=2".into();
         let expected = input.parse[0].output.events[0].clone();
-        let mut reading = ChainParse::new().unwrap();
+        let mut reading = Replacement::new().unwrap();
         reading.push(&mut input.parse[0]).unwrap();
         w.writer
             .replace_chain(input.input.clone(), 1, 100, reading)
@@ -213,7 +213,7 @@ fn selected_event_changes_keep_their_payload_fields_and_placement() {
         }
         input.parse[0].parse_version = "synthetic=2".into();
         let expected = input.parse[0].output.events[0].clone();
-        let mut reading = ChainParse::new().unwrap();
+        let mut reading = Replacement::new().unwrap();
         reading.push(&mut input.parse[0]).unwrap();
         w.writer
             .replace_chain(input.input, 1, 100, reading)
@@ -232,7 +232,7 @@ fn selected_event_changes_keep_their_payload_fields_and_placement() {
         );
         if change == 5 {
             assert_eq!(
-                reader.query("SELECT seq FROM event", &[]).unwrap()[0]["seq"],
+                reader.query("SELECT position FROM event", &[]).unwrap()[0]["position"],
                 9
             );
         }
@@ -250,8 +250,10 @@ fn identical_lower_priority_messages_leave_items_unchanged() {
             row(n as u64 / 3, m)
         })
         .collect();
+    // The shown place comes from the input that sorts first.
+    let main = input_sorting_before("z-extra", "a-main");
     w.store_reading(
-        batch("a-main", Route::Live, 0, messages.clone(), &["s"]),
+        batch(&main, Route::Live, 0, messages.clone(), &["s"]),
         Some(&SOURCE_RECORD),
     )
     .unwrap();
@@ -340,8 +342,10 @@ fn a_new_citation_chain_does_not_reread_unchanged_message_items() {
 fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
     let w = test_archive();
     let rows = vec![row(10, message("anchor", Role::User, "anchor"))];
+    // The shown place comes from the input that sorts first.
+    let first = input_sorting_before("z-main", "a-order");
     w.store_reading(
-        batch("a-order", Route::Capture, 0, rows.clone(), &["s"]),
+        batch(&first, Route::Capture, 0, rows.clone(), &["s"]),
         Some(&SOURCE_RECORD),
     )
     .unwrap();
@@ -370,12 +374,12 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
     assert_eq!(
         pool.reader()
             .unwrap()
-            .query("SELECT seq FROM event", &[])
-            .unwrap()[0]["seq"],
+            .query("SELECT position FROM event", &[])
+            .unwrap()[0]["position"],
         9
     );
     main.parse[0].order_from = Some(1);
-    let mut reading = ChainParse::new().unwrap();
+    let mut reading = Replacement::new().unwrap();
     reading.push(&mut main.parse[0]).unwrap();
     w.writer.replace_chain(main.input, 1, 100, reading).unwrap();
     w.writer.derive().unwrap();
@@ -383,8 +387,8 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
     assert_eq!(
         pool.reader()
             .unwrap()
-            .query("SELECT seq FROM event", &[])
-            .unwrap()[0]["seq"],
+            .query("SELECT position FROM event", &[])
+            .unwrap()[0]["position"],
         1
     );
     assert_matches_rows(&w, "s");
@@ -397,8 +401,9 @@ fn removing_a_redundant_source_invalidates_derivations() {
         id_kind: polylogue_model::IdKind::Content,
         ..row(10, message("shared", Role::User, "same prompt"))
     };
+    let main = input_sorting_before("z-copy", "a-main");
     for (input, route, sessions) in [
-        ("a-main", Route::Live, &["s"][..]),
+        (main.as_str(), Route::Live, &["s"][..]),
         ("z-copy", Route::Capture, &[][..]),
     ] {
         w.store_reading(
@@ -603,7 +608,7 @@ fn a_newly_stored_parent_link_moves_the_child_rewrite_version() {
         child: sid("child"),
         kind: polylogue_model::LinkKind::Fork,
         copies_prefix: false,
-        how: None,
+        reason: None,
         branch_point: Some(MessageId::parse("claude-code:p1").unwrap()),
         call_id: None,
         evidence: "fixture".into(),
@@ -695,6 +700,123 @@ fn hook_event(at: i64, range: (u64, u64)) -> polylogue_model::Event {
         range: Some(range),
         data: serde_json::json!({"hook": "synthetic"}),
     }
+}
+
+#[test]
+fn transcript_uses_event_time_until_its_anchor_is_shown() {
+    use polylogue_model::read::EntryKey;
+
+    let w = test_archive();
+    let timed_message = |id, session, at| {
+        let mut m = text_message(id, session, Role::User, id, None);
+        m.at = Timestamp::from_unix_ms(at);
+        m
+    };
+    let open = batch(
+        "messages",
+        Route::Live,
+        0,
+        vec![
+            row(10, timed_message("first", "s", 10_000)),
+            row(20, timed_message("second", "s", 20_000)),
+            row(30, timed_message("foreign", "other", 30_000)),
+        ],
+        &["s", "other"],
+    );
+    w.store_reading(open, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+
+    let mut early = hook_event(5_000, (1, 2));
+    early.after = Some(MessageId::parse("claude-code:late").unwrap());
+    let mut foreign = hook_event(15_000, (2, 3));
+    foreign.after = Some(MessageId::parse("claude-code:foreign").unwrap());
+    let mut unknown = hook_event(0, (3, 4));
+    unknown.at = None;
+    unknown.at_quality = polylogue_model::TimeQuality::Unknown;
+    unknown.after = Some(MessageId::parse("claude-code:missing").unwrap());
+    let mut events = batch("events", Route::Live, 0, Vec::new(), &["s"]);
+    events.parse[0].output.events = vec![early, foreign, unknown];
+    for (n, id) in ["early-event", "foreign-event", "unknown-event"]
+        .into_iter()
+        .enumerate()
+    {
+        events.parse[0].output.event_ids.insert(n, id.into());
+    }
+    w.store_reading(events, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+
+    let units = || {
+        stored(&w, "s")
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry.key {
+                EntryKey::Message {
+                    message,
+                    block: None,
+                } => Some(message.native().to_string()),
+                EntryKey::Message { .. } => None,
+                EntryKey::Event { event } => Some(event),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        units(),
+        [
+            "early-event",
+            "first",
+            "foreign-event",
+            "second",
+            "unknown-event"
+        ]
+    );
+
+    let mut reveal = batch(
+        "capture",
+        Route::Capture,
+        0,
+        vec![row(10, timed_message("late", "s", 30_000))],
+        &["s"],
+    );
+    reveal.input.format = "browser-capture".into();
+    w.store_reading(reveal, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    assert_eq!(
+        units(),
+        [
+            "first",
+            "foreign-event",
+            "second",
+            "late",
+            "early-event",
+            "unknown-event"
+        ]
+    );
+
+    let mut exported = timed_message("exported", "s", 40_000);
+    exported.blocks = vec![Block::Text {
+        text: "late".into(),
+    }];
+    let export = batch(
+        "messages",
+        Route::Live,
+        100,
+        vec![row(110, exported)],
+        &["s"],
+    );
+    w.store_reading(export, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    // The archive now shows the other reading of the same turn.
+    assert_eq!(
+        units(),
+        [
+            "early-event",
+            "first",
+            "foreign-event",
+            "second",
+            "exported",
+            "unknown-event"
+        ]
+    );
 }
 
 #[test]

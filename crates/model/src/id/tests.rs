@@ -46,7 +46,14 @@ fn bad_ids_are_refused() {
 fn blob_hash_round_trips_hex() {
     let h = BlobHash::of(b"abc");
     assert_eq!(BlobHash::parse(&h.to_string()).unwrap(), h);
-    assert!(BlobHash::parse("zz").is_err());
+    let full = "0".repeat(64);
+    assert_eq!(BlobHash::parse(&full), Ok(BlobHash([0; 32])));
+    assert_eq!(BlobHash::parse("00"), Err(IdError::BadHash("00".into())));
+    let nonhex = format!("zz{}", &full[2..]);
+    assert_eq!(
+        BlobHash::parse(&nonhex),
+        Err(IdError::BadHash(nonhex.clone()))
+    );
     let signed = format!("+f{}", &h.to_string()[2..]);
     assert!(matches!(BlobHash::parse(&signed), Err(IdError::BadHash(_))));
 }
@@ -68,8 +75,13 @@ fn run_ids_keep_one_uuid_spelling() {
         "019A2F20-1234-7000-8000-0123456789AB",
         "urn:uuid:019a2f20-1234-7000-8000-0123456789ab",
     ] {
-        assert!(matches!(RunId::parse(invalid), Err(IdError::BadRun(_))));
-        assert!(serde_json::from_value::<RunId>(serde_json::json!(invalid)).is_err());
+        assert_eq!(RunId::parse(invalid), Err(IdError::BadRun(invalid.into())));
+        assert_eq!(
+            serde_json::from_value::<RunId>(serde_json::json!(invalid))
+                .unwrap_err()
+                .to_string(),
+            format!("run id {invalid:?} must be a lowercase hyphenated UUID")
+        );
     }
 }
 

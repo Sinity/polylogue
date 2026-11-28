@@ -7,6 +7,26 @@ use polylogue_store::{Archive, StoreError};
 use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 
+#[test]
+fn each_runtime_joins_its_storage_watcher() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("archive");
+    let mut config = test_daemon::engine_config(fixture.path().join("home"));
+    config.reads_sources = false;
+    let mut ended = Vec::new();
+    for _ in 0..3 {
+        let mut runtime =
+            test_daemon::start_runtime(&root, config.clone(), ArchiveMode::Standalone).unwrap();
+        let events = runtime.worker_events();
+        runtime.shutdown().unwrap();
+        assert_eq!(runtime.worker_events.sender_count(), 1);
+        drop(runtime);
+        ended.push(events);
+        // An orphaned watcher would still own the sender of its old runtime.
+        assert!(ended.iter().all(|events| events.has_changed().is_err()));
+    }
+}
+
 fn read(
     d: &Daemon,
     view: &str,
@@ -41,11 +61,11 @@ fn read(
                 ..Default::default()
             },
             delivery: polylogue_model::read::ReadDelivery::Page,
-            format: format.into(),
+            format: polylogue_model::read::Format::parse(format).unwrap(),
             budget: budget.map_or(polylogue_model::read::ReadBudget::Default, |tokens| {
                 polylogue_model::read::ReadBudget::Tokens(tokens as u64)
             }),
-            with_blobs: false,
+            alternates: Vec::new(),
             cursor: None,
         })
     };
@@ -129,13 +149,21 @@ fn reading_alternates_setting_is_the_default_and_is_bound_in_the_cursor() {
         let call = page.document.footer.next.as_ref().expect("another page");
         call.request.clone()
     };
+    // The continuation is the step it came from; its cursor carries the
+    // alternates the first page resolved (docs/reading.md, Alternates).
     let alternates = |call: &command_surface::RunnableRequest| -> Vec<String> {
-        let rows: crate::protocol::line::Rows =
-            serde_json::from_value(call.arguments.clone()).unwrap();
-        let crate::protocol::line::Step::Read(step) = &rows.steps[0] else {
-            panic!("expected a read")
+        use polylogue_model::read::{CursorSeal, PageCursor};
+        let reader = w.daemon.reads.reader().unwrap();
+        let seal = CursorSeal {
+            key: reader.cursor_key().unwrap(),
+            index_instance: reader.change_position().unwrap().index_instance,
         };
-        step.alternate.iter().cloned().collect()
+        PageCursor::open(
+            call.arguments["steps"][0]["cursor"].as_str().unwrap(),
+            &seal,
+        )
+        .unwrap()
+        .alternates
     };
     set(r#"["translation:pl"]"#);
     let first = next(&typed(read(&w.daemon, "transcript", "json", Some(1), None)));
@@ -159,13 +187,13 @@ fn reading_alternates_setting_is_the_default_and_is_bound_in_the_cursor() {
         references: None,
         target: "session:claude-code:s1".into(),
         options: polylogue_model::read::ReadOptions {
-            alternates: vec!["none".into()],
+            alternate: Some("none".into()),
             ..Default::default()
         },
         delivery: polylogue_model::read::ReadDelivery::Page,
-        format: "json".into(),
+        format: polylogue_model::read::Format::Json,
         budget: polylogue_model::read::ReadBudget::Tokens(1),
-        with_blobs: false,
+        alternates: Vec::new(),
         cursor: None,
     })
     .answer(&w.daemon);
@@ -192,7 +220,7 @@ fn several_setting_alternates_survive_next_and_previous_when_the_setting_changes
         let reader = w.daemon.reads.reader().unwrap();
         let seal = CursorSeal {
             key: reader.cursor_key().unwrap(),
-            generation: reader.change_position().unwrap().generation,
+            index_instance: reader.change_position().unwrap().index_instance,
         };
         PageCursor::open(
             request.arguments["steps"][0]["cursor"].as_str().unwrap(),
@@ -254,10 +282,7 @@ fn runtime_shutdown_wakes_signals_releases_lock_and_refuses_old_handles() {
     assert!(
         matches!(crate::test_daemon::Call::new("rows", serde_json::json!({"selection": "sessions"})).answer(&daemon), command_surface::Answer { outcome: command_surface::Outcome::Error(ref error), .. } if error.code.as_deref() == Some("shutting_down"))
     );
-    assert!(
-        Archive::open_or_create(&root).is_ok(),
-        "runtime still holds its writer lock"
-    );
+    Archive::open_or_create(&root).expect("runtime still holds its writer lock");
 }
 
 #[test]
@@ -271,23 +296,25 @@ fn startup_failure_after_workers_start_releases_the_runtime_and_lock() {
         weak = Arc::downgrade(&runtime.daemon);
         // A directory cannot be replaced by the Unix socket binder.
         std::fs::create_dir(runtime.daemon.archive.socket()).unwrap();
-        assert!(crate::daemon::server::Server::start(Arc::clone(&runtime.daemon)).is_err());
+        let Err(error) = crate::daemon::server::Server::start(Arc::clone(&runtime.daemon)) else {
+            panic!("the server replaced a directory with its listening socket");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::IsADirectory);
     }
     assert!(weak.upgrade().is_none());
-    assert!(Archive::open_or_create(&root).is_ok());
+    Archive::open_or_create(&root).unwrap();
 }
 
 #[test]
 fn a_panicking_test_drops_its_in_process_daemon_workers() {
     let (sent, received) = sync_channel(1);
-    assert!(
-        std::panic::catch_unwind(|| {
-            let daemon = test_daemon::start("panic fixture");
-            sent.send(Arc::downgrade(&daemon.daemon)).unwrap();
-            panic!("synthetic test panic");
-        })
-        .is_err()
-    );
+    let panic = std::panic::catch_unwind(|| {
+        let daemon = test_daemon::start("panic fixture");
+        sent.send(Arc::downgrade(&daemon.daemon)).unwrap();
+        panic!("synthetic test panic");
+    })
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"synthetic test panic"));
     assert!(received.recv().unwrap().upgrade().is_none());
 }
 
@@ -309,14 +336,11 @@ fn an_old_daemon_handle_does_not_prevent_empty_archive_restart() {
         test_daemon::start_runtime(&root, config(dir.path()), ArchiveMode::Standalone).unwrap();
     let old = Arc::clone(&runtime.daemon);
     let check_empty_status = |daemon: &Daemon| {
-        let answer = crate::test_daemon::Call::new("status", serde_json::json!({})).answer(daemon);
-        assert!(
-            matches!(
-                &answer.outcome,
-                command_surface::Outcome::Ok(_) | command_surface::Outcome::Degraded { .. }
-            ),
-            "{answer:?}"
-        );
+        let mut request =
+            crate::test_daemon::Call::new("status", serde_json::json!({"wait": "30s"}));
+        request.deadline = command_surface::Deadline::None;
+        let answer = request.answer(daemon);
+        assert_eq!(answer.exit_code(), 0, "{answer:?}");
         assert_eq!(answer.value().unwrap()["store"]["sessions"], 0);
     };
     check_empty_status(&old);
@@ -443,7 +467,7 @@ fn invalid_reader_resource_configuration_refuses_startup_and_releases_the_lock()
             panic!("{workers} workers with {memory} bytes started");
         };
         assert!(error.to_string().contains(refusal), "{error}");
-        assert!(Archive::open_or_create(&root).is_ok());
+        Archive::open_or_create(&root).unwrap();
     }
 }
 
@@ -552,6 +576,7 @@ mod judgments;
 
 mod saved;
 
+mod archive_outcomes;
 mod deliveries;
 mod outcomes;
 
@@ -667,6 +692,7 @@ mod advisory;
 
 mod read_annotations;
 mod read_attachments;
+mod read_composition;
 mod read_links;
 mod read_objects;
 mod read_runs;

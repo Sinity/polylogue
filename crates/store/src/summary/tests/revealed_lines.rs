@@ -1,6 +1,6 @@
 use super::*;
 use crate::summary::{Output, SessionWrite, Token, Write};
-use crate::writer::{ChainParse, InputKey, ParseStep};
+use crate::writer::{InputKey, ParsePart, Replacement};
 use rusqlite::{Connection, params};
 
 fn duplicate_write(
@@ -19,6 +19,7 @@ fn duplicate_write(
                 duplicates: vec![(message, duplicate.map(str::to_owned))],
                 ..Output::default()
             },
+            restart: None,
             folded: None,
         }],
         finish: false,
@@ -57,14 +58,80 @@ fn a_revealed_message_gets_its_lines_from_its_blocks() {
 }
 
 #[test]
+fn restart_between_waves_keeps_the_earliest_changed_message_due() {
+    use crate::summary::{Key, Pass};
+    use std::cell::Cell;
+
+    let mut world = WriterArchive::new();
+    let mut messages = prose("session", 1, 1_000, "earlier prompt");
+    messages.extend(prose("session", 2, 2_000, "later prompt"));
+    world.write("session", messages);
+    let conn = crate::archive::open_write(&world.archive.index_db(), crate::archive::cache::SETUP)
+        .unwrap();
+    let (message, session, order, id): (i64, i64, Vec<u8>, String) = conn
+        .query_row(
+            "SELECT pk,session_pk,session_order,id FROM message ORDER BY session_order LIMIT 1",
+            [],
+            |r| <(_, _, _, _)>::try_from(r),
+        )
+        .unwrap();
+    let message_count = || one(&world, "SELECT message_count FROM session");
+    let expected_count = message_count();
+    let expected_lines = crate::items::stored_entries(&conn, session, 0).unwrap();
+
+    let first = Key::message(&order, &id);
+    crate::summary::mark(&conn, session, &first).unwrap();
+    let hide = duplicate_write(&conn, session, message, Some("synthetic-repeat"));
+    crate::summary::apply(&conn, &hide).unwrap();
+    world.writer.derive().unwrap();
+    assert_ne!(message_count(), expected_count);
+    assert_ne!(
+        crate::items::stored_entries(&conn, session, 0).unwrap(),
+        expected_lines
+    );
+
+    crate::summary::mark(&conn, session, &Key::past_every_row()).unwrap();
+    crate::summary::invalidate_marks(&conn, session, true, false).unwrap();
+    let committed = Cell::new(false);
+    let pass = Pass::builtin().unwrap();
+    let result = pass.run(
+        &conn,
+        &mut |write| {
+            assert!(!write.finish);
+            let applied = crate::summary::apply(&conn, &write)?;
+            assert_eq!(applied, [true]);
+            committed.set(true);
+            Ok(applied)
+        },
+        &|| committed.get(),
+        &Vec::new,
+    );
+    assert!(matches!(result, Err(crate::StoreError::WriterGone)));
+    assert_eq!(Token::read(&conn, session).unwrap().unwrap().1.from, first);
+    drop(conn);
+
+    world.restart();
+    world.writer.derive().unwrap();
+    let conn = crate::archive::open_read(&world.archive.index_db()).unwrap();
+    assert_eq!(
+        one(&world, "SELECT message_count FROM session"),
+        expected_count
+    );
+    assert_eq!(
+        crate::items::stored_entries(&conn, session, 0).unwrap(),
+        expected_lines
+    );
+}
+
+#[test]
 fn stale_reveal_cannot_restore_an_old_version_or_retracted_message() {
     for retract in [false, true] {
         let (mut world, conn, session, message) = hidden();
         let reveal = duplicate_write(&conn, session, message, None);
         if retract {
-            let mut reading = ChainParse::new().unwrap();
+            let mut reading = Replacement::new().unwrap();
             reading
-                .push(&mut ParseStep::new(
+                .push(&mut ParsePart::new(
                     polylogue_model::Output::default(),
                     polylogue_model::RecordCounts::default(),
                     0..world.offset(),
@@ -99,7 +166,7 @@ fn stale_reveal_cannot_restore_an_old_version_or_retracted_message() {
             );
         }
         let before: Vec<Vec<u8>> = conn
-            .prepare("SELECT entry FROM transcript_line ORDER BY seq")
+            .prepare("SELECT body FROM transcript_line ORDER BY position")
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()
@@ -107,7 +174,7 @@ fn stale_reveal_cannot_restore_an_old_version_or_retracted_message() {
             .unwrap();
         assert_eq!(crate::summary::apply(&conn, &reveal).unwrap(), vec![false]);
         let after: Vec<Vec<u8>> = conn
-            .prepare("SELECT entry FROM transcript_line ORDER BY seq")
+            .prepare("SELECT body FROM transcript_line ORDER BY position")
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()

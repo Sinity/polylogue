@@ -43,7 +43,7 @@ fn ranked(conn: &Connection, index: SnippetIndex, expression: &str) -> Vec<(i64,
 /// A block holding `text`, as composition writes it.
 fn block(conn: &Connection, pk: i64, kind: &str, text: i64) {
     conn.execute(
-        "INSERT INTO block(pk,message_pk,session_pk,idx,kind,text_id,content_group,content_start,content_length)
+        "INSERT INTO block(pk,message_pk,session_pk,position,kind,text_id,content_group,content_start,content_length)
          VALUES (?1,1,1,?1,?2,?3,0,0,0)",
         params![pk, kind, text],
     )
@@ -101,7 +101,12 @@ fn a_build_fills_the_files_upkeep_would_write_while_it_composes() {
         .unwrap();
     // Text 6 was held before the build began, so only settling enters it.
     block(&built, 100, "text", 6);
-    let mut fill = SearchFill::start(&built, 64 << 20).unwrap();
+    let mut fill = SearchFill::start(
+        &built,
+        64 << 20,
+        &crate::cancellation::Cancellation::default(),
+    )
+    .unwrap();
     // Composition: blocks follow, one of which leaves again.
     let blocks = [
         (1, "text", 1),
@@ -128,7 +133,7 @@ fn a_build_fills_the_files_upkeep_would_write_while_it_composes() {
         )
         .unwrap();
     fill.settle(&built).unwrap();
-    while !fill.wait(std::time::Duration::from_secs(1)).unwrap() {}
+    fill.wait().unwrap();
     drop(fill);
     crate::search::files::attach(&built).unwrap();
 

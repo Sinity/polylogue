@@ -68,6 +68,7 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
             .contains("synthetic-secret-tail")
     );
     let html_path = dir.path().join("document.html");
+    wait_caught_up(&env);
     let html = cli(
         &env,
         &[
@@ -80,7 +81,7 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
             html_path.to_str().unwrap(),
         ],
     );
-    assert!(matches!(html.status.code(), Some(0 | 5)), "{html:?}");
+    assert_eq!(html.status.code(), Some(0), "{html:?}");
     let html = std::fs::read_to_string(html_path).unwrap();
     assert!(!html.contains("<script>alert('synthetic')</script>"));
     assert!(html.contains("&lt;script&gt;") && html.contains("synthetic-secret-tail"));
@@ -124,7 +125,7 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
     assert_eq!(continued.document.header, before_unrelated.document.header);
     eprintln!("document pages: corrupt body and preserve readable prefix");
     let index = rusqlite::Connection::open(archive.join("index.db")).unwrap();
-    index.execute("UPDATE document_block SET body=x'00' WHERE idx=2 AND document_pk=(SELECT pk FROM document WHERE id='claude-ai:manual')",[]).unwrap();
+    index.execute("UPDATE document_block SET body=x'00' WHERE position=2 AND document_pk=(SELECT pk FROM document WHERE id='claude-ai:manual')",[]).unwrap();
     drop(index);
     let prefix = reading(&env, reference, &["--budget", "1"]);
     assert!(!prefix.document.items.is_empty());
@@ -149,10 +150,10 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
 
 fn write_documents(path: &Path, documents: &[Document]) {
     let manifest = json!({"record":"manifest","data":{
-        "format":"polylogue-bundle","version":4,"query":format!("query:{}", "0".repeat(64)),"query_text":"synthetic documents",
-        "ran_at":"2026-01-01T00:00:00Z","read_at":{"generation":"synthetic","index":10,"archive":10},"freshness":{"local":{"parsing":{"state":"complete"},"derivation":{"state":"complete"},"search":{"state":"complete"},"confirmed_stream":{"state":"not_applicable"},"kept_chains":0,"raw_only_chains":0},"sinex":{"mode":"standalone"}},
+        "format":"polylogue-bundle","version":7,"query":format!("query:{}", "0".repeat(64)),"query_text":"synthetic documents",
+        "ran_at":"2026-01-01T00:00:00Z","read_position":{"index_instance":"synthetic","index":10,"archive":10},"freshness":{"local":{"parsing":{"state":"complete"},"derivation":{"state":"complete"},"search":{"state":"complete"},"confirmed_stream":{"state":"not_applicable"},"kept_chains":0,"raw_only_chains":0},"sinex":{"mode":"standalone"}},
         "counts":{"sessions":0,"messages":0,"documents":documents.len(),"events":0,"links":0,"authored":0,"annotations":0,"alternates":0,"alternate_parts":0,"text_fragments":0,"blobs":0},
-        "flags":{"format":"jsonl","with_blobs":false,"read":{"view":"transcript","inherited":false,"annotations":true}},"enabled_alternates":[],"author":"operator"}});
+        "flags":{"format":"jsonl","with_blobs":false,"read":{"view":"transcript"}},"enabled_alternates":[],"author":"operator"}});
     let mut records = vec![serde_json::from_value::<Record>(manifest).unwrap()];
     for (ordinal, document) in documents.iter().enumerate() {
         records.push(Record::Document(polylogue_model::bundle::DocumentRecord {
