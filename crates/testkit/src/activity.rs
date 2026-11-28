@@ -133,7 +133,7 @@ pub struct ToolResult {
 /// One line group of a file: an entry and the session it belongs to, with
 /// the change a copy made to it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Line<'a> {
+pub struct Line<'a> {
     pub owner: &'a str,
     pub cwd: &'a str,
     pub entry: &'a Entry,
@@ -143,7 +143,7 @@ pub(crate) struct Line<'a> {
 impl Activity {
     /// The entries of `index`'s file in file order: its copied lines, then
     /// its own entries.
-    pub(crate) fn lines(&self, index: usize) -> Vec<Line<'_>> {
+    pub fn lines(&self, index: usize) -> Vec<Line<'_>> {
         let transcript = &self.sessions[index];
         let mut lines = match &transcript.copy {
             Some(copy) => {
