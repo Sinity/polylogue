@@ -1067,12 +1067,16 @@ fn since_seen_tracks_the_computed_author_and_new_source_or_authored_work() {
         opts.origins = vec!["claude-code".into()];
         opts.seen_marks_of = Some(author.into());
         let program = crate::query::compile(query, &opts).unwrap();
-        crate::ReadPool::open(&archive.archive)
+        let mut rows = crate::ReadPool::open(&archive.archive)
             .unwrap()
             .reader()
             .unwrap()
             .query_rows(&program)
-            .unwrap()
+            .unwrap();
+        for row in &mut rows {
+            present(&program, row).unwrap();
+        }
+        rows
     };
     let count =
         |archive: &WriterArchive, author: &str, query: &str| rows(archive, author, query).len();
