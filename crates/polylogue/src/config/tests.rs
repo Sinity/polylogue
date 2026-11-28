@@ -369,7 +369,7 @@ fn the_client_loads_without_identity_clock_or_daemon_files() {
     .unwrap();
     let mut inputs = process(root.path());
     inputs.identity = None;
-    inputs.workers = None;
+    inputs.allowance.cores = None;
     let client = Client::load(&inputs, Overrides::default()).unwrap();
     assert_eq!(
         client.archive,
