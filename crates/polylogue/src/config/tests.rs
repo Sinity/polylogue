@@ -15,8 +15,10 @@ fn process(root: &Path) -> ProcessInputs {
             machine: "synthetic-machine".into(),
             host: "synthetic-host".into(),
         }),
-        memory_bytes: Some(4 << 30),
-        workers: Some(2),
+        allowance: polylogue_engine::resources::ProcessAllowance {
+            cores: Some(2),
+            memory_bytes: Some(4 << 30),
+        },
         cwd: Some(root.into()),
     }
 }
@@ -367,7 +369,7 @@ fn the_client_loads_without_identity_clock_or_daemon_files() {
     .unwrap();
     let mut inputs = process(root.path());
     inputs.identity = None;
-    inputs.workers = None;
+    inputs.allowance.cores = None;
     let client = Client::load(&inputs, Overrides::default()).unwrap();
     assert_eq!(
         client.archive,
@@ -531,17 +533,18 @@ fn startup_sizes_the_pipeline_within_the_process_allowance() {
     // Workers follow the cores while each has 128 MiB of a third of the
     // budget (three quarters of the allowance); no share has a fixed
     // ceiling.
-    for (cpus, bytes, workers, readers, queued) in [
-        (24, 4u64 << 30, 8, 128 << 20, 192 << 20),
-        (16, 1 << 30, 2, 48 << 20, 48 << 20),
-        (2, 4 << 30, 2, 128 << 20, 192 << 20),
-        (16, 32 << 30, 16, 128 << 20, 512 << 20),
+    for (cpus, bytes, workers, budget, readers, queued) in [
+        (24, 8u64 << 30, 16, 6 << 30, 128 << 20, 384 << 20),
+        (16, 1 << 30, 2, 768 << 20, 48 << 20, 48 << 20),
+        (2, 4 << 30, 2, 3 << 30, 128 << 20, 192 << 20),
+        (16, 32 << 30, 16, 24 << 30, 128 << 20, 512 << 20),
     ] {
         let mut inputs = process(root.path());
-        inputs.workers = Some(cpus);
-        inputs.memory_bytes = Some(bytes);
+        inputs.allowance.cores = Some(cpus);
+        inputs.allowance.memory_bytes = Some(bytes);
         let startup = loaded(&inputs, Overrides::default()).unwrap();
         assert_eq!(startup.engine.workers, workers);
+        assert_eq!(startup.engine.memory_budget.total(), budget);
         assert_eq!(startup.engine.reader_memory_bytes, readers);
         assert_eq!(startup.engine.bytes_in_flight, queued);
         assert_eq!(startup.engine.chunk, 16 << 20);

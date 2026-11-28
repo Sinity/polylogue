@@ -469,12 +469,14 @@ usable index can keep serving it during a private bulk rebuild.
   message is the largest thing held whole. A unit larger than a working
   share runs alone. No valid input is refused or cut for its size. The
   process's allowance is the memory the system has available when it
-  starts, at most its control group's limit, and three quarters of it is
-  shared by the caches and the work, with no fixed ceiling: a build's
+  starts, at most the smallest memory limit in its control group and its
+  ancestors. Three quarters of it is shared by the caches and the work,
+  with no fixed ceiling: a build's
   prepared readings in flight, its workers' sort buffers, each step's run
   readers and read-ahead are given fixed shares, and the build file's cache
   takes what the stage leaves. Parse workers follow the physical cores the
-  process may use, each with at least a minimum share of memory; the
+  process may use, capped by the smallest CPU quota in that group or its
+  ancestors, each with at least a minimum share of memory. The
   memory a chain's prepared readings need is admitted per chain, so the
   number of workers does not trade against the caches. A worker holds the
   rows a chain's records look each other up by in memory while it reads

@@ -117,6 +117,10 @@ The hosted check runs affected tests on pull requests and the full suite on mast
 
 `crates/store/src/encoding/rows.dict` compresses index rows. It is generated only from the synthetic samples in `crates/store/examples/row_dictionary/samples.rs`, and `row_dictionary_rebuilds_from_its_samples` confirms that it reproduces from them; `cargo run -p polylogue-store --example row_dictionary PATH` regenerates it. Changing it is an index format change. Archive records never depend on it.
 
+`first_build` uses the same process allowance as the daemon. `--workers N`
+can lower the worker count for a controlled build. The JSON result records
+the effective worker count and memory budget in bytes alongside build timings.
+
 The `first_build` example includes the final archive and index WAL checkpoints
 in its elapsed time and I/O totals. A busy reader or nonempty final WAL makes
 the measurement fail; engine shutdown timing remains separate.

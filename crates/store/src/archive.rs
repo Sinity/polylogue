@@ -25,9 +25,9 @@ pub(crate) fn bump_counter(tx: &Transaction<'_>) -> Result<i64> {
 }
 
 /// One process allowance, split between the index pipeline's resident caches
-/// and its work. The allowance is the memory the process may use (its
-/// control group's limit, else the memory the system has available when it
-/// starts); the budget is three quarters of it, leaving room for the
+/// and its work. The allowance is the memory available when the process
+/// starts, capped by its cgroup and ancestors. The budget is three quarters
+/// of it, leaving room for the
 /// program, the allocator's slack and the kernel. Nothing is capped at a
 /// fixed size: a machine with more memory gives every share more.
 #[derive(Debug, Clone, Copy)]
