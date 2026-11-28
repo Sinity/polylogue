@@ -16,7 +16,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 pub const ORIGIN: &str = "claude-code";
 
 parser_modules! {
