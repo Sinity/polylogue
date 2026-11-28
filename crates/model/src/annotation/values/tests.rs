@@ -689,7 +689,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             K::Page => page_value.clone(),
             K::Slot => Value::Slot(Box::new(Structured::plain(Slot {
                 section: "Evidence".into(),
-                pos: number("0.5"),
+                position: number("0.5"),
                 mode: SlotMode::Follow,
                 heading: Some("Findings".into()),
                 query: None,
@@ -773,7 +773,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                     }
                     K::Page => "one of `title`, `layout`, `template`",
                     K::Slot => {
-                        "one of `section`, `pos`, `mode`, `heading`, `query`, `caption`, `x`, `y`, `w`, `h`"
+                        "one of `section`, `position`, `mode`, `heading`, `query`, `caption`, `x`, `y`, `w`, `h`"
                     }
                     K::Role => "`instructions` or `harness`",
                     K::Message => "one of `text`, `subject`, `reply_to`",

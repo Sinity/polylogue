@@ -6,7 +6,7 @@ fn change_positions_preserve_both_counters_and_refuse_ambiguous_inputs() {
     assert_eq!(p.index, 12);
     assert_eq!(p.archive, 3);
     assert_eq!(p.to_string(), "generation:12:3");
-    for (text, generation, index, archive) in [
+    for (text, index_instance, index, archive) in [
         ("12.3", "12.3", 12, 3),
         ("generation:12", "generation", 12, 3),
         (":1:2", "g", 1, 2),
@@ -18,9 +18,9 @@ fn change_positions_preserve_both_counters_and_refuse_ambiguous_inputs() {
     ] {
         assert_eq!(ChangePosition::parse(text), None, "{text}");
         assert_eq!(
-            ChangePosition::parse(&format!("{generation}:{index}:{archive}")),
+            ChangePosition::parse(&format!("{index_instance}:{index}:{archive}")),
             Some(ChangePosition {
-                generation: generation.into(),
+                index_instance: index_instance.into(),
                 index,
                 archive
             })
