@@ -132,8 +132,8 @@ fn projection(output: &Output, with_events: bool) -> Value {
             value.insert("kind".into(), json!(link.kind.as_str()));
             value.insert("parent".into(), json!(link.parent.to_string()));
             value.insert("child".into(), json!(link.child.to_string()));
-            if let Some(how) = link.how {
-                value.insert("how".into(), json!(how.as_str()));
+            if let Some(reason) = link.reason {
+                value.insert("reason".into(), json!(reason.as_str()));
             }
             Value::Object(value)
         })
