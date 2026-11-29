@@ -14,6 +14,7 @@
 //! per figure, is recorded in the history store. `bench tails` times the
 //! last pages of the largest sessions in a run's archive, and `bench reads`
 //! the interactive reads over synthetic inputs.
+mod coverage;
 mod reads;
 mod tails;
 mod workload;
@@ -426,7 +427,7 @@ fn sample(drawn: &Drawn, bytes: u64, seed: u64, binary: Option<PathBuf>) -> Resu
     if listed.is_empty() {
         return Err("discovery found no inputs under this home and its tools' directories".into());
     }
-    let databases: Vec<&Path> = listed
+    let databases: std::collections::BTreeSet<&Path> = listed
         .iter()
         .filter(|f| f.database)
         .map(|f| f.layout.as_path())
@@ -457,6 +458,7 @@ fn sample(drawn: &Drawn, bytes: u64, seed: u64, binary: Option<PathBuf>) -> Resu
             "bytes": manifest.bytes(),
             "discovered_files": listed.len(),
             "representativeness": manifest.representativeness(),
+            "input_distribution": coverage::compare(&listed, &chosen),
         }))
         .unwrap_or_default()
     );
@@ -468,7 +470,7 @@ fn sample(drawn: &Drawn, bytes: u64, seed: u64, binary: Option<PathBuf>) -> Resu
 fn copy_sample(
     home: &Path,
     chosen: &[Candidate],
-    databases: &[&Path],
+    databases: &std::collections::BTreeSet<&Path>,
 ) -> Result<Vec<Candidate>, String> {
     chosen
         .iter()

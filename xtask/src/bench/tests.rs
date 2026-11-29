@@ -153,7 +153,7 @@ fn a_drawn_sample_keeps_its_bytes_when_the_source_grows() {
         group: Some(".claude/projects/-w/session".into()),
     }];
     let home = directory.path().join("home");
-    let copied = copy_sample(&home, &chosen, &[]).unwrap();
+    let copied = copy_sample(&home, &chosen, &Default::default()).unwrap();
     fs::write(&source, "first\nnext\n").unwrap();
     let manifest = Manifest::build("polylogue", &chosen, &copied, 6, 1).unwrap();
     assert_eq!(
@@ -231,7 +231,12 @@ fn a_database_sample_includes_committed_wal_rows_only() {
         size: 0,
         group: None,
     }];
-    let copied = copy_sample(&directory.path().join("home"), &chosen, &[rel.as_path()]).unwrap();
+    let copied = copy_sample(
+        &directory.path().join("home"),
+        &chosen,
+        &[rel.as_path()].into_iter().collect(),
+    )
+    .unwrap();
     let query = || {
         let result = Command::new("sqlite3")
             .arg("-readonly")
@@ -514,4 +519,29 @@ fn a_pair_over_a_drawn_sample_records_both_builds_and_their_comparison() {
         "{unit}"
     );
     assert!(root.join("tiny/out-base/").is_dir() && root.join("tiny/out-slow/").is_dir());
+}
+
+#[test]
+fn sample_distribution_shows_missing_formats_and_actual_copied_sizes() {
+    let gzip = listed_file(Path::new("/nonexistent"), "codex", "session.jsonl.gz");
+    let mut sqlite = listed_file(Path::new("/nonexistent"), "codex", "state.db");
+    sqlite.bytes = 1024;
+    sqlite.database = true;
+    let copied = Candidate {
+        path: "sample/state.db".into(),
+        rel: sqlite.layout.clone(),
+        stratum: "codex".into(),
+        size: 4096,
+        group: None,
+    };
+    let report = coverage::compare(&[gzip, sqlite], &[copied]);
+    assert_eq!(report["by_origin_and_format"][0]["format"], "gzip");
+    assert_eq!(report["by_origin_and_format"][0]["sample"]["files"], 0);
+    assert_eq!(
+        report["by_origin_and_format"][1]["sample"],
+        json!({"files": 1, "bytes": 4096, "largest_bytes": 4096})
+    );
+    assert_eq!(report["by_origin_and_size"][1]["minimum_bytes"], 1024);
+    assert_eq!(report["by_origin_and_size"][1]["sample"]["files"], 0);
+    assert_eq!(report["by_origin_and_size"][2]["minimum_bytes"], 4096);
 }

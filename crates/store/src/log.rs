@@ -15,7 +15,7 @@
 use polylogue_model::{LockExt as _, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// How many records the daemon keeps for `status`.
 pub const KEPT: usize = 200;
@@ -94,6 +94,18 @@ pub(crate) fn journal_line(priority: Priority, text: &str) -> String {
 /// Logs a progress record to the journal only; use [`log!`](crate::log!).
 pub fn write_progress(text: std::fmt::Arguments<'_>) {
     eprintln!("{}", journal_line(Priority::Info, &text.to_string()));
+}
+
+/// Detailed timing records go only to the journal, without taking the recent log lock.
+pub fn performance_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("POLYLOGUE_LOG_PERFORMANCE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+pub fn write_performance(text: std::fmt::Arguments<'_>) {
+    eprintln!("<7>polylogue: {text}");
 }
 
 /// Logs `text` with `priority`; use [`log!`](crate::log!).

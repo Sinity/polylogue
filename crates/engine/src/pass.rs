@@ -208,6 +208,26 @@ impl Engine {
     fn finish_writer_work(&mut self, pass: &mut Pass, outcome: &str) {
         pass.archive_write = std::mem::take(&mut self.archive_write);
         let work = &pass.archive_write;
+        if polylogue_store::log::performance_enabled()
+            && (pass.seconds >= 1.0
+                || pass.inputs_changed != 0
+                || !work.is_empty()
+                || outcome != "completed")
+        {
+            polylogue_store::log::write_performance(format_args!(
+                "source pass: outcome={outcome} elapsed_s={:.3} inputs_seen={} inputs_changed={} bytes_read={} bytes_stored={} messages_written={} sessions_derived={} capture_pending={} errors={} phases_s={:?} archive_write={work:?}",
+                pass.seconds,
+                pass.inputs_seen,
+                pass.inputs_changed,
+                pass.bytes_read,
+                pass.bytes_stored,
+                pass.messages_written,
+                pass.sessions_derived,
+                pass.capture_pending,
+                pass.errors.len(),
+                pass.phases,
+            ));
+        }
         if slow_archive_write(work) {
             polylogue_store::log!(
                 progress,
