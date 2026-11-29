@@ -168,7 +168,8 @@ fn declarations_guard_complete_records_and_reject_unknown_kind_names() {
                 "polylogue.event" | "polylogue.background" | "polylogue.repository" => 8,
                 "polylogue.query_run" => 13,
                 "polylogue.query_run_outcome" => 2,
-                "polylogue.blob" | "polylogue.coverage" => 3,
+                "polylogue.blob" => 3,
+                "polylogue.coverage" => 4,
                 "polylogue.fragment" => 6,
                 "polylogue.annotation" => 4,
                 "polylogue.annotation_restore" => 3,
@@ -573,8 +574,9 @@ fn source19_versions_declarations_that_changed_after_source17() {
 /// Source 20 follows Polylogue's fresh archive layout: input observations
 /// without their container membership, the five-part read position in
 /// requests and query runs, annotation values without Python Polylogue's
-/// `predecessor`, write outcomes without `pending`, and no attachment binding
-/// kind (Polylogue keeps no binding table of its own).
+/// `predecessor`, write outcomes without `pending`, a `declined` coverage
+/// class, and no attachment binding kind (Polylogue keeps no binding table of
+/// its own).
 #[test]
 fn current_source_versions_declarations_that_changed_after_source19() {
     let previous: serde_json::Value =

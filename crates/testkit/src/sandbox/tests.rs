@@ -8,6 +8,7 @@ fn a_sandbox_replaces_every_inherited_variable() {
     command
         .env("CLAUDE_CONFIG_DIR", "/synthetic/elsewhere/.claude")
         .env("CODEX_HOME", "/synthetic/elsewhere/.codex")
+        .env("CODEX_SQLITE_HOME", "/synthetic/elsewhere/.codex-db")
         .env("XDG_STATE_HOME", "/synthetic/elsewhere/.local/state")
         .env("POLYLOGUE_LISTEN", "127.0.0.1:8765")
         .env("GEMINI_CLI", "1")
@@ -24,6 +25,7 @@ fn a_sandbox_replaces_every_inherited_variable() {
         BTreeMap::from([
             ("CLAUDE_CONFIG_DIR", "/run/sandbox/home/.claude"),
             ("CODEX_HOME", "/run/sandbox/home/.codex"),
+            ("CODEX_SQLITE_HOME", "/run/sandbox/home/.codex"),
             ("HERMES_HOME", "/run/sandbox/home/.hermes"),
             ("HOME", "/run/sandbox/home"),
             ("LANG", "C.UTF-8"),

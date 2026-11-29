@@ -660,6 +660,7 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
                             "tool_call" | "prefix_copy" | "prefix_member" => 4,
                             "query" => 4,
                             "query_run_outcome" => 2,
+                            "coverage" => 4,
                             "restored_history" => 1,
                             _ => 3,
                         }
