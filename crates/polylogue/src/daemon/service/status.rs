@@ -54,10 +54,11 @@ impl Snapshot {
             running: reader
                 .running_candidates(now)
                 .map_err(|error| error.to_string()),
-            quota: polylogue_store::measure::quota::current(
+            quota: polylogue_store::measure::quota::current_cached(
                 reader,
                 now,
                 &crate::daemon::measure::quota_limits(),
+                &mut d.status_snapshot.quota.locked(),
             )
             .map_err(|error| error.to_string()),
             reading,
@@ -73,13 +74,19 @@ enum Latest {
 }
 
 /// The latest snapshot, replaced whole after content or authored changes.
-pub(crate) struct StatusSnapshot(std::sync::Mutex<Latest>);
+pub(crate) struct StatusSnapshot {
+    latest: std::sync::Mutex<Latest>,
+    quota: std::sync::Mutex<polylogue_store::measure::quota::CurrentReadings>,
+}
 
 impl Default for StatusSnapshot {
     fn default() -> Self {
-        Self(std::sync::Mutex::new(Latest::NotRead(
-            crate::protocol::status::NotReadSince::Start,
-        )))
+        Self {
+            latest: std::sync::Mutex::new(Latest::NotRead(
+                crate::protocol::status::NotReadSince::Start,
+            )),
+            quota: Default::default(),
+        }
     }
 }
 
@@ -94,7 +101,7 @@ impl StatusSnapshot {
         commits_read: u64,
     ) {
         let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read));
-        *self.0.locked() = Latest::Read(snapshot);
+        *self.latest.locked() = Latest::Read(snapshot);
         d.status.changed();
     }
 
@@ -102,7 +109,7 @@ impl StatusSnapshot {
     /// build's progress, and once it is installed says its figures are not
     /// read yet until the next snapshot.
     pub(crate) fn clear(&self, d: &Daemon) {
-        *self.0.locked() = Latest::NotRead(crate::protocol::status::NotReadSince::Install);
+        *self.latest.locked() = Latest::NotRead(crate::protocol::status::NotReadSince::Install);
         d.status.changed();
     }
 
@@ -114,7 +121,7 @@ impl StatusSnapshot {
     }
 
     fn latest(&self) -> Latest {
-        let latest = self.0.locked().clone();
+        let latest = self.latest.locked().clone();
         if let Latest::Read(snapshot) = &latest
             && snapshot.scope.check().is_err()
         {

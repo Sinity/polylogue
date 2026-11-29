@@ -525,14 +525,22 @@ impl Reader<'_> {
 
     /// Signal notices recorded since `since` (Unix ms), newest first, with
     /// their text and what happened to each.
-    pub fn notices_since(&self, since: i64) -> Result<Vec<(DeliveryRow, String)>> {
+    pub fn notices_since(
+        &self,
+        since: i64,
+        latest: usize,
+    ) -> Result<(u64, Vec<(DeliveryRow, String)>)> {
         let conn = self.conn()?;
+        let count = conn.scalar(
+            "SELECT count(*) FROM source_delivery WHERE sender='signal' AND at >= ?1",
+            [since],
+        )?;
         let ids: Vec<String> = conn
             .prepare_cached(
                 "SELECT id FROM source_delivery WHERE sender = 'signal' AND at >= ?1
-                  ORDER BY at DESC, commit_seq DESC",
+                  ORDER BY at DESC, commit_seq DESC LIMIT ?2",
             )?
-            .query_map([since], |r| r.get(0))?
+            .query_map(rusqlite::params![since, latest as i64], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut out = Vec::new();
         for id in ids {
@@ -540,7 +548,7 @@ impl Reader<'_> {
                 out.push(found);
             }
         }
-        Ok(out)
+        Ok((count, out))
     }
 }
 

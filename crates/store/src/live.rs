@@ -204,24 +204,34 @@ impl crate::Reader<'_> {
     /// enters the window later does so through a new commit.
     pub fn running_candidates(&self, now: i64) -> Result<RunningCandidates> {
         let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(
-            "SELECT id, live_facts, last_active_at, cwd FROM session
-             WHERE (live_last_at IS NOT NULL AND live_last_at >= ?1)
-                OR (live_last_at IS NULL AND last_active_at >= ?2)
-                OR (json_extract(live_facts, '$.root') IS NOT NULL
-                    AND json_extract(live_facts, '$.root_gone_at') IS NULL
-                    AND json_extract(live_facts, '$.ended_at') IS NULL)",
-        )?;
-        let rows = statement.query_map(
-            params![
-                now - live::STALE_FOR_MS - live::LIVE_WINDOW_MS,
-                now - live::LIVE_WINDOW_MS - 1
-            ],
-            |r| <(String, Option<String>, Option<i64>, Option<String>)>::try_from(r),
-        )?;
+        let mut statement;
+        let mut rows = if let Some(roots) = self.status_roots()? {
+            statement = conn.prepare_cached(
+                "WITH candidate(id) AS (
+                     SELECT id FROM session INDEXED BY session_live WHERE live_last_at >= ?1
+                     UNION ALL SELECT id FROM session INDEXED BY session_last_active
+                         WHERE last_active_at >= ?2 AND live_last_at IS NULL
+                     UNION ALL SELECT value FROM json_each(?3)
+                 ) SELECT s.id,s.live_facts,s.last_active_at,s.cwd
+                   FROM (SELECT DISTINCT id FROM candidate) c
+                   CROSS JOIN session s ON s.id=c.id",
+            )?;
+            statement.query(params![
+                now.saturating_sub(live::STALE_FOR_MS + live::LIVE_WINDOW_MS),
+                now.saturating_sub(live::LIVE_WINDOW_MS + 1),
+                serde_json::to_string(&roots)?,
+            ])?
+        } else {
+            statement = conn.prepare_cached(&format!(
+                "SELECT id, live_facts, last_active_at, cwd FROM session s WHERE {}",
+                crate::session_sql::live_candidates("s", "?1")
+            ))?;
+            statement.query([now])?
+        };
         let mut sessions = Vec::new();
-        for row in rows {
-            let (session, facts, grew_at, cwd) = row?;
+        while let Some(row) = rows.next()? {
+            let (session, facts, grew_at, cwd) =
+                <(String, Option<String>, Option<i64>, Option<String>)>::try_from(row)?;
             let facts: Option<LiveFacts> = facts.map(|f| serde_json::from_str(&f)).transpose()?;
             sessions.push(RunningCandidate {
                 session,

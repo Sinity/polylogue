@@ -55,6 +55,7 @@ pub(crate) mod session_counts;
 mod signals;
 mod source_commit;
 mod span;
+mod status_totals;
 pub use span::SpanSource;
 mod source_snapshot;
 use order::RecordOrder;
@@ -332,6 +333,7 @@ pub struct ReadPool {
     /// Capture counts change only when a chain is parsed.
     capture_counts: Mutex<Option<(completeness::ParsingPosition, Arc<CaptureCounts>)>>,
     session_counts: Mutex<Option<session_counts::CachedCounts>>,
+    activity_counts: Mutex<Option<status_totals::CachedTotals>>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
     /// A pipeline pool closes its idle connections before a build file is
@@ -635,6 +637,7 @@ impl ReadPool {
             census: completeness::CensusCache::for_archive(&archive.root),
             capture_counts: Mutex::default(),
             session_counts: Mutex::default(),
+            activity_counts: Mutex::default(),
             _scope_wake: scope_wake,
             #[cfg(test)]
             changed: Condvar::new(),
@@ -1722,16 +1725,8 @@ impl Reader<'_> {
         let parse_states = self.chain_census_at_position(contracts)?.by_status();
         let c = self.conn()?;
         let count = |sql: &str| -> Result<u64> { c.scalar::<u64>(sql, []) };
-        // A summed total is of the visible sessions, as the `messages` and
-        // `tool_calls` units list them: all, less the hidden few.
-        let hidden = crate::query::fields::hidden_session_ids();
-        let visible = |column: &str| -> Result<u64> {
-            count(&format!(
-                "SELECT (SELECT coalesce(sum({column}), 0) FROM main.session)
-                      - (SELECT coalesce(sum({column}), 0) FROM main.session WHERE id IN ({hidden}))"
-            ))
-        };
-        let (sessions, sessions_physical) = self.session_counts()?;
+        let (messages, tool_calls, transcripts) = self.visible_activity_counts()?;
+        let (sessions, sessions_physical) = self.session_counts(transcripts)?;
         let capture = self.capture_counts_at_position()?;
         let (search_pending, search_pending_is_minimum) = search_pending(c, SEARCH_PENDING_BOUND)?;
         Ok(Status {
@@ -1741,9 +1736,9 @@ impl Reader<'_> {
             // follow the index by the summary worker.
             sessions,
             sessions_physical,
-            messages: visible("message_count")?,
+            messages,
             documents: count("SELECT count(*) FROM main.document")?,
-            tool_calls: visible("tool_call_count")?,
+            tool_calls,
             inputs: count("SELECT count FROM source_row_count WHERE name = 'input'")?,
             revisions: count("SELECT count FROM source_row_count WHERE name = 'revision'")?,
             stored_bytes: count("SELECT count FROM source_row_count WHERE name = 'stored_bytes'")?,

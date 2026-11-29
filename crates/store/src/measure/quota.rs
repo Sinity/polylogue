@@ -9,6 +9,8 @@ use super::{Selection, UsageMeasure, usage};
 use crate::{Reader, Result};
 use polylogue_model::{QuotaLimit, QuotaReading, Timestamp};
 use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
@@ -570,7 +572,55 @@ pub fn current(
     now: i64,
     known: &[(&str, &[QuotaLimit])],
 ) -> Result<Vec<CurrentWindow>> {
-    type Key = (String, String, i64);
+    current_cached(reader, now, known, &mut CurrentReadings::default())
+}
+
+/// Latest embedded quota readings in recent sessions, keyed by their index
+/// generation, session row, and content revision. The provider events are
+/// still read from the current snapshot, because they may be reparsed.
+#[derive(Default)]
+pub struct CurrentReadings {
+    index: String,
+    sessions: HashMap<i64, SessionReadings>,
+}
+
+struct SessionReadings {
+    changed: i64,
+    since: i64,
+    latest: Arc<[Observation]>,
+}
+
+type Key = (String, String, i64);
+
+fn offer(newest: &mut BTreeMap<Key, Observation>, reading: Observation) {
+    let Some(at) = reading.measured_at.or(reading.at) else {
+        return;
+    };
+    if reading.resets_at.is_some_and(|reset| reset < at) {
+        return;
+    }
+    let key = (
+        reading.tool.clone(),
+        reading.limit.clone(),
+        reading.window_minutes,
+    );
+    if newest
+        .get(&key)
+        .is_none_or(|held| held.measured_at.or(held.at) < Some(at))
+    {
+        newest.insert(key, reading);
+    }
+}
+
+/// Reads current quota, reusing the embedded readings of unchanged sessions.
+pub fn current_cached(
+    reader: &Reader<'_>,
+    now: i64,
+    known: &[(&str, &[QuotaLimit])],
+    cache: &mut CurrentReadings,
+) -> Result<Vec<CurrentWindow>> {
+    let index = reader.change_position()?.index_instance;
+    let mut sessions_seen = HashMap::new();
     let longest = known
         .iter()
         .flat_map(|(_, limits)| limits.iter().map(|limit| limit.minutes))
@@ -578,33 +628,12 @@ pub fn current(
         .max()
         .unwrap_or(polylogue_model::WEEK_MINUTES);
     let since = now.saturating_sub(longest.saturating_mul(MINUTE));
-    let mut newest: std::collections::BTreeMap<Key, Observation> = Default::default();
-    // Keeps the newest reading of each limit; a reset earlier than its
-    // reading is stale (as in `quota`).
-    fn offer(newest: &mut std::collections::BTreeMap<Key, Observation>, reading: Observation) {
-        let Some(at) = reading.measured_at.or(reading.at) else {
-            return;
-        };
-        if reading.resets_at.is_some_and(|reset| reset < at) {
-            return;
-        }
-        let key = (
-            reading.tool.clone(),
-            reading.limit.clone(),
-            reading.window_minutes,
-        );
-        if newest
-            .get(&key)
-            .is_none_or(|held| held.measured_at.or(held.at) < Some(at))
-        {
-            newest.insert(key, reading);
-        }
-    }
+    let mut newest = BTreeMap::new();
     let conn = reader.conn()?;
     {
         let mut stmt = conn.prepare(&format!(
             "SELECT s.origin, m.at, {} FROM event m JOIN session s ON s.pk = m.session_pk
-             WHERE m.kind = ?1 AND m.at >= ?2 ORDER BY m.at DESC, m.id DESC",
+         WHERE m.kind = ?1 AND m.at >= ?2 ORDER BY m.at DESC, m.id DESC",
             crate::content::sql_for(crate::content::DATA_BYTES_SQL, "m"),
         ))?;
         let mut rows = stmt.query(rusqlite::params![
@@ -629,23 +658,22 @@ pub fn current(
             .collect::<Vec<_>>()
             .join(",");
         let mut sessions = conn.prepare(&format!(
-            "SELECT pk, origin, last_active_at FROM session
-             WHERE last_active_at >= ?1 AND origin IN ({placeholders})
-             ORDER BY last_active_at DESC"
+            "SELECT pk, origin, last_active_at, changed FROM session
+         WHERE last_active_at >= ?1 AND origin IN ({placeholders})
+         ORDER BY last_active_at DESC"
         ))?;
         let mut params: Vec<rusqlite::types::Value> = vec![since.into()];
         params.extend(tools.iter().map(|tool| (*tool).to_owned().into()));
-        let recent: Vec<(i64, String, i64)> = sessions
-            .query_map(rusqlite::params_from_iter(params), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let recent = sessions.query_map(rusqlite::params_from_iter(params), |row| {
+            <(i64, String, i64, i64)>::try_from(row)
+        })?;
         let mut readings = conn.prepare(
             "SELECT at, json_extract(attrs_json, '$.production.quota') FROM message
-             WHERE session_pk = ?1 AND at >= ?2
-               AND json_extract(attrs_json, '$.production.quota') IS NOT NULL",
+         WHERE session_pk = ?1 AND at >= ?2
+           AND json_extract(attrs_json, '$.production.quota') IS NOT NULL",
         )?;
-        for (session, tool, last_activity) in recent {
+        for session in recent {
+            let (session, tool, last_activity, changed) = session?;
             // Each limit of the tool, declared or read, is settled once a
             // reading of it is at least as new as this session's last
             // activity, which bounds every reading the session holds.
@@ -668,18 +696,41 @@ pub fn current(
             if settled {
                 continue;
             }
-            let rows = readings.query_map(rusqlite::params![session, since], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (at, reading) = row?;
-                let reading: QuotaReading = serde_json::from_str(&reading)?;
-                for reading in observations(&tool, Some(at), &reading) {
-                    offer(&mut newest, reading);
+            let held = cache.sessions.get(&session).filter(|held| {
+                cache.index == index && held.changed == changed && held.since <= since
+            });
+            let (latest, read_since) = if let Some(held) = held {
+                (Arc::clone(&held.latest), held.since)
+            } else {
+                let mut latest = BTreeMap::new();
+                let rows = readings.query_map(rusqlite::params![session, since], |row| {
+                    <(i64, String)>::try_from(row)
+                })?;
+                for row in rows {
+                    let (at, reading) = row?;
+                    let reading: QuotaReading = serde_json::from_str(&reading)?;
+                    for reading in observations(&tool, Some(at), &reading) {
+                        offer(&mut latest, reading);
+                    }
                 }
+                (latest.into_values().collect(), since)
+            };
+            for reading in latest.iter().filter(|reading| reading.at >= Some(since)) {
+                offer(&mut newest, reading.clone());
             }
+            sessions_seen.insert(
+                session,
+                SessionReadings {
+                    changed,
+                    since: read_since,
+                    latest,
+                },
+            );
         }
     }
+    reader.check()?;
+    cache.index = index;
+    cache.sessions = sessions_seen;
     let mut windows: Vec<CurrentWindow> = Vec::new();
     for (tool, limits) in known {
         for limit in *limits {
