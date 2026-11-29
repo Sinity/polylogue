@@ -319,15 +319,29 @@ fn text_cast_returns_plain_strings_without_reference_lineage() {
 
 #[test]
 fn text_cast_refuses_a_json_object_value() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:json",
+    let mut fixture = WriterArchive::new();
+    fixture.write_session(
+        session_of("claude-code:json"),
+        vec![prompt_in(
+            "claude-code:json",
+            "claude-code:json-prompt",
+            1_000,
+        )],
+    );
+    // An event whose data is a JSON object.
+    let mut event = hook_event("claude-code:json", "fixture", 1_000);
+    event.kind = "fixture".into();
+    event.data = json!({"key": "value"});
+    fixture.write_output(
+        "input-json-events",
+        "claude-code",
+        "/p/json-events",
+        polylogue_model::Output {
+            events: vec![event],
             ..Default::default()
-        })
-        .unwrap();
-    fixture.event(session, "fixture", Some(1000)).unwrap();
+        },
+        1,
+    );
     let program = compile("events | fields text(data) as value", &opts(&[])).unwrap();
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
