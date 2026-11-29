@@ -54,7 +54,10 @@ fn bytes_only_origins_and_empty_files_leave_replies_ok_with_rows_and_empty_witho
         "{census:?}"
     );
     let empty = reader
-        .query("SELECT count(*) AS n FROM a.revision WHERE length = 0", &[])
+        .query(
+            "SELECT count(*) AS n FROM inputs.revision WHERE length = 0",
+            &[],
+        )
         .unwrap();
     assert_eq!(empty[0]["n"], 1);
     drop(reader);
@@ -133,11 +136,16 @@ fn a_reply_while_the_index_catches_up_is_degraded_with_the_count_and_origin() {
     fault::release();
     assert_eq!(rows.exit_code(), 5, "{rows:?}");
     let (value, notes) = test_answers::degraded(rows);
+    // The held parse also holds the restarted daemon's first scan of its
+    // watched folders.
     assert_eq!(
         notes,
-        [format!(
-            "{older} claude-code files are being read again by the updated claude-code reader; until then they show what the earlier reader found"
-        )]
+        [
+            "watched folders are still being checked for new files since the start; files not reached yet are not in this reply".to_owned(),
+            format!(
+                "{older} claude-code files are being read again by the updated claude-code reader; until then they show what the earlier reader found"
+            )
+        ]
     );
     let _ = value;
     d.wait_for(|status| status["caught_up"] == true);

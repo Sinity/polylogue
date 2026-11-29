@@ -306,8 +306,7 @@ fn access_rules() {
         // The API's refusal is the shared JSON error envelope with its code.
         assert_eq!(h[header::CONTENT_TYPE], "application/json");
         let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(answer["outcome"], "error", "{body}");
-        assert_eq!(answer["error"]["code"], "refused", "{body}");
+        assert_eq!(answer["error"], "refused", "{body}");
         let req = get("/api/v1/status")
             .header(header::AUTHORIZATION, "Bearer nope")
             .body(Body::empty())
@@ -426,18 +425,19 @@ fn the_session_page_escapes_archive_text_and_matches_the_socket() {
     let wait_for_runs = |expected| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let completed =
-                r.w.daemon
-                    .reads
-                    .reader()
-                    .unwrap()
-                    .query(
-                        "SELECT count(*) AS n FROM source_query_run WHERE completion IS NOT NULL",
-                        &[],
-                    )
-                    .unwrap()[0]["n"]
-                    .as_u64()
-                    .unwrap();
+            let completed = r
+                .w
+                .daemon
+                .reads
+                .reader()
+                .unwrap()
+                .query(
+                    "SELECT count(*) AS n FROM queries.query_run WHERE outcome_record IS NOT NULL",
+                    &[],
+                )
+                .unwrap()[0]["n"]
+                .as_u64()
+                .unwrap();
             if completed == expected {
                 break;
             }
@@ -466,7 +466,7 @@ fn the_session_page_escapes_archive_text_and_matches_the_socket() {
                 .reads
                 .reader()
                 .unwrap()
-                .change_position()
+                .read_position()
                 .unwrap()
         };
         let api = read_page(&r, "session:claude-code:s1", &[]).await;
@@ -477,7 +477,7 @@ fn the_session_page_escapes_archive_text_and_matches_the_socket() {
                 .reads
                 .reader()
                 .unwrap()
-                .change_position()
+                .read_position()
                 .unwrap()
         };
         let socket = crate::test_answers::read(crate::test_daemon::Call::new("rows",

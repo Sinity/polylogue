@@ -10,10 +10,9 @@ fn status(d: &test_daemon::TestDaemon) -> serde_json::Value {
 }
 
 #[test]
-fn a_daemon_over_an_index_from_another_format_rebuilds_it_and_serves() {
-    let mut d = test_daemon::start("text the rebuild reads again");
-    let root = d.daemon.archive.root.clone();
-    let index = root.join("index.db");
+fn a_daemon_over_an_index_from_another_format_starts_an_empty_one_and_catches_up() {
+    let mut d = test_daemon::start("text the catch-up reads again");
+    let index = d.daemon.archive.paths.index_db();
     d.restart_after_stop(|| {
         rusqlite::Connection::open(&index)
             .unwrap()
@@ -22,15 +21,11 @@ fn a_daemon_over_an_index_from_another_format_rebuilds_it_and_serves() {
     });
     d.wait_for(|status| {
         status["store"]["messages"] == 1
-            && status["index"]["rebuilding"]["state"] == "no"
-            && status["store"]["index_rebuild"].is_object()
+            && status["index"]["installed"]["state"] == "current"
+            && status["store"]["index_start"].is_object()
     });
-    let rebuild = status(&d)["store"]["index_rebuild"].clone();
-    assert_eq!(
-        rebuild["reason"],
-        serde_json::json!({"kind": "format_version", "found": 1, "wanted": polylogue_store::schema::INDEX_VERSION})
-    );
-    assert_ne!(rebuild["previous_schema"], rebuild["schema"], "{rebuild}");
+    let start = status(&d)["store"]["index_start"].clone();
+    assert_eq!(start, serde_json::json!({"kind": "base_changed"}));
     let found = crate::test_answers::ok(
         test_daemon::Call::new("rows", serde_json::json!({"selection": "sessions"}))
             .answer(&d.daemon),

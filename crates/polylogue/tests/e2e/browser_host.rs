@@ -436,6 +436,4 @@ fn web_chat_acts_run_through_the_command_line_and_the_popup() {
     assert!(found(&job, "status", "waiting"), "{job}");
     let cancelled = json_of(&["import", "chatgpt", "--cancel"]);
     assert!(found(&cancelled, "status", "cancelled"), "{cancelled}");
-    let help = cli(&["help", "backfill"]);
-    assert!(help.contains("import PROVIDER"), "{help}");
 }

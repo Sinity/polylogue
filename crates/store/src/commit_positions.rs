@@ -16,7 +16,7 @@ row! {
     statements {
         const OF_DOCUMENT = "SELECT i.id AS input, ds.chain, ds.source_start + ds.source_length AS source_end FROM document d
             JOIN document_parse ds ON ds.document_id=d.id AND ds.input_pk=d.input_pk AND ds.chain=d.source_chain
-            JOIN input_ref i ON i.pk=ds.input_pk WHERE d.id=?1";
+            JOIN input_key i ON i.pk=ds.input_pk WHERE d.id=?1";
     }
 }
 
@@ -49,7 +49,7 @@ impl Reader<'_> {
 
     /// Greatest commit position among the stored session facts.
     pub fn session_commit(&self, id: &SessionId) -> Result<Option<u64>> {
-        self.greatest_commit("SELECT r.commit_number FROM session s JOIN session_stated x ON x.session_pk=s.pk JOIN session_parse r ON r.session_id=x.stated_id WHERE s.id=?1 UNION ALL SELECT commit_number FROM shared_prefix WHERE child_id=?1", [id.to_string()])
+        self.greatest_commit("SELECT r.commit_number FROM session s JOIN session_name x ON x.session_pk=s.pk JOIN session_parse r ON r.session_id=x.stated_id WHERE s.id=?1 UNION ALL SELECT commit_number FROM shared_prefix WHERE child_id=?1", [id.to_string()])
     }
 
     /// Commit position of the selected document reading, independent of cache changes.

@@ -36,14 +36,10 @@ fn repeat_write_with_no_effect(d: &Daemon, id: &str) {
         }],
     };
     d.writes
-        .as_ref()
-        .unwrap()
         .archive()
         .user(invocation.request("tag-base".into(), write()))
         .unwrap();
     d.writes
-        .as_ref()
-        .unwrap()
         .archive()
         .user(invocation.request(id.into(), write()))
         .unwrap();
@@ -110,7 +106,7 @@ fn assert_single_object_run(d: &Daemon, reference: &str, begin: &ReadHeader) {
     let reader = d.reads.reader().unwrap();
     let count = reader
         .query(
-            "SELECT count(*) AS n FROM source_query_run WHERE object_ref=?1 AND run IS NOT NULL",
+            "SELECT count(*) AS n FROM queries.query_run WHERE query_reference=?1 AND begin_record IS NOT NULL",
             &[polylogue_store::SqlValue::Text(reference.into())],
         )
         .unwrap();
@@ -298,8 +294,6 @@ fn object_read_pages_past_its_budget() {
     daemon
         .daemon
         .writes
-        .as_ref()
-        .unwrap()
         .archive()
         .user(request.clone())
         .unwrap();

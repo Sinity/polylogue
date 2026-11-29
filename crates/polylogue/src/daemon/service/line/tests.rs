@@ -873,7 +873,7 @@ fn line_deadline_still_applies_after_resolution_journal_handoff() {
     use polylogue_store::read::limit::ReadLimit;
     use std::time::{Duration, Instant};
     let d = test_daemon::start("whole line deadline");
-    let blocker = std::fs::File::open(d.daemon.archive.archive_db()).unwrap();
+    let blocker = std::fs::File::open(d.daemon.archive.paths.inputs_db()).unwrap();
     blocker.lock_shared().unwrap();
     let limit = ReadLimit::new(Duration::from_secs(2), Default::default());
     let request = Call::new(
@@ -932,21 +932,16 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
     batch.length = bytes.len() as u64;
     batch.parse.clear();
     let prepared = d.daemon.archive.prepare_bytes(bytes.as_bytes()).unwrap();
-    d.daemon
-        .writes
-        .as_ref()
-        .unwrap()
-        .store_bytes(prepared, batch)
-        .unwrap();
-    let completeness = d
+    d.daemon.writes.store_bytes(prepared, batch).unwrap();
+    let missing = d
         .daemon
         .reads
         .reader()
         .unwrap()
-        .completeness(&polylogue_engine::reading_contracts())
+        .missing(&polylogue_engine::reading_contracts())
         .unwrap();
     assert!(
-        !completeness.caught_up(),
+        polylogue_model::missing::degrades(&missing),
         "captured source has no declared reading"
     );
     let finite = line(
@@ -1303,8 +1298,6 @@ fn an_owned_save_finishes_atomically_after_deadline_then_stops_later_steps() {
     let pause = d
         .daemon
         .writes
-        .as_ref()
-        .unwrap()
         .pause_user_dispatch_for_test("owned-save-1", DispatchPhase::Owned);
     let limit = ReadLimit::new(Duration::from_secs(2), Default::default());
     let request = Call::new(

@@ -519,8 +519,6 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
     fixture
         .daemon
         .writes
-        .as_ref()
-        .unwrap()
         .archive()
         .user(context.request(
             "asserted:signal".into(),

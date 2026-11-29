@@ -139,7 +139,7 @@ fn saved_history_pages_preserve_text_actions_rows_and_both_directions_after_rest
     let reader = d.daemon.reads.reader().unwrap();
     let seal = CursorSeal {
         key: reader.cursor_key().unwrap(),
-        index_instance: reader.change_position().unwrap().index_instance,
+        index_instance: reader.read_position().unwrap().index_instance,
     };
     let mut cursor =
         PageCursor::open(old.arguments["steps"][0]["cursor"].as_str().unwrap(), &seal).unwrap();

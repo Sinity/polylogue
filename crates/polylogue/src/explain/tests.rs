@@ -124,7 +124,7 @@ fn query_explanation_uses_archive_definitions_session_and_day_without_writes() {
     let crate::protocol::line::StepAnswer::Saved(kept) = kept else {
         panic!("expected kept result")
     };
-    let position = w.daemon.reads.reader().unwrap().change_position().unwrap();
+    let position = w.daemon.reads.reader().unwrap().read_position().unwrap();
     for expression in [
         "tool_calls where outcome:error | group by session | count".to_owned(),
         "sessions where exists tool_calls(outcome:error)".into(),
@@ -170,7 +170,7 @@ fn query_explanation_uses_archive_definitions_session_and_day_without_writes() {
         }
     }
     assert_eq!(
-        w.daemon.reads.reader().unwrap().change_position().unwrap(),
+        w.daemon.reads.reader().unwrap().read_position().unwrap(),
         position
     );
     let none = crate::test_answers::ok(explain(None).answer(&w.daemon));

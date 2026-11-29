@@ -28,11 +28,13 @@ fn options() -> Options {
         provider_catalog: None,
     }
 }
-fn position() -> ChangePosition {
-    ChangePosition {
+fn position() -> ReadPosition {
+    ReadPosition {
         index_instance: "synthetic-generation".into(),
         index: 3,
-        archive: 2,
+        inputs: 2,
+        authored: 2,
+        queries: 2,
     }
 }
 
@@ -84,12 +86,14 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
     // different index file, does not.
     let mut ahead = position();
     ahead.index = 4;
-    ahead.archive = 3;
+    ahead.inputs = 3;
+    ahead.authored = 3;
+    ahead.queries = 3;
     open(&token, &seal, question, &ahead, (1, 2), &options).unwrap();
     let mut behind_index = position();
     behind_index.index = 2;
     let mut behind_archive = position();
-    behind_archive.archive = 1;
+    behind_archive.authored = 1;
     for (read_position, index_file) in [
         (behind_index, (1, 2)),
         (behind_archive, (1, 2)),

@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::Archive;
 
 fn status() -> command_surface::RunnableRequest {
     crate::client::request("status", serde_json::json!({}), "status".into())
@@ -472,14 +473,15 @@ fn resume_exec_failure_exits_4() {
 
 #[test]
 fn explain_reads_the_line_back_in_words_without_the_daemon() {
-    let args = ["repo:sinex since:7d", "tag", "needs-tests", "--all"].map(String::from);
+    // `repo:` first would be a reference shape (rule 7), whatever follows.
+    let args = ["since:7d repo:sinex", "tag", "needs-tests", "--all"].map(String::from);
     let parsed = line::parse(&args, &line::SavedNames::default(), true).unwrap();
     let text = run_line::explain(&parsed);
     assert!(
         text.starts_with("first word: query text, rule 8\n"),
         "{text}"
     );
-    assert!(text.contains("selection:  'repo:sinex since:7d'"), "{text}");
+    assert!(text.contains("selection:  'since:7d repo:sinex'"), "{text}");
     assert!(
         text.lines()
             .any(|line| line.starts_with("step 1:     tag") && line.contains("needs-tests")),
@@ -512,7 +514,7 @@ fn help_without_a_topic_answers_without_the_daemon() {
     );
     let verb = crate::explain::help(&serde_json::json!({"topic": "tag"}), None).unwrap();
     assert!(
-        crate::explain::print(&verb, TextStyle::Plain).starts_with("tag "),
+        crate::explain::print(&verb, TextStyle::Plain).starts_with("tag(name)\n"),
         "{verb}"
     );
 }

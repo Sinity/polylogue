@@ -18,7 +18,7 @@ fn continuation_refuses_the_pre_logical_session_compiler() {
         first["next"].as_str().unwrap(),
         &seal,
         question,
-        &reader.change_position().unwrap(),
+        &reader.read_position().unwrap(),
         reader.index_identity().unwrap(),
         &opts,
     )
@@ -108,7 +108,7 @@ fn count_execution_plans_do_not_change_page_cursor_binding() {
         first["next"].as_str().unwrap(),
         &seal,
         question,
-        &reader.change_position().unwrap(),
+        &reader.read_position().unwrap(),
         reader.index_identity().unwrap(),
         &opts,
     )
@@ -510,7 +510,7 @@ fn random_selection_count_rows_and_pages_use_one_resolved_seed() {
             first["next"].as_str().unwrap(),
             &seal,
             question,
-            &reader.change_position().unwrap(),
+            &reader.read_position().unwrap(),
             reader.index_identity().unwrap(),
             &options,
         )

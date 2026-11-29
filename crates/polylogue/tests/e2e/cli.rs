@@ -40,7 +40,7 @@ fn follow(
     use std::io::Write as _;
     use std::os::unix::net::UnixStream;
     assert_eq!(call.request.operation, "rows");
-    let mut socket = UnixStream::connect(env.archive().join("daemon.sock")).unwrap();
+    let mut socket = UnixStream::connect(env.socket()).unwrap();
     socket.set_read_timeout(Some(READY_DEADLINE)).unwrap();
     serde_json::to_writer(&mut socket, &call.request).unwrap();
     socket.write_all(b"\n").unwrap();
@@ -1945,7 +1945,7 @@ fn grammar_and_feed_failures_show_the_correction_and_exit_two() {
     assert_eq!(failure.kind, command_surface::FailureKind::BadValue);
     assert_eq!(
         failure.message,
-        "after takes a position INDEX_INSTANCE:INDEX:ARCHIVE"
+        "after takes a position INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES"
     );
 }
 

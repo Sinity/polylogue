@@ -192,7 +192,7 @@ fn explicit_vector_status_counts_all_models_without_a_provider() {
     assert!(line.value().unwrap().get("vectors").is_none());
     // A broken auxiliary store must not break ordinary status or look empty.
     let broken = crate::test_daemon::start("synthetic unreadable vector store");
-    std::fs::remove_file(broken.daemon.archive.embeddings_db()).unwrap();
+    std::fs::remove_file(broken.daemon.archive.paths.vectors_db()).unwrap();
     let ordinary =
         crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&broken.daemon);
     assert!(ordinary.value().is_some(), "{ordinary:?}");

@@ -329,7 +329,6 @@ fn mcp_and_cli_print_the_same_step_text() {
                     },
                     watch: None,
                     repeat: false,
-                    pending: false,
                 }),
             ),
             done(
@@ -337,7 +336,6 @@ fn mcp_and_cli_print_the_same_step_text() {
                 StepAnswer::WroteEach(AssertQueryOutcome {
                     id: Some("tag-request".into()),
                     repeat: false,
-                    pending: false,
                     targets: 2,
                     written: 2,
                     already: vec![],

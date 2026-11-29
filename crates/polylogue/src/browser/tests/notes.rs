@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::{server, service};
+use crate::daemon::server;
 
 /// Every current note annotation.
 fn notes(host: &Arc<BrowserHost>) -> Vec<Value> {

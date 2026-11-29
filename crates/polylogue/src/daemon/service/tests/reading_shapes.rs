@@ -756,7 +756,7 @@ fn the_context_meter_estimates_from_stored_sums_what_context_at_computes() {
 fn selected_message_context_keeps_its_prefix_and_existing_parent_branch_cut() {
     let d = test_daemon::start("placeholder");
     family(&d);
-    let position = d.daemon.reads.reader().unwrap().change_position().unwrap();
+    let position = d.daemon.reads.reader().unwrap().read_position().unwrap();
     let options = ReadOptions {
         view: View::Context,
         at: Some(polylogue_model::read::ReadAt::try_from(position.to_string()).unwrap()),

@@ -269,8 +269,8 @@ fn expected_transport_answer(baseline: &Answer, name: &str, authorship: &Authors
 }
 
 // Observe the archive position for each invocation independently of its reply.
-fn read_position(w: &test_daemon::TestDaemon) -> polylogue_model::ChangePosition {
-    let observe = || w.daemon.reads.reader().unwrap().change_position().unwrap();
+fn read_position(w: &test_daemon::TestDaemon) -> polylogue_model::ReadPosition {
+    let observe = || w.daemon.reads.reader().unwrap().read_position().unwrap();
     let mut last = observe();
     for _ in 0..50 {
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -283,7 +283,7 @@ fn read_position(w: &test_daemon::TestDaemon) -> polylogue_model::ChangePosition
     panic!("the change position kept moving: {last:?}");
 }
 
-fn assert_read_page(answer: &Answer, position: &polylogue_model::ChangePosition) {
+fn assert_read_page(answer: &Answer, position: &polylogue_model::ReadPosition) {
     let value = answer.as_ref().expect("session read succeeds");
     let page = crate::test_answers::read(command_surface::Answer::ok(value.clone()));
     assert_eq!(
@@ -441,7 +441,7 @@ fn listing_identity(
     w: &test_daemon::TestDaemon,
     answer: &Answer,
     authorship: &Authorship,
-    position: &polylogue_model::ChangePosition,
+    position: &polylogue_model::ReadPosition,
 ) -> Option<(String, Value)> {
     let value = answer.as_ref().ok()?;
     if value["kind"] != "listing" {
@@ -462,7 +462,9 @@ fn listing_identity(
     let read = &reply["read_position"];
     assert_eq!(read["index_instance"], position.index_instance);
     assert_eq!(read["index"], position.index);
-    assert_eq!(read["archive"], position.archive);
+    assert_eq!(read["inputs"], position.inputs);
+    assert_eq!(read["authored"], position.authored);
+    assert_eq!(read["queries"], position.queries);
     Some((run_ref.to_owned(), read.clone()))
 }
 
@@ -486,12 +488,7 @@ fn every_client_answers_the_same_request_identically() {
     );
     let web = web(&w);
     let socket_author = socket_authorship();
-    let web_author: Authorship = command_surface::author_of(
-        &command_surface::CallerEvidence::default(),
-        command_surface::Via::Web,
-        None,
-    )
-    .into();
+    let web_author: Authorship = crate::web::http_authorship().into();
     for (index, (name, args)) in ASKED.iter().enumerate() {
         let request_id = format!("client-parity-{index}");
         let command = command(name).unwrap();

@@ -56,7 +56,7 @@ fn each_way_a_run_ends_has_its_exit_status() {
         (
             Err(Failed::Start(std::io::Error::other(
                 polylogue_store::StoreError::OtherFormat {
-                    database: "archive.db",
+                    database: "inputs",
                     found: 1,
                 },
             ))),

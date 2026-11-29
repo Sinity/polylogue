@@ -236,7 +236,7 @@ fn valid(path: &Path) {
 
 #[test]
 fn install_drive_dry_run_has_scope_pkce_and_no_requests_or_files() {
-    let (_dir, fixture, startup) = setup(Some("synthetic-client"));
+    let (_dir, _fixture, startup) = setup(Some("synthetic-client"));
     let server = Provider::good();
     let (exit, output) = install(&startup, &server.driver(), &["--dry-run"]);
     assert_eq!(exit, ExitCode::SUCCESS);
@@ -361,7 +361,7 @@ fn install_drive_refused_callback_and_exchange_keep_credentials_absent() {
             1,
         ),
     ] {
-        let (_dir, fixture, startup) = setup(Some("synthetic-client"));
+        let (_dir, _fixture, startup) = setup(Some("synthetic-client"));
         let server = Provider::new(consent, status, token, 200);
         assert_eq!(
             install(&startup, &server.driver(), &[]).0,
@@ -380,7 +380,7 @@ fn install_drive_refused_callback_and_exchange_keep_credentials_absent() {
 
 #[test]
 fn install_drive_failed_revocation_keeps_exact_credentials() {
-    let (_dir, fixture, startup) = setup(None);
+    let (_dir, _fixture, startup) = setup(None);
     let path = token_path(&startup.engine.state_dir());
     valid(&path);
     let original = std::fs::read(&path).unwrap();
@@ -395,7 +395,7 @@ fn install_drive_failed_revocation_keeps_exact_credentials() {
 
 #[test]
 fn install_drive_timeout_releases_listener_and_preserves_no_token() {
-    let (_dir, fixture, startup) = setup(Some("synthetic-client"));
+    let (_dir, _fixture, startup) = setup(Some("synthetic-client"));
     let server = Provider::new(Consent::Wait, 200, json!({}), 200);
     assert_eq!(
         install(&startup, &server.driver(), &["--deadline", "10"]).0,
@@ -411,7 +411,7 @@ fn install_drive_timeout_releases_listener_and_preserves_no_token() {
 
 #[test]
 fn install_drive_refuses_managed_credentials_and_missing_client_id_without_network() {
-    let (dir, fixture, startup) = setup(None);
+    let (dir, _fixture, startup) = setup(None);
     let server = Provider::good();
     assert_eq!(
         install(&startup, &server.driver(), &[]).0,
@@ -421,6 +421,7 @@ fn install_drive_refuses_managed_credentials_and_missing_client_id_without_netwo
     valid(&source);
     let original = std::fs::read(&source).unwrap();
     let path = token_path(&startup.engine.state_dir());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&source, &path).unwrap();
     assert_eq!(
         install(&startup, &server.driver(), &["--remove"]).0,
@@ -433,7 +434,7 @@ fn install_drive_refuses_managed_credentials_and_missing_client_id_without_netwo
 
 #[test]
 fn install_drive_already_revoked_token_can_be_removed() {
-    let (_dir, fixture, startup) = setup(None);
+    let (_dir, _fixture, startup) = setup(None);
     let path = token_path(&startup.engine.state_dir());
     valid(&path);
     let server = Provider::new(Consent::Allow, 200, json!({}), 400);
@@ -449,6 +450,7 @@ fn install_drive_already_revoked_token_can_be_removed() {
 fn collector_keeps_legacy_client_secret_refresh_semantics() {
     let (_dir, fixture, startup) = setup(None);
     let path = token_path(&startup.engine.state_dir());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, br#"{"type":"authorized_user","client_id":"old-client","client_secret":"old-secret","refresh_token":"old-refresh"}"#).unwrap();
     let original = std::fs::read(&path).unwrap();
     let server = Provider::good();
@@ -473,7 +475,7 @@ fn collector_keeps_legacy_client_secret_refresh_semantics() {
 
 #[test]
 fn historical_drive_intent_survives_normal_reader_reopen_without_becoming_a_control() {
-    let (dir, mut fixture, startup) = setup(None);
+    let (_dir, mut fixture, startup) = setup(None);
     fixture.setting("drive.ai-studio", "off").unwrap();
     let archive = fixture.archive.clone();
     drop(fixture);
@@ -501,6 +503,8 @@ fn historical_drive_intent_survives_normal_reader_reopen_without_becoming_a_cont
 fn install_drive_keeps_token_published_during_consent() {
     let (_dir, fixture, startup) = setup(Some("synthetic-client"));
     let path = token_path(&startup.engine.state_dir());
+    // Another process publishes a token into its directory during consent.
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let server = Provider::good();
     *server.publish.lock().unwrap() = Some(path.clone());
     assert_eq!(

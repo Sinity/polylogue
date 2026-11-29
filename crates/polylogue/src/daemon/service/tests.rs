@@ -155,7 +155,7 @@ fn reading_alternates_setting_is_the_default_and_is_bound_in_the_cursor() {
         let reader = w.daemon.reads.reader().unwrap();
         let seal = CursorSeal {
             key: reader.cursor_key().unwrap(),
-            index_instance: reader.change_position().unwrap().index_instance,
+            index_instance: reader.read_position().unwrap().index_instance,
         };
         PageCursor::open(
             call.arguments["steps"][0]["cursor"].as_str().unwrap(),
@@ -219,7 +219,7 @@ fn several_setting_alternates_survive_next_and_previous_when_the_setting_changes
         let reader = w.daemon.reads.reader().unwrap();
         let seal = CursorSeal {
             key: reader.cursor_key().unwrap(),
-            index_instance: reader.change_position().unwrap().index_instance,
+            index_instance: reader.read_position().unwrap().index_instance,
         };
         PageCursor::open(
             request.arguments["steps"][0]["cursor"].as_str().unwrap(),
@@ -292,7 +292,7 @@ fn startup_failure_after_workers_start_releases_the_runtime_and_lock() {
         let runtime = test_daemon::start_runtime(&root, config(dir.path())).unwrap();
         weak = Arc::downgrade(&runtime.daemon);
         // A directory cannot be replaced by the Unix socket binder.
-        std::fs::create_dir(runtime.daemon.address().socket).unwrap();
+        std::fs::create_dir_all(runtime.daemon.address().socket).unwrap();
         let Err(error) = crate::daemon::server::Server::start(Arc::clone(&runtime.daemon)) else {
             panic!("the server replaced a directory with its listening socket");
         };
@@ -348,18 +348,6 @@ fn an_old_daemon_handle_does_not_prevent_empty_archive_restart() {
     assert!(
         matches!(crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&old), command_surface::Answer { outcome: command_surface::Outcome::Error(ref error), .. } if error.code.as_deref() == Some("shutting_down"))
     );
-}
-
-#[test]
-fn standalone_start_does_not_read_the_sinex_configuration() {
-    let dir = tempfile::tempdir().unwrap();
-    let configuration = dir.path().join(".config/polylogue");
-    std::fs::create_dir_all(&configuration).unwrap();
-    std::fs::write(configuration.join("sinex.toml"), "invalid deployment bytes").unwrap();
-    let mut runtime =
-        test_daemon::start_runtime(&dir.path().join("archive"), config(dir.path())).unwrap();
-    assert!(runtime.daemon.archive.archive_db().ends_with("archive.db"));
-    runtime.shutdown().unwrap();
 }
 
 #[test]

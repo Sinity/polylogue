@@ -487,5 +487,10 @@ fn normal_drive_install_without_client_names_the_setting_and_creates_no_token() 
         text.contains("polylogue set drive.client_id CLIENT_ID"),
         "{text}"
     );
-    assert!(!temp.path().join("archive/drive-token.json").exists());
+    assert!(
+        !temp
+            .path()
+            .join("state/polylogue/drive/token.json")
+            .exists()
+    );
 }

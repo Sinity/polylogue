@@ -472,7 +472,7 @@ fn a_session_end_closes_its_process_rows() {
             ("p", "hook_session_end", 5, json!({})),
         ],
     );
-    let rows = w.rows("SELECT pid, ended_at FROM process ORDER BY pid");
+    let rows = w.rows("SELECT pid, ended_at FROM live_process ORDER BY pid");
     let ended: Vec<(i64, i64)> = rows
         .iter()
         .map(|r| {

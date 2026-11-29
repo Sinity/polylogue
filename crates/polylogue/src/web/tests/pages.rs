@@ -478,7 +478,7 @@ fn live_initial_queries_page_through_the_real_http_api() {
             assert!(
                 page["read_position"]["cursor"]
                     .as_str()
-                    .and_then(polylogue_model::ChangePosition::parse)
+                    .and_then(polylogue_model::ReadPosition::parse)
                     .is_some(),
                 "{page}"
             );
@@ -505,7 +505,7 @@ fn finite_http_context_streams_share_paged_items_and_require_read_authority() {
             .reads
             .reader()
             .unwrap()
-            .change_position()
+            .read_position()
             .unwrap()
             .to_string();
     rt().block_on(async {

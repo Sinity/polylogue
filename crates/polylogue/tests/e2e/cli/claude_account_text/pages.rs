@@ -124,7 +124,7 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
     assert_eq!(continued.document.items, before_unrelated.document.items);
     assert_eq!(continued.document.header, before_unrelated.document.header);
     eprintln!("document pages: corrupt body and preserve readable prefix");
-    let index = rusqlite::Connection::open(archive.join("index.db")).unwrap();
+    let index = rusqlite::Connection::open(archive.join("index/index.db")).unwrap();
     index.execute("UPDATE document_block SET body=x'00' WHERE position=2 AND document_pk=(SELECT pk FROM document WHERE id='claude-ai:manual')",[]).unwrap();
     drop(index);
     let prefix = reading(&env, reference, &["--budget", "1"]);
@@ -151,7 +151,7 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
 fn write_documents(path: &Path, documents: &[Document]) {
     let manifest = json!({"record":"manifest","data":{
         "format":"polylogue-bundle","version":1,"query":format!("query:{}", "0".repeat(64)),"query_text":"synthetic documents",
-        "ran_at":"2026-01-01T00:00:00Z","read_position":{"index_instance":"synthetic","index":10,"archive":10},
+        "ran_at":"2026-01-01T00:00:00Z","read_position":{"index_instance":"synthetic","index":10,"inputs":10,"authored":10,"queries":10},
         "counts":{"sessions":0,"messages":0,"documents":documents.len(),"events":0,"links":0,"authored":0,"annotations":0,"alternates":0,"alternate_parts":0,"text_fragments":0,"blobs":0},
         "flags":{"format":"jsonl","with_blobs":false,"read":{"view":"transcript"}},"enabled_alternates":[],"author":"operator"}});
     let mut records = vec![serde_json::from_value::<Record>(manifest).unwrap()];

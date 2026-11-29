@@ -621,7 +621,6 @@ fn a_tool_call_names_one_of_its_operations() {
 #[test]
 fn tool_requests_and_answers_keep_terminal_controls_visible() {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
     let hostile = "\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x7f\u{202e}";
     let directory = tempfile::tempdir().unwrap();
     let archive = Archive::at(directory.path());

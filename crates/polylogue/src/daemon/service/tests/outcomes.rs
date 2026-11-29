@@ -1,7 +1,6 @@
 //! Each answer's outcome is decided where it is built: a query that matched
-//! nothing is empty (exit 1); an incomplete query, a read over an index that
-//! is not current, and an import whose user state awaits confirmation are
-//! degraded (exit 5) and say why in their notes.
+//! nothing is empty (exit 1); an incomplete query and a read over an index
+//! that has not caught up are degraded (exit 5) and say why in their notes.
 use super::*;
 use crate::daemon::query::{Outcome, QueryAnswer};
 use crate::test_answers;
@@ -14,8 +13,10 @@ fn query(outcome: Outcome, notes: &[&str]) -> QueryAnswer {
             read_position: crate::protocol::query::Position {
                 index_instance: "synthetic".into(),
                 index: 1,
-                archive: 1,
-                cursor: "synthetic:1:1".into(),
+                inputs: 1,
+                authored: 1,
+                queries: 1,
+                cursor: "synthetic:1:1:1:1".into(),
             },
             unit: "sessions".into(),
             shape: polylogue_query::Shape::Rows,
@@ -127,38 +128,6 @@ fn an_import_with_restored_user_state_is_ok_without_notes() {
             .is_empty()
     );
     test_answers::ok(answer);
-}
-
-#[test]
-fn an_import_answered_during_a_build_says_the_file_is_stored_and_not_yet_readable() {
-    let build = polylogue_store::archive::index_build::IndexBuild {
-        reason: polylogue_store::index::file::RebuildReason::NoIndex,
-        chains: 3,
-        chains_read: 1,
-        bytes: 300,
-        bytes_read: 100,
-    };
-    let report = polylogue_engine::ImportReport {
-        readable: polylogue_engine::Readable::AfterBuild { build },
-        imported: vec!["/home/op/export.json".into()],
-        ..Default::default()
-    };
-    let answer = import_answer(report, false);
-    assert_eq!(answer.exit_code(), 5);
-    let (report, notes) = test_answers::degraded(answer);
-    assert_eq!(
-        notes,
-        [
-            "stored, not yet readable: the index is being built (the archive had no index): 100 of 300 bytes parsed; 1 of 3 input chains read"
-        ]
-    );
-    assert_eq!(
-        crate::cli::print::import(
-            &crate::protocol::import::Answer::Files(Box::new(report)),
-            command_surface::TextStyle::default(),
-        ),
-        "stored, not yet readable: /home/op/export.json\n",
-    );
 }
 
 #[test]

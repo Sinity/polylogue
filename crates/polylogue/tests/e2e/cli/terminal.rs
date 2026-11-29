@@ -64,10 +64,12 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
         query: format!("query:{}", "a".repeat(64)),
         query_text: "sessions".into(),
         ran_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
-        read_position: polylogue_model::ChangePosition {
+        read_position: polylogue_model::ReadPosition {
             index_instance: "synthetic".into(),
             index: 1,
-            archive: 1,
+            inputs: 1,
+            authored: 1,
+            queries: 1,
         },
         missing: Vec::new(),
         counts: bundle::Counts {

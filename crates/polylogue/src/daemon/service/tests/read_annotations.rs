@@ -11,8 +11,6 @@ use serde_json::json;
 fn write(d: &Daemon, id: &str, annotation: NewAnnotation) {
     let outcome = d
         .writes
-        .as_ref()
-        .unwrap()
         .archive()
         .user(polylogue_store::fixture::authored::operator_request(
             id.into(),
@@ -138,7 +136,7 @@ fn message_annotations_include_original_spans_once_and_keep_current_user_facts()
     let mut expired = note("expired note", &[span]);
     expired.valid_until = Some(Timestamp::from_unix_ms(2).unwrap());
     write(&d.daemon, "expired-note", expired);
-    let at = d.daemon.reads.reader().unwrap().change_position().unwrap();
+    let at = d.daemon.reads.reader().unwrap().read_position().unwrap();
     write(
         &d.daemon,
         "internal-mark",
@@ -240,7 +238,7 @@ fn ordinary_session_reads_keep_message_and_span_revisions_at_two_positions() {
         let target = "session:claude-code:s1";
         let message = "message:claude-code:u1";
         let span = "span:block:claude-code:u1#0#c=0-6";
-        let before = d.daemon.reads.reader().unwrap().change_position().unwrap();
+        let before = d.daemon.reads.reader().unwrap().read_position().unwrap();
         write(
             &d.daemon,
             "message-original",
@@ -251,7 +249,7 @@ fn ordinary_session_reads_keep_message_and_span_revisions_at_two_positions() {
             "span-original",
             note("original span note", &[span]),
         );
-        let first = d.daemon.reads.reader().unwrap().change_position().unwrap();
+        let first = d.daemon.reads.reader().unwrap().read_position().unwrap();
         let original_call = historical_call(target, &first, 100000, view);
         let original = crate::test_answers::read(original_call.clone().answer(&d.daemon));
         let original_notes = annotations(&original, "claude-code:u1");
@@ -272,8 +270,8 @@ fn ordinary_session_reads_keep_message_and_span_revisions_at_two_positions() {
             let answer = Call::new("rows", json!({"selection":format!("annotation:{root}@{root}"),"steps":[{"verb":"edit","text":text}]})).answer(&d.daemon);
             let _ = crate::test_answers::step(answer);
         }
-        let second = d.daemon.reads.reader().unwrap().change_position().unwrap();
-        assert!(second.archive > first.archive);
+        let second = d.daemon.reads.reader().unwrap().read_position().unwrap();
+        assert!(second.authored > first.authored);
         if view == View::Context {
             for position in [&first, &second] {
                 let expected = crate::test_answers::read(
@@ -359,7 +357,7 @@ fn historical_session_continuations_keep_the_position_after_new_revisions_and_re
         "paged-note",
         note("the original paged note", &["message:claude-code:u1"]),
     );
-    let position = d.daemon.reads.reader().unwrap().change_position().unwrap();
+    let position = d.daemon.reads.reader().unwrap().read_position().unwrap();
     let first = crate::test_answers::read(
         historical_call("session:claude-code:s1", &position, 1, View::Transcript).answer(&d.daemon),
     );
@@ -406,13 +404,13 @@ fn historical_session_continuations_keep_the_position_after_new_revisions_and_re
 #[test]
 fn historical_session_positions_refuse_another_generation_and_future_counters() {
     let d = test_daemon::start("neutral target text");
-    let current = d.daemon.reads.reader().unwrap().change_position().unwrap();
+    let current = d.daemon.reads.reader().unwrap().read_position().unwrap();
     let mut foreign = current.clone();
     foreign.index_instance = "another-generation".into();
     let mut future_index = current.clone();
     future_index.index += 1000;
     let mut future_archive = current;
-    future_archive.archive += 1000;
+    future_archive.authored += 1000;
     for position in [foreign, future_index, future_archive] {
         let refusal = crate::test_answers::refusal(
             historical_call(
@@ -541,8 +539,6 @@ fn ordinary_session_annotation_times_keep_old_new_withdrawn_and_expired_versions
         unknown.value = Some(json!("undated note"));
         d.daemon
             .writes
-            .as_ref()
-            .unwrap()
             .archive()
             .restore_annotation(unknown, None)
             .unwrap();
@@ -795,7 +791,7 @@ fn historical_context_pages_bind_the_message_and_cutoff_through_append_and_reope
             ),
             time("2026-11-21T10:00:00Z"),
         );
-        let position = d.daemon.reads.reader().unwrap().change_position().unwrap();
+        let position = d.daemon.reads.reader().unwrap().read_position().unwrap();
         let at = if by_time {
             "1h".into()
         } else {

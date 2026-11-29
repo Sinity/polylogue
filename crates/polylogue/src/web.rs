@@ -301,6 +301,18 @@ pub(crate) struct Lifetime {
     outer_deadline: Option<std::time::Instant>,
 }
 
+/// Who wrote a request that arrived over HTTP: unknown, `via: web`. Nothing
+/// an HTTP request carries shows the operator typed it: the loopback check,
+/// the access token and a signed-in browser are all within reach of any
+/// process running as the operator's user, agents included, and a `session`
+/// in the body is the caller's claim (docs/annotations.md#how-each-channel-decides).
+pub(crate) fn http_authorship() -> command_surface::Authorship {
+    command_surface::Authorship {
+        author: command_surface::Author::Unattributed,
+        via: command_surface::Via::Web,
+    }
+}
+
 impl Lifetime {
     /// The caller of one request carried by this connection.
     pub(crate) fn caller(
@@ -309,8 +321,7 @@ impl Lifetime {
     ) -> crate::operation::Caller {
         let mut caller =
             crate::operation::Caller::local(command_surface::Via::Web, self.stop.child());
-        caller.authorship =
-            command_surface::author_of(evidence, command_surface::Via::Web, None).into();
+        caller.authorship = http_authorship().into();
         caller.calling_session = evidence.session.as_ref().map(ToString::to_string);
         caller.outer_deadline = self.outer_deadline;
         caller

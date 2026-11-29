@@ -527,7 +527,7 @@ fn logical_historical_context_continuation_retains_root_without_a_copied_prefix_
         .reads
         .reader()
         .unwrap()
-        .change_position()
+        .read_position()
         .unwrap()
         .to_string();
     let step = json!({"verb":"read","view":"context","at":at,"from":"seen","budget":12,"hide":["annotations","tools"]});

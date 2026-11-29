@@ -159,12 +159,14 @@ fn left(mut missing: Missing, left: [u64; 2]) -> Missing {
     missing
 }
 
+static UTC: jiff::tz::TimeZone = jiff::tz::TimeZone::UTC;
+
 fn view(style: TextStyle) -> View<'static> {
     View {
         style,
         width: 120,
         now_ms: NOW,
-        zone: &jiff::tz::TimeZone::UTC,
+        zone: &UTC,
         whole_log: false,
         details: false,
     }

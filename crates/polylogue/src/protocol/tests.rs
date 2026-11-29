@@ -73,13 +73,7 @@ fn failures_follow_the_shared_table() {
             2,
             Some(501),
             true,
-            &[
-                NotYetAvailable,
-                IndexBuilding,
-                PrimaryContextMissing,
-                PrimaryContextPending,
-                PrimaryContextStale,
-            ][..],
+            &[NotYetAvailable, IndexBuilding][..],
         ),
         (
             FailureKind::Refused,
@@ -93,7 +87,6 @@ fn failures_follow_the_shared_table() {
                 EmbeddingsOff,
                 Confirm,
                 Rejected,
-                PrimaryContextRefused,
             ][..],
         ),
         (
@@ -173,9 +166,6 @@ fn failures_follow_the_shared_table() {
                 Store,
                 Import,
                 Embed,
-                SinexUnavailable,
-                PrimaryContextUnavailable,
-                PrimaryContextInvalid,
             ][..],
         ),
     ];
@@ -286,7 +276,9 @@ fn a_count_from_the_previous_run_is_a_note_and_missing_work_degrades() {
     assert_eq!(answer.value(), Some(&"delivered text"));
     assert_eq!(answer.exit_code(), 5);
     assert_eq!(answer.http_status(), Some(200));
-    let notes: Vec<&str> = crate::protocol::notes(&answer).collect();
+    let notes: Vec<&str> = crate::protocol::notes(&answer)
+        .map(String::as_str)
+        .collect();
     assert!(notes.contains(&search.sentence().as_str()), "{notes:?}");
     assert!(notes.contains(&note.sentence().as_str()), "{notes:?}");
 

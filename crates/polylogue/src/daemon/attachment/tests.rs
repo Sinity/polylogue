@@ -35,7 +35,7 @@ fn seal(daemon: &test_daemon::TestDaemon) -> CursorSeal {
     let reader = daemon.daemon.reads.reader().unwrap();
     CursorSeal {
         key: reader.cursor_key().unwrap(),
-        index_instance: reader.change_position().unwrap().index_instance,
+        index_instance: reader.read_position().unwrap().index_instance,
     }
 }
 fn refused_with(response: command_surface::Answer<BytePage>, code: &str) {

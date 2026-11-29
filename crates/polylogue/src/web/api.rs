@@ -115,7 +115,7 @@ fn body_request(
         object = call;
     }
     object.entry("operation").or_insert_with(|| json!(c.name));
-    let author = command_surface::author_of(&caller, command_surface::Via::Web, None).author;
+    let author = super::http_authorship().author;
     let request = crate::commands::declarations()
         .parse_http_call(Value::Object(object), &author)
         .map_err(|failure| failure.message)?;

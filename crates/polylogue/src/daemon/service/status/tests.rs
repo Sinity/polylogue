@@ -145,7 +145,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
         assert_eq!(value["caught_up"], false);
 
         let reader = d.reads.reader().unwrap();
-        let commits = d.writes.as_ref().unwrap().commits_made();
+        let commits = d.writes.commits_made();
         d.status_snapshot.refresh(d, &reader, commits);
         let (value, vector_reply) = (
             crate::test_answers::ok(waiting.join().unwrap()),

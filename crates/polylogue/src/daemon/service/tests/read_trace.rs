@@ -63,13 +63,7 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
     let reader = d.daemon.reads.reader().unwrap();
     assert_eq!(
         reader
-            .stored_range(
-                &input,
-                chain,
-                start,
-                end,
-                &d.daemon.archive.blob_reader().unwrap()
-            )
+            .stored_range(&input, chain, start, end, &reader.blob_reader().unwrap())
             .unwrap(),
         original[..original.len() - 1]
     );

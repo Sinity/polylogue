@@ -255,8 +255,6 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
         let pause = runtime
             .daemon
             .writes
-            .as_ref()
-            .unwrap()
             .pause_user_dispatch_for_test("handed-over-setting", phase);
         let mut writing = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
         writing
@@ -461,7 +459,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
             .unwrap()
             .reader()
             .unwrap()
-            .query("SELECT count(*) AS n FROM a.input", &[])
+            .query("SELECT count(*) AS n FROM inputs.input", &[])
             .unwrap()[0]["n"]
             .as_i64()
             .unwrap()
@@ -479,7 +477,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
     assert_eq!(sourceless.work.inputs_seen, 0);
     assert_eq!(inputs(), 0);
     assert!(
-        !root.join("daemon.sock").exists(),
+        !startup.config.paths.socket(&root).exists(),
         "the socket outlived the run"
     );
     // The archive lock was released: a second run opens the same archive.
@@ -617,7 +615,7 @@ fn stalled_client_releases_reader_and_wal_stops_growing() {
             "write-during-stall",
         ),
     ));
-    for database in [d.archive.index_db(), d.archive.archive_db()] {
+    for database in [d.archive.paths.index_db(), d.archive.paths.authored_db()] {
         assert_eq!(truncate_wal(&database), (0, 0), "{}", database.display());
         assert_eq!(
             std::fs::metadata(database.with_extension("db-wal"))

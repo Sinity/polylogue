@@ -91,8 +91,8 @@ fn http_answer(port: u16, token: &str, line: &str) -> command_surface::Answer<Va
     serde_json::from_str(body).unwrap()
 }
 
-fn socket_answer_of(archive: &Path, line: &str) -> command_surface::Answer<Value> {
-    let mut stream = UnixStream::connect(archive.join("daemon.sock")).unwrap();
+fn socket_answer_of(env: &crate::Fixture, line: &str) -> command_surface::Answer<Value> {
+    let mut stream = UnixStream::connect(env.socket()).unwrap();
     let request = command_surface::RunnableRequest::new(
         "rows",
         json!({"selection": line}),
@@ -157,7 +157,7 @@ fn every_surface_gives_the_same_rows_totals_and_refusals_on_morrow() {
     for line in LINES {
         let expected = agreed(&cli_answer(&env, line));
         for (surface, answer) in [
-            ("socket", socket_answer_of(env.archive(), line)),
+            ("socket", socket_answer_of(&env, line)),
             ("http", http_answer(port, &token, line)),
             ("mcp", mcp_answer(&mut mcp, line)),
         ] {

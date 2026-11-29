@@ -250,8 +250,6 @@ fn run_cards_keep_pending_missing_and_incomplete_states_distinct() {
     assert_eq!(missing.code.as_deref(), Some("not_found"));
     d.daemon
         .writes
-        .as_ref()
-        .unwrap()
         .archive()
         .begin_query_run(run.clone(), None)
         .unwrap();
@@ -270,8 +268,6 @@ fn run_cards_keep_pending_missing_and_incomplete_states_distinct() {
     outcome.run_hash = run.record_hash().unwrap();
     d.daemon
         .writes
-        .as_ref()
-        .unwrap()
         .archive()
         .finish_query_run(outcome)
         .unwrap()
@@ -305,8 +301,6 @@ fn run_card_suppresses_an_unresolved_question_until_its_object_arrives() {
     execution.replay.definitions.clear();
     d.daemon
         .writes
-        .as_ref()
-        .unwrap()
         .archive()
         .begin_query_run(run.clone(), None)
         .unwrap();
@@ -322,8 +316,6 @@ fn run_card_suppresses_an_unresolved_question_until_its_object_arrives() {
     assert!(unavailable.document.footer.next.is_none());
     d.daemon
         .writes
-        .as_ref()
-        .unwrap()
         .archive()
         .query_object(object, None)
         .unwrap();
@@ -345,8 +337,6 @@ fn raw_run_pages_replay_after_restart_and_reject_changed_completion() {
     run.id = RunId::parse("018f0000-0000-7000-8000-000000000024").unwrap();
     d.daemon
         .writes
-        .as_ref()
-        .unwrap()
         .archive()
         .begin_query_run(run.clone(), None)
         .unwrap();
@@ -388,8 +378,6 @@ fn raw_run_pages_replay_after_restart_and_reject_changed_completion() {
     };
     d.daemon
         .writes
-        .as_ref()
-        .unwrap()
         .archive()
         .finish_query_run(completion)
         .unwrap()
@@ -429,13 +417,7 @@ fn object_read_runs_have_no_invented_question_or_followup() {
             }],
         },
     );
-    d.daemon
-        .writes
-        .as_ref()
-        .unwrap()
-        .archive()
-        .user(request)
-        .unwrap();
+    d.daemon.writes.archive().user(request).unwrap();
     let original = crate::test_answers::read(Call::new("rows",json!({"selection":"request:no-query-object","steps":[{"verb":"read","budget":100_000}]})).answer(&d.daemon));
     assert_eq!(original.document.header.target, original.snapshot.query);
     let Reference::Run(id) = Reference::parse(&original.snapshot.query).unwrap() else {

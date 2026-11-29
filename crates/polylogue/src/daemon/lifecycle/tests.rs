@@ -247,7 +247,7 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let root = dir.path().join("archive");
-    drop(polylogue_store::Archive::open_for_serving(&root).unwrap());
+    drop(polylogue_store::Archive::open_or_create(&root).unwrap());
     let mut process = spawn("daemon", &root, Some(&notify), false);
     let opening = notifications_until(&receiver, "READY=1");
     // The start timeout is extended before the first step can run long.
@@ -312,19 +312,19 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
         [
             "checking archive startup settings",
             "locking the archive",
-            "opening the archive register",
-            "checking the archive register schema",
-            "clearing archive staging",
-            "opening and checking the embeddings database",
+            "clearing scratch",
+            // inputs.db, authored.db, queries.db and vectors.db
+            "opening and checking an archive file",
+            "opening and checking an archive file",
+            "opening and checking an archive file",
+            "opening and checking an archive file",
             "reading the archive position",
             "opening and checking the installed index reader",
             "opening and checking the installed search files",
-            "checking for an interrupted index rebuild",
             "opening the installed index writer",
-            "checking the installed index writer schema",
+            "checking the installed index groups",
             "checking the index read generation",
             "collecting unused search files",
-            "closing the archive setup connection",
         ]
     );
 

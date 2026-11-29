@@ -269,7 +269,7 @@ fn cursor_from_before_the_change_is_stale_with_rerun() {
     let reader = d.daemon.reads.reader().unwrap();
     let seal = CursorSeal {
         key: reader.cursor_key().unwrap(),
-        index_instance: reader.change_position().unwrap().index_instance,
+        index_instance: reader.read_position().unwrap().index_instance,
     };
     drop(reader);
     let mut cursor = PageCursor::open(step.cursor.as_deref().unwrap(), &seal).unwrap();

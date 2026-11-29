@@ -24,6 +24,18 @@ impl Fixture {
     pub(crate) fn sandbox(&self) -> &polylogue_testkit::Sandbox {
         &self.sandbox
     }
+    /// Where the archive's daemon answers: `daemon.sock` in its runtime
+    /// directory, `$XDG_RUNTIME_DIR/polylogue/KEY`, KEY being the first 12
+    /// hex digits of BLAKE3 over the archive's resolved path.
+    pub(crate) fn socket(&self) -> std::path::PathBuf {
+        let resolved = polylogue_store::Archive::resolved_root(&self.archive);
+        let key = blake3::hash(resolved.as_os_str().as_encoded_bytes());
+        self.sandbox
+            .runtime()
+            .join("polylogue")
+            .join(&key.to_hex()[..12])
+            .join("daemon.sock")
+    }
     pub(crate) fn environment(&self, command: &mut std::process::Command) {
         self.sandbox.create_directories().unwrap();
         self.sandbox.write_deployment(&self.archive).unwrap();

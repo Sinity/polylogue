@@ -238,6 +238,15 @@ fn agent_write(f: &Fixture, request: crate::test_daemon::Call) -> Value {
         other => panic!("expected an authored step: {other:?}"),
     }
 }
+fn operator_write(f: &Fixture, request: crate::test_daemon::Call) {
+    use polylogue_model::authorship::{Authorship, Channel};
+    let authorship = Authorship {
+        author: polylogue_model::Author::Operator,
+        via: Channel::Cli,
+    };
+    let answer = request.authorship(authorship).answer(&f.daemon.daemon);
+    assert_eq!(answer.exit_code(), 0, "{answer:?}");
+}
 fn agent_assert(f: &Fixture, id: &str, value: &str) {
     agent_write(f, crate::test_daemon::Call::new("rows", note(value)).id(id));
 }
@@ -250,15 +259,54 @@ fn about(row: &Annotation) -> Vec<String> {
         .collect()
 }
 
+/// Nothing an HTTP request carries shows the operator typed it: a note
+/// written over HTTP is stored with its author unknown and `via: web`, and
+/// a calling session named in the body does not make it that session's.
 #[test]
-fn operator_edits_and_judgments_keep_earlier_revisions() {
+fn a_note_written_over_http_is_stored_with_its_author_unknown() {
+    run(async {
+        let f = fixture();
+        write_one(&f, "http-note", note("written over http")).await;
+        let body = json!({
+            "operation": "rows",
+            "request_id": "http-claim",
+            "session": "claude-code:http-claimed",
+            "arguments": note("named session"),
+        });
+        let request = Http::post("/api/v1/rows")
+            .header(header::ORIGIN, "http://127.0.0.1:8765")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::HOST, "127.0.0.1:8765")
+            .header(header::COOKIE, "polylogue_notes=token")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router(Arc::clone(&f.web)).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        for root in ["http-note", "http-claim"] {
+            let row = stored(&f, &format!("{root}-1"), &format!("{root}-1")).await;
+            assert_eq!(
+                row.fact.author,
+                polylogue_model::Author::Unattributed,
+                "{root}"
+            );
+            assert_eq!(
+                row.fact.via,
+                polylogue_model::authorship::Channel::Web,
+                "{root}"
+            );
+        }
+    });
+}
+
+#[test]
+fn web_edits_and_judgments_keep_earlier_revisions() {
     run(async {
         let f = fixture();
         write_one(&f, "own", note("first <script>")).await;
         revise(&f, "edit", "own", "own", json!("second")).await;
         let old = stored(&f, "own-1", "own-1").await;
         assert_eq!(old.fact.value, Some(json!("first <script>")));
-        assert_eq!(old.fact.author, polylogue_model::Author::Operator);
+        assert_eq!(old.fact.author, polylogue_model::Author::Unattributed);
         assert_eq!(old.fact.via, polylogue_model::authorship::Channel::Web);
         agent_assert(&f, "agent", "proposal");
         for (id, key, reason) in [
@@ -300,13 +348,12 @@ fn operator_edits_and_judgments_keep_earlier_revisions() {
             .await["count"],
             2
         );
-        command(
+        // A withdrawal over HTTP is not the operator's (its author is
+        // unknown), so the operator closes the proposal from a terminal.
+        operator_write(
             &f,
-            "rows",
-            "withdraw-agent",
-            json!({"selection":"annotation:agent-1@agent-new-1","steps":[{"verb":"withdraw","reason":"closed"}]}),
-        )
-        .await;
+            crate::test_daemon::Call::new("rows", json!({"selection":"annotation:agent-1@agent-new-1","steps":[{"verb":"withdraw","reason":"closed"}]})).id("withdraw-agent"),
+        );
         assert_eq!(
             query(&f, "annotations where agent:true judged:unknown").await["count"],
             0
