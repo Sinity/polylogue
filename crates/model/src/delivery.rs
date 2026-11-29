@@ -25,11 +25,12 @@ stored_names! {
 }
 
 stored_names! {
-    /// What prepared a delivery.
+    /// What handed a delivery over. A brief a caller asks for itself, on
+    /// any surface, is no delivery.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum DeliverySender {
+        /// A harness hook wrote it to the harness: a brief, an advisory.
         Hook => "hook",
-        Mcp => "mcp",
         Signal => "signal",
         /// A message, from whichever surface its author used.
         Send => "send",
@@ -39,18 +40,57 @@ stored_names! {
 }
 
 stored_names! {
-    /// What happened to a delivery after it was prepared.
+    /// One thing that happened to a delivery, recorded as an event.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum DeliveryOutcome {
+        /// Handed over and acknowledged: a hook wrote it to its harness,
+        /// the hosted connection accepted it, or the headless harness
+        /// started with it.
         Delivered => "delivered",
+        /// A handed-over run that then failed.
         Failed => "failed",
+        /// Known never to have reached the recipient; the detail says why.
         NotSent => "not_sent",
+        /// Handed toward the recipient (claimed by its hook, written to a
+        /// connection) with no acknowledgement: it may have arrived. It is
+        /// never sent again.
+        Unknown => "unknown",
+        /// The recipient's later message or tool call referred to it. It
+        /// says nothing about the hand-over.
         Used => "used",
     }
 }
 
-/// A delivery's state: `prepared` until an outcome is recorded.
-pub const DELIVERY_STATES: &[&str] = &["prepared", "delivered", "failed", "not_sent", "used"];
+impl DeliveryOutcome {
+    /// Which event decides a delivery's state when it has several: a
+    /// further stage of the hand-over wins, whatever the events' times, so
+    /// two events at the same millisecond give one state. `used` never
+    /// decides.
+    pub const fn precedence(self) -> Option<u8> {
+        match self {
+            Self::Unknown => Some(1),
+            Self::NotSent => Some(2),
+            Self::Delivered => Some(3),
+            Self::Failed => Some(4),
+            Self::Used => None,
+        }
+    }
+}
+
+/// A delivery's state from its events: the event of highest
+/// [`DeliveryOutcome::precedence`], or `None` (`prepared`, waiting to be
+/// handed over) when no event decides.
+pub fn state(outcomes: impl IntoIterator<Item = DeliveryOutcome>) -> Option<DeliveryOutcome> {
+    outcomes
+        .into_iter()
+        .filter_map(|outcome| Some((outcome.precedence()?, outcome)))
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, outcome)| outcome)
+}
+
+/// A delivery's state names: `prepared` while no event decides it, then
+/// the deciding outcomes in order of precedence.
+pub const DELIVERY_STATES: &[&str] = &["prepared", "unknown", "not_sent", "delivered", "failed"];
 
 #[cfg(test)]
 mod tests;

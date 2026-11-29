@@ -33,7 +33,7 @@ mod read_position;
 pub use clock::WallClock;
 pub mod command;
 pub mod context;
-mod delivery;
+pub mod delivery;
 mod document;
 mod event;
 mod id;

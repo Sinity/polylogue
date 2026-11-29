@@ -39,7 +39,7 @@ impl Operation for MailClaim {
         Ok(Policy::write(ToolAccess::Write))
     }
     fn run(arguments: Claim, call: &Call<'_>) -> Result<Answer<Claimed>, Failure> {
-        claim(call.daemon, &arguments.session)
+        claim(call.daemon, call.invocation, &arguments.session)
     }
 }
 
@@ -54,7 +54,7 @@ impl Operation for StandingPermission {
         Ok(Policy::write(ToolAccess::Write))
     }
     fn run(a: Permission, call: &Call<'_>) -> Result<Answer<Decided>, Failure> {
-        permission(call.daemon, &a.session, &a.tool, &a.input)
+        permission(call.daemon, call.invocation, &a.session, &a.tool, &a.input)
     }
 }
 
@@ -124,7 +124,7 @@ pub(super) fn author(
     let request = invocation.request(request_id, write);
     if matches!(
         &request.write,
-        UserWrite::Deliver(_) | UserWrite::DeliveredAdvice(_) | UserWrite::DeliveryEvent { .. }
+        UserWrite::Deliver(_) | UserWrite::Delivered(_) | UserWrite::DeliveryEvent { .. }
     ) {
         Ok(writes
             .archive()
@@ -172,6 +172,32 @@ fn outcome_request(
             detail: Some(detail),
         },
     )
+}
+
+/// Records deliveries handed to a session's hook (a mailbox claim, a
+/// standing answer) as `unknown` until the hook's receipt, and waits for
+/// the commit before the hook gets the text: a claim kept only in memory
+/// would be handed out again after a restart, and an unconfirmed hand-over
+/// is never repeated. Callers hold the claim lock.
+fn record_claims(d: &Daemon, invocation: &Invocation, ids: &[String]) -> Result<(), Failure> {
+    let archive = d.writes.archive();
+    let written = ids
+        .iter()
+        .map(|id| {
+            archive.accept_delivery(outcome_request(
+                invocation,
+                id,
+                DeliveryOutcome::Unknown,
+                "claimed by the session's hook; its receipt has not arrived".into(),
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for committed in written {
+        committed
+            .recv()
+            .map_err(|_| polylogue_store::StoreError::WriterGone)??;
+    }
+    Ok(())
 }
 
 /// Who an address names when it is sent.
@@ -384,7 +410,10 @@ fn protocol_send(
             ActOutcome::Unknown,
             None,
             Some(format!("submission could not be confirmed: {message}")),
-            None,
+            Some((
+                DeliveryOutcome::Unknown,
+                format!("submission could not be confirmed: {message}"),
+            )),
         ),
     };
     if let Some((outcome, detail)) = event {
@@ -433,7 +462,14 @@ fn recover_host_submission(
     if prepared.sender == DeliverySender::Act
         && prepared.event == DeliveryEvent::Message
         && prepared.recipient_id.as_deref() == Some(session.to_string().as_str())
-        && archive.delivery_events(delivery)?.is_empty()
+        // The relay's record is the acknowledgement an unconfirmed
+        // submission lacked.
+        && matches!(
+            polylogue_model::delivery::state(
+                archive.delivery_events(delivery)?.iter().map(|event| event.outcome)
+            ),
+            None | Some(DeliveryOutcome::Unknown)
+        )
     {
         author(
             d,
@@ -470,22 +506,28 @@ fn previous_send(
     }
     let channel = (prepared.sender == DeliverySender::Act).then_some(Channel::Protocol);
     let queued = channel.is_some() && d.acts.host_queued(session, delivery);
-    let event = writer
-        .archive()
-        .delivery_events(delivery)?
-        .into_iter()
-        .next_back();
-    let (outcome, reason, note) = match event.map(|event| (event.outcome, event.detail)) {
-        Some((DeliveryOutcome::Delivered | DeliveryOutcome::Failed | DeliveryOutcome::Used, _)) => {
+    let events = writer.archive().delivery_events(delivery)?;
+    let state = polylogue_model::delivery::state(events.iter().map(|event| event.outcome));
+    let detail = state.and_then(|state| {
+        events
+            .iter()
+            .rev()
+            .find(|event| event.outcome == state)
+            .and_then(|event| event.detail.clone())
+    });
+    let (outcome, reason, note) = match state {
+        Some(DeliveryOutcome::Delivered | DeliveryOutcome::Failed) => {
             (ActOutcome::Delivered, None, None)
         }
-        Some((DeliveryOutcome::NotSent, detail)) => (ActOutcome::NotSent, None, detail),
-        None if queued => (
+        Some(DeliveryOutcome::NotSent) => (ActOutcome::NotSent, None, detail),
+        Some(DeliveryOutcome::Unknown) => (ActOutcome::Unknown, None, detail),
+        // `state` never answers `used`: no event decided it.
+        None | Some(DeliveryOutcome::Used) if queued => (
             ActOutcome::Prepared,
             None,
             Some("waits for the running prompt; recorded when it is sent".into()),
         ),
-        None => (
+        None | Some(DeliveryOutcome::Used) => (
             ActOutcome::Unknown,
             None,
             Some("the previous submission has no confirmed outcome".into()),
@@ -516,13 +558,10 @@ fn record_sent(d: &Daemon, delivery: &str, sent: Result<(), SendFailure>) {
         Err(SendFailure::NotSent(reason)) => {
             (DeliveryOutcome::NotSent, format!("failed({reason})"))
         }
-        Err(SendFailure::Unknown(reason)) => {
-            polylogue_store::log!(
-                warning,
-                "submission of delivery {delivery} could not be confirmed: {reason}"
-            );
-            return;
-        }
+        Err(SendFailure::Unknown(reason)) => (
+            DeliveryOutcome::Unknown,
+            format!("submission could not be confirmed: {reason}"),
+        ),
     };
     if let Err(error) = outcome_event(d, &invocation, delivery, what, detail) {
         d.acts.delivery_write_failed(delivery, &error.message);
@@ -662,7 +701,7 @@ pub(crate) fn send(
                 text: pack.clone(),
                 refs: vec![annotation_reference(&message.id)],
                 left_out: Vec::new(),
-                prepared_position: None,
+                read_position: None,
             }),
         )?;
         if prepared.repeat {
@@ -782,11 +821,16 @@ pub(crate) fn send(
 
 /// A hook's mailbox claim: every message and notice pending for the session,
 /// oldest first, each handed out once. Claims run one at a time, so
-/// concurrent hooks of one session never take the same delivery. The hook
-/// records each `delivered` once it has written it to the harness; a claim
-/// whose hook never confirms stays without an outcome and is not handed
-/// out again.
-fn claim(d: &Daemon, session: &SessionId) -> Result<Answer<Claimed>, Failure> {
+/// concurrent hooks of one session never take the same delivery, and each
+/// claim is committed as `unknown` before the hook gets the text, so a
+/// restarted daemon neither hands it out again nor marks it `not_sent`.
+/// The hook records `delivered` once it has written it to the harness; a
+/// claim whose receipt never comes stays `unknown`.
+fn claim(
+    d: &Daemon,
+    invocation: &Invocation,
+    session: &SessionId,
+) -> Result<Answer<Claimed>, Failure> {
     let _claims = d.acts.claim_lock();
     // The flag is lowered before the pending list is read: a delivery handed
     // to the hook after that read raises it again, whereas lowering after
@@ -805,9 +849,19 @@ fn claim(d: &Daemon, session: &SessionId) -> Result<Answer<Claimed>, Failure> {
             return Err(failure);
         }
     };
-    let deliveries = d
-        .acts
-        .take(pending)
+    let taken = d.acts.take(pending);
+    let ids: Vec<String> = taken.iter().map(|(id, _)| id.clone()).collect();
+    if let Err(failure) = record_claims(d, invocation, &ids) {
+        // Nothing reaches the hook; the claims go back for the next one.
+        for id in &ids {
+            d.acts.release(id);
+        }
+        crate::mailbox::raise(d.acts.mail(), session).map_err(Failure::io)?;
+        d.acts
+            .mailbox_failed(&format!("record the claim for {session}"), &failure.message);
+        return Err(failure);
+    }
+    let deliveries = taken
         .into_iter()
         .map(|(id, text)| ClaimedDelivery { id, text })
         .collect();
@@ -1005,10 +1059,14 @@ pub(crate) fn answer(
     }
     let _claims = d.acts.claim_lock();
     let reader = d.reads.reader()?;
+    // An answer known not to have been sent lets the next one through; a
+    // delivered or unresolved one counts.
     let earlier = reader
         .deliveries_to(&session.to_string())?
         .into_iter()
-        .filter(|row| row.event == DeliveryEvent::Control)
+        .filter(|row| {
+            row.event == DeliveryEvent::Control && row.outcome() != Some(DeliveryOutcome::NotSent)
+        })
         .filter_map(|row| reader.delivery(&row.id).ok().flatten())
         .find(|(_, body)| {
             serde_json::from_str::<Value>(body)
@@ -1036,7 +1094,7 @@ pub(crate) fn answer(
             text: body.to_string(),
             refs: vec![reference.clone()],
             left_out: Vec::new(),
-            prepared_position: None,
+            read_position: None,
         }),
     )?;
     if let Some((first, _)) = earlier {
@@ -1111,6 +1169,7 @@ pub(crate) fn answer(
 /// for the same tool and input. The hook records delivery after writing it.
 fn permission(
     d: &Daemon,
+    invocation: &Invocation,
     session: &SessionId,
     tool: &str,
     input: &Value,
@@ -1141,13 +1200,17 @@ fn permission(
     let Some((row, body)) = standing else {
         return Ok(none());
     };
-    // Concurrent permission hooks: only the first applies it.
-    let taken = {
+    // Concurrent permission hooks: only the first applies it, and its claim
+    // is committed before the hook writes the decision.
+    {
         let _claims = d.acts.claim_lock();
-        d.acts.take(vec![(row.id.clone(), ())])
-    };
-    if taken.is_empty() {
-        return Ok(none());
+        if d.acts.take(vec![(row.id.clone(), ())]).is_empty() {
+            return Ok(none());
+        }
+        if let Err(failure) = record_claims(d, invocation, std::slice::from_ref(&row.id)) {
+            d.acts.release(&row.id);
+            return Err(failure);
+        }
     }
     Ok(Answer::ok(Decided {
         decision: body["decision"].as_str().map(str::to_owned),
@@ -1184,7 +1247,7 @@ pub(crate) fn interrupt(
             text: json!({"interrupt": true}).to_string(),
             refs: Vec::new(),
             left_out: Vec::new(),
-            prepared_position: None,
+            read_position: None,
         }),
     )?;
     let (what, detail, answer) = match channel(
@@ -1452,7 +1515,7 @@ fn start_session(
             text: first,
             refs: new.refs,
             left_out: Vec::new(),
-            prepared_position: None,
+            read_position: None,
         }),
     )?;
     outcome_event(

@@ -141,14 +141,18 @@ impl Ask {
     }
 }
 
-/// The context prepared for a brief step or a hook, with the delivery that
-/// records its outcome.
+/// The context prepared for a brief step or a hook; for a hook, also the
+/// delivery it becomes once the hook has written it.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BriefReply {
-    /// The delivery's ID, which the hook reports the outcome of; none when no
-    /// delivery was queued
+    /// The delivery's ID, named in the text; none for a brief the caller
+    /// asked for itself, which is no delivery
     pub delivery: Option<String>,
+    /// The delivery's record, which the hook hands back with its
+    /// `delivered` receipt once it has written the text to its harness
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<polylogue_model::user::Delivery>,
     pub prepared: Prepared,
     /// Archive position and reading coverage for a session-start brief.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,7 +376,7 @@ fn eligible_note(
 ) -> Result<Option<Annotation>, StoreError> {
     if !reader
         .annotation_revision_state(reference)?
-        .is_some_and(|state| state.current)
+        .is_some_and(|state| state.is_current())
         || !reader.annotation_is_unexpired(reference, context.clock.now.into())?
     {
         return Ok(None);
@@ -1134,48 +1138,43 @@ fn session_item(
     }
 }
 
-/// The latest brief `recipient` was delivered, committed or still queued
-/// with a queued `delivered` outcome.
+/// The latest brief `recipient` was delivered: committed, or a hook's
+/// receipt still queued for the writer. A brief exists as a delivery only
+/// once its hook has handed it over, so every brief found was delivered.
 fn last_brief(
     reader: &Reader<'_>,
     pending: &[polylogue_model::user::UserRequest],
     recipient: &str,
 ) -> Result<Option<LastBrief>, StoreError> {
     use polylogue_model::user::UserWrite;
-    let delivered = |id: &str| {
-        pending.iter().any(|request| {
-            matches!(&request.write, UserWrite::DeliveryEvent {
-                delivery, outcome: polylogue_model::DeliveryOutcome::Delivered, ..
-            } if delivery == id)
-        })
-    };
     let stored = reader.deliveries_to(recipient)?;
     let committed = stored
         .iter()
         .find(|delivery| {
             BRIEF_EVENTS.contains(&delivery.event)
-                && (delivery.events.iter().any(|what| what == "delivered")
-                    || delivered(&delivery.id))
+                && delivery.outcome() == Some(polylogue_model::DeliveryOutcome::Delivered)
         })
         .map(|delivery| LastBrief {
             at: delivery.at,
-            // A delivery written before its read position was
-            // recorded counts from its own commit.
-            seq: delivery.prepared_position.unwrap_or(delivery.seq),
+            // Notes are counted by authored.db's commits. A delivery whose
+            // read position was not recorded counts from its own commit.
+            seq: delivery
+                .read_position
+                .as_ref()
+                .map_or(delivery.seq, |position| position.authored),
         });
     let queued = pending
         .iter()
         .rev()
         .find_map(|request| match &request.write {
-            UserWrite::Deliver(delivery)
+            UserWrite::Delivered(delivery)
                 if delivery.recipient_id.as_deref() == Some(recipient)
                     && BRIEF_EVENTS.contains(&delivery.event)
-                    && delivered(&request.id)
                     && !stored.iter().any(|delivery| delivery.id == request.id) =>
             {
-                delivery.prepared_position.map(|seq| LastBrief {
+                delivery.read_position.as_ref().map(|position| LastBrief {
                     at: request.at,
-                    seq,
+                    seq: position.authored,
                 })
             }
             _ => None,

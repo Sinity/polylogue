@@ -578,10 +578,19 @@ enum BriefAsk {
     },
 }
 
+/// A delivery the hook hands the harness: its ID and, for context the
+/// daemon prepared for this hook, the record its receipt carries, since
+/// that context becomes a delivery only once it is written.
+#[derive(Debug, Clone, PartialEq)]
+struct Receipt {
+    id: String,
+    record: Option<polylogue_model::user::Delivery>,
+}
+
 /// Context the hook hands the harness, with the deliveries it carries.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct Context {
-    deliveries: Vec<String>,
+    deliveries: Vec<Receipt>,
     text: String,
     /// The text is the timeout notice alone, not prepared context.
     timed_out: bool,
@@ -599,7 +608,14 @@ impl Context {
     fn prepared(reply: crate::brief::BriefReply) -> Self {
         Self {
             // An unreferenced missing-session notice still belongs in hook output.
-            deliveries: reply.delivery.into_iter().collect(),
+            deliveries: reply
+                .delivery
+                .map(|id| Receipt {
+                    id,
+                    record: reply.record,
+                })
+                .into_iter()
+                .collect(),
             text: reply.prepared.text,
             timed_out: false,
         }
@@ -774,31 +790,8 @@ fn context(
     let answer = match answer {
         Ok(answer) => answer,
         Err(cause) if cause.timed_out() => {
+            // Nothing was written, so there is no delivery to record.
             unavailable("timeout", cause.to_string());
-            // No prepared bytes were emitted. Only the daemon's existing
-            // queue may confirm preparation; without it, acceptance stays
-            // unresolved.
-            let accepted = self::request_id(startup.client.clock.now())
-                .map_err(Unanswered::Exchange)
-                .and_then(|id| {
-                    ask_daemon(
-                        startup,
-                        "internal delivery-event",
-                        json!({
-                            "delivery": format!("{request_id}-1"),
-                            "outcome": DeliveryOutcome::NotSent,
-                            "detail": "timeout",
-                        }),
-                        id,
-                        DELIVERED_BUDGET,
-                    )
-                });
-            if let Err(cause) = accepted {
-                report(
-                    "could not hand the timed-out delivery outcome to the daemon",
-                    &cause,
-                );
-            }
             return Some(Context::timed_out());
         }
         Err(cause) => {
@@ -843,25 +836,36 @@ fn brief_of(data: Value) -> Result<crate::brief::BriefReply, Unanswered> {
     }
 }
 
-fn delivered(startup: &Startup, delivery: &str, budget: Duration) {
+/// Hands the daemon the receipt of a delivery the hook has written: with
+/// its record for context prepared for this hook, which is recorded only
+/// now.
+fn delivered(startup: &Startup, receipt: &Receipt, budget: Duration) {
     let accepted = request_id(startup.client.clock.now())
         .map_err(Unanswered::Exchange)
         .and_then(|request_id| {
+            let mut arguments = json!({
+                "delivery": receipt.id,
+                "outcome": DeliveryOutcome::Delivered,
+                "detail": "written to the harness hook output",
+            });
+            if let Some(record) = &receipt.record {
+                arguments["record"] = serde_json::to_value(record)
+                    .map_err(|error| Unanswered::Exchange(std::io::Error::other(error)))?;
+            }
             ask_daemon(
                 startup,
                 "internal delivery-event",
-                json!({
-                    "delivery": delivery,
-                    "outcome": DeliveryOutcome::Delivered,
-                    "detail": "written to the harness hook output",
-                }),
+                arguments,
                 request_id,
                 budget,
             )
         });
     if let Err(cause) = accepted {
         report(
-            &format!("could not hand delivery outcome {delivery} to the daemon"),
+            &format!(
+                "could not hand delivery outcome {} to the daemon",
+                receipt.id
+            ),
             &cause,
         );
     }
@@ -999,9 +1003,9 @@ fn prompt_context(
     advisory(startup, prompt, cwd, &session, until)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct HookContext {
-    deliveries: Vec<String>,
+    deliveries: Vec<Receipt>,
     text: String,
     session_start: bool,
 }
@@ -1170,16 +1174,20 @@ fn run_event(
         })
         .and_then(|s| claim(startup, s, until));
     let responded = respond(harness, event, &payload, startup, until);
-    let mut ids: Vec<String> = Vec::new();
+    let mut receipts: Vec<Receipt> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     if let Some(context) = &responded {
-        ids.extend(context.deliveries.iter().cloned());
+        receipts.extend(context.deliveries.iter().cloned());
         texts.push(context.text.clone());
     }
     if let Some((claimed, text)) = &mail {
-        ids.extend(claimed.iter().cloned());
+        receipts.extend(claimed.iter().map(|id| Receipt {
+            id: id.clone(),
+            record: None,
+        }));
         texts.push(text.clone());
     }
+    let ids: Vec<String> = receipts.iter().map(|receipt| receipt.id.clone()).collect();
     let emitted = !texts.is_empty() && recorder.emit(&ids, &texts.join("\n\n"), output);
     if responded
         .as_ref()
@@ -1197,8 +1205,8 @@ fn run_event(
         );
     }
     if emitted {
-        for d in &ids {
-            delivered(startup, d, DELIVERED_BUDGET);
+        for receipt in &receipts {
+            delivered(startup, receipt, DELIVERED_BUDGET);
         }
     }
     ExitCode::SUCCESS
@@ -1274,7 +1282,11 @@ fn permission(startup: &Startup, session: &SessionId, payload: &Value, until: In
         if written.is_ok()
             && let Some(delivery) = data["delivery"].as_str()
         {
-            delivered(startup, delivery, DELIVERED_BUDGET);
+            let receipt = Receipt {
+                id: delivery.to_owned(),
+                record: None,
+            };
+            delivered(startup, &receipt, DELIVERED_BUDGET);
         }
     }
 }

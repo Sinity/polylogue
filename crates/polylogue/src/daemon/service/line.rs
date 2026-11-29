@@ -50,16 +50,13 @@ impl Operation for Line {
     const MODEL_TEXT: Option<crate::daemon::handler::ModelText<LineAnswer>> =
         Some(crate::mcp::line_text);
     /// A line's access is its highest step's. It changes the archive when a
-    /// step writes or acts, or a brief records its delivery to a model or a
-    /// hook; a line with a streamed read takes only a deadline its caller
-    /// names.
-    fn policy(rows: &Rows, channel: Channel) -> Result<Policy, Failure> {
-        let changes_archive = rows.access() > ToolAccess::Read
-            || (crate::operation::sender(channel).is_some()
-                && rows.steps.iter().any(|step| matches!(step, Step::Brief(_))));
+    /// step writes or acts (a brief writes nothing: a hook's brief becomes a
+    /// delivery with its receipt); a line with a streamed read takes only a
+    /// deadline its caller names.
+    fn policy(rows: &Rows, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
             access: rows.access(),
-            changes_archive,
+            changes_archive: rows.access() > ToolAccess::Read,
             // A waiting listing is bounded by its wait, like a stream by
             // its caller: the default read deadline would end it early.
             bound: if streams(rows) || rows.wait.is_some() {

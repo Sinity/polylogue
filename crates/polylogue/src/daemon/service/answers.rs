@@ -156,22 +156,24 @@ pub(crate) fn answer_reserve(left: std::time::Duration) -> std::time::Duration {
 pub(crate) fn advisory_silence() -> Answer<crate::brief::BriefReply> {
     Answer::ok(crate::brief::BriefReply {
         delivery: None,
+        record: None,
         prepared: crate::advisory::empty(),
         coverage: None,
     })
 }
 
-/// Prepares context and, when a sender is named, queues its delivery record
-/// and answers without waiting for the writer, so a busy writer never delays
-/// a brief. The delivery ID is the request ID, chosen before the text is
-/// prepared and written into it; the writer records the delivery, and any
-/// later outcome event for it, in queue order. A session-start brief stops
-/// its sections early enough to answer before the request's deadline.
+/// Prepares context and writes nothing. For a hook (`for_hook`) the answer
+/// also carries the delivery the context becomes: its ID, chosen before
+/// the text is prepared and written into it, and the record the hook hands
+/// back with its receipt once it has written the text to its harness
+/// ([`delivery_event`]). A brief a caller asks for itself is no delivery.
+/// A session-start brief stops its sections early enough to answer before
+/// the request's deadline.
 pub(crate) fn context(
     d: &Daemon,
     request_id: String,
     ask: &Ask,
-    sender: Option<polylogue_model::DeliverySender>,
+    for_hook: bool,
     budget_tokens: command_surface::TokenBudget,
     operation: &Arc<Context>,
 ) -> Answer<crate::brief::BriefReply> {
@@ -196,11 +198,9 @@ pub(crate) fn context(
     let pending_refs: Vec<_> = pending_deliveries
         .iter()
         .filter_map(|pending| match (&pending.write, ask.recipient()) {
-            (
-                UserWrite::Deliver(delivery) | UserWrite::DeliveredAdvice(delivery),
-                Some(recipient),
-            ) if delivery.event == polylogue_model::DeliveryEvent::Advice
-                && delivery.recipient_id.as_deref() == Some(recipient.to_string().as_str()) =>
+            (UserWrite::Delivered(delivery), Some(recipient))
+                if delivery.event == polylogue_model::DeliveryEvent::Advice
+                    && delivery.recipient_id.as_deref() == Some(recipient.to_string().as_str()) =>
             {
                 Some(delivery.refs.clone())
             }
@@ -242,9 +242,7 @@ pub(crate) fn context(
         let position = reader
             .read_position()
             .map_err(|e| Box::new(store_error(&e)))?;
-        // The next brief's delta is the notes written after this one, and
-        // notes are counted by authored.db's commits.
-        let prepared_position = position.authored;
+        let prepared_position = position.clone();
         let coverage = matches!(ask, Ask::SessionStart { .. })
             .then(|| {
                 d.missing(&reader)
@@ -325,92 +323,77 @@ pub(crate) fn context(
         };
         return crate::daemon::execution::stopped_read(&error, "context", text, limit);
     }
-    let mut delivery = None;
-    if let Some(sender) = sender
-        && !prepared.empty
+    let record = (for_hook && !prepared.empty).then(|| Delivery {
+        recipient_kind: if ask.recipient().is_some() {
+            "session".into()
+        } else {
+            "operator".into()
+        },
+        recipient_id: ask.recipient().map(ToString::to_string),
+        sender: polylogue_model::DeliverySender::Hook,
+        event: prepared.event,
+        cwd: ask.cwd().map(|c| c.to_string_lossy().into_owned()),
+        text: prepared.text.clone(),
+        refs: prepared.refs.clone(),
+        left_out: prepared.left_out.clone(),
+        read_position: Some(prepared_position),
+    });
+    // The advisory's cooldown starts when it is handed to the hook.
+    if record.is_some()
+        && let Some(reservation) = &reservation
     {
-        let write = UserWrite::Deliver(Delivery {
-            recipient_kind: if ask.recipient().is_some() {
-                "session".into()
-            } else {
-                "operator".into()
-            },
-            recipient_id: ask.recipient().map(ToString::to_string),
-            sender,
-            event: prepared.event,
-            cwd: ask.cwd().map(|c| c.to_string_lossy().into_owned()),
-            text: prepared.text.clone(),
-            refs: prepared.refs.clone(),
-            left_out: prepared.left_out.clone(),
-            prepared_position: Some(prepared_position),
-        });
-        let writes = &d.writes;
-        if let Err(error) = operation.check_parent_lifetime() {
-            return store_error(&error);
-        }
-        if let Err(failure) = crate::daemon::handler::hand_over("record delivery") {
-            return failure.answer();
-        }
-        // Queued without the caller's lifetime: the text has been handed
-        // over, so its record is written even when the caller has gone.
-        let request = operation.request(request_id.clone(), write);
-        match writes.archive().accept_delivery(request) {
-            Ok(written) => d.acts.watch_delivery(&request_id, written),
-            Err(error) => return store_error(&error),
-        }
-        if let Some(reservation) = &reservation {
-            reservation.delivered(operation.clock.now.as_millisecond());
-        }
-        delivery = Some(request_id);
+        reservation.delivered(operation.clock.now.as_millisecond());
     }
     Answer::ok(crate::brief::BriefReply {
-        delivery,
+        delivery: record.is_some().then_some(request_id),
+        record,
         prepared,
         coverage,
     })
 }
 
-/// Queues what happened to a delivery and answers at once: the writer
-/// applies it after the delivery it names, and a repeated request ID is
-/// applied once. The hook waits only for the hand-over and may have exited
-/// before the daemon reads its request; the outcome it reports has happened,
-/// so it is recorded whether or not the caller is still connected.
+/// Queues what a hook reports about a delivery and answers at once; a
+/// repeated request ID is applied once. The hook waits only for the
+/// hand-over and may have exited before the daemon reads its request; what
+/// it reports has happened, so it is recorded whether or not the caller is
+/// still connected. A receipt that carries `record` (context the daemon
+/// prepared for the hook) writes the delivery and its `delivered` outcome
+/// together, under the delivery's own ID; a receipt without one adds an
+/// outcome to a delivery already recorded (a claimed message, an answer).
 pub(crate) fn delivery_event(
     d: &Daemon,
     invocation: &Invocation,
     request_id: String,
-    write: UserWrite,
+    delivery: String,
+    outcome: polylogue_model::DeliveryOutcome,
+    detail: Option<String>,
+    record: Option<Delivery>,
 ) -> Answer<Value> {
-    let writes = &d.writes;
-    if let UserWrite::DeliveryEvent {
-        delivery,
-        outcome: polylogue_model::DeliveryOutcome::NotSent,
-        detail,
-    } = &write
-        && detail.as_deref() == Some("timeout")
-    {
-        let pending = writes.archive().pending_deliveries().iter().any(|request| {
-            request.id == *delivery && matches!(request.write, UserWrite::Deliver(_))
-        });
-        if !pending {
-            match writes.archive().committed_for(delivery) {
-                Ok(Some(request)) if matches!(request.request.write, UserWrite::Deliver(_)) => {}
-                Ok(_) => {
-                    return ok(
-                        serde_json::json!({ "queued": false, "preparation": "unconfirmed" }),
-                    );
-                }
-                Err(error) => return store_error(&error),
-            }
+    let request = match record {
+        Some(record) if outcome == polylogue_model::DeliveryOutcome::Delivered => {
+            invocation.request(delivery, UserWrite::Delivered(record))
         }
-    }
-    match writes
-        .archive()
-        .accept_delivery(invocation.request(request_id.clone(), write))
-    {
+        Some(_) => {
+            return Failure::bad_value(format!(
+                "a receipt with its record reports `delivered`, not `{}`",
+                outcome.as_str()
+            ))
+            .answer();
+        }
+        None => invocation.request(
+            request_id,
+            UserWrite::DeliveryEvent {
+                delivery,
+                outcome,
+                detail,
+            },
+        ),
+    };
+    let id = request.id.clone();
+    match d.writes.archive().accept_delivery(request) {
         Ok(written) => {
-            d.acts.watch_delivery(&request_id, written);
-            Answer::ok(serde_json::json!({ "id": request_id, "queued": true }))
+            d.acts.watch_delivery(&id, written);
+            Answer::ok(serde_json::json!({ "id": id, "queued": true }))
         }
         Err(error) => store_error(&error),
     }

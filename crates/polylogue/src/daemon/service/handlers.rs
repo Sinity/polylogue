@@ -697,20 +697,13 @@ impl Operation for Embed {
     }
 }
 
-/// Prepared context reads under a deadline; for a caller with a sender
-/// (MCP, a hook) it then records a delivery, so it changes the archive.
-fn context_policy(channel: Channel) -> Policy {
-    if crate::operation::sender(channel).is_some() {
-        Policy {
-            bound: Bound::Whole,
-            ..Policy::write(ToolAccess::Read)
-        }
-    } else {
-        Policy::READ
-    }
+/// Prepared context only reads: a hook's brief becomes a delivery with the
+/// hook's receipt ([`DeliveryEvent`]).
+fn context_policy(_: Channel) -> Policy {
+    Policy::READ
 }
 
-/// The context rows: a request with a sender is recorded as a delivery.
+/// The context rows; a hook's answer carries the delivery it becomes.
 pub(crate) fn prepare_context(
     call: &Call<'_>,
     ask: Ask,
@@ -728,7 +721,7 @@ pub(crate) fn prepare_context(
         call.daemon,
         call.request_id.into(),
         &ask,
-        call.sender(),
+        call.invocation.authorship.via == Channel::Hook,
         call.budget,
         &context_handle,
     ))
@@ -780,6 +773,10 @@ pub(crate) struct DeliveryEventArguments {
     pub delivery: String,
     pub outcome: polylogue_model::DeliveryOutcome,
     pub detail: Option<String>,
+    /// The record of context prepared for the hook, handed back once the
+    /// hook has written it: the delivery is recorded only then
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<polylogue_model::user::Delivery>,
 }
 
 /// What happened to a delivery after it was handed out; queued at once.
@@ -795,11 +792,10 @@ impl Operation for DeliveryEvent {
             call.daemon,
             call.invocation,
             call.request_id.into(),
-            UserWrite::DeliveryEvent {
-                delivery: arguments.delivery,
-                outcome: arguments.outcome,
-                detail: arguments.detail,
-            },
+            arguments.delivery,
+            arguments.outcome,
+            arguments.detail,
+            arguments.record,
         ))
     }
 }

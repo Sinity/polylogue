@@ -63,7 +63,7 @@ pub fn kind(product: &Product) -> &'static str {
             | UserWrite::ReviseAnnotations { .. }
             | UserWrite::WithdrawAnnotations { .. }
             | UserWrite::SetSetting { .. } => "polylogue.annotation",
-            UserWrite::Deliver(_) | UserWrite::DeliveredAdvice(_) => "polylogue.delivery",
+            UserWrite::Deliver(_) | UserWrite::Delivered(_) => "polylogue.delivery",
             UserWrite::DeliveryEvent { .. } => "polylogue.delivery_outcome",
             _ => "polylogue.request",
         },
@@ -231,7 +231,7 @@ pub fn payload(product: &Product) -> Result<Value> {
                 | UserWrite::SetSetting { .. } => {
                     value["annotations"] = serde_json::to_value(&prepared.effect.annotations)?;
                 }
-                UserWrite::Deliver(delivery) | UserWrite::DeliveredAdvice(delivery) => {
+                UserWrite::Deliver(delivery) | UserWrite::Delivered(delivery) => {
                     value["delivery"] = request.id.clone().into();
                     value["recipient_kind"] = delivery.recipient_kind.clone().into();
                     value["recipient_id"] = serde_json::to_value(&delivery.recipient_id)?;

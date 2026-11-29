@@ -148,14 +148,14 @@ pub(crate) fn prepare_delivery(
         AuthoredEffect, DeliveryChange, DeliveryEvent, DeliveryRecord, PreparedRequest,
     };
     let delivery = match &r.write {
-        UserWrite::Deliver(delivery) | UserWrite::DeliveredAdvice(delivery) => delivery,
+        UserWrite::Deliver(delivery) | UserWrite::Delivered(delivery) => delivery,
         _ => return None,
     };
     // Delivery rows and their receipts store Unix milliseconds;
     // the original request keeps its full timestamp and retry identity.
     let at = polylogue_model::Timestamp::from_unix_ms(r.at.unix_ms())
         .expect("a stored millisecond timestamp remains representable");
-    let events = if matches!(r.write, UserWrite::DeliveredAdvice(_)) {
+    let events = if matches!(r.write, UserWrite::Delivered(_)) {
         vec![DeliveryEvent {
             request: r.id.clone(),
             outcome: polylogue_model::DeliveryOutcome::Delivered,
@@ -394,7 +394,7 @@ pub(crate) fn apply_resolving(
         }
         UserWrite::SignalCommit(commit) => crate::signals::write(tx, r, commit, seq),
         UserWrite::Alternate { alternate } => crate::alternates::write(tx, r, alternate, seq),
-        UserWrite::Deliver(_) | UserWrite::DeliveredAdvice(_) => {
+        UserWrite::Deliver(_) | UserWrite::Delivered(_) => {
             unreachable!("literal deliveries are applied before resolving other writes")
         }
         UserWrite::DeliveryEvent {

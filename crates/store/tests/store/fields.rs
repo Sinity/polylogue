@@ -179,7 +179,7 @@ fn deliveries_show_their_recipient_event_sender_and_outcome() {
                 text: format!("context about #{about}"),
                 refs: vec![format!("session:{}", session(about))],
                 left_out: vec![],
-                prepared_position: None,
+                read_position: None,
             }),
         );
         submit(
@@ -204,8 +204,8 @@ fn deliveries_show_their_recipient_event_sender_and_outcome() {
     let second = deliver(
         "0199d8a0-0000-7000-8000-000000000d02",
         2,
-        DeliverySender::Mcp,
-        DeliveryEvent::SessionBrief,
+        DeliverySender::Send,
+        DeliveryEvent::Message,
         1,
         DeliveryOutcome::Failed,
     );
@@ -222,8 +222,8 @@ fn deliveries_show_their_recipient_event_sender_and_outcome() {
     let want_second = vec![
         json!(second),
         json!("#2"),
-        json!("session_brief"),
-        json!("mcp"),
+        json!("message"),
+        json!("send"),
         json!("failed"),
     ];
     let want_morrow = vec![

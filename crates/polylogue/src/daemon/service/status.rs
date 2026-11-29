@@ -369,7 +369,9 @@ fn fill_from_snapshot(
     }
     match &snapshot.files {
         Ok(files) => {
-            problems.extend(file_problems(files));
+            // The files' plain sentences lead; the failures behind them
+            // follow with their details.
+            problems.splice(0..0, file_problems(files));
             status.files = Some(files.clone());
         }
         Err(error) => problems.push(format!("file counts: {error}")),
@@ -546,6 +548,7 @@ fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {
             matches!(
                 request.write,
                 polylogue_model::user::UserWrite::DeliveryEvent { .. }
+                    | polylogue_model::user::UserWrite::Delivered(_)
             )
         })
         .count() as u64;

@@ -259,7 +259,6 @@ fn hermes_session_uses_the_resolved_source_profile_and_machine() {
 #[test]
 fn context_uses_the_configured_archive_socket_and_clock() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
     let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
@@ -321,7 +320,10 @@ fn context_uses_the_configured_archive_socket_and_clock() {
     assert_eq!(
         reply,
         Some(HookContext {
-            deliveries: vec!["context-1".into()],
+            deliveries: vec![Receipt {
+                id: "context-1".into(),
+                record: None
+            }],
             text: "configured archive".into(),
             session_start: true
         })
@@ -331,7 +333,6 @@ fn context_uses_the_configured_archive_socket_and_clock() {
 #[test]
 fn pasted_session_briefs_use_rows() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
     let recipient = SessionId::parse("codex:receiving-session").unwrap();
     for (ask, expected) in [
         (
@@ -400,7 +401,10 @@ fn pasted_session_briefs_use_rows() {
         assert_eq!(
             reply,
             Some(Context {
-                deliveries: vec!["brief-1".into()],
+                deliveries: vec![Receipt {
+                    id: "brief-1".into(),
+                    record: None
+                }],
                 text: "prepared context".into(),
                 timed_out: false,
             })
@@ -890,9 +894,8 @@ fn a_standing_answer_becomes_the_permission_decision() {
 }
 
 #[test]
-fn a_context_timeout_emits_an_unreferenced_notice_and_names_only_the_original_prepare() {
+fn a_context_timeout_emits_an_unreferenced_notice_and_reports_no_delivery() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
     let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
@@ -932,29 +935,7 @@ fn a_context_timeout_emits_an_unreferenced_notice_and_names_only_the_original_pr
             serde_json::to_string(&failure).unwrap()
         )
         .unwrap();
-        let mut stream = accept();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        line.clear();
-        BufReader::new(&stream).read_line(&mut line).unwrap();
-        let outcome: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(outcome["operation"], "internal delivery-event");
-        assert_eq!(
-            outcome["arguments"]["delivery"],
-            format!("{}-1", prepare["request_id"].as_str().unwrap())
-        );
-        assert_eq!(outcome["arguments"]["outcome"], "not_sent");
-        assert_eq!(outcome["arguments"]["detail"], "timeout");
-        write!(
-            stream,
-            "event: answer\ndata: {}\n\n",
-            serde_json::to_string(&command_surface::Answer::ok(
-                json!({"queued":false,"preparation":"unconfirmed"})
-            ))
-            .unwrap()
-        )
-        .unwrap();
+        listener
     });
     let reply = context(
         &startup,
@@ -967,14 +948,18 @@ fn a_context_timeout_emits_an_unreferenced_notice_and_names_only_the_original_pr
         Instant::now() + CONTEXT_BUDGET,
     )
     .unwrap();
-    peer.join().unwrap();
+    let listener = peer.join().unwrap();
     assert_eq!(reply, Context::timed_out());
+    // Nothing was written, so the hook reports no delivery.
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]
 fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
     for timed_out in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let startup = Startup::for_test(startup().engine, dir.path());
@@ -1041,7 +1026,6 @@ fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
 
 #[test]
 fn a_forked_session_start_asks_for_no_context() {
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
     let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
@@ -1064,7 +1048,6 @@ fn a_forked_session_start_asks_for_no_context() {
 
 #[test]
 fn prompt_without_a_path_needs_no_advisory_exchange() {
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
     let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
@@ -1099,7 +1082,6 @@ fn the_hook_spool_lives_under_the_state_directory() {
 
 #[test]
 fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
     let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
@@ -1158,7 +1140,6 @@ fn expired_multi_session_context_emits_one_unreferenced_notice() {
 #[test]
 fn three_pasted_sessions_give_one_index() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
     let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
@@ -1207,7 +1188,10 @@ fn three_pasted_sessions_give_one_index() {
     assert_eq!(
         reply,
         Some(Context {
-            deliveries: vec!["index-1".into()],
+            deliveries: vec![Receipt {
+                id: "index-1".into(),
+                record: None
+            }],
             text: "session index".into(),
             timed_out: false,
         })

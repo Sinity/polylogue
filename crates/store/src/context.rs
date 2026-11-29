@@ -41,11 +41,23 @@ pub struct DeliveryRow {
     pub bytes: u64,
     /// The authored.db commit number of the transaction that wrote it.
     pub seq: i64,
-    /// The inputs.db commit number its content was read at, when the
-    /// sender recorded one (column `inputs_commit`).
-    pub prepared_position: Option<i64>,
-    /// What happened to it, in order: delivered, failed, not_sent, used.
+    /// The read position its content was read at, when the sender
+    /// recorded one.
+    pub read_position: Option<polylogue_model::ReadPosition>,
+    /// What happened to it, in time order: the outcome names of its events.
     pub events: Vec<String>,
+}
+
+impl DeliveryRow {
+    /// Its state: the deciding event's outcome
+    /// ([`polylogue_model::delivery::state`]), `None` while it is prepared.
+    pub fn outcome(&self) -> Option<polylogue_model::DeliveryOutcome> {
+        polylogue_model::delivery::state(
+            self.events
+                .iter()
+                .filter_map(|name| polylogue_model::DeliveryOutcome::from_name(name)),
+        )
+    }
 }
 
 /// What a session left open: what a resumable session is ranked
@@ -341,8 +353,8 @@ impl Reader<'_> {
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT d.id, d.event, d.sender, d.recipient_id, d.at, d.bytes, d.commit_number,
                     (SELECT group_concat(e.outcome, ',') FROM
-                        (SELECT outcome FROM authored.delivery_event e WHERE e.delivery = d.id ORDER BY at) e),
-                    d.inputs_commit
+                        (SELECT outcome FROM authored.delivery_event e WHERE e.delivery = d.id ORDER BY at, request) e),
+                    d.read_position
                FROM authored.delivery d {filter}
               ORDER BY d.commit_number DESC"
         ))?;
@@ -359,7 +371,18 @@ impl Reader<'_> {
                     .get::<_, Option<String>>(7)?
                     .map(|s| s.split(',').map(str::to_owned).collect())
                     .unwrap_or_default(),
-                prepared_position: r.get(8)?,
+                read_position: r
+                    .get::<_, Option<String>>(8)?
+                    .map(|text| {
+                        polylogue_model::ReadPosition::parse(&text).ok_or_else(|| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                8,
+                                rusqlite::types::Type::Text,
+                                format!("unreadable delivery read position {text:?}").into(),
+                            )
+                        })
+                    })
+                    .transpose()?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

@@ -137,10 +137,12 @@ pub enum UserWrite {
         targets: Vec<crate::Reference>,
         reason: Option<String>,
     },
-    /// Context prepared for a recipient, with its exact text.
+    /// Text queued for a recipient before it is handed over (a message in
+    /// the mailbox, an act about to be sent), with its exact text.
     Deliver(Delivery),
-    /// Advice already printed by a hook, recorded with its delivered outcome.
-    DeliveredAdvice(Delivery),
+    /// Context a hook has written to its harness (a brief, an advisory),
+    /// recorded with its `delivered` outcome in one write.
+    Delivered(Delivery),
     /// What happened to a prepared delivery.
     DeliveryEvent {
         delivery: String,
@@ -215,11 +217,11 @@ pub struct Delivery {
     pub refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
-    /// The archive write counter of the read the content was prepared from:
-    /// what the recipient's next brief counts as already seen. Absent where
-    /// it was not recorded.
+    /// The read position the content was prepared from: its `authored`
+    /// commit is what the recipient's next brief counts notes as already
+    /// seen through. Absent where it was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prepared_position: Option<i64>,
+    pub read_position: Option<crate::ReadPosition>,
 }
 
 /// A reference or section a delivery did not include, and why.
@@ -242,13 +244,13 @@ impl UserWrite {
                 watch: save.watch.clone(),
                 outcomes: None,
             })),
-            Self::Deliver(delivery) | Self::DeliveredAdvice(delivery) => {
+            Self::Deliver(delivery) | Self::Delivered(delivery) => {
                 let mut delivery = delivery.clone();
-                delivery.prepared_position = None;
+                delivery.read_position = None;
                 if matches!(self, Self::Deliver(_)) {
                     Self::Deliver(delivery)
                 } else {
-                    Self::DeliveredAdvice(delivery)
+                    Self::Delivered(delivery)
                 }
             }
             _ => self.clone(),

@@ -400,7 +400,7 @@ pub fn rule(id: FieldId) -> Rule {
         QueriesText => Rule::NONE.sql("{r}.text"),
         QueriesSavedAt => Rule::NONE.sql("{r}.saved_at"),
         QueriesKept => Rule::NONE.sql("(SELECT 'result:'||k.id FROM authored.saved_result k WHERE k.name={r}.name ORDER BY k.id DESC LIMIT 1)"),
-        QueriesWatched => Rule::NONE.sql("EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.current=1 AND ws.withdrawn=0 WHERE w.kind='signal' AND w.key={r}.name)"),
+        QueriesWatched => Rule::NONE.sql("EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.state='current' WHERE w.kind='signal' AND w.key={r}.name)"),
         QueriesSince => Rule::NONE.custom(custom::since),
         QueriesUntil => Rule::NONE.custom(custom::until),
         RunsId => Rule::NONE.sql("'run:'||{r}.id"),
@@ -419,7 +419,7 @@ pub fn rule(id: FieldId) -> Rule {
         ResultsName => Rule::NONE.sql("{r}.name"),
         ResultsQuery => Rule::NONE.sql("{r}.query"),
         ResultsRanAt => Rule::NONE.sql("{r}.ran_at"),
-        ResultsRows => Rule::NONE.sql("coalesce(json_array_length({r}.rows_json,'$.rows'),0)"),
+        ResultsRows => Rule::NONE.sql("{r}.row_count"),
         ResultsSince => Rule::NONE.custom(custom::since),
         ResultsUntil => Rule::NONE.custom(custom::until),
         ImportJobsId => Rule::NONE.sql("{r}.id"),
@@ -858,22 +858,37 @@ pub(crate) fn processes_tool_call(a: &Aliases) -> String {
     )
 }
 
-/// The latest delivery event's `col` for delivery `r`.
-fn latest_delivery_event(r: &str, col: &str) -> String {
+/// `col` of the event that decides delivery `r`'s state
+/// ([`polylogue_model::delivery::state`]): highest precedence, then the
+/// latest and the last request, so equal times still give one row.
+fn deciding_delivery_event(r: &str, col: &str) -> String {
+    use polylogue_model::DeliveryOutcome;
+    let rank: String = DeliveryOutcome::ALL
+        .iter()
+        .filter_map(|outcome| {
+            Some(format!(
+                " WHEN '{}' THEN {}",
+                outcome.as_str(),
+                outcome.precedence()?
+            ))
+        })
+        .collect();
     format!(
-        "(SELECT e.{col} FROM authored.delivery_event e WHERE e.delivery = {r}.id ORDER BY e.at DESC LIMIT 1)"
+        "(SELECT e.{col} FROM authored.delivery_event e WHERE e.delivery = {r}.id \
+         AND (CASE e.outcome{rank} END) IS NOT NULL \
+         ORDER BY (CASE e.outcome{rank} END) DESC, e.at DESC, e.request DESC LIMIT 1)"
     )
 }
 
 pub(crate) fn deliveries_outcome(a: &Aliases) -> String {
     format!(
         "COALESCE({}, 'prepared')",
-        latest_delivery_event(&a.row, "outcome")
+        deciding_delivery_event(&a.row, "outcome")
     )
 }
 
 fn deliveries_detail(a: &Aliases) -> String {
-    latest_delivery_event(&a.row, "detail")
+    deciding_delivery_event(&a.row, "detail")
 }
 
 fn turns_corrected(a: &Aliases) -> String {

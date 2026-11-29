@@ -40,6 +40,7 @@ fn session() -> SessionId {
 fn terminal_printers_escape_archived_text() {
     let context_answer = crate::brief::BriefReply {
         delivery: None,
+        record: None,
         coverage: None,
         prepared: crate::brief::Prepared {
             event: polylogue_model::DeliveryEvent::SessionBrief,
@@ -82,7 +83,7 @@ fn terminal_printers_escape_archived_text() {
     ));
     let page = json!({
         "format":"markdown",
-        "snapshot":{"incomplete":[],"query":"query:synthetic","ran_at":"2026-03-01T12:00:00Z","read_position":{"index_instance":"synthetic","index":0,"archive":0}},
+        "snapshot":{"incomplete":[],"query":"query:synthetic","ran_at":"2026-03-01T12:00:00Z","read_position":{"index_instance":"synthetic","index":0,"inputs":0,"authored":0,"queries":0}},
         "document":{
             "header":{"target":"event:synthetic","view":"transcript","title":{"state":"value","value":HOSTILE},"kind":{"kind":"event","event_type":"synthetic"}},
             "items":[{"source":{"ref":"event:synthetic"},"kind":{"kind":"text","text":HOSTILE}}],

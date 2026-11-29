@@ -189,12 +189,6 @@ impl Call<'_> {
         EventWriter(self.output)
     }
 
-    /// The prepared-context sender a request from this caller is recorded
-    /// under; none for the command line and HTTP.
-    pub fn sender(&self) -> Option<polylogue_model::DeliverySender> {
-        self.caller.sender()
-    }
-
     /// A directory the caller named, made absolute against its working
     /// directory; without one, the caller's working directory.
     pub fn directory(
