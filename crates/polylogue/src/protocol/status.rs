@@ -72,6 +72,12 @@ pub struct Answer {
     /// time left; empty when caught up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<polylogue_model::missing::Missing>,
+    /// How long the pending work will take, computed by status: per kind
+    /// of work in the unit it is paid in, with a range from the spread of
+    /// the recent rate, and overall (the longest kind, since they run at
+    /// once). Absent when nothing is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_left: Option<crate::daemon::service::time_left::TimeLeft>,
     /// The long work running now and what ended in the last minute: name,
     /// unit, done of total, rate, time left, and the stages inside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

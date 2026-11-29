@@ -513,6 +513,14 @@ pub struct FileCount {
     pub origin: String,
     pub state: FileState,
     pub count: u64,
+    /// Their stored bytes; for files that grew, the part not read yet.
+    /// Zero when not measured (counts stored before a restart).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The file counts of a census, and whether they are from before the
@@ -557,12 +565,21 @@ fn judge(census: &ChainCensus, contracts: &[ReadingContract]) -> FileCounts {
         .iter()
         .map(|contract| (contract.origin(), contract))
         .collect();
-    let mut counts: BTreeMap<(String, FileState), u64> = BTreeMap::new();
-    let mut add = |origin: &str, state, n| {
-        *counts.entry((origin.to_owned(), state)).or_default() += n;
+    let mut counts: BTreeMap<(String, FileState), (u64, u64)> = BTreeMap::new();
+    let mut add = |origin: &str, state, (n, bytes): (u64, u64)| {
+        let entry = counts.entry((origin.to_owned(), state)).or_default();
+        entry.0 += n;
+        entry.1 += bytes;
     };
     for ((origin, status), n) in &census.chains {
-        let n = *n;
+        let n = (
+            *n,
+            census
+                .bytes
+                .get(&(origin.clone(), *status))
+                .copied()
+                .unwrap_or(0),
+        );
         match declared.get(origin.as_str()).copied() {
             None => add(origin, FileState::UnknownOrigin, n),
             Some(ReadingContract::Kept { .. }) => add(origin, FileState::Side, n),
@@ -589,7 +606,13 @@ fn judge(census: &ChainCensus, contracts: &[ReadingContract]) -> FileCounts {
                             MissingKind::NewLinesNotRead => FileState::NewLines,
                             _ => FileState::NotRead,
                         };
-                        add(origin, state, *n);
+                        let bytes = census
+                            .behind_bytes
+                            .get(origin)
+                            .and_then(|sums| sums.get(kind))
+                            .copied()
+                            .unwrap_or(0);
+                        add(origin, state, (*n, bytes));
                     }
                 }
             },
@@ -598,10 +621,11 @@ fn judge(census: &ChainCensus, contracts: &[ReadingContract]) -> FileCounts {
     FileCounts {
         counts: counts
             .into_iter()
-            .map(|((origin, state), count)| FileCount {
+            .map(|((origin, state), (count, bytes))| FileCount {
                 origin,
                 state,
                 count,
+                bytes,
             })
             .collect(),
         from_previous_run: false,
@@ -810,6 +834,7 @@ impl Reader<'_> {
                 origin,
                 state,
                 count: u64::try_from(count).unwrap_or(0),
+                bytes: 0,
             });
         }
         Ok(FileCounts {
