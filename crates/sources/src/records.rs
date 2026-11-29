@@ -66,17 +66,24 @@ impl Records {
             self.counts.unread(kind, &path);
         }
         let public_kind = declared.kind(kind);
+        // The key is the JSON array `[kind, table?, path]`; its first members
+        // are the same for every shape of this record, so they are written once.
+        let mut prefix = match table {
+            Some(table) => serde_json::to_string(&(public_kind, table)),
+            None => serde_json::to_string(&(public_kind,)),
+        }
+        .expect("string tuple");
+        prefix.pop();
+        prefix.push(',');
         for (path, mut shape) in accounting.shapes {
             shape.record_kind = public_kind.to_owned();
             shape.table = table.map(str::to_owned);
             if unknown && path.is_empty() {
                 shape.unknown_table_count += 1;
             }
-            let key = match table {
-                Some(table) => serde_json::to_string(&(public_kind, table, &path)),
-                None => serde_json::to_string(&(public_kind, &path)),
-            }
-            .expect("string tuple");
+            let mut key = prefix.clone();
+            key.push_str(&serde_json::to_string(&path).expect("string"));
+            key.push(']');
             self.counts
                 .wire_shapes
                 .entry(key)

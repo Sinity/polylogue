@@ -6,6 +6,7 @@ pub const VERSION: u32 = 1;
 parser_modules! {}
 
 use polylogue_model::Json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
@@ -56,7 +57,15 @@ pub struct Fields {
     pub known_kinds: &'static [KnownKinds],
     /// The wire-shape kind of the records this declaration reads.
     record_kind: &'static str,
-    compiled: OnceLock<HashMap<String, Rule>>,
+    compiled: OnceLock<Compiled>,
+}
+
+/// A declaration's paths in shape form, built once: the rules, the dynamic
+/// maps and the known kinds, so a walk compares strings it already holds.
+struct Compiled {
+    rules: HashMap<String, Rule>,
+    dynamic_maps: Vec<String>,
+    known_kinds: Vec<(String, &'static KnownKinds)>,
 }
 impl Fields {
     /// A declaration for records of kind `kind`, which names this
@@ -99,12 +108,23 @@ impl Fields {
     pub fn declarations(&self) -> &'static [(&'static str, Rule)] {
         self.rules
     }
-    fn compiled(&self) -> &HashMap<String, Rule> {
-        self.compiled.get_or_init(|| {
-            self.rules
+    fn compiled(&self) -> &Compiled {
+        self.compiled.get_or_init(|| Compiled {
+            rules: self
+                .rules
                 .iter()
                 .map(|(path, rule)| (declared_path(path), *rule))
-                .collect()
+                .collect(),
+            dynamic_maps: self
+                .dynamic_maps
+                .iter()
+                .map(|map| declared_path(map))
+                .collect(),
+            known_kinds: self
+                .known_kinds
+                .iter()
+                .map(|known| (declared_path(known.path), known))
+                .collect(),
         })
     }
 }
@@ -149,51 +169,90 @@ pub struct Accounting {
     pub shapes: BTreeMap<String, polylogue_model::WireShape>,
 }
 
+/// One step of a dotted wire path: an object key or an array element.
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Key(&'a str),
+    Element,
+}
+
+/// The dotted wire path of node `at` (`a.b[]`), rendered from its parent
+/// chain only when the node is reported unused.
+fn dotted(nodes: &[(usize, Step<'_>)], mut at: usize) -> String {
+    let mut steps = Vec::new();
+    while at != 0 {
+        let (parent, step) = nodes[at];
+        steps.push(step);
+        at = parent;
+    }
+    let mut path = String::new();
+    for step in steps.into_iter().rev() {
+        match step {
+            Step::Key(key) => {
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(key);
+            }
+            Step::Element => path.push_str("[]"),
+        }
+    }
+    path
+}
+
+/// Sets `target` to `types` unless it already holds them, so a shape seen
+/// again allocates nothing.
+fn set_types(target: &mut Vec<String>, types: &[&str]) {
+    if !target.iter().map(String::as_str).eq(types.iter().copied()) {
+        *target = types.iter().map(|kind| (*kind).to_owned()).collect();
+    }
+}
+
 /// One walk accounts for leaves and observes shape without keeping scalar bodies.
+/// A leaf's dotted path is rendered only when it is reported unused.
 pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
+    let compiled = fields.compiled();
     let mut unused = Vec::new();
     let mut shapes: BTreeMap<String, polylogue_model::WireShape> = BTreeMap::new();
-    let mut pending = vec![(value, String::new(), String::new(), false, false)];
-    while let Some((value, path, shape_path, inherited, open_map)) = pending.pop() {
-        let rule = fields.compiled().get(&shape_path);
+    // Each node's parent and step from it; node 0 is the root.
+    let mut nodes: Vec<(usize, Step<'_>)> = vec![(0, Step::Element)];
+    let mut pending = vec![(value, 0usize, String::new(), false, false)];
+    while let Some((value, node, shape_path, inherited, open_map)) = pending.pop() {
+        let rule = compiled.rules.get(&shape_path);
         let kept = inherited || matches!(rule, Some(Rule::Kept(_) | Rule::ReadWhole(_)));
-        let shape = shapes.entry(shape_path.clone()).or_default();
-        shape.path.clone_from(&shape_path);
+        let dynamic = compiled.dynamic_maps.contains(&shape_path);
+        let known = compiled
+            .known_kinds
+            .iter()
+            .find(|(path, _)| *path == shape_path)
+            .map(|(_, known)| *known);
+        let shape = match shapes.get_mut(&shape_path) {
+            Some(shape) => shape,
+            None => {
+                shapes
+                    .entry(shape_path.clone())
+                    .or_insert_with(|| polylogue_model::WireShape {
+                        path: shape_path.clone(),
+                        ..Default::default()
+                    })
+            }
+        };
         *shape.types.entry(type_name(value).into()).or_default() += 1;
         if let Some(Rule::Read(expected)) = rule {
-            shape.expected = expected
-                .types()
-                .iter()
-                .map(|kind| (*kind).to_owned())
-                .collect();
+            set_types(&mut shape.expected, expected.types());
         } else if rule.is_some() || open_map {
-            shape.expected = ExpectedType::Any
-                .types()
-                .iter()
-                .map(|kind| (*kind).to_owned())
-                .collect();
+            set_types(&mut shape.expected, ExpectedType::Any.types());
         } else if shape_path.is_empty() && !fields.rules.is_empty() {
-            shape.expected = if fields.rules.iter().any(|(path, _)| path.starts_with("[]")) {
+            let root = if fields.rules.iter().any(|(path, _)| path.starts_with("[]")) {
                 ExpectedType::Array
             } else {
                 ExpectedType::Object
-            }
-            .types()
-            .iter()
-            .map(|kind| (*kind).to_owned())
-            .collect();
+            };
+            set_types(&mut shape.expected, root.types());
         }
-        let dynamic = fields
-            .dynamic_maps
-            .iter()
-            .any(|map| declared_path(map) == shape_path);
         shape.dynamic_map = dynamic;
-        if let Some(known) = fields
-            .known_kinds
-            .iter()
-            .find(|known| declared_path(known.path) == shape_path)
-        {
-            shape.known_kinds = known.values.iter().map(|kind| (*kind).to_owned()).collect();
+        if let Some(known) = known {
+            set_types(&mut shape.known_kinds, known.values);
             if value
                 .as_str()
                 .is_some_and(|value| !known.values.contains(&value))
@@ -204,26 +263,29 @@ pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
         match value {
             Json::Object(map) if !map.is_empty() => {
                 for (key, child) in map.iter().rev() {
-                    let child_path = if path.is_empty() {
-                        key.clone()
+                    nodes.push((node, Step::Key(key)));
+                    let name = if dynamic {
+                        Cow::Borrowed("*")
                     } else {
-                        format!("{path}.{key}")
-                    };
-                    let name = if dynamic { "*" } else { key.as_str() };
-                    let name = if name == "*" && dynamic {
-                        "*".to_owned()
-                    } else {
-                        escape(name)
+                        escape(key)
                     };
                     let child_shape = format!("{shape_path}/{name}");
-                    pending.push((child, child_path, child_shape, kept, open_map || dynamic));
+                    pending.push((
+                        child,
+                        nodes.len() - 1,
+                        child_shape,
+                        kept,
+                        open_map || dynamic,
+                    ));
                 }
             }
             Json::Array(items) if !items.is_empty() => {
+                nodes.push((node, Step::Element));
+                let element = nodes.len() - 1;
                 for child in items.iter().rev() {
                     pending.push((
                         child,
-                        format!("{path}[]"),
+                        element,
                         format!("{shape_path}/[]"),
                         kept,
                         open_map || dynamic,
@@ -231,7 +293,7 @@ pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
                 }
             }
             _ if !kept && !matches!(rule, Some(Rule::Read(_))) => {
-                unused.push(path);
+                unused.push(dotted(&nodes, node));
                 shape.unused_count += 1;
             }
             _ => {}
@@ -256,7 +318,7 @@ fn declared_path(path: &str) -> String {
                 if at > 0 {
                     out.push('/');
                     out.push_str(&if &rest[..at] == "*" {
-                        "*".to_owned()
+                        Cow::Borrowed("*")
                     } else {
                         escape(&rest[..at])
                     });
@@ -269,7 +331,7 @@ fn declared_path(path: &str) -> String {
             } else {
                 out.push('/');
                 out.push_str(&if rest == "*" {
-                    "*".to_owned()
+                    Cow::Borrowed("*")
                 } else {
                     escape(rest)
                 });
@@ -280,11 +342,17 @@ fn declared_path(path: &str) -> String {
     out
 }
 
-fn escape(name: &str) -> String {
-    name.replace('~', "~0")
-        .replace('/', "~1")
-        .replace('*', "~2")
-        .replace("[]", "~3")
+/// A key as a shape path segment; borrowed when it holds nothing to escape.
+fn escape(name: &str) -> Cow<'_, str> {
+    if !name.contains(['~', '/', '*', '[']) {
+        return Cow::Borrowed(name);
+    }
+    Cow::Owned(
+        name.replace('~', "~0")
+            .replace('/', "~1")
+            .replace('*', "~2")
+            .replace("[]", "~3"),
+    )
 }
 
 /// Parent records expose their own fields; each child record is accounted by
