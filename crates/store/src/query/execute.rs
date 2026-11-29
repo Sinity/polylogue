@@ -612,14 +612,14 @@ impl Reader<'_> {
             .ok_or_else(|| {
                 SelectionError::invalid(
                     polylogue_model::Code::BadRequest,
-                    "reference has no identity in the saved result's unit",
+                    "reference has no identity in the kept unit",
                 )
             })?;
             let rows = self.query(&format!("SELECT pk AS _pk FROM ({sql})"), &params)?;
             let [key] = rows.as_slice() else {
                 return Err(SelectionError::invalid(
                     polylogue_model::Code::Conflict,
-                    "a saved result's reference no longer names one row",
+                    "a kept reference no longer names one row",
                 ));
             };
             keys.push(key.clone());
@@ -1000,7 +1000,7 @@ pub fn options_snapshot(
     })
 }
 
-/// Lowering takes saved definitions and saved result schemas from the validated saved
+/// Lowering takes saved definitions and kept schemas from the validated saved
 /// Plan. It never needs current names, completion values or command vocabulary.
 pub fn options_from_snapshot(
     options: &polylogue_model::query_objects::QueryExecutionOptions,
@@ -1019,7 +1019,7 @@ pub fn options_from_snapshot(
         self_session: options.self_session.as_ref().map(ToString::to_string),
         saved: Default::default(),
         fields: options.fields.clone(),
-        saved_results: Default::default(),
+        kept: Default::default(),
         provider_catalog: None,
     }
 }

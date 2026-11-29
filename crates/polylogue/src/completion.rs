@@ -203,10 +203,10 @@ pub(crate) fn complete(
                 });
             }
         }
-        for saved_result in reader.completion_saved_results(prefix)? {
+        for kept in reader.completion_saved_results(prefix)? {
             let source = query_language::ast::Source::Result {
                 reference: polylogue_model::Reference::Result {
-                    id: saved_result.id.clone(),
+                    id: kept.id.clone(),
                     row: None,
                 }
                 .to_string(),
@@ -219,7 +219,7 @@ pub(crate) fn complete(
                     value,
                     replace: reference.replace,
                     kind: CompletionKind::Value,
-                    help: saved_result.name.unwrap_or(saved_result.id),
+                    help: kept.name.unwrap_or(kept.id),
                 });
             }
         }
@@ -338,17 +338,12 @@ fn saved_result_schema(
         return Ok(None);
     };
     let key = reference.strip_prefix("result:").unwrap_or(&reference);
-    let id = bindings
-        .saved_result_names
-        .get(key)
-        .map_or(key, String::as_str);
+    let id = bindings.kept_names.get(key).map_or(key, String::as_str);
     Ok(bindings
-        .saved_results
+        .kept
         .get(id)
-        .filter(|saved_result| {
-            matches!(part, ResultPart::Rows) || !saved_result.match_columns.is_empty()
-        })
-        .map(|saved_result| saved_result.output_schema(part)))
+        .filter(|kept| matches!(part, ResultPart::Rows) || !kept.match_columns.is_empty())
+        .map(|kept| kept.output_schema(part)))
 }
 
 fn saved_result_help(item: &values::SavedResultName) -> String {

@@ -100,9 +100,9 @@ pub(crate) fn validate_result_bindings(conn: &Connection, object: &QueryObject) 
             _ => None,
         })
         .collect();
-    let saved_results = crate::selection::saved_results_named(conn, ids)?;
+    let kept = crate::selection::saved_results_named(conn, ids)?;
     let bindings = polylogue_query::Bindings {
-        saved_results,
+        kept,
         ..Default::default()
     };
     let catalog = bindings.catalog();

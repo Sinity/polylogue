@@ -21,7 +21,7 @@ fn matched(home: &ClaudeHome, text: &str) -> u64 {
         seen_marks_of: None,
         saved: Default::default(),
         fields: vec!["id".into()],
-        saved_results: Default::default(),
+        kept: Default::default(),
         provider_catalog: None,
     };
     let program =

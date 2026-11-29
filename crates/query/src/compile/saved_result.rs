@@ -20,7 +20,7 @@ impl SavedResultSource {
                 schema.fields.iter().map(|field| &field.name).collect();
             if unique.len() != schema.fields.len() || schema.fields.len() != columns.len() {
                 return Err(QueryError::invalid(
-                    "saved logical declarations disagree with physical columns",
+                    "kept logical declarations disagree with physical columns",
                 ));
             }
             for (field, column) in schema.fields.iter().zip(columns) {
@@ -30,7 +30,7 @@ impl SavedResultSource {
                         && (column.kind != ColKind::Text || field.kind != FieldKind::Reference)
                 {
                     return Err(QueryError::invalid(format!(
-                        "saved logical declaration disagrees with physical column {:?}",
+                        "kept logical declaration disagrees with physical column {:?}",
                         column.name
                     )));
                 }
@@ -42,7 +42,7 @@ impl SavedResultSource {
                     .any(|field| &field.name == name && field.kind == FieldKind::Time)
             }) {
                 return Err(QueryError::invalid(
-                    "saved main time does not name a declared time column",
+                    "kept main time does not name a declared time column",
                 ));
             }
         }
@@ -61,7 +61,7 @@ impl SavedResultSource {
                 .is_some_and(|schema| schema.unit.is_some())
         {
             return Err(QueryError::invalid(
-                "saved grouped, summary and match outputs have no row domain",
+                "kept grouped, summary and match outputs have no row domain",
             ));
         }
         Ok(())

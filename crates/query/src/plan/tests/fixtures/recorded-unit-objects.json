@@ -6,7 +6,7 @@
       "original_json": "{\"id\":[3,57,120,172,109,13,227,63,170,47,220,42,6,237,181,240,122,28,14,15,161,138,244,3,42,178,171,67,73,84,34,8],\"normal_form\":{\"attach\":[],\"source\":{\"condition\":{\"kind\":{\"field\":\"kind\",\"kind\":\"match\",\"value\":{\"kind\":\"scalar\",\"text\":\"note\"}}},\"kind\":\"unit\",\"unit\":\"annotations\"},\"stages\":[]},\"parameters\":{},\"query\":{\"source\":{\"kind\":\"unit\",\"unit\":\"annotations\",\"implicit\":false,\"condition\":{\"span\":{\"start\":17,\"end\":28},\"kind\":{\"kind\":\"match\",\"field\":\"kind\",\"value\":{\"kind\":\"scalar\",\"text\":\"note\",\"quoted\":true}}}},\"attach\":[],\"transforms\":[]},\"source_outputs\":[],\"definitions\":[],\"dependencies\":[],\"edges\":[]}"
     }
   ],
-  "saved_results": [
+  "kept": [
     {
       "id": "f4-save-0-1-keep",
       "query": "annotations where kind:note",

@@ -484,7 +484,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             ),
         ),
         (
-            K::RubricRun,
+            K::Pass,
             None,
             Some(
                 serde_json::json!({"rubric":"annotation:rubric@revision","population":"result:population","counts":{"covered":2}}),
@@ -656,7 +656,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                 confidence: false,
                 rationale: None,
             })),
-            K::RubricRun => Value::RubricRun(Box::new(RubricRun {
+            K::Pass => Value::Pass(Box::new(Pass {
                 rubric: Some(reference("annotation:rubric@revision")),
                 population: Some(reference("result:population")),
                 counts: BTreeMap::from([("covered".into(), 2)]),

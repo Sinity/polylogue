@@ -280,7 +280,7 @@ fn same_name_text_casts_keep_their_matching_policy() {
 #[test]
 fn captured_logical_declarations_must_agree_with_physical_columns_and_reference_hints() {
     use query_language::catalog::{Field, FieldKind, OutputSchema};
-    let mut saved_result = polylogue_query::SavedResultSource {
+    let mut kept = polylogue_query::SavedResultSource {
         output_metadata: polylogue_model::saved_result::OutputMetadata::captured(
             OutputSchema {
                 fields: vec![Field {
@@ -302,14 +302,14 @@ fn captured_logical_declarations_must_agree_with_physical_columns_and_reference_
         }],
         match_columns: vec![],
     };
-    assert!(saved_result.validate_output_metadata().is_err());
-    saved_result.columns[0].reference = None;
-    assert!(saved_result.validate_output_metadata().is_ok());
-    saved_result.columns[0].kind = polylogue_query::ColKind::Money;
-    assert!(saved_result.validate_output_metadata().is_err());
-    saved_result.columns[0].kind = polylogue_query::ColKind::Text;
-    saved_result.columns[0].name = "other".into();
-    assert!(saved_result.validate_output_metadata().is_err());
+    assert!(kept.validate_output_metadata().is_err());
+    kept.columns[0].reference = None;
+    assert!(kept.validate_output_metadata().is_ok());
+    kept.columns[0].kind = polylogue_query::ColKind::Money;
+    assert!(kept.validate_output_metadata().is_err());
+    kept.columns[0].kind = polylogue_query::ColKind::Text;
+    kept.columns[0].name = "other".into();
+    assert!(kept.validate_output_metadata().is_err());
 }
 
 /// A saved result's rows are stored one per row, so a late page reads by

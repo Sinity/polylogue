@@ -1272,8 +1272,8 @@ pub(crate) fn saved_query_item_lines(
             ),
             revision.text.clone(),
         ],
-        SavedQueryItem::SavedResult(kept) => vec![format!(
-            "Saved result: {} · {} rows · {}",
+        SavedQueryItem::Kept(kept) => vec![format!(
+            "Kept: {} · {} rows · {}",
             kept.result,
             kept.rows,
             polylogue_model::local_minute(kept.at, zone)

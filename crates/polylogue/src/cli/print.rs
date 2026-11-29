@@ -197,7 +197,7 @@ pub fn saved(report: &protocol::line::SaveReport, _style: TextStyle) -> String {
         let description = if saved.new_revision && !report.repeat {
             "runs again each time you use it"
         } else {
-            "same query; no new revision"
+            "same question; no new revision"
         };
         let _ = writeln!(
             text,
@@ -207,7 +207,7 @@ pub fn saved(report: &protocol::line::SaveReport, _style: TextStyle) -> String {
     }
     let _ = write!(
         text,
-        "rows    {} ({} rows, {})",
+        "kept    {} ({} rows, {})",
         report.saved_rows.result, report.saved_rows.rows, report.saved_rows.at
     );
     if let Some(saved) = &report.saved {
