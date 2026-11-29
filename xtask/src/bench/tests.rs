@@ -1298,7 +1298,7 @@ fn times_from_a_loaded_run_are_not_compared_and_what_ran_beside_is_measured() {
 fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
     let poll = |seconds: f64, left: Option<[u64; 2]>, pending: u64, written: u64| {
         let mut status = status(false, "incomplete", "complete", "complete", 0);
-        status["time_left"] = json!({"left_seconds": left, "kinds": [{"kind": "reading", "unit": "messages", "pending": pending, "estimated": true, "left_seconds": left}]});
+        status["time_left"] = json!({"left_seconds": left, "kinds": [{"kind": "parsing", "unit": "messages", "pending": pending, "estimated": true, "left_seconds": left}]});
         status["since_start"] = json!({"messages_written": written});
         observation(seconds, status, &[], &[])
     };

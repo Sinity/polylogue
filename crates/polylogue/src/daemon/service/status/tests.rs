@@ -105,6 +105,10 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     use serde_json::json;
 
     let daemon = crate::test_daemon::start("synthetic source");
+    // The summary worker commits on its own after the pass. A commit after
+    // the waits below start would refresh the snapshot and answer the deep
+    // wait before the index changes, so it is settled first.
+    daemon.wait_for(|status| status["store"]["summaries_pending"] == 0);
     let d = &daemon.daemon;
     let mut old = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     old.store.as_mut().unwrap().messages = 42;
