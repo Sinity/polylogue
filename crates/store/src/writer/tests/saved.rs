@@ -309,14 +309,14 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
     assert_eq!(
         newest
             .bindings()
-            .saved_result_names
+            .kept_names
             .get("other")
             .map(String::as_str),
         Some("example")
     );
     // An exact ID wins over a colliding name, even when that name has newer runs.
     let exact = prepare("result:example");
-    assert!(!exact.bindings().saved_result_names.contains_key("example"));
+    assert!(!exact.bindings().kept_names.contains_key("example"));
     drop(reader);
     // Use a separate name to exercise newest ordering without that collision.
     for (id, at) in [("z-first", 100), ("a-last", 200)] {
@@ -345,7 +345,7 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
     assert_eq!(
         newest
             .bindings()
-            .saved_result_names
+            .kept_names
             .get("chronological")
             .map(String::as_str),
         Some("a-last")

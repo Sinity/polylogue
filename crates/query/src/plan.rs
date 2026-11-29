@@ -122,7 +122,7 @@ impl Plan {
             catalog: &self.catalog,
             expanding: &[],
             fields: &options.fields,
-            saved_results: &self.bindings.saved_results,
+            kept: &self.bindings.kept,
             typing: Some(&typing),
         };
         crate::bound::QueryBinding::of(
@@ -193,7 +193,7 @@ fn prepare_inner(
             &mut |query| {
                 if let Source::Result { reference, .. } = &mut query.source {
                     let name = reference.strip_prefix("result:").unwrap_or(reference);
-                    if let Some(id) = options.saved_result_names.get(name) {
+                    if let Some(id) = options.kept_names.get(name) {
                         *reference = format!("result:{id}");
                     }
                 }
@@ -369,10 +369,8 @@ fn prepare_inner(
         let mut bindings = options.clone();
         // Names are presentation bindings, never additional stored results.
         // Every source in this plan now names the resolved immutable ID.
-        let aliases = &bindings.saved_result_names;
-        bindings
-            .saved_results
-            .retain(|name, _| !aliases.contains_key(name));
+        let aliases = &bindings.kept_names;
+        bindings.kept.retain(|name, _| !aliases.contains_key(name));
         Ok(Plan {
             saved_object: None,
             expanded,

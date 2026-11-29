@@ -254,7 +254,7 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
             .any(|field| field.name == "codex")
     );
     polylogue_query::plan::rerun(&scoped_object).unwrap();
-    options.saved_results.insert(
+    options.kept.insert(
         "artifact".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -390,7 +390,7 @@ fn replay_recovers_kept_declarations_and_lowers_matching() {
         },
     ];
     let schema = polylogue_query::compile::columns_schema("sessions", &columns);
-    options.saved_results.insert(
+    options.kept.insert(
         "kept".into(),
         SavedResultSource {
             output_metadata: OutputMetadata::captured(schema, None),
@@ -416,14 +416,10 @@ fn replay_recovers_kept_declarations_and_lowers_matching() {
             let encoded = serde_json::to_vec(&plan.query_object().unwrap()).unwrap();
             let object = serde_json::from_slice(&encoded).unwrap();
             let replay = polylogue_query::plan::rerun(&object).unwrap();
-            assert_eq!(
-                replay.bindings().saved_results,
-                options.saved_results,
-                "{text}"
-            );
+            assert_eq!(replay.bindings().kept, options.kept, "{text}");
             // Lower using only the recovered immutable declaration.
             let mut recovered = options.clone();
-            recovered.saved_results = replay.bindings().saved_results.clone();
+            recovered.kept = replay.bindings().kept.clone();
             assert!(lower(&replay, &recovered).is_ok(), "{text}");
         }
     }

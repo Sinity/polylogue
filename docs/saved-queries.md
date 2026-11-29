@@ -51,7 +51,7 @@ It prints every part, with the line that undoes it:
 ```console
 $ polylogue 'tool_calls where outcome:error command~"cargo test" since:7d' save failing --watch
 saved   query:failing (revision 1): runs again each time you use it
-rows    result:01JD7Q4M (34 rows, 2026-11-16T14:02:00Z), now result:failing
+kept    result:01JD7Q4M (34 rows, 2026-11-16T14:02:00Z), now result:failing
 watch   notices when a row starts matching query:failing
 undo    polylogue 'annotation:01JD7Q4M.1@01JD7Q4M.1 OR annotation:01JD7Q4M.2@01JD7Q4M.2' withdraw --all --request-id 01JD7Q4M-undo
 ```
@@ -93,7 +93,7 @@ Inside a saved query's definition, `result:NAME` is fixed at save time to the `r
 ```console
 $ polylogue 'sessions where repo:morrow since:7d' save page:flaky-ci --live --section 'Recent work'
 $ polylogue @1-6 save page:reading/agents --as card
-$ polylogue 'tool_calls since:30d | measure usage' save page:report --saved --as chart --section Results
+$ polylogue 'tool_calls since:30d | measure usage' save page:report --kept --as chart --section Results
 ```
 
 A [figure](#figures) on a page is saved as a value: `polylogue errors-30d save page:report --as value` shows its value, denominator, unknown count and exactness. A figure's rows are not archive things, so without `--live` it goes on as a fixed query cell showing the figure as it stood when saved; with `--live` it runs each time the page is read.
@@ -163,7 +163,7 @@ Rules:
 - **One saved result, many uses:** annotations, briefs, watch baselines, blind comparisons and written-out bundles cite the same `result:<id>`; nothing copies rows.
 - **Every row is stored** as its own row of `authored.saved_result_row(result, part, ordinal, identity_json, values_json)` (`part` is `rows` or `matches`), beside one `saved_result` row with the unit, shape, columns, output metadata, coverage and row count, so a page of a large result reads its rows by ordinal. The reply text it was saved from stays in the Save request. Saving a reply that cannot be read within one deadline stores it in steps, each its own read transaction, recording every position read.
 - An annotation about `result:<id>` is about the saved result itself, not about its rows.
-- Saved results are user state, not annotations; in primary mode they travel inside the `polylogue.request` record of the save that made them, and queries and runs as `polylogue.query` and `polylogue.query_run` records ([primary-mode.md](primary-mode.md)).
+- Saved results are user state, not annotations; in primary mode they travel as `polylogue.kept_result` records, and queries and runs as `polylogue.query` and `polylogue.query_run` records ([primary-mode.md](primary-mode.md)).
 
 ## Figures
 

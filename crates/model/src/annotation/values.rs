@@ -70,7 +70,7 @@ record!(Judgment {reason:Option<String>,blind:Option<Blind>});
 record!(Comparison {verdict:Verdict,rubric:Option<Reference>});
 record!(Rubric {instructions:String,unit_query:String,fields:Vec<Field>,abstain:bool,confidence:bool,rationale:Option<bool>});
 record!(Field {name:String,value_type:FieldType,enum_values:Option<Vec<Json>>,minimum:Option<serde_json::Number>,maximum:Option<serde_json::Number>,required:Option<bool>,description:Option<String>});
-record!(RubricRun {rubric:Option<Reference>,population:Option<Reference>,counts:BTreeMap<String,u64>});
+record!(Pass {rubric:Option<Reference>,population:Option<Reference>,counts:BTreeMap<String,u64>});
 record!(Condition {
     name: String,
     check: Check
@@ -430,7 +430,7 @@ pub enum Value {
     Judgment(Box<Judgment>),
     Comparison(Box<Comparison>),
     Rubric(Box<Rubric>),
-    RubricRun(Box<RubricRun>),
+    Pass(Box<Pass>),
     /// The field type is supplied by the linked rubric revision.
     RubricValue(Box<RubricValue>),
     Method(Box<Method>),
@@ -577,9 +577,9 @@ pub fn decode(
                 rubric.validate()?;
                 Value::Rubric(Box::new(rubric))
             }
-            ValueShape::RubricRun => {
-                let rubric_run: RubricRun = parse(required()?)?;
-                if rubric_run.rubric.as_ref().is_some_and(|reference| {
+            ValueShape::Pass => {
+                let pass: Pass = parse(required()?)?;
+                if pass.rubric.as_ref().is_some_and(|reference| {
                     !matches!(
                         reference,
                         Reference::Annotation(crate::RevisionReference {
@@ -588,16 +588,14 @@ pub fn decode(
                         })
                     )
                 }) {
-                    return Err(
-                        "a rubric run's rubric must name an exact annotation revision".into(),
-                    );
+                    return Err("pass rubric must name an exact annotation revision".into());
                 }
-                if rubric_run.population.as_ref().is_some_and(|reference| {
+                if pass.population.as_ref().is_some_and(|reference| {
                     !matches!(reference, Reference::Result { row: None, .. })
                 }) {
-                    return Err("a rubric run's population must name a saved result".into());
+                    return Err("pass population must name a saved result".into());
                 }
-                Value::RubricRun(Box::new(rubric_run))
+                Value::Pass(Box::new(pass))
             }
             ValueShape::RubricValue => Value::RubricValue(Box::new(parse(required()?)?)),
             ValueShape::Method => {

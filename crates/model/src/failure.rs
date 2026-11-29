@@ -329,12 +329,12 @@ reasons! {
     /// value, an abstention, a confidence or a rationale.
     NotAllowedByRubric "not_allowed_by_rubric" => BadRequest { key: String, part: String }
         "the rubric does not allow {part} for `{key}`";
-    RubricRunNotByAuthor "rubric_run_not_by_author" => BadRequest {}
-        "a rubric value's origin must be a rubric run opened by its author";
-    RubricRunForAnotherRubric "rubric_run_for_another_rubric" => BadRequest {}
-        "the rubric value's rubric run names another rubric";
-    RubricRunRequired "rubric_run_required" => BadRequest {}
-        "a rubric value needs an exact rubric run origin";
+    PassNotByAuthor "pass_not_by_author" => BadRequest {}
+        "a rubric value's origin must be a pass opened by its author";
+    PassForAnotherRubric "pass_for_another_rubric" => BadRequest {}
+        "the rubric value's pass names another rubric";
+    PassRequired "pass_required" => BadRequest {}
+        "a rubric value needs an exact pass origin";
     BasesSpanFamilies "bases_span_families" => BadRequest {}
         "one revision must name bases of one annotation family, or of families holding one slot";
     /// A revision that would take a uniqueness slot other records hold.

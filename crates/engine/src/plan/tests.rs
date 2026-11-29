@@ -528,7 +528,7 @@ fn an_append_continues_an_earlier_response_and_resolves_its_alias() {
         here: None,
         seen_marks_of: None,
         saved: Default::default(),
-        saved_results: Default::default(),
+        kept: Default::default(),
         fields: vec!["id".into()],
         provider_catalog: None,
     };

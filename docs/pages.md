@@ -35,7 +35,7 @@ A page holds references, never copies of captured text. Its content is the archi
 | heading | `heading` | a section title | a heading; the section is the heading and what sits under it |
 | excerpt | `about` a span, message, block, tool call output or file lines | captured text quoted exactly | a quotation with its source line and check mark |
 | embed | `about` a session, message range, tool call, attachment, saved result, figure, `url:`, `sinex:<kind>/<id>` reference or page | a thing shown in place | a card, a table, a value, a chart, a transcript range |
-| query | `query`: query text, `query:<hash>` or `query:NAME(params)`; `about` empty while live, the `result:` saved from it when saved | a live question or its fixed query cell | a table, list, count, value or chart, with its run |
+| query | `query`: query text, `query:<hash>` or `query:NAME(params)`; `about` empty while live, the `result:` kept from it when kept | a live question or its fixed query cell | a table, list, count, value or chart, with its run |
 | included text | `about` another annotation, a page section or a page, form `text`, its home elsewhere | text that lives elsewhere, in step with its source | text flowing in the column, its origin in the margin |
 
 - **Writing on a page** writes the note and its slot in one request; the note carries `scope page:<root>`, so the page is its home. A note written elsewhere and placed on a page is an inclusion ([page-text.md](page-text.md#inclusions)).
@@ -87,7 +87,7 @@ Page work uses the same verbs as everything else. `edit` opens a page in your ed
 | put rows on it, chosen in the picker | `polylogue 'messages where "flaky" repo:morrow since:7d' pick save page:flaky-ci --section Evidence` |
 | put sessions on it as cards | `polylogue @1-6 save page:reading/agents --as card` |
 | put a live question on it | `polylogue 'sessions where repo:morrow since:7d' save page:flaky-ci --live --section 'Recent work'` |
-| put a saved chart on it | `polylogue 'tool_calls since:30d \| measure usage' save page:report/first-build --saved --as chart --section Results` |
+| put a kept chart on it | `polylogue 'tool_calls since:30d \| measure usage' save page:report/first-build --kept --as chart --section Results` |
 | write a short paragraph on it | `polylogue page:flaky-ci note 'weekday arithmetic used >= instead of >' --as finding --section Findings --evidence span:message:codex:01a20000-0005:msg_01a20000a11#c=88-121` |
 | write cited prose from a file | `polylogue page:flaky-ci note - --section Findings` with the Markdown on standard input |
 | get citation lines to paste | `polylogue @2-4 read --format citation --to clipboard` |

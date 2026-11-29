@@ -229,7 +229,7 @@ One name per concept, on every verb and command that has the concept.
 | wait for rows, an import or the daemon | `--wait D` | every listing; `import PROVIDER`; `status` |
 | a page's place | `--page NAME`, `--section S`, `--after SLOT`, `--level N` | `note`, `save`, `send` |
 | a page's shape | `--template T`, `--param KEY=VALUE`, `--layout linear\|board\|table` | `note --as page`; `--template` also on `save page:NAME` |
-| slot modes | `--fixed`, `--live`, `--saved` | `save page:NAME` |
+| slot modes | `--fixed`, `--live`, `--kept` | `save page:NAME` |
 | the subject or topic | `--about REF` | `note --as page`, `send` |
 | check-in deletions | `--withdraw-missing` | `import` of a page's working copy |
 | reopen differently | `--fork`, `--anyway` | `resume` |

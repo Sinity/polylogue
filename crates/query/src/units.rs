@@ -493,7 +493,7 @@ pub static UNITS: &[UnitSpec] = &[
             column("revision", Text),
             column("text", Text),
             column("saved_at", Time),
-            column("saved_result", Text),
+            column("kept", Text),
             column("watched", Bool),
         ],
         words: Words::Substring,

@@ -1754,7 +1754,7 @@ fn saved_query_retry_and_printed_undo_keep_immutable_results() {
         String::from_utf8_lossy(&plain.stdout),
         String::from_utf8_lossy(&plain.stderr)
     );
-    assert!(shown.contains("same query; no new revision"), "{shown}");
+    assert!(shown.contains("same question; no new revision"), "{shown}");
     assert!(shown.contains("result:save-plain-1"), "{shown}");
     assert!(!shown.contains("undo:"), "{shown}");
     for _ in 0..2 {

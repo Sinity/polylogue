@@ -311,7 +311,7 @@ fields! {
     QueriesRevision = f(Queries,"revision",Prefix,""),
     QueriesText = f(Queries,"text",Substring,""),
     QueriesSavedAt = f(Queries,"saved_at",Time,""),
-    QueriesSavedResult = f(Queries,"saved_result",Match,""),
+    QueriesKept = f(Queries,"kept",Match,""),
     QueriesWatched = f(Queries,"watched",Bool,""),
     QueriesSince = sp(Queries,"since","Time of this row"),
     QueriesUntil = sp(Queries,"until","Time of this row"),

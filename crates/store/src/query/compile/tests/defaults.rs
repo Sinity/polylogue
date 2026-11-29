@@ -42,7 +42,7 @@ fn session_rows_keep_source_meaning_and_retained_identity() {
         );
     }
     let mut options = options;
-    options.saved_results.insert(
+    options.kept.insert(
         "captured".into(),
         SavedResultSource {
             output_metadata: Default::default(),
