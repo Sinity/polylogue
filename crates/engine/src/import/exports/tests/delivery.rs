@@ -405,10 +405,6 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
     let old_message = polylogue_model::MessageId::parse("chatgpt:old-message").unwrap();
     let old_commit = {
         let (mut engine, _lock) = engine(&home, 16);
-        // The import waits for its parse rather than answering after
-        // `live_every` on a loaded machine: the panic must be reached and
-        // recorded before it answers.
-        engine.config.live_every = std::time::Duration::from_secs(600);
         fault::clear();
         fault::arm("parse", &path.to_string_lossy(), Action::Panic, 1, 1);
         let report = engine.import(std::slice::from_ref(&path)).unwrap();
