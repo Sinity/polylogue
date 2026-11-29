@@ -105,14 +105,17 @@ fn a_failed_parse_leaves_reads_ok_and_status_names_it_with_its_origin() {
         detail.contains("generated-broken.jsonl: panicked: injected panic at parse"),
         "{detail}"
     );
+    // Counted as a failed file with its stored bytes, never as pending work.
+    let counts = value["files"]["counts"].as_array().unwrap();
     assert!(
-        value["files"]["counts"]
-            .as_array()
-            .unwrap()
-            .contains(&json!({"origin": "claude-code", "state": "failed", "count": 1})),
+        counts.iter().any(|count| count["origin"] == "claude-code"
+            && count["state"] == "failed"
+            && count["count"] == 1
+            && count["bytes"].as_u64().is_some_and(|bytes| bytes > 0)),
         "{value}"
     );
     assert!(value.get("missing").is_none(), "{value}");
+    assert!(value.get("time_left").is_none(), "{value}");
     drop(d);
     fault::clear();
 }

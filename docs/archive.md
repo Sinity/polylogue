@@ -123,6 +123,18 @@ A *parse* is what a parser, at its parser version, makes of one chain: one row f
 - **The index changes by group.** Each table group of the index has an identity (its SQL and the rule version of the code that writes it). At open, a renamed table or column, an added nullable column, a dropped column or table, or a new index is applied as an in-place step; a change in what a group's rows mean empties that group and the groups that depend on it, and catch-up computes them again while the others serve ([architecture.md](architecture.md#the-indexs-table-groups)). A parser-version change re-parses exactly the chains it affects ([Parsing](#parsing)).
 - **An index of another archive is not read.** An index whose archive identity differs, or that has taken in commits the archive does not have, is set aside, and catch-up starts from an empty index ([architecture.md](architecture.md#durability)).
 
+### How the stored layout changes
+
+Every released state of the stored layout is recorded as a schema snapshot in `crates/store/src/schema/snapshots/<n>/`: each archive file's SQL with its format number, and each index group's SQL with its rule version. The store's ordinary test suite builds an archive and an index from every snapshot and opens them with the current code. It passes only when each archive file opens, gains this build's additions in place with its rows intact and then equals a newly created file, and when exactly the index groups whose rule version moved, with the groups that depend on them, are recomputed and the index then equals a fresh one. Any other change fails the test with the table, index or column it touched. The newest snapshot must equal the current schema files.
+
+So a change to a schema file is one of three things: an addition appended to the archive file's `additions` in `crates/store/src/schema.rs`; an index group's raised rule version in `crates/store/src/schema/groups.rs`, which recomputes that group; or an in-place step in `crates/store/src/schema/steps.rs`. After it, record the next snapshot:
+
+```
+cargo test -p polylogue-store --lib --features fixture -- --ignored --exact schema::tests::evolution::record_the_schema_snapshot
+```
+
+Until the first release lands nothing has been stored at format 1, so a schema change is recorded by running the same command, which writes snapshot 1 again in place with every version left at 1; the landing commit sets `FIRST_RELEASE_LANDED` in `crates/store/src/schema/tests/evolution.rs` to `true`, and from then on snapshot 1 is frozen and the rule above applies. The failing test says which of the two applies. After the first release a recorded snapshot is never edited. When an in-place step is retired from `steps.rs` (after every index that needed it has applied it), the snapshots whose index needed it are retired with it.
+
 ## Parsing
 
 ### Parsers

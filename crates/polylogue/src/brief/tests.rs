@@ -1555,6 +1555,10 @@ fn a_morrow_brief_names_an_unloaded_scope_and_an_unrecorded_directory() {
         assert!(!prepared.empty);
     }
     let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
+    // A brief never waits for the map of sessions by directory; until the daemon's first
+    // read of it finishes the brief says it has not loaded (checked above),
+    // so wait for that read before asking.
+    runtime.daemon.scope.read(None, |_| ());
     let reply = crate::test_answers::step(crate::test_daemon::call(
         &runtime.daemon,
         "rows",

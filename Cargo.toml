@@ -87,7 +87,11 @@ unimplemented = "deny"
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"
-incremental = false
+# Incremental by default, as Cargo has it: a type check after a one-line
+# change in the store crate takes 2 s instead of 8. Builds that follow many
+# changes at once (tests, the full check) switch it off through
+# CARGO_INCREMENTAL=0, because each would write 1 to 3.5 GB of incremental
+# state for little gain; the compiler cache serves dependencies either way.
 codegen-units = 256
 
 [profile.dev.package."*"]

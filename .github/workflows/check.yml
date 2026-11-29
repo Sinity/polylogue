@@ -19,6 +19,9 @@ env:
   NEXTEST_STATUS_LEVEL: fail
   NEXTEST_FINAL_STATUS_LEVEL: slow
   NEXTEST_FAILURE_OUTPUT: immediate-final
+  # A fresh runner gains nothing from incremental state; the dev profile
+  # keeps Cargo's default for local type checks.
+  CARGO_INCREMENTAL: "0"
   # A pull request's checkout is its merge commit; the first parent is the
   # base branch's tip, which selects the tests the change can affect. On
   # other events any test job that runs checks the full suite.
