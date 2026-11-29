@@ -238,9 +238,9 @@ fn saved_query_record_keeps_history_kept_watch_and_dependent_identities() {
     watch.kind = AnnotationKind::Signal;
     watch.value = Some(serde_json::json!({"name":"focus","query":"query:focus@1"}));
     super::super::apply(&conn, &[first, watch], 5).unwrap();
-    crate::authored_records::insert_kept(
+    crate::authored_records::insert_saved_result(
         &conn,
-        &polylogue_model::authored::KeptResult {
+        &polylogue_model::authored::SavedResult {
             id: "kept-original".into(),
             name: Some("focus".into()),
             query: "sessions".into(),

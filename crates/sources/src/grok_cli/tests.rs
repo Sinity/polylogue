@@ -4,7 +4,7 @@ use serde_json::json;
 
 fn grok() -> GrokCli {
     GrokCli {
-        place: Place::from_path(Path::new(
+        place: HistoryFilePlace::from_path(Path::new(
             "/h/.grok/sessions/%2Fworkspace%2Fprojects%2Fexample/01a0b507/chat_history.jsonl",
         ))
         .unwrap(),

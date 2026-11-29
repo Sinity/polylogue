@@ -1,6 +1,6 @@
 use super::*;
 
-impl Imported {
+impl ImportedBlobReader {
     /// One stored blob read forward with its verification counted.
     fn open(
         store: &polylogue_store::blobs::Blobs,
@@ -19,7 +19,7 @@ impl Imported {
     }
 }
 
-fn stats(source: &Imported) -> hashed_blobs::VerificationStats {
+fn stats(source: &ImportedBlobReader) -> hashed_blobs::VerificationStats {
     match &source.reader {
         Decoder::Plain(reader) => reader.stats(),
         Decoder::Chain(_) | Decoder::Unopened(_) => panic!("the plain reader is the counted case"),
@@ -64,10 +64,10 @@ fn stored_bytes_are_opened_at_their_first_read() {
     let aside = home.root.join("aside.hb");
     std::fs::rename(&file, &aside).unwrap();
     // A plan holds no open file: making one succeeds, reading it fails.
-    let mut missing = Imported::from_chain(stored.clone(), std::sync::Arc::clone(&blobs));
+    let mut missing = ImportedBlobReader::from_chain(stored.clone(), std::sync::Arc::clone(&blobs));
     assert!(missing.read_range(0, 16).is_err());
     std::fs::rename(&aside, &file).unwrap();
-    let mut present = Imported::from_chain(stored, blobs);
+    let mut present = ImportedBlobReader::from_chain(stored, blobs);
     assert_eq!(present.read_range(0, 1).unwrap(), b"{");
 }
 
@@ -85,7 +85,7 @@ fn imported_ranges_decode_each_checked_frame_once_and_release_consumed_chunks() 
     let (engine, _lock) = crate::import::tests::engine(&home, 64 << 20);
     let size = 10 * 1024 * 1024;
     let hash = commit_blob(&engine, std::io::repeat(b'x').take(size as u64));
-    let mut source = Imported::open(&engine.blobs, hash, size as u64).unwrap();
+    let mut source = ImportedBlobReader::open(&engine.blobs, hash, size as u64).unwrap();
     let verified = stats(&source);
     assert_eq!(verified.decoded_bytes, 0);
     let chunk = 1024;
@@ -112,7 +112,7 @@ fn imported_ranges_keep_only_the_incomplete_record_overlap() {
     let home = polylogue_testkit::ClaudeHome::new();
     let (engine, _lock) = crate::import::tests::engine(&home, 64 << 20);
     let hash = commit_blob(&engine, b"complete\npartial\n".as_slice());
-    let mut source = Imported::open(&engine.blobs, hash, 17).unwrap();
+    let mut source = ImportedBlobReader::open(&engine.blobs, hash, 17).unwrap();
     assert_eq!(source.read_range(0, 12).unwrap(), b"complete\npar");
     source.consume(9);
     assert_eq!(source.pending, b"par");
@@ -127,7 +127,7 @@ fn a_smaller_parse_range_can_reuse_already_decoded_overlap() {
     let home = polylogue_testkit::ClaudeHome::new();
     let (engine, _lock) = crate::import::tests::engine(&home, 64 << 20);
     let hash = commit_blob(&engine, b"0123456789abcdef".as_slice());
-    let mut source = Imported::open(&engine.blobs, hash, 16).unwrap();
+    let mut source = ImportedBlobReader::open(&engine.blobs, hash, 16).unwrap();
     assert_eq!(source.read_range(0, 14).unwrap(), b"0123456789abcd");
     source.consume(0);
     assert_eq!(source.read_range(0, 14).unwrap(), b"0123456789abcd");
@@ -220,7 +220,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
             None,
             progress.stored,
             0,
-            Bytes::Import(Arc::new(Mutex::new(Imported::from_chain(
+            Bytes::Import(Arc::new(Mutex::new(ImportedBlobReader::from_chain(
                 stored,
                 Arc::clone(&engine.blobs),
             )))),
@@ -263,10 +263,10 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
     let completed: Vec<_> = received
         .into_iter()
         .map(|finished| match finished {
-            crate::pool::Finished::Range(done) => *done,
-            crate::pool::Finished::Chain(_)
-            | crate::pool::Finished::Captured(_)
-            | crate::pool::Finished::Export(_) => {
+            crate::pool::FinishedJob::Range(done) => *done,
+            crate::pool::FinishedJob::Chain(_)
+            | crate::pool::FinishedJob::Captured(_)
+            | crate::pool::FinishedJob::Export(_) => {
                 panic!("expected a range")
             }
         })
@@ -306,7 +306,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
     drop(pool);
     engine.writer.flush().unwrap();
     for result in received {
-        let crate::pool::Finished::Range(result) = result else {
+        let crate::pool::FinishedJob::Range(result) = result else {
             panic!("expected a range");
         };
         let result = *result;
@@ -396,7 +396,7 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
             None,
             progress.stored,
             0,
-            Bytes::Import(Arc::new(Mutex::new(Imported::from_chain(
+            Bytes::Import(Arc::new(Mutex::new(ImportedBlobReader::from_chain(
                 stored,
                 Arc::clone(&engine.blobs),
             )))),
@@ -453,10 +453,10 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
     let completed: Vec<_> = received
         .into_iter()
         .map(|finished| match finished {
-            crate::pool::Finished::Range(done) => *done,
-            crate::pool::Finished::Chain(_)
-            | crate::pool::Finished::Captured(_)
-            | crate::pool::Finished::Export(_) => {
+            crate::pool::FinishedJob::Range(done) => *done,
+            crate::pool::FinishedJob::Chain(_)
+            | crate::pool::FinishedJob::Captured(_)
+            | crate::pool::FinishedJob::Export(_) => {
                 panic!("expected a range")
             }
         })
@@ -506,7 +506,7 @@ fn source_range_binds_opened_file_and_rejects_swaps() {
     let (bytes, observed) = read_source_range(&path, 0, facts.size, Some(facts)).unwrap();
     assert_eq!(bytes, b"original body");
     {
-        use polylogue_store::capture_read::{FileSnapshot, FileTime};
+        use polylogue_store::source_read::{FileSnapshot, FileTime};
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
             observed,
@@ -600,7 +600,7 @@ fn new_empty_file_has_body_and_eof_without_progress() {
     let mut context = engine.source_read_context(
         &path,
         origin.name,
-        polylogue_store::capture_read::ReadRoute::NativeCapture,
+        polylogue_store::source_read::ReadRoute::NativeCapture,
     );
     context.facts = Some(facts);
     job.source_read = Some(context);
@@ -612,11 +612,11 @@ fn new_empty_file_has_body_and_eof_without_progress() {
     let source_read = prepared.batch.capture_read.as_ref().unwrap();
     assert_eq!(
         source_read.range,
-        polylogue_store::capture_read::RawRange { start: 0, end: 0 }
+        polylogue_store::source_read::RawRange { start: 0, end: 0 }
     );
     assert_eq!(source_read.raw_total, Some(0));
     assert!(
-        matches!(&source_read.generation, Some(polylogue_store::capture_read::ObservedState::File { observed, .. }) if observed.size == 0)
+        matches!(&source_read.file_state, Some(polylogue_store::source_read::SourceFileState::File { observed, .. }) if observed.size == 0)
     );
     let results = engine.writer.store_group(vec![prepared]).unwrap();
     assert!(results.into_iter().all(|result| result.is_ok()));
@@ -827,7 +827,7 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
         // The parser failure is the chain's parse state (docs/archive.md).
         assert_eq!(
             wire.coverage[0].status(),
-            polylogue_store::wire_shapes::CoverageStatus::Failed
+            polylogue_store::wire_shapes::ParseStatus::Failed
         );
         drop(reader);
         assert_eq!(

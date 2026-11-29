@@ -107,7 +107,7 @@ fn scoped_snippets_read_the_in_scope_blocks_once() {
                         index: SnippetIndex::Prose,
                         terms: &terms,
                     }],
-                    &[Within::Session(session)],
+                    &[HitScope::Session(session)],
                 )
                 .unwrap();
             conn.progress_handler(0, None::<fn() -> bool>).unwrap();
@@ -245,7 +245,7 @@ fn shared_text_reference_fanout_and_rare_text_choose_different_plans() {
                     index: SnippetIndex::Prose,
                     terms: &terms,
                 }],
-                &[Within::Session(root)],
+                &[HitScope::Session(root)],
             )
             .unwrap();
         assert_eq!(snippets[0].as_ref().unwrap().text, "needle shared");

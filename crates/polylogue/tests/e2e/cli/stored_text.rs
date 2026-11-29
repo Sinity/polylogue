@@ -595,7 +595,7 @@ fn span_read_marks_item() {
 fn tool_output_span_reads_and_traces_the_result_message() {
     use polylogue_model::{
         Reference,
-        read::{Card, ChainStep},
+        read::{Card, TraceStep},
     };
 
     with_source(
@@ -711,7 +711,7 @@ fn tool_output_span_reads_and_traces_the_result_message() {
                 .chain
                 .iter()
                 .filter_map(|step| match step {
-                    ChainStep::Record { reference } => Some(reference.to_string()),
+                    TraceStep::Record { reference } => Some(reference.to_string()),
                     _ => None,
                 })
                 .collect();

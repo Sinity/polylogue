@@ -72,7 +72,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
         };
         let sender = w.writer.sender();
         let stop = w.archive.stop().clone();
-        crate::fault::arm("write.replay_rows", "", crate::fault::Action::Hold, 0, 1);
+        crate::fault::arm("write.catch_up_rows", "", crate::fault::Action::Hold, 0, 1);
         let (done, finished) = sync_channel(1);
         let worker = std::thread::spawn(move || {
             let stopped = match mode {
@@ -80,7 +80,10 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                     sender.send(b).unwrap();
                     {
                         let (reply, report) = sync_channel(1);
-                        sender.0.send(Msg::Flush(reply, None)).unwrap();
+                        sender
+                            .0
+                            .send(IndexWriterMessage::Flush(reply, None))
+                            .unwrap();
                         {
                             let report = report.recv().unwrap().unwrap();
                             report.batches == 0 && report.errors.is_empty()
@@ -285,7 +288,7 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
                 .unwrap();
             Some(release)
         };
-        crate::fault::arm("write.replay_rows", "", crate::fault::Action::Hold, 0, 1);
+        crate::fault::arm("write.catch_up_rows", "", crate::fault::Action::Hold, 0, 1);
         let sender = w.writer.sender();
         let (done, finished) = sync_channel(1);
         let worker = std::thread::spawn(move || {
@@ -308,7 +311,10 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
                 sender.send(normal).unwrap();
                 sender.send(diagnosis).unwrap();
                 let (reply, report) = sync_channel(1);
-                sender.0.send(Msg::Flush(reply, None)).unwrap();
+                sender
+                    .0
+                    .send(IndexWriterMessage::Flush(reply, None))
+                    .unwrap();
                 gate.unwrap().send(()).unwrap();
                 report.recv().unwrap().unwrap().errors.is_empty()
             };

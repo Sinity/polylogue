@@ -1,10 +1,10 @@
 use super::*;
 use crate::ReadPool;
+use parses::ChangedNames;
 use polylogue_model::{
     Json, LinkKind, MessageId, MessageRow, PromptKind, RecordOutcome, Role, Route, SessionKind,
     TitleSource, Usage,
 };
-use readings::Touched;
 
 impl WriterSender {
     /// Replaces one chain's parsed rows in one index transaction and waits
@@ -61,12 +61,12 @@ fn write_test_rows(
     batch.parse[0].prepare();
     normalize_attachments_with(tx, &mut batch)?;
     let changes = crate::change_summary::ChangeSummary::start(tx)?;
-    let mut touched = Touched::default();
-    rows::write_step(
+    let mut touched = ChangedNames::default();
+    rows::write_append(
         tx,
         &batch,
         &batch.parse[0],
-        rows::StepWrite {
+        rows::AppendWrite {
             chain,
             source_commit: &fixture_commit(),
             replacement: false,
@@ -90,8 +90,8 @@ fn normalize_attachments_with(tx: &Transaction<'_>, batch: &mut Batch) -> Result
     super::attachments::normalize(batch, tx, &pending)
 }
 
-fn fixture_commit() -> crate::wire_shapes::ReadingCommit {
-    crate::wire_shapes::ReadingCommit {
+fn fixture_commit() -> crate::wire_shapes::ParseCommit {
+    crate::wire_shapes::ParseCommit {
         sequence: 1,
         id: Some("fixture-confirmation".into()),
         observation: None,
@@ -1282,9 +1282,9 @@ fn dropping_the_writer_drains_accepted_work_with_sender_clones_alive() {
     } = w;
     let sender = writer.sender();
     sender.send(queued).unwrap();
-    let crate::writer::Queued::Committing(received) = sender
+    let crate::writer::SubmitOutcome::Committing(received) = sender
         .archive()
-        .try_submit(crate::writer::UserSubmission {
+        .try_submit(crate::writer::CheckedRequest {
             request: crate::fixture::authored::operator_request(
                 crate::user_writes::new_request_id(),
                 polylogue_model::user::UserWrite::SetSetting {
@@ -1442,9 +1442,9 @@ fn a_user_write_goes_ahead_of_queued_batches() {
     for reading in queued_batches {
         sender.send(reading).unwrap();
     }
-    let crate::writer::Queued::Committing(user) = sender
+    let crate::writer::SubmitOutcome::Committing(user) = sender
         .archive()
-        .try_submit(crate::writer::UserSubmission {
+        .try_submit(crate::writer::CheckedRequest {
             request: crate::fixture::authored::operator_request(
                 crate::user_writes::new_request_id(),
                 polylogue_model::user::UserWrite::SetSetting {

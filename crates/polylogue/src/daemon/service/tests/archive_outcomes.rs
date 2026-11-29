@@ -44,7 +44,7 @@ fn bytes_only_origins_and_empty_files_leave_replies_ok_with_rows_and_empty_witho
     let d = test_daemon::start_over_morrow(&bytes_only_and_empty);
     let reader = d.daemon.reads.reader().unwrap();
     let census = reader
-        .chain_census(&polylogue_engine::reading_contracts())
+        .chain_census(&polylogue_engine::parser_contracts())
         .unwrap();
     assert_eq!(
         census
@@ -125,7 +125,7 @@ fn a_reply_while_the_index_catches_up_is_degraded_with_the_count_and_origin() {
     // Every Claude Code chain read under an earlier parser version, and
     // every parse held, so the daemon stays catching up while it is asked.
     d.restart_after_stop(|| {
-        older = polylogue_store::fixture::older_reading(&archive, "claude-code")
+        older = polylogue_store::fixture::older_parse(&archive, "claude-code")
             .unwrap()
             .0;
         fault::arm("parse", "", Action::Hold, 0, u32::MAX);
@@ -174,7 +174,7 @@ fn import_status_requires_the_serving_daemons_current_parser() {
 
     let archive = d.daemon.archive.clone();
     d.restart_after_stop(|| {
-        polylogue_store::fixture::older_reading(&archive, "claude-code").unwrap();
+        polylogue_store::fixture::older_parse(&archive, "claude-code").unwrap();
         fault::arm("parse", "", Action::Hold, 0, u32::MAX);
     });
     fault::wait_held();
@@ -202,7 +202,7 @@ fn a_waiting_listing_keeps_its_deadline_while_the_index_catches_up() {
     let mut d = test_daemon::start("source read under the previous parser");
     let archive = d.daemon.archive.clone();
     d.restart_after_stop(|| {
-        let (older, _) = polylogue_store::fixture::older_reading(&archive, "claude-code").unwrap();
+        let (older, _) = polylogue_store::fixture::older_parse(&archive, "claude-code").unwrap();
         assert!(older > 0);
         fault::arm("parse", "", Action::Hold, 0, 1);
     });

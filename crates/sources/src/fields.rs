@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
-/// Expected wire shapes are declarations, never inferred from provider values.
+/// Expected field shapes are declarations, never inferred from provider values.
 /// Nullable fields accept null separately from an absent field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpectedType {
@@ -57,12 +57,12 @@ pub struct Fields {
     pub known_kinds: &'static [KnownKinds],
     /// The wire-shape kind of the records this declaration reads.
     record_kind: &'static str,
-    compiled: OnceLock<Compiled>,
+    compiled: OnceLock<CompiledDeclaration>,
 }
 
 /// A declaration's paths in shape form, built once: the rules, the dynamic
 /// maps and the known kinds, so a walk compares strings it already holds.
-struct Compiled {
+struct CompiledDeclaration {
     rules: HashMap<String, Rule>,
     dynamic_maps: Vec<String>,
     known_kinds: Vec<(String, &'static KnownKinds)>,
@@ -94,7 +94,7 @@ impl Fields {
         self
     }
     /// Public shape kinds come from declarations, never arbitrary wire scalars.
-    /// A wire shape is keyed by its kind and path, and a parse version
+    /// A field shapes is keyed by its kind and path, and a parse version
     /// declares one shape per key, so a kind names one declaration: the
     /// declaration's own kind, or a `type` it lists as known.
     pub fn kind(&self, supplied: &str) -> &'static str {
@@ -108,8 +108,8 @@ impl Fields {
     pub fn declarations(&self) -> &'static [(&'static str, Rule)] {
         self.rules
     }
-    fn compiled(&self) -> &Compiled {
-        self.compiled.get_or_init(|| Compiled {
+    fn compiled(&self) -> &CompiledDeclaration {
+        self.compiled.get_or_init(|| CompiledDeclaration {
             rules: self
                 .rules
                 .iter()
@@ -171,14 +171,14 @@ pub struct Accounting {
 
 /// One step of a dotted wire path: an object key or an array element.
 #[derive(Clone, Copy)]
-enum Step<'a> {
+enum PathStep<'a> {
     Key(&'a str),
     Element,
 }
 
 /// The dotted wire path of node `at` (`a.b[]`), rendered from its parent
 /// chain only when the node is reported unused.
-fn dotted(nodes: &[(usize, Step<'_>)], mut at: usize) -> String {
+fn dotted(nodes: &[(usize, PathStep<'_>)], mut at: usize) -> String {
     let mut steps = Vec::new();
     while at != 0 {
         let (parent, step) = nodes[at];
@@ -188,13 +188,13 @@ fn dotted(nodes: &[(usize, Step<'_>)], mut at: usize) -> String {
     let mut path = String::new();
     for step in steps.into_iter().rev() {
         match step {
-            Step::Key(key) => {
+            PathStep::Key(key) => {
                 if !path.is_empty() {
                     path.push('.');
                 }
                 path.push_str(key);
             }
-            Step::Element => path.push_str("[]"),
+            PathStep::Element => path.push_str("[]"),
         }
     }
     path
@@ -215,7 +215,7 @@ pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
     let mut unused = Vec::new();
     let mut shapes: BTreeMap<String, polylogue_model::WireShape> = BTreeMap::new();
     // Each node's parent and step from it; node 0 is the root.
-    let mut nodes: Vec<(usize, Step<'_>)> = vec![(0, Step::Element)];
+    let mut nodes: Vec<(usize, PathStep<'_>)> = vec![(0, PathStep::Element)];
     let mut pending = vec![(value, 0usize, String::new(), false, false)];
     while let Some((value, node, shape_path, inherited, open_map)) = pending.pop() {
         let rule = compiled.rules.get(&shape_path);
@@ -263,7 +263,7 @@ pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
         match value {
             Json::Object(map) if !map.is_empty() => {
                 for (key, child) in map.iter().rev() {
-                    nodes.push((node, Step::Key(key)));
+                    nodes.push((node, PathStep::Key(key)));
                     let name = if dynamic {
                         Cow::Borrowed("*")
                     } else {
@@ -280,7 +280,7 @@ pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
                 }
             }
             Json::Array(items) if !items.is_empty() => {
-                nodes.push((node, Step::Element));
+                nodes.push((node, PathStep::Element));
                 let element = nodes.len() - 1;
                 for child in items.iter().rev() {
                     pending.push((

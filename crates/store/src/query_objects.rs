@@ -90,7 +90,7 @@ pub(crate) fn validate_result_bindings(conn: &Connection, object: &QueryObject) 
     if result_outputs.is_empty() {
         return Ok(());
     }
-    // Only the kept results these outputs name are read.
+    // Only the saved results these outputs name are read.
     let ids: Vec<&str> = result_outputs
         .iter()
         .filter_map(|output| match &output.source {
@@ -100,7 +100,7 @@ pub(crate) fn validate_result_bindings(conn: &Connection, object: &QueryObject) 
             _ => None,
         })
         .collect();
-    let kept = crate::selection::kept_results_named(conn, ids)?;
+    let kept = crate::selection::saved_results_named(conn, ids)?;
     let bindings = polylogue_query::Bindings {
         kept,
         ..Default::default()
@@ -231,9 +231,13 @@ pub(crate) fn first_run(conn: &Connection, question: &str) -> Result<Option<Stri
 }
 
 /// Stores a question and its dependencies in the caller's queries.db transaction.
-pub(crate) fn apply_object(conn: &Connection, object: &QueryObject, commit_seq: i64) -> Result<()> {
+pub(crate) fn apply_object(
+    conn: &Connection,
+    object: &QueryObject,
+    commit_number: i64,
+) -> Result<()> {
     validate_integrity(object)?;
-    if commit_seq <= 0 {
+    if commit_number <= 0 {
         return Err(StoreError::internal(
             "query commit position must be positive",
         ));
@@ -248,7 +252,7 @@ pub(crate) fn apply_object(conn: &Connection, object: &QueryObject, commit_seq: 
             id,
             serde_json::to_string(&object.normal_form)?,
             pack(object)?,
-            commit_seq,
+            commit_number,
         ],
     )?;
     for edge in &object.edges {
@@ -274,7 +278,7 @@ struct StoredExecution {
 }
 
 /// Stores a run's begin record. Either record of a run may be stored first.
-pub(crate) fn apply_run(conn: &Connection, run: &QueryRun, commit_seq: i64) -> Result<()> {
+pub(crate) fn apply_run(conn: &Connection, run: &QueryRun, commit_number: i64) -> Result<()> {
     validate_run(run)?;
     let binding_hash = run.binding_hash()?.to_string();
     let run_hash = run.record_hash()?.to_string();
@@ -317,7 +321,7 @@ pub(crate) fn apply_run(conn: &Connection, run: &QueryRun, commit_seq: i64) -> R
     };
     conn.execute(
         "INSERT INTO queries.query_run(id,binding_hash,run_hash,query,started_at,read_position,author,via,commit_number,begin_record,query_reference) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET binding_hash=excluded.binding_hash,run_hash=excluded.run_hash,query=excluded.query,query_reference=excluded.query_reference,started_at=excluded.started_at,read_position=excluded.read_position,author=excluded.author,via=excluded.via,commit_number=excluded.commit_number,begin_record=excluded.begin_record",
-        params![run.id.as_str(),binding_hash,run_hash,run.query_id.map(|query_id| query_id.to_string()),run.at.unix_ms(),run.read_position.to_string(),serde_json::to_string(&run.authorship.author)?,run.authorship.via.as_str(),commit_seq,pack(run)?,query_reference],
+        params![run.id.as_str(),binding_hash,run_hash,run.query_id.map(|query_id| query_id.to_string()),run.at.unix_ms(),run.read_position.to_string(),serde_json::to_string(&run.authorship.author)?,run.authorship.via.as_str(),commit_number,pack(run)?,query_reference],
     )?;
     Ok(())
 }

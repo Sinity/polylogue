@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
     BlobHash, MessageId, Reference, SpanUnit,
-    bundle::{TextCoverage, TextFragment, TextFragmentSource, TextSourceVersion, TextSpanOrigin},
+    bundle::{
+        TextFragment, TextFragmentRange, TextFragmentSource, TextSourceVersion, TextSpanOrigin,
+    },
     read::ContextState,
 };
 
@@ -111,7 +113,7 @@ fn fragment_record(text: &str) -> TextFragmentRecord {
                 record: container,
                 hash: BlobHash::of(b"whole source"),
             },
-            coverage: TextCoverage {
+            coverage: TextFragmentRange {
                 start: 0,
                 end,
                 total_bytes: None,

@@ -1,11 +1,11 @@
 use super::*;
 use crate::products;
-use crate::products::{Product, Reading};
+use crate::products::{ParseSource, Product};
 use serde_json::json;
 mod ai;
 
-fn reading(input: &str, start: u64) -> Reading {
-    Reading {
+fn reading(input: &str, start: u64) -> ParseSource {
+    ParseSource {
         delivery: None,
         source_length: None,
         input: polylogue_store::InputKey {
@@ -157,25 +157,25 @@ fn declarations_guard_complete_records_and_reject_unknown_kind_names() {
         assert_eq!(
             declaration.kind.version,
             match declaration.kind.name.as_str() {
-                "polylogue.message" => 12,
+                "polylogue.message" => 13,
                 "polylogue.delivery"
                 | "polylogue.delivery_outcome"
                 | "polylogue.request"
                 | "polylogue.request_restore" => 13,
-                "polylogue.session" | "polylogue.parse_progress" | "polylogue.document" => 9,
-                "polylogue.link" => 10,
+                "polylogue.session" | "polylogue.parse_progress" | "polylogue.document" => 10,
+                "polylogue.link" => 11,
                 "polylogue.input_observation" => 9,
-                "polylogue.event" | "polylogue.background" | "polylogue.repository" => 8,
+                "polylogue.event" | "polylogue.background" | "polylogue.repository" => 9,
                 "polylogue.query_run" => 13,
                 "polylogue.query_run_outcome" => 2,
                 "polylogue.blob" => 3,
                 "polylogue.coverage" => 4,
-                "polylogue.fragment" => 6,
+                "polylogue.fragment" => 7,
                 "polylogue.annotation" => 4,
                 "polylogue.annotation_restore" => 3,
                 "polylogue.historical_restore" => 1,
                 "polylogue.query" => 4,
-                "polylogue.tool_call" | "polylogue.prefix_copy" | "polylogue.prefix_member" => 4,
+                "polylogue.tool_call" | "polylogue.prefix_copy" | "polylogue.prefix_member" => 5,
                 "polylogue.line_resolution" | "polylogue.line_resolution_restore" => 11,
                 "polylogue.line_save" | "polylogue.line_save_restore" => 7,
                 other => panic!("undeclared successor kind/version expectation: {other}"),
@@ -210,7 +210,7 @@ fn declarations_guard_complete_records_and_reject_unknown_kind_names() {
 #[test]
 fn partial_fragment_has_its_own_kind_and_retains_the_receiving_record_range() {
     use polylogue_model::bundle::fragments::{
-        TextCoverage, TextFragment, TextFragmentRecord, TextFragmentSource, TextSourceVersion,
+        TextFragment, TextFragmentRange, TextFragmentRecord, TextFragmentSource, TextSourceVersion,
         TextSpanOrigin,
     };
     use polylogue_model::{BlobHash, Reference};
@@ -222,7 +222,7 @@ fn partial_fragment_has_its_own_kind_and_retains_the_receiving_record_range() {
             record: container,
             hash: BlobHash::of(b"original source value"),
         },
-        coverage: TextCoverage {
+        coverage: TextFragmentRange {
             start: 7,
             end: 10,
             total_bytes: None,
@@ -259,7 +259,7 @@ fn partial_fragment_has_its_own_kind_and_retains_the_receiving_record_range() {
         .into_iter()
         .find(|declaration| declaration.kind.name == "polylogue.fragment")
         .unwrap();
-    assert_eq!(declaration.kind.version, 6);
+    assert_eq!(declaration.kind.version, 7);
     jsonschema::validator_for(declaration.payload_schema.as_ref().unwrap())
         .unwrap()
         .validate(&payload)

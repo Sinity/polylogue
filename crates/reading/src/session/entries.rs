@@ -3,7 +3,7 @@
 //! comes from the counts stored per entry class, so a page in the
 //! middle of a long session reads its own entries and the unit it starts
 //! in, not the entries before it.
-use super::compose::{Composed, Runs, SessionIndex};
+use super::compose::{ComposedSession, Runs, SessionIndex};
 use crate::Error;
 use polylogue_model::read::{IndexEntry, ItemCounts, ShowProfile};
 use polylogue_store::Reader;
@@ -38,7 +38,7 @@ struct Span {
 
 pub(super) struct ShownEntries<'r, 'c> {
     reader: &'r Reader<'r>,
-    composed: &'c Composed,
+    composed: &'c ComposedSession,
     profile: ShowProfile,
     spans: Vec<Span>,
     total: u64,
@@ -50,7 +50,7 @@ pub(super) const FIRST_WINDOW: usize = 16;
 impl<'r, 'c> ShownEntries<'r, 'c> {
     pub(super) fn new(
         reader: &'r Reader<'r>,
-        composed: &'c Composed,
+        composed: &'c ComposedSession,
         runs: &Runs,
         profile: ShowProfile,
     ) -> Result<Self, Error> {

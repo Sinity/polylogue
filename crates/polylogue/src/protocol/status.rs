@@ -116,13 +116,13 @@ pub struct Answer {
     pub session_starts_without_context: Option<MissingContext>,
     #[serde(flatten)]
     pub loop_status: polylogue_engine::LoopStatus,
-    pub signals: Option<Signals>,
+    pub signals: Option<NoticeRules>,
     /// Absent until a snapshot is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notices: Option<Notices>,
     /// Absent until a snapshot is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running: Option<Running>,
+    pub running: Option<RunningSessions>,
     pub warm: Warm,
     /// The daemon's latest log records, oldest first: the last
     /// [`RECENT_LOG`], or every kept one with `--log`.
@@ -158,10 +158,10 @@ impl Version {
             revision: option_env!("POLYLOGUE_REVISION")
                 .filter(|revision| *revision != "unavailable")
                 .map(str::to_owned),
-            parsers: polylogue_engine::reading_contracts()
+            parsers: polylogue_engine::parser_contracts()
                 .into_iter()
                 .filter_map(|contract| match contract {
-                    polylogue_store::ReadingContract::Expected { origin, version } => {
+                    polylogue_store::ParserContract::Expected { origin, version } => {
                         Some((origin, version))
                     }
                     _ => None,
@@ -225,20 +225,20 @@ pub struct PendingWrites {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
-pub enum Signals {
+pub enum NoticeRules {
     Observed {
-        rules: Vec<SignalRule>,
+        rules: Vec<NoticeRule>,
         unusable: Vec<UnusableRule>,
         #[serde(default)]
-        held: Vec<HeldSignal>,
+        held: Vec<HeldNotice>,
     },
     Held {
-        held: Vec<HeldSignal>,
+        held: Vec<HeldNotice>,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct HeldSignal {
+pub struct HeldNotice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub reason: String,
@@ -247,7 +247,7 @@ pub struct HeldSignal {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SignalRule {
+pub struct NoticeRule {
     pub id: String,
     pub name: String,
     pub query: String,
@@ -285,7 +285,7 @@ pub struct Notice {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Warm {
-    /// Whether the scope index briefs answer from has been read since the
+    /// Whether the map of sessions by directory briefs answer from has been read since the
     /// daemon started.
     pub scope_index_loaded: bool,
     pub vectors: Option<Vectors>,
@@ -305,7 +305,7 @@ mod tests;
 /// The sessions running now, waiting first; or why they could not be read.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
-pub enum Running {
+pub enum RunningSessions {
     Measured {
         /// How many of them wait on the operator.
         waiting: usize,
@@ -316,7 +316,7 @@ pub enum Running {
     },
 }
 
-impl Running {
+impl RunningSessions {
     /// The status line's running part: `3 running · 1 waiting 7m`, the
     /// wait being the longest; empty with nothing running.
     pub fn line(&self, now_ms: i64) -> String {
@@ -378,7 +378,7 @@ pub struct Store {
     /// Sessions whose titles, counts and transcript lines are not computed yet.
     pub summaries_due: u64,
     /// The latest confirmed full discovery walk from each source machine.
-    pub capture_coverage: Vec<Coverage>,
+    pub file_walks: Vec<MachineScan>,
     /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_start: Option<polylogue_store::index::file::IndexStart>,
@@ -386,7 +386,7 @@ pub struct Store {
 
 /// The last scan on one machine.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Coverage {
+pub struct MachineScan {
     pub machine: String,
     pub observed_at: polylogue_model::Timestamp,
     pub roots: Vec<Root>,
@@ -408,7 +408,7 @@ pub struct Root {
     pub unrecognized: u64,
     pub unreadable: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub entries: Vec<polylogue_model::capture::Entry>,
+    pub entries: Vec<polylogue_model::capture::PatternFileCount>,
 }
 
 impl Store {
@@ -435,8 +435,8 @@ impl Store {
             search_pending: store.search_pending,
             search_pending_is_minimum: store.search_pending_is_minimum,
             summaries_due: store.summaries_due,
-            capture_coverage: store
-                .capture_coverage
+            file_walks: store
+                .file_walks
                 .into_iter()
                 .map(|coverage| {
                     let errors = if coverage.machine == machine {
@@ -444,7 +444,7 @@ impl Store {
                     } else {
                         &[]
                     };
-                    Coverage {
+                    MachineScan {
                         machine: coverage.machine,
                         observed_at: coverage.observed_at,
                         roots: coverage

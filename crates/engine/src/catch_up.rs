@@ -84,7 +84,7 @@ fn inputs_commit(reader: &polylogue_store::Reader<'_>) -> Result<u64, EngineErro
 
 impl Engine {
     /// Whether the catch-up sweep has work to look at.
-    pub(crate) fn catch_up_due(&self) -> Result<bool, EngineError> {
+    pub(crate) fn catch_up_pending(&self) -> Result<bool, EngineError> {
         Ok(self.catch_up.due(&crate::parser_versions()))
     }
 

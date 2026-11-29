@@ -202,7 +202,7 @@ fn identity_payload(identity: &ProcessIdentity) -> Value {
 }
 
 /// One watched root.
-struct Watched {
+struct WatchedRoot {
     root: ProcessIdentity,
     pidfd: Option<OwnedFd>,
     children: BTreeMap<(u32, u64), Stat>,
@@ -215,7 +215,7 @@ pub(crate) struct Watcher {
     proc_root: PathBuf,
     boot: String,
     boot_time_ms: Option<i64>,
-    watched: BTreeMap<String, Watched>,
+    watched: BTreeMap<String, WatchedRoot>,
     /// Roots already queued gone, until their `RootGone` is committed and
     /// the live events stop naming them.
     reported_gone: BTreeSet<(String, ProcessIdentity)>,
@@ -319,7 +319,7 @@ impl Watcher {
             out.push(line("process", "Started", &session, now, started));
             self.watched.insert(
                 r.session.clone(),
-                Watched {
+                WatchedRoot {
                     root: r.root.clone(),
                     pidfd,
                     children: BTreeMap::new(),
@@ -668,17 +668,17 @@ impl CodexConnection {
         &mut self,
         timeout: Duration,
         stop: &crossbeam_channel::Receiver<()>,
-    ) -> Next<Value> {
+    ) -> WaitOutcome<Value> {
         if !self.pending.is_empty() {
-            return Next::Arrived(self.pending.remove(0));
+            return WaitOutcome::Arrived(self.pending.remove(0));
         }
         crossbeam_channel::select! {
             recv(self.lines) -> message => match message {
-                Ok(message) => Next::Arrived(message),
-                Err(_) => Next::Closed,
+                Ok(message) => WaitOutcome::Arrived(message),
+                Err(_) => WaitOutcome::Closed,
             },
-            recv(stop) -> _ => Next::Stopped,
-            default(timeout) => Next::Quiet,
+            recv(stop) -> _ => WaitOutcome::Stopped,
+            default(timeout) => WaitOutcome::Quiet,
         }
     }
 
@@ -717,7 +717,7 @@ pub(crate) fn codex_status_word(status: &Value) -> Option<String> {
 
 /// What a wait on the Codex app-server ended with.
 #[derive(Debug, PartialEq)]
-pub(crate) enum Next<T> {
+pub(crate) enum WaitOutcome<T> {
     Arrived(T),
     /// Nothing within the wait.
     Quiet,
@@ -870,23 +870,25 @@ impl CodexStatus {
         timeout: Duration,
         now: jiff::Timestamp,
         stop: &crossbeam_channel::Receiver<()>,
-    ) -> Next<Value> {
+    ) -> WaitOutcome<Value> {
         let Some(connection) = self.connection.as_mut() else {
             return match stop.recv_timeout(timeout) {
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => Next::Quiet,
-                Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Next::Stopped,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => WaitOutcome::Quiet,
+                Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    WaitOutcome::Stopped
+                }
             };
         };
         let message = match connection.next(timeout, stop) {
-            Next::Arrived(message) => message,
-            Next::Closed => {
+            WaitOutcome::Arrived(message) => message,
+            WaitOutcome::Closed => {
                 self.connection_failed();
-                return Next::Closed;
+                return WaitOutcome::Closed;
             }
-            other @ (Next::Quiet | Next::Stopped) => return other,
+            other @ (WaitOutcome::Quiet | WaitOutcome::Stopped) => return other,
         };
         self.status_change(&message, now)
-            .map_or(Next::Quiet, Next::Arrived)
+            .map_or(WaitOutcome::Quiet, WaitOutcome::Arrived)
     }
 
     /// The line for a `thread/status/changed` notification whose status
@@ -1168,11 +1170,11 @@ fn run_codex(
                 break;
             }
             match codex.next_change(left, clock.now(), &stop) {
-                Next::Arrived(line) => {
+                WaitOutcome::Arrived(line) => {
                     let _ = pending.append(&spool, &boot, &[line]);
                 }
-                Next::Stopped => return pending.append(&spool, &boot, &[]),
-                Next::Quiet | Next::Closed => {}
+                WaitOutcome::Stopped => return pending.append(&spool, &boot, &[]),
+                WaitOutcome::Quiet | WaitOutcome::Closed => {}
             }
         }
     }

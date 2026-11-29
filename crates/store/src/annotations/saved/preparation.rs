@@ -96,14 +96,14 @@ impl<'a> SavedPreparation<'a> {
     fn saved_plan(&mut self, hash: QuestionId) -> Result<Plan> {
         self.context()?;
         let object = self.object(hash)?;
-        let plan = polylogue_query::plan::replay(&object)?;
+        let plan = polylogue_query::plan::rerun(&object)?;
         self.admit_plan(&plan)?;
         Ok(plan)
     }
     fn denominator(&mut self, reference: Option<&str>) -> Result<Option<QuestionId>> {
         reference
             .map(|reference| {
-                let hash = polylogue_query::plan::question_id_from_reference(reference)?;
+                let hash = polylogue_query::plan::query_id_from_reference(reference)?;
                 self.saved_plan(hash)?;
                 Ok(hash)
             })

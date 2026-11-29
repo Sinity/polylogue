@@ -275,18 +275,18 @@ fn step_query_declarations(row: &Command) -> &'static command_surface::Operation
 }
 
 /// One piece of a reply on its way from the blocking task to the response.
-enum Piece {
+enum ReplyPiece {
     Bytes(Vec<u8>),
     /// A reply with no events, and the failure its reply carries inside it.
     Answer(Box<Answer<Value>>, Option<StatusCode>),
 }
 
 /// The response side of a reply as a [`Sink`].
-struct Channel(mpsc::Sender<Piece>);
+struct Channel(mpsc::Sender<ReplyPiece>);
 
 impl Sink for Channel {
     fn try_send(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        match self.0.try_send(Piece::Bytes(bytes.to_vec())) {
+        match self.0.try_send(ReplyPiece::Bytes(bytes.to_vec())) {
             Ok(()) => Ok(bytes.len()),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(0),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(gone()),
@@ -294,7 +294,7 @@ impl Sink for Channel {
     }
     fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.0
-            .blocking_send(Piece::Bytes(bytes.to_vec()))
+            .blocking_send(ReplyPiece::Bytes(bytes.to_vec()))
             .map_err(|_| gone())
     }
 }
@@ -330,7 +330,7 @@ impl Output for Reply {
                 .and_then(FailureKind::http_status)
                 .and_then(|status| StatusCode::from_u16(status).ok());
             sender
-                .blocking_send(Piece::Answer(Box::new(answer), step_status))
+                .blocking_send(ReplyPiece::Answer(Box::new(answer), step_status))
                 .map_err(|_| gone())
         }
     }
@@ -361,12 +361,12 @@ pub(super) async fn execute(
         crate::daemon::handler::answer(&daemon, &request, &caller, &mut reply);
     });
     match pieces.recv().await {
-        Some(Piece::Answer(answer, step_status)) => {
+        Some(ReplyPiece::Answer(answer, step_status)) => {
             let mut cancel = cancel;
             cancel.disarm();
             HttpReply::Answer(answer, step_status)
         }
-        Some(Piece::Bytes(first)) => HttpReply::Stream(
+        Some(ReplyPiece::Bytes(first)) => HttpReply::Stream(
             (
                 [
                     (header::CONTENT_TYPE, "text/event-stream"),
@@ -412,7 +412,7 @@ pub(super) async fn respond(
 /// The body of a streamed response; dropping it, as when the browser goes
 /// away, cancels the request.
 struct EventBody {
-    pieces: mpsc::Receiver<Piece>,
+    pieces: mpsc::Receiver<ReplyPiece>,
     pending: Vec<u8>,
     offset: usize,
     _cancel: polylogue_store::cancellation::CancelOnDrop,
@@ -436,11 +436,11 @@ impl tokio::io::AsyncRead for EventBody {
                 return std::task::Poll::Ready(Ok(()));
             }
             match std::task::ready!(this.pieces.poll_recv(context)) {
-                Some(Piece::Bytes(bytes)) => {
+                Some(ReplyPiece::Bytes(bytes)) => {
                     this.pending = bytes;
                     this.offset = 0;
                 }
-                Some(Piece::Answer(..)) | None => return std::task::Poll::Ready(Ok(())),
+                Some(ReplyPiece::Answer(..)) | None => return std::task::Poll::Ready(Ok(())),
             }
         }
     }

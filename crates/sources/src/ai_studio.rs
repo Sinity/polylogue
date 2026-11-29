@@ -323,7 +323,7 @@ impl ExportParser for AiStudio {
         &mut self,
         length: u64,
         _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::Step>, String> {
+    ) -> Result<Option<crate::parse::ParseStep>, String> {
         let doc = self
             .state
             .metadata
@@ -349,7 +349,7 @@ impl ExportParser for AiStudio {
                 .and_then(|v| v.str("model").filter(|s| !s.is_empty()))
                 .map(|m| m.strip_prefix("models/").unwrap_or(m).to_owned());
         }
-        Ok(Some(crate::parse::Step {
+        Ok(Some(crate::parse::ParseStep {
             output: out,
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,
@@ -990,13 +990,13 @@ impl ExportParser for Listing {
         &mut self,
         length: u64,
         _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::Step>, String> {
+    ) -> Result<Option<crate::parse::ParseStep>, String> {
         if self.files_array {
             return Ok(None);
         }
         let mut records = Records::default();
         records.record("listing", &RecordOutcome::unreadable("no files array"));
-        Ok(Some(crate::parse::Step {
+        Ok(Some(crate::parse::ParseStep {
             output: Output::default(),
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,

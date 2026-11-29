@@ -9,7 +9,7 @@ use polylogue_model::{
 use polylogue_store::WriterSender;
 
 /// The observed result of this invocation, without changing its recorded inputs.
-pub struct Completed<T> {
+pub struct InvocationResult<T> {
     pub value: T,
     pub count: Option<u64>,
     pub exact: bool,
@@ -22,7 +22,7 @@ pub fn record<T>(
     run: QueryRun,
     binding_hash: BlobHash,
     completed_at: impl FnOnce() -> Timestamp,
-    execute: impl FnOnce() -> Result<Completed<T>, Error>,
+    execute: impl FnOnce() -> Result<InvocationResult<T>, Error>,
 ) -> Result<T, Error> {
     writer.archive().begin_query_run(run.clone(), parent)?;
     finish(writer, &run, binding_hash, completed_at, execute()).map(|completed| completed.value)
@@ -34,8 +34,8 @@ pub fn finish<T>(
     run: &QueryRun,
     binding_hash: BlobHash,
     completed_at: impl FnOnce() -> Timestamp,
-    result: Result<Completed<T>, Error>,
-) -> Result<Completed<T>, Error> {
+    result: Result<InvocationResult<T>, Error>,
+) -> Result<InvocationResult<T>, Error> {
     let outcome = QueryRunOutcome {
         run: run.id.clone(),
         binding_hash,

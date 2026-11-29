@@ -7,7 +7,7 @@
 //! choose each input's latest marker; known event time and content identity
 //! resolve different inputs without depending on row insertion order.
 
-use super::{Kind, Summary, Version, When};
+use super::{Kind, Summary, SummaryTrigger, Version};
 use crate::Result;
 use rusqlite::{Connection, Transaction};
 
@@ -19,7 +19,7 @@ pub(super) const SUMMARY: Summary = Summary {
             out.active_path = compute(conn, pk)?;
             Ok(())
         },
-        when: When::WholeSession,
+        when: SummaryTrigger::WholeSession,
     },
 };
 

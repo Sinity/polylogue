@@ -64,7 +64,7 @@ pub struct Snippet {
 
 /// Where a query result's hit is looked for.
 #[derive(Debug, Clone, Copy)]
-pub enum Within {
+pub enum HitScope {
     /// A session and its subagent tree: own, active-path prose.
     Session(i64),
     Message(i64),
@@ -210,7 +210,7 @@ impl Reader<'_> {
     pub fn snippets(
         &self,
         queries: &[SnippetQuery<'_>],
-        scopes: &[Within],
+        scopes: &[HitScope],
     ) -> Result<Vec<Option<Snippet>>> {
         let hits = self.snippet_hits(queries, scopes)?;
         self.cut_snippets(queries, hits)

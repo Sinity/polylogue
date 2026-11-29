@@ -4,13 +4,13 @@ use crate::{Reader, Result, StoreError};
 use polylogue_model::bundle::{ImportedEventIdentity, InputEventRecord, StatedSource};
 use polylogue_model::{Event, SessionId};
 
-/// The columns [`shown_event`] reads from `event e LEFT JOIN session s ON
+/// The columns [`session_event`] reads from `event e LEFT JOIN session s ON
 /// s.pk=e.session_pk`.
-pub(crate) const SHOWN_EVENT_COLUMNS: &str =
+pub(crate) const SESSION_EVENT_COLUMNS: &str =
     "e.content_group,e.content_start,e.content_length,e.data_length,s.id,e.after_message_id";
 
-/// A shown event from the [`SHOWN_EVENT_COLUMNS`] of `row` starting at `at`.
-pub(crate) fn shown_event(
+/// A shown event from the [`SESSION_EVENT_COLUMNS`] of `row` starting at `at`.
+pub(crate) fn session_event(
     conn: &rusqlite::Connection,
     reader: &mut crate::content::Reader,
     row: &rusqlite::Row<'_>,
@@ -20,7 +20,7 @@ pub(crate) fn shown_event(
     decode_event(
         conn,
         reader,
-        crate::content::Piece::of(row, at)?,
+        crate::content::ContentPiece::of(row, at)?,
         row.optional_id(at + 4)?,
         row.optional_id(at + 5)?,
     )
@@ -32,11 +32,11 @@ pub(crate) fn shown_event(
 pub(crate) fn decode_event(
     conn: &rusqlite::Connection,
     reader: &mut crate::content::Reader,
-    piece: crate::content::Piece,
+    piece: crate::content::ContentPiece,
     session: Option<SessionId>,
     after: Option<polylogue_model::MessageId>,
 ) -> Result<Event> {
-    let mut event = crate::writer::readings::read_event(conn, reader, piece)?;
+    let mut event = crate::writer::parses::read_event(conn, reader, piece)?;
     event.session = session;
     event.after = after;
     Ok(event)
@@ -60,13 +60,13 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut reader = crate::content::Reader::default();
         let mut statement = conn.prepare_cached(&format!(
-            "SELECT {SHOWN_EVENT_COLUMNS}
+            "SELECT {SESSION_EVENT_COLUMNS}
              FROM event e INDEXED BY event_kind LEFT JOIN session s ON s.pk=e.session_pk
              WHERE e.kind=?1 ORDER BY e.at DESC"
         ))?;
         let mut rows = statement.query([kind])?;
         while let Some(row) = rows.next()? {
-            if visit(shown_event(conn, &mut reader, row, 0)?).is_break() {
+            if visit(session_event(conn, &mut reader, row, 0)?).is_break() {
                 break;
             }
         }
@@ -79,7 +79,7 @@ impl Reader<'_> {
         let mut reader = crate::content::Reader::default();
         let stored: Option<StoredEvent> = conn
             .prepare_cached(&format!(
-                "SELECT e.pk,i.id,e.source_chain,e.source_start+e.source_length,{SHOWN_EVENT_COLUMNS}
+                "SELECT e.pk,i.id,e.source_chain,e.source_start+e.source_length,{SESSION_EVENT_COLUMNS}
                  FROM event e JOIN input_key i ON i.pk=e.input_pk LEFT JOIN session s ON s.pk=e.session_pk
                  WHERE e.id=?1"
             ))?
@@ -89,7 +89,7 @@ impl Reader<'_> {
                     input: r.get(1)?,
                     chain: r.get(2)?,
                     end: r.get(3)?,
-                    event: shown_event(conn, &mut reader, r, 4)?,
+                    event: session_event(conn, &mut reader, r, 4)?,
                 })
             })?
             .next()
@@ -113,7 +113,7 @@ impl Reader<'_> {
                 "event {id}: a value left in the stored bytes is not shown: {error}"
             );
         }
-        let readings = crate::writer::readings::event_readings(self.conn()?, pk)?;
+        let readings = crate::writer::parses::event_parses(self.conn()?, pk)?;
         let selected = readings
             .iter()
             .find(|r| r.input == input && r.chain == chain);

@@ -153,7 +153,7 @@ fn an_interrupted_first_read_does_not_wait_for_the_lock() {
 }
 
 fn rotate_observed_state(archive: &Archive) {
-    archive.advance_generation_for_test().unwrap();
+    archive.advance_index_instance_for_test().unwrap();
 }
 
 #[test]

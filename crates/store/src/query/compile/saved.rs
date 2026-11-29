@@ -1,6 +1,6 @@
-//! Saved queries (`query:NAME`) and kept results (`result:<id>`): a
+//! Saved queries (`query:NAME`) and saved results (`result:<id>`): a
 //! saved query where a condition stands is the relation binding bound it
-//! to, and a kept result reads back the rows it stored.
+//! to, and a saved result reads back the rows it stored.
 
 use super::*;
 
@@ -12,7 +12,7 @@ impl Compiler<'_> {
         &mut self,
         relation: &polylogue_query::filter::SavedRelation,
         scope: &RowContext,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
         let selection = &relation.selection;
         let defaults = selection.defaults.get(cx.measured);
@@ -36,11 +36,14 @@ impl Compiler<'_> {
     }
 }
 
-/// A query whose source is a kept result (`result:<id>`, `.rows` or
+/// A query whose source is a saved result (`result:<id>`, `.rows` or
 /// `.matches`): its stored values, read as they were kept, never re-run.
 /// Only stages may follow.
 impl Compiler<'_> {
-    pub(super) fn kept_program(mut self, bound: &Bound) -> Result<Program, QueryError> {
+    pub(super) fn saved_result_program(
+        mut self,
+        bound: &QueryBinding,
+    ) -> Result<Program, QueryError> {
         let query = &bound.query;
         let Source::Result {
             reference,
@@ -102,8 +105,8 @@ impl Compiler<'_> {
             let value = if matches!(column.kind, ColKind::Ids | ColKind::Json) {
                 format!("j.values_json -> {path}")
             } else if column.kind == ColKind::Money {
-                // Kept as exact dollars; read back as nano-USD from its text.
-                format!("pl_kept_money(j.values_json -> {path})")
+                // SavedResultSource as exact dollars; read back as nano-USD from its text.
+                format!("pl_saved_money(j.values_json -> {path})")
             } else {
                 format!("json_extract(j.values_json, {path})")
             };
@@ -122,7 +125,7 @@ impl Compiler<'_> {
             for index in 0..count {
                 let slot = format!("_kept_identity{index}");
                 select.push(format!(
-                    "pl_kept_identity(j.identity_json, {index}, {count}) AS {slot}"
+                    "pl_saved_identity(j.identity_json, {index}, {count}) AS {slot}"
                 ));
                 identity.push(slot);
             }
@@ -157,7 +160,7 @@ impl Compiler<'_> {
             ranked: false,
             snippet_terms: vec![],
             id_checks: vec![],
-            change_generations: vec![],
+            index_instance_changes: vec![],
             annotation_cutoffs: vec![],
             attach: vec![],
             notes: vec![],

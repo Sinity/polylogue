@@ -20,7 +20,7 @@ fn changed_reading_replaces_its_chains_and_the_next_pass_is_quiet() {
         .unwrap();
     drop(engine);
     let archive = Archive::at(&w.root);
-    let (chains, bytes) = polylogue_store::fixture::older_reading(&archive, "claude-code").unwrap();
+    let (chains, bytes) = polylogue_store::fixture::older_parse(&archive, "claude-code").unwrap();
     assert_eq!(chains, 1);
     assert!(bytes > 0);
     let config = w.config(64);

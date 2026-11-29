@@ -109,7 +109,7 @@ pub(crate) fn start_with_sources_and_workers(
 /// writes into the same home, once it has caught up.
 pub(crate) fn start_over_morrow(extra: &dyn Fn(&Path)) -> TestDaemon {
     let seed = |home: &Path| {
-        polylogue_testkit::Morrow::lay_out_in(polylogue_testkit::Set::Main, home);
+        polylogue_testkit::Morrow::lay_out_in(polylogue_testkit::MorrowSet::Main, home);
         extra(home);
     };
     start_with_clock_and_workers(
@@ -123,8 +123,8 @@ pub(crate) fn start_over_morrow(extra: &dyn Fn(&Path)) -> TestDaemon {
 
 /// Writes sources into the home before the daemon starts, and how many
 /// messages they hold; `None`: the start waits for the daemon to catch up.
-type Seed<'a> = (&'a dyn Fn(&Path), Option<u64>);
-const NO_SEED: Seed<'static> = (&|_| {}, Some(0));
+type SourceSeed<'a> = (&'a dyn Fn(&Path), Option<u64>);
+const NO_SEED: SourceSeed<'static> = (&|_| {}, Some(0));
 
 pub(crate) fn start_with_clock(text: &str, clock: polylogue_model::WallClock) -> TestDaemon {
     start_with_clock_and_workers(text, DEFAULT_WORKERS, clock, None, NO_SEED)
@@ -143,7 +143,7 @@ fn start_with_clock_and_workers(
     workers: usize,
     clock: polylogue_model::WallClock,
     day: Option<query_language::time::DaySetting>,
-    seed: Seed<'_>,
+    seed: SourceSeed<'_>,
 ) -> TestDaemon {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -181,7 +181,7 @@ fn start_with_clock_and_workers(
                 None => data["caught_up"] == true,
             }
     });
-    daemon.wait_for_signal_checkpoint();
+    daemon.wait_for_notice_checkpoint();
     daemon
 }
 
@@ -190,8 +190,8 @@ impl TestDaemon {
         self.runtime.worker_events()
     }
 
-    pub(crate) fn pause_signals(&mut self) {
-        self.runtime.pause_signals().unwrap();
+    pub(crate) fn pause_notices(&mut self) {
+        self.runtime.pause_notices().unwrap();
     }
 
     /// Waits until a caught-up `status` satisfies `ok`, as `status --wait`
@@ -227,14 +227,14 @@ impl TestDaemon {
     /// commit is asynchronous to the parse, so without this a test's first
     /// two calls could see different archive positions. The commit counts as
     /// a status change, so the wait wakes for it.
-    pub(crate) fn wait_for_signal_checkpoint(&self) {
+    pub(crate) fn wait_for_notice_checkpoint(&self) {
         let machine = self.config.machine.clone();
         self.wait_for(|_| {
             self.daemon
                 .reads
                 .reader()
                 .unwrap()
-                .signal_checkpoint(&machine)
+                .notice_checkpoint(&machine)
                 .unwrap()
                 .is_some()
         });
@@ -463,16 +463,16 @@ pub(crate) struct CallParts {
     invocation: polylogue_reading::operation::Invocation,
     limit: polylogue_store::read::limit::ReadLimit,
     query: std::cell::RefCell<Option<String>>,
-    events: KeptEvents,
+    events: SavedEvents,
     request_id: String,
     budget: command_surface::TokenBudget,
 }
 
 /// Events written by a call run directly, kept in memory.
 #[derive(Default)]
-pub(crate) struct KeptEvents(pub std::cell::RefCell<Vec<u8>>);
+pub(crate) struct SavedEvents(pub std::cell::RefCell<Vec<u8>>);
 
-impl crate::daemon::handler::Events for KeptEvents {
+impl crate::daemon::handler::Events for SavedEvents {
     fn write(&self, frames: &[u8]) -> std::io::Result<()> {
         self.0.borrow_mut().extend_from_slice(frames);
         Ok(())
@@ -496,7 +496,7 @@ impl CallParts {
             limit: polylogue_store::read::limit::ReadLimit::without_deadline(caller.stop.clone()),
             caller,
             query: Default::default(),
-            events: KeptEvents::default(),
+            events: SavedEvents::default(),
             request_id: request_id.into(),
             budget: Default::default(),
         }
@@ -521,7 +521,7 @@ impl CallParts {
             cursor: None,
             budget: self.budget,
             limit: &self.limit,
-            lane: crate::daemon::handler::Lane::Ordinary,
+            lane: crate::daemon::handler::ConnectionClass::Ordinary,
             after_write: None,
             output: &self.events,
             query: &self.query,

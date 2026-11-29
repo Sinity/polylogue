@@ -2,7 +2,7 @@
 //! The daemon's writer stores them ([`polylogue_store::import_jobs`]);
 //! this module checks requests and shapes the answers.
 
-use super::actions::{Refused, iso, providers_where};
+use super::actions::{ChatActionRefusal, iso, providers_where};
 use polylogue_model::user::NewImportJob;
 use polylogue_model::user::{IMPORT_JOB_CLAIM_MS, ImportJob, ImportJobStatus};
 use serde::{Deserialize, Serialize};
@@ -15,9 +15,11 @@ pub fn providers() -> impl Iterator<Item = &'static str> {
 
 /// Checks a start request: a known provider, and `since` as a date or a
 /// timestamp.
-pub fn new_job(provider: &str, since: Option<&str>) -> Result<NewImportJob, Refused> {
+pub fn new_job(provider: &str, since: Option<&str>) -> Result<NewImportJob, ChatActionRefusal> {
     if !providers().any(|p| p == provider) {
-        return Err(Refused(polylogue_model::Code::UnsupportedProvider));
+        return Err(ChatActionRefusal(
+            polylogue_model::Code::UnsupportedProvider,
+        ));
     }
     let since = since
         .map(|text| {
@@ -28,7 +30,7 @@ pub fn new_job(provider: &str, since: Option<&str>) -> Result<NewImportJob, Refu
                         .and_then(|d| d.to_zoned(jiff::tz::TimeZone::UTC))
                         .map(|z| z.timestamp())
                 })
-                .map_err(|_| Refused(polylogue_model::Code::SinceIsADateOrTime))?;
+                .map_err(|_| ChatActionRefusal(polylogue_model::Code::SinceIsADateOrTime))?;
             Ok(at.as_millisecond())
         })
         .transpose()?;

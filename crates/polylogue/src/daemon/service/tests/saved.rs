@@ -146,7 +146,7 @@ fn a_watch_is_stored_as_a_signal_rule_with_its_query_hold_and_interrupt() {
             .watch
             .is_some()
     );
-    let rules = crate::test_answers::ok(query(&d, "annotations where kind:signal"));
+    let rules = crate::test_answers::ok(query(&d, "annotations where kind:notice_rule"));
     assert_eq!(rules["count"], 1, "{rules}");
     let value = &rules["rows"][0]["value"];
     assert_eq!(value["query"], "query:my-watch@1");

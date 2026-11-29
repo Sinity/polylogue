@@ -5,7 +5,7 @@
 
 use polylogue_store::SqlValue;
 use polylogue_store::fault::{self, Action};
-use polylogue_testkit::{Morrow, Set, session};
+use polylogue_testkit::{Morrow, MorrowSet, session};
 use std::fs;
 
 mod older_chains;
@@ -44,7 +44,7 @@ mod write_failures;
 #[test]
 fn a_panicking_parser_loses_only_its_input() {
     fault::clear();
-    let w = Morrow::lay_out(Set::Main);
+    let w = Morrow::lay_out(MorrowSet::Main);
     let two = "7f3a2c10-0002-4000-8000-000000000002.jsonl";
     fault::arm("parse", two, Action::Panic, 0, u32::MAX);
     let (mut engine, _lock) = w.engine();
@@ -97,7 +97,7 @@ fn a_panicking_parser_loses_only_its_input() {
 #[test]
 fn a_failed_read_is_never_empty() {
     fault::clear();
-    let w = Morrow::build(Set::Main);
+    let w = Morrow::build(MorrowSet::Main);
     let pool = w.reads();
     let r = pool.reader().unwrap();
     fault::arm("read.query", "", Action::Fail, 0, 1);

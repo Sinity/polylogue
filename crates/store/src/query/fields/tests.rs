@@ -44,10 +44,12 @@ fn special_fields_and_read_time_values_have_a_compile_rule() {
     }
 }
 
-/// SQL and the in-memory scope index use the same model through time boundaries.
+/// SQL and the in-memory map of sessions by directory use the same model through time boundaries.
 #[test]
 fn active_live_state_agrees_with_the_sql_rule() {
-    use polylogue_model::live::{Activity, LIVE_WINDOW_MS, LiveFacts, STALE_FOR_MS, Since, view};
+    use polylogue_model::live::{
+        Activity, LIVE_WINDOW_MS, LiveFacts, STALE_FOR_MS, ValueSince, view,
+    };
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     crate::sql_functions::register(&conn).unwrap();
     conn.execute_batch("CREATE TABLE s(live_facts TEXT, last_active_at INTEGER)")
@@ -63,7 +65,7 @@ fn active_live_state_agrees_with_the_sql_rule() {
         ] {
             for grew_at in [None, Some(now - 1_000)] {
                 let facts = LiveFacts {
-                    hook_activity: Some(Since {
+                    hook_activity: Some(ValueSince {
                         value: activity,
                         since: at,
                     }),

@@ -7,7 +7,7 @@ fn recognize(path: &std::path::Path, head: &[u8]) -> bool {
 }
 
 /// The step as its chain's reading names it: content-named messages settled.
-fn parse(value: Json) -> Step {
+fn parse(value: Json) -> ParseStep {
     let mut parser = open(Path::new("renamed.json")).unwrap();
     let step =
         crate::export::fixture::parse(&mut parser, &serde_json::to_vec(&value).unwrap()).unwrap();

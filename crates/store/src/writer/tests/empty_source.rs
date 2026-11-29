@@ -65,7 +65,7 @@ fn empty_source_keeps_its_blob_and_committed_revision() {
         b""
     );
     let source_commit =
-        crate::source::reading_commit(&archive, "empty-source", stored.chain, 0).unwrap();
+        crate::source::parse_commit(&archive, "empty-source", stored.chain, 0).unwrap();
     let committed: i64 = archive
         .query_row(
             "SELECT commit_number FROM inputs.revision WHERE input='empty-source'",

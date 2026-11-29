@@ -9,7 +9,7 @@ use polylogue_model::bundle::{
 };
 use polylogue_model::{
     BlobHash, Reference, SpanBounds,
-    bundle::{TextCoverage, TextSourceVersion},
+    bundle::{TextFragmentRange, TextSourceVersion},
 };
 use std::ops::ControlFlow;
 
@@ -19,7 +19,7 @@ pub struct SpanSource<'reader, 'pool> {
     reader: &'reader Reader<'pool>,
     origin: TextSpanOrigin,
     version: TextSourceVersion,
-    coverage: TextCoverage,
+    coverage: TextFragmentRange,
     committed: Option<u64>,
     seek: SourceSpanSeek,
 }
@@ -38,7 +38,7 @@ impl SpanSource<'_, '_> {
     pub fn version(&self) -> &TextSourceVersion {
         &self.version
     }
-    pub fn coverage(&self) -> TextCoverage {
+    pub fn coverage(&self) -> TextFragmentRange {
         self.coverage
     }
     pub fn committed(&self) -> Option<u64> {
@@ -198,7 +198,7 @@ impl<'pool> Reader<'pool> {
                 end: range.end,
             },
             version,
-            coverage: TextCoverage {
+            coverage: TextFragmentRange {
                 start: range.start,
                 end: range.end,
                 total_bytes: (!stopped).then_some(bytes),

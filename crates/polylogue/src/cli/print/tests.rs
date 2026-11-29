@@ -42,7 +42,7 @@ fn terminal_printers_escape_archived_text() {
         delivery: None,
         record: None,
         coverage: None,
-        prepared: crate::brief::Prepared {
+        prepared: crate::brief::PreparedBrief {
             event: polylogue_model::DeliveryEvent::SessionBrief,
             text: HOSTILE.into(),
             refs: vec![],

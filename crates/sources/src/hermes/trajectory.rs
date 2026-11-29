@@ -15,7 +15,7 @@ use super::{Event, Json, Parse, Sink, identity};
 use crate::RecordOutcome;
 use crate::export::{self, ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
 use crate::fields::{Fields, Rule};
-use crate::parse::{Output, Step};
+use crate::parse::{Output, ParseStep};
 use polylogue_model::{Document, DocumentId, DocumentPurpose, DocumentRow, NativeId, Origin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -39,19 +39,19 @@ pub(super) fn open() -> Parse {
 #[derive(Default)]
 struct Trajectory {
     input: String,
-    objects: BTreeMap<u64, Facts>,
-    items: Vec<Item>,
+    objects: BTreeMap<u64, TrajectorySpan>,
+    items: Vec<TrajectoryItem>,
     at: usize,
     seen_steps: BTreeMap<(u64, u64), u64>,
 }
-struct Facts {
+struct TrajectorySpan {
     start: u64,
     end: u64,
     fields: Json,
     valid: bool,
     diagnostic: Option<&'static str>,
 }
-struct Item {
+struct TrajectoryItem {
     parent: u64,
     start: u64,
 }
@@ -149,7 +149,7 @@ impl ExportParser for Trajectory {
                     None,
                     raw.get().as_bytes(),
                 )?;
-                self.items.push(Item {
+                self.items.push(TrajectoryItem {
                     parent,
                     start: range.start,
                 });
@@ -177,7 +177,7 @@ impl ExportParser for Trajectory {
             };
             self.objects.insert(
                 object.start,
-                Facts {
+                TrajectorySpan {
                     start: object.start,
                     end: object.end,
                     fields: object.fields,
@@ -189,7 +189,7 @@ impl ExportParser for Trajectory {
         Ok(stats)
     }
 
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<Step>, String> {
+    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
         let mut records = crate::Records::default();
         let mut output = Output::default();
         for facts in self.objects.values() {
@@ -224,7 +224,7 @@ impl ExportParser for Trajectory {
                 );
             }
         }
-        Ok(Some(Step {
+        Ok(Some(ParseStep {
             output,
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,

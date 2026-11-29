@@ -12,7 +12,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) use records::declared_rows;
 pub(crate) use records::{
-    capture, delivery_events_from, insert_delivery, insert_delivery_event, insert_kept,
+    capture, delivery_events_from, insert_delivery, insert_delivery_event, insert_saved_result,
 };
 
 use crate::OptionExt as _;
@@ -103,7 +103,7 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
                 "recorded Save must carry one kept effect",
             ));
         };
-        let rows = crate::selection::decode_kept_body(&kept.id, &save.rows_json)?
+        let rows = crate::selection::decode_saved_result_body(&kept.id, &save.rows_json)?
             .rows
             .len() as u64;
         if parts.request != prepared.request.id
@@ -181,7 +181,7 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
             ));
         }
     }
-    crate::signals::validate(prepared)?;
+    crate::notices::validate(prepared)?;
     for fact in &prepared.effect.annotations {
         fact.validate().map_err(crate::StoreError::internal)?;
     }
@@ -318,18 +318,18 @@ impl crate::Reader<'_> {
 pub(crate) fn pending_delivery(
     conn: &Connection,
     id: &str,
-) -> Result<polylogue_model::signal::StoredPendingDelivery> {
+) -> Result<polylogue_model::notice::StoredPendingDelivery> {
     let record = records::delivery_from(conn, id)?;
     let metadata = record
         .signal
         .or_internal("delivery has no signal metadata")?;
-    Ok(polylogue_model::signal::StoredPendingDelivery {
+    Ok(polylogue_model::notice::StoredPendingDelivery {
         id: record.id,
         at: record.at,
-        pending_delivery: polylogue_model::signal::PendingDelivery {
+        pending_delivery: polylogue_model::notice::PendingDelivery {
             record: record.prepared,
             metadata,
         },
-        events: crate::signals::events(conn, id)?,
+        events: crate::notices::events(conn, id)?,
     })
 }

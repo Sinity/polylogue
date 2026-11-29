@@ -12,9 +12,10 @@
 
 use polylogue_testkit::File;
 use polylogue_testkit::activity::{
-    Activity, Body, Change, ChangeHow, Copy, Entry, Part, ResponseRecord, ToolResult, Transcript,
+    Activity, ActivityPart, Body, Change, ChangeHow, Copy, HarnessEntry, ResponseRecord,
+    ToolResult, Transcript,
 };
-use polylogue_testkit::schedule::{Schedule, Step};
+use polylogue_testkit::schedule::{Schedule, ScheduleStep};
 use proptest::prelude::*;
 
 /// Words of generated text, some of them outside ASCII and some with
@@ -115,11 +116,11 @@ pub fn schedule(files: &[File]) -> impl Strategy<Value = Schedule> + use<> {
             for ((file, _), between) in shuffled.iter().zip(between) {
                 let end = ends[*file][taken[*file]];
                 taken[*file] += 1;
-                steps.push(Step::Write { file: *file, end });
-                steps.push(Step::Store);
+                steps.push(ScheduleStep::Write { file: *file, end });
+                steps.push(ScheduleStep::Store);
                 match between {
-                    4 => steps.push(Step::Restart),
-                    5 => steps.push(Step::Rebuild),
+                    4 => steps.push(ScheduleStep::Restart),
+                    5 => steps.push(ScheduleStep::Rebuild),
                     _ => {}
                 }
             }
@@ -286,7 +287,7 @@ fn session_id(n: usize) -> String {
 
 /// A one-record response with a text part of at least two characters: what
 /// a copy can catch in progress.
-fn changeable(entry: &Entry) -> bool {
+fn changeable(entry: &HarnessEntry) -> bool {
     match &entry.body {
         Body::Response { records, .. } => {
             records.len() == 1
@@ -294,7 +295,7 @@ fn changeable(entry: &Entry) -> bool {
                     .parts
                     .iter()
                     .find_map(|part| match part {
-                        Part::Text(text) => Some(text.chars().count() >= 2),
+                        ActivityPart::Text(text) => Some(text.chars().count() >= 2),
                         _ => None,
                     })
                     .unwrap_or(false)
@@ -319,7 +320,7 @@ fn turn(b: &mut Builder<'_>, transcript: &mut Transcript, ends: &mut Ends) {
     };
     let mut entry = |b: &mut Builder<'_>, parent: &mut Option<String>, uuid: String, body: Body| {
         let at = b.time(&mut ends.clock);
-        let entry = Entry {
+        let entry = HarnessEntry {
             uuid,
             parent: parent.clone(),
             at,
@@ -403,17 +404,17 @@ fn response(b: &mut Builder<'_>, calls: bool) -> (Vec<ResponseRecord>, Vec<Strin
         .map(|_| {
             let mut parts = Vec::new();
             if b.choices.one_in(4) {
-                parts.push(Part::Thinking(b.choices.text()));
+                parts.push(ActivityPart::Thinking(b.choices.text()));
             }
             let kinds = 1 + b.choices.below(2);
             for _ in 0..kinds {
                 if calls && b.choices.one_in(2) {
                     let id = b.call_id();
                     let command = b.choices.pick(COMMANDS);
-                    parts.push(Part::call(&id, command));
+                    parts.push(ActivityPart::call(&id, command));
                     ids.push(id);
                 } else {
-                    parts.push(Part::Text(b.choices.text()));
+                    parts.push(ActivityPart::Text(b.choices.text()));
                 }
             }
             ResponseRecord {

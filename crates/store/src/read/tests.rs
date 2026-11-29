@@ -110,7 +110,7 @@ fn open_and_begin_failures_release_the_slot_for_waiters() {
             let pool = &pool;
             let dir = &dir;
             let attempt = scope.spawn(move || {
-                let result = pool.acquire_with(Lane::Ordinary, None, |path| {
+                let result = pool.acquire_with(ConnectionClass::Ordinary, None, |path| {
                     opening.send(()).unwrap();
                     released.recv().unwrap();
                     if begin_failure {
@@ -147,7 +147,7 @@ fn close_while_connecting_refuses_the_pending_reader_and_releases_its_slot() {
         let pool = &pool;
         let attempt = scope.spawn(move || {
             assert!(matches!(
-                pool.acquire_with(Lane::Ordinary, None, |path| {
+                pool.acquire_with(ConnectionClass::Ordinary, None, |path| {
                     opening.send(()).unwrap();
                     released.recv().unwrap();
                     pool.connect(path)
@@ -295,20 +295,26 @@ fn lanes_decide_the_reserved_connection_and_one_background_holder() {
         let (held, taken) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let holder = scope.spawn(move || {
-            let first = pool.checkout(Lane::Ordinary, unbounded).unwrap();
-            let second = pool.checkout(Lane::Ordinary, unbounded).unwrap();
+            let first = pool.checkout(ConnectionClass::Ordinary, unbounded).unwrap();
+            let second = pool.checkout(ConnectionClass::Ordinary, unbounded).unwrap();
             held.send(()).unwrap();
             released.recv().unwrap();
             drop((first, second));
         });
         taken.recv().unwrap();
         let ordinary = scope
-            .spawn(|| pool.checkout(Lane::Ordinary, &expired()).map(drop))
+            .spawn(|| {
+                pool.checkout(ConnectionClass::Ordinary, &expired())
+                    .map(drop)
+            })
             .join()
             .unwrap();
         assert!(matches!(ordinary, Err(StoreError::ReadDeadlineExceeded)));
         let interactive = scope
-            .spawn(|| pool.checkout(Lane::Interactive, &expired()).map(drop))
+            .spawn(|| {
+                pool.checkout(ConnectionClass::Interactive, &expired())
+                    .map(drop)
+            })
             .join()
             .unwrap();
         assert!(interactive.is_ok(), "{interactive:?}");
@@ -319,22 +325,32 @@ fn lanes_decide_the_reserved_connection_and_one_background_holder() {
         let (held, taken) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let holder = scope.spawn(move || {
-            let first = pool.checkout(Lane::Background, unbounded).unwrap();
+            let first = pool
+                .checkout(ConnectionClass::Background, unbounded)
+                .unwrap();
             // The holder's own second background reader is not refused.
-            let second = pool.checkout(Lane::Background, unbounded).unwrap();
+            let second = pool
+                .checkout(ConnectionClass::Background, unbounded)
+                .unwrap();
             held.send(()).unwrap();
             released.recv().unwrap();
             drop((first, second));
         });
         taken.recv().unwrap();
         let other = scope
-            .spawn(|| pool.checkout(Lane::Background, &expired()).map(drop))
+            .spawn(|| {
+                pool.checkout(ConnectionClass::Background, &expired())
+                    .map(drop)
+            })
             .join()
             .unwrap();
         assert!(matches!(other, Err(StoreError::ReadDeadlineExceeded)));
         release.send(()).unwrap();
         holder.join().unwrap();
-        assert!(pool.checkout(Lane::Background, &expired()).is_ok());
+        assert!(
+            pool.checkout(ConnectionClass::Background, &expired())
+                .is_ok()
+        );
     });
 }
 

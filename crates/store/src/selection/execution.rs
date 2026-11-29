@@ -1,7 +1,7 @@
 //! Saved execution inputs reuse the saved query object and Store lowering.
 use super::*;
 use polylogue_model::query_objects::{
-    ExecutionBinding, ExecutionPresentation, FrozenDefinition, QueryExecutionOptions, ReplayBinding,
+    ExecutionBinding, ExecutionPresentation, FrozenDefinition, QueryExecutionOptions, RerunBinding,
 };
 
 impl PreparedSelection<'_> {
@@ -122,7 +122,7 @@ pub fn bind_execution(
             source_outputs.push(output.clone());
         }
     }
-    let replay = ReplayBinding {
+    let replay = RerunBinding {
         bound_ast: object.query,
         source_outputs,
         definitions,

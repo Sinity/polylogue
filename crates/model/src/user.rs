@@ -62,7 +62,7 @@ pub struct Save {
 pub struct SaveReport {
     pub request: String,
     pub saved: Option<SavedPart>,
-    pub saved_rows: crate::saved_queries::KeptSummary,
+    pub saved_rows: crate::saved_queries::SavedResultSummary,
     pub watch: Option<WatchPart>,
     pub repeat: bool,
 }
@@ -115,7 +115,7 @@ pub enum UserWrite {
         retained: Option<Box<LineSelection>>,
     },
     /// A trusted daemon checkpoint with its immutable signal pending_delivery and receipts.
-    SignalCommit(Box<crate::signal::Commit>),
+    SignalCommit(Box<crate::notice::Commit>),
     Alternate {
         alternate: crate::NewAlternate,
     },

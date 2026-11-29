@@ -3,12 +3,12 @@
 //! Every client loads a `Client` (paths, the archive, output settings);
 //! only the daemon and the commands that run the engine in the calling
 //! process extend it into a `Startup` (identity, the token file,
-//! `sinex.toml`, `signals.toml`).
-pub mod signals;
+//! `sinex.toml`, `notices.toml`).
+pub mod notices;
+pub use notices::NoticeDeployment;
 use polylogue_model::WallClock;
 use query_language::time::DaySetting;
 use serde::Deserialize;
-pub use signals::SignalDeployment;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -243,7 +243,7 @@ impl Paths {
     pub fn runtime_dir(&self, archive: &Path) -> PathBuf {
         self.runtime
             .join("polylogue")
-            .join(crate::runtime_dir::archive_key(archive))
+            .join(crate::runtime_dir::archive_path_hash(archive))
     }
     /// The socket the archive's daemon answers on, in its runtime directory.
     pub fn socket(&self, archive: &Path) -> PathBuf {
@@ -282,7 +282,7 @@ pub struct Config {
     pub http: HttpConfig,
     pub identity: Identity,
     pub requests: polylogue_model::user::RequestMetadata,
-    pub signals: SignalDeployment,
+    pub signals: NoticeDeployment,
     pub notification_bus_address: Option<String>,
     pub embedding_credentials: crate::embeddings::Credentials,
     standalone_day: Option<DaySetting>,
@@ -310,7 +310,7 @@ impl Config {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             token: None,
         };
-        config.signals = SignalDeployment::default();
+        config.signals = NoticeDeployment::default();
         config.notification_bus_address = None;
         config.embedding_credentials = crate::embeddings::Credentials::new(None);
         Ok(Arc::new(config))
@@ -538,7 +538,7 @@ impl Startup {
     /// Adds what only the daemon and the commands that run the engine in
     /// this process need: the machine identity, the HTTP listener and its
     /// token, the archive mode from `sinex.toml` and the outlets in
-    /// `signals.toml`.
+    /// `notices.toml`.
     pub fn extend(client: Client, process: &ProcessInputs) -> Result<Self, Error> {
         let identity = process.identity.clone().map(Ok).unwrap_or_else(|| {
             let read_line = |path: &str| -> Result<String, Error> {
@@ -630,7 +630,7 @@ impl Startup {
             let dir = setting.resolve(&client.paths.home, &tool_dirs, tool_setting);
             tool_dirs.insert(variable.to_string(), dir);
         }
-        let signals = SignalDeployment::read(&base.join("signals.toml"))?;
+        let signals = NoticeDeployment::read(&base.join("notices.toml"))?;
         let notification_bus_address = process
             .environment
             .text("DBUS_SESSION_BUS_ADDRESS")?
@@ -729,7 +729,7 @@ impl Config {
                 engine.machine.clone(),
                 engine.clock.clone(),
             ),
-            signals: SignalDeployment::default(),
+            signals: NoticeDeployment::default(),
             notification_bus_address: None,
             embedding_credentials: crate::embeddings::Credentials::new(None),
             standalone_day: Some(

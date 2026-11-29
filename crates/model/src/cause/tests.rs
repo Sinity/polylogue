@@ -9,7 +9,7 @@ fn a_caught_panic_keeps_its_message() {
 
 #[test]
 fn the_panic_hook_gives_caught_its_location_and_reports_only_uncaught_panics() {
-    let reported = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Panicked)>::new()));
+    let reported = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, CaughtPanic)>::new()));
     let sink = std::sync::Arc::clone(&reported);
     install_panic_hook(move |thread, panic, _backtrace| {
         sink.lock()
@@ -68,7 +68,7 @@ fn chain_failures_name_content_stored_data_and_bugs() {
         (Cause::Content, Code::Import)
     );
     assert_eq!(
-        Panicked {
+        CaughtPanic {
             message: "m".into(),
             location: None
         }

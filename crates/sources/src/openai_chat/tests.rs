@@ -6,7 +6,7 @@ fn recognize(path: &std::path::Path, head: &[u8]) -> bool {
     super::recognize(path, &crate::document::Head::new(head))
 }
 
-fn parse(doc: Json) -> crate::parse::Step {
+fn parse(doc: Json) -> crate::parse::ParseStep {
     crate::export::fixture::parse(
         &mut open(Path::new("chat.json")).unwrap(),
         &serde_json::to_vec(&doc).unwrap(),

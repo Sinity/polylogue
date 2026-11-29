@@ -14,21 +14,21 @@ use std::thread::JoinHandle;
 /// The event data of the watcher's own stop signal.
 const STOP: u64 = u64::MAX;
 
-struct Shared {
+struct HangupShared {
     epoll: OwnedFd,
     watched: Mutex<HashMap<u64, Cancellation>>,
     next: AtomicU64,
 }
 
 pub(crate) struct Watcher {
-    shared: Arc<Shared>,
+    shared: Arc<HangupShared>,
     stop: UnixStream,
     thread: Option<JoinHandle<()>>,
 }
 
 /// Watches one connection until dropped; drop it before the connection.
-pub(crate) struct Watched {
-    shared: Arc<Shared>,
+pub(crate) struct WatchedConnection {
+    shared: Arc<HangupShared>,
     id: u64,
     fd: OwnedFd,
 }
@@ -43,7 +43,7 @@ impl Watcher {
             epoll::EventData::new_u64(STOP),
             epoll::EventFlags::IN,
         )?;
-        let shared = Arc::new(Shared {
+        let shared = Arc::new(HangupShared {
             epoll,
             watched: Mutex::default(),
             next: AtomicU64::new(0),
@@ -67,7 +67,7 @@ impl Watcher {
         &self,
         socket: &impl AsFd,
         cancellation: Cancellation,
-    ) -> std::io::Result<Watched> {
+    ) -> std::io::Result<WatchedConnection> {
         let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
         let fd = socket.as_fd().try_clone_to_owned()?;
         self.shared.watched.locked().insert(id, cancellation);
@@ -81,7 +81,7 @@ impl Watcher {
             self.shared.watched.locked().remove(&id);
             return Err(error.into());
         }
-        Ok(Watched {
+        Ok(WatchedConnection {
             shared: Arc::clone(&self.shared),
             id,
             fd,
@@ -89,7 +89,7 @@ impl Watcher {
     }
 }
 
-impl Shared {
+impl HangupShared {
     fn run(&self) {
         let mut events = Vec::with_capacity(64);
         loop {
@@ -126,7 +126,7 @@ impl Shared {
     }
 }
 
-impl Drop for Watched {
+impl Drop for WatchedConnection {
     fn drop(&mut self) {
         let _ = epoll::delete(&self.shared.epoll, &self.fd);
         self.shared.watched.locked().remove(&self.id);

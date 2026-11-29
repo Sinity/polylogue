@@ -19,12 +19,12 @@ fn function_error(message: String) -> rusqlite::Error {
 
 /// What a fold answers: the part asked and the instant it is asked at.
 #[derive(Default)]
-struct Asked {
+struct OrderedSummaryQuery {
     part: String,
     now: i64,
 }
 
-impl Asked {
+impl OrderedSummaryQuery {
     fn read(&mut self, ctx: &Context<'_>) -> rusqlite::Result<()> {
         self.part = ctx.get(0)?;
         self.now = ctx.get(1)?;
@@ -47,15 +47,18 @@ impl Asked {
 }
 
 struct ChatAction;
-impl Aggregate<(Asked, bool, Vec<ChatEvent>), Option<String>> for ChatAction {
-    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<(Asked, bool, Vec<ChatEvent>)> {
-        Ok((Asked::default(), false, Vec::new()))
+impl Aggregate<(OrderedSummaryQuery, bool, Vec<ChatEvent>), Option<String>> for ChatAction {
+    fn init(
+        &self,
+        _: &mut Context<'_>,
+    ) -> rusqlite::Result<(OrderedSummaryQuery, bool, Vec<ChatEvent>)> {
+        Ok((OrderedSummaryQuery::default(), false, Vec::new()))
     }
 
     fn step(
         &self,
         ctx: &mut Context<'_>,
-        (asked, needs_approval, events): &mut (Asked, bool, Vec<ChatEvent>),
+        (asked, needs_approval, events): &mut (OrderedSummaryQuery, bool, Vec<ChatEvent>),
     ) -> rusqlite::Result<()> {
         asked.read(ctx)?;
         *needs_approval = ctx.get(2)?;
@@ -74,7 +77,7 @@ impl Aggregate<(Asked, bool, Vec<ChatEvent>), Option<String>> for ChatAction {
     fn finalize(
         &self,
         _: &mut Context<'_>,
-        folded: Option<(Asked, bool, Vec<ChatEvent>)>,
+        folded: Option<(OrderedSummaryQuery, bool, Vec<ChatEvent>)>,
     ) -> rusqlite::Result<Option<String>> {
         let Some((asked, needs_approval, events)) = folded else {
             return Ok(None);
@@ -85,15 +88,18 @@ impl Aggregate<(Asked, bool, Vec<ChatEvent>), Option<String>> for ChatAction {
 }
 
 struct ImportJob;
-impl Aggregate<(Asked, Vec<ImportJobEvent>), Option<String>> for ImportJob {
-    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<(Asked, Vec<ImportJobEvent>)> {
-        Ok((Asked::default(), Vec::new()))
+impl Aggregate<(OrderedSummaryQuery, Vec<ImportJobEvent>), Option<String>> for ImportJob {
+    fn init(
+        &self,
+        _: &mut Context<'_>,
+    ) -> rusqlite::Result<(OrderedSummaryQuery, Vec<ImportJobEvent>)> {
+        Ok((OrderedSummaryQuery::default(), Vec::new()))
     }
 
     fn step(
         &self,
         ctx: &mut Context<'_>,
-        (asked, events): &mut (Asked, Vec<ImportJobEvent>),
+        (asked, events): &mut (OrderedSummaryQuery, Vec<ImportJobEvent>),
     ) -> rusqlite::Result<()> {
         asked.read(ctx)?;
         events.push(ImportJobEvent {
@@ -111,7 +117,7 @@ impl Aggregate<(Asked, Vec<ImportJobEvent>), Option<String>> for ImportJob {
     fn finalize(
         &self,
         _: &mut Context<'_>,
-        folded: Option<(Asked, Vec<ImportJobEvent>)>,
+        folded: Option<(OrderedSummaryQuery, Vec<ImportJobEvent>)>,
     ) -> rusqlite::Result<Option<String>> {
         let Some((asked, events)) = folded else {
             return Ok(None);

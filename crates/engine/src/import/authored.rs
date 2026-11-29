@@ -2,11 +2,11 @@
 //! never resolved or run again.
 use polylogue_model::bundle::{AuthoredRecord, Record};
 
-pub(super) enum Carried {
+pub(super) enum ImportedAuthoredRecord {
     Request(Box<AuthoredRecord>),
     Annotation(Box<polylogue_model::annotation::AnnotationRecord>),
 }
-impl Carried {
+impl ImportedAuthoredRecord {
     pub(super) fn restore(
         self,
         writer: &polylogue_store::Writer,
@@ -20,15 +20,15 @@ impl Carried {
     }
 }
 
-pub(super) fn replay(
+pub(super) fn read_authored_log(
     reader: impl std::io::Read,
-    mut apply: impl FnMut(Carried) -> Result<(), String>,
+    mut apply: impl FnMut(ImportedAuthoredRecord) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut reader = std::io::BufReader::new(reader);
     polylogue_sources::polylogue_bundle::visit(&mut reader, |_, record, _| {
         match record {
-            Record::Authored(record) => apply(Carried::Request(record))?,
-            Record::Annotation(record) => apply(Carried::Annotation(record))?,
+            Record::Authored(record) => apply(ImportedAuthoredRecord::Request(record))?,
+            Record::Annotation(record) => apply(ImportedAuthoredRecord::Annotation(record))?,
             _ => {}
         }
         Ok(())

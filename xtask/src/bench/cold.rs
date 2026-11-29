@@ -1061,7 +1061,7 @@ pub fn run(
             "probes": probes,
             "sessions_by_origin": observations.last().map(|o| o.origins.clone()),
             "final_status": last_status,
-            "opening_steps": daemon::opening_steps(&daemon::log_after(&run.log, 0)),
+            "opening_steps": daemon::opening_stages(&daemon::log_after(&run.log, 0)),
             "log_after_stop": daemon::log_after(&run.log, log_mark).lines().collect::<Vec<_>>(),
             "host_load": load.to_json(),
             "beside": {

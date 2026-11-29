@@ -38,7 +38,7 @@ fn kept_stages_use_captured_values_after_rows_change() {
         json!({"unit":"sessions", "shape":"rows", "columns":program.columns, "rows":rows, "identities":identities})
     };
     let captured = body["rows"].as_array().unwrap().clone();
-    f.kept_result(
+    f.saved_result(
         "snapshot",
         "sessions | fields id, last_active",
         &body.to_string(),
@@ -107,7 +107,7 @@ fn kept_stages_use_captured_values_after_rows_change() {
 #[test]
 fn duplicate_kept_items_get_distinct_stable_cursors() {
     let (_dir, mut f) = fixture();
-    f.kept_result(
+    f.saved_result(
         "duplicates",
         "synthetic capture",
         &json!({
@@ -161,7 +161,7 @@ fn duplicate_kept_items_get_distinct_stable_cursors() {
 #[test]
 fn kept_group_shape_and_private_aliases_are_installed_before_stages() {
     let (_dir, mut f) = fixture();
-    f.kept_result("groups", "synthetic capture", &json!({
+    f.saved_result("groups", "synthetic capture", &json!({
         "unit":"sessions", "shape":"groups", "columns":[{"name":"_pk","kind":"text"},{"name":"count","kind":"number"}],
         "rows":[{"_pk":"west","count":2},{"_pk":"east","count":5}]
     }).to_string()).unwrap();
@@ -187,7 +187,7 @@ fn kept_group_shape_and_private_aliases_are_installed_before_stages() {
 #[test]
 fn kept_join_and_aggregate_use_captured_numeric_slots() {
     let (_dir, mut f) = fixture();
-    f.kept_result("numbers", "synthetic capture", &json!({
+    f.saved_result("numbers", "synthetic capture", &json!({
         "unit":"sessions", "shape":"rows", "columns":[{"name":"id","kind":"text"},{"name":"input_tokens","kind":"number"}],
         "rows":[{"id":"test:one","input_tokens":2},{"id":"test:two","input_tokens":7}]
     }).to_string()).unwrap();
@@ -250,9 +250,9 @@ fn same_name_text_casts_keep_their_matching_policy() {
                 crate::query::execute::present(program, row).unwrap();
             }
             json!({"unit":"sessions", "shape":"rows", "columns":program.columns, "rows":rows,
-                "output_metadata":polylogue_model::kept::OutputMetadata::captured(schema, None)})
+                "output_metadata":polylogue_model::saved_result::OutputMetadata::captured(schema, None)})
         };
-        fixture.kept_result(id, text, &body.to_string()).unwrap();
+        fixture.saved_result(id, text, &body.to_string()).unwrap();
     }
     // These physically identical columns need the producer's logical declaration.
     assert_eq!(physical_paths[0], physical_paths[1]);
@@ -280,8 +280,8 @@ fn same_name_text_casts_keep_their_matching_policy() {
 #[test]
 fn captured_logical_declarations_must_agree_with_physical_columns_and_reference_hints() {
     use query_language::catalog::{Field, FieldKind, OutputSchema};
-    let mut kept = polylogue_query::Kept {
-        output_metadata: polylogue_model::kept::OutputMetadata::captured(
+    let mut kept = polylogue_query::SavedResultSource {
+        output_metadata: polylogue_model::saved_result::OutputMetadata::captured(
             OutputSchema {
                 fields: vec![Field {
                     name: "id".into(),
@@ -326,7 +326,7 @@ fn a_late_page_of_a_saved_result_costs_as_much_as_the_first() {
         "columns": [{"name": "id", "kind": "text"}],
         "rows": rows,
     });
-    f.kept_result("large", "sessions | fields id", &body.to_string())
+    f.saved_result("large", "sessions | fields id", &body.to_string())
         .unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -397,7 +397,7 @@ fn a_saved_result_is_stored_as_a_header_and_one_row_per_reply_row() {
         "match_columns": [{"name": "id", "kind": "text"}],
         "incomplete": [{"kind": "search_text"}],
     });
-    f.kept_result("parts", "sessions | fields id", &body.to_string())
+    f.saved_result("parts", "sessions | fields id", &body.to_string())
         .unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -452,7 +452,7 @@ fn a_saved_result_is_stored_as_a_header_and_one_row_per_reply_row() {
     let mut uneven = body.clone();
     uneven["identities"] = json!([["test:one"]]);
     assert!(
-        f.kept_result("uneven", "sessions", &uneven.to_string())
+        f.saved_result("uneven", "sessions", &uneven.to_string())
             .is_err()
     );
 }

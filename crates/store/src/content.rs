@@ -3,7 +3,7 @@
 //! `content_group` row is one zstd frame of about `GROUP_BYTES` of pieces
 //! laid one after another in the order they were written, and a row names
 //! its piece by group, start and length in the group's decoded bytes. The
-//! shown rows name the piece of the reading they show; nothing is copied.
+//! session rows name the piece of the reading they show; nothing is copied.
 //! Groups are made off the writer (the parse workers compress them) and
 //! never change once stored, and a group's key is never given to another
 //! group, so a reference read once stays valid while the group exists.
@@ -50,7 +50,7 @@ impl Group {
 /// Where a piece lies in the groups prepared with it: the group's place in
 /// that list, and the piece's start and length in its decoded bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Placed {
+pub(crate) struct PieceLocation {
     pub(crate) group: usize,
     pub(crate) start: u64,
     pub(crate) length: u64,
@@ -80,7 +80,7 @@ impl Groups {
     }
 
     /// The bytes of a prepared piece.
-    pub(crate) fn read(&self, placed: Placed) -> Result<Vec<u8>> {
+    pub(crate) fn read(&self, placed: PieceLocation) -> Result<Vec<u8>> {
         let group = self.get(placed.group)?;
         slice(&group.body, to_i64(placed.start)?, to_i64(placed.length)?)
     }
@@ -111,11 +111,11 @@ impl Packer {
     }
 
     /// Adds a piece; where it will lie once the groups are finished.
-    pub(crate) fn add(&mut self, piece: &[u8]) -> Result<Placed> {
+    pub(crate) fn add(&mut self, piece: &[u8]) -> Result<PieceLocation> {
         if self.members > 0 && self.pending.len() + piece.len() > GROUP_BYTES {
             self.close()?;
         }
-        let placed = Placed {
+        let placed = PieceLocation {
             group: self.groups.len(),
             start: self.pending.len() as u64,
             length: piece.len() as u64,
@@ -157,12 +157,12 @@ pub(crate) fn store(conn: &Connection, group: &Group) -> Result<i64> {
 
 /// The rows of one list of prepared groups, each stored when a row first
 /// names it.
-pub(crate) struct Stored<'g> {
+pub(crate) struct StoredGroupRows<'g> {
     groups: &'g Groups,
     rows: Vec<Option<i64>>,
 }
 
-impl<'g> Stored<'g> {
+impl<'g> StoredGroupRows<'g> {
     pub(crate) fn new(groups: &'g Groups) -> Self {
         Self {
             groups,
@@ -171,7 +171,11 @@ impl<'g> Stored<'g> {
     }
 
     /// The stored row of a prepared piece's group, and where the piece lies.
-    pub(crate) fn place(&mut self, conn: &Connection, placed: Placed) -> Result<Stretch> {
+    pub(crate) fn place(
+        &mut self,
+        conn: &Connection,
+        placed: PieceLocation,
+    ) -> Result<ContentRange> {
         let group = self.groups.get(placed.group)?;
         let row = match self.rows[placed.group] {
             Some(row) => row,
@@ -181,7 +185,7 @@ impl<'g> Stored<'g> {
                 row
             }
         };
-        Ok(Stretch {
+        Ok(ContentRange {
             group: row,
             start: to_i64(placed.start)?,
             length: to_i64(placed.length)?,
@@ -191,7 +195,7 @@ impl<'g> Stored<'g> {
 
 /// A stored piece: its group's row, start and length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Stretch {
+pub(crate) struct ContentRange {
     pub(crate) group: i64,
     pub(crate) start: i64,
     pub(crate) length: i64,
@@ -200,14 +204,14 @@ pub(crate) struct Stretch {
 /// A stored piece that may be followed by a second one, its data: a block's
 /// body and its structured value, or an event's fields and its data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Piece {
+pub(crate) struct ContentPiece {
     pub(crate) group: i64,
     pub(crate) start: i64,
     pub(crate) length: i64,
     pub(crate) data_length: Option<i64>,
 }
 
-impl Piece {
+impl ContentPiece {
     /// The piece in columns `at..at + 4` of `row`: group, start, length and
     /// data length.
     pub(crate) fn of(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
@@ -220,16 +224,16 @@ impl Piece {
     }
 
     /// Where its data lies, when it has data.
-    pub(crate) fn data(&self) -> Option<Stretch> {
-        self.data_length.map(|length| Stretch {
+    pub(crate) fn data(&self) -> Option<ContentRange> {
+        self.data_length.map(|length| ContentRange {
             group: self.group,
             start: self.start + self.length,
             length,
         })
     }
 
-    pub(crate) fn body(&self) -> Stretch {
-        Stretch {
+    pub(crate) fn body(&self) -> ContentRange {
+        ContentRange {
             group: self.group,
             start: self.start,
             length: self.length,
@@ -262,7 +266,7 @@ pub(crate) fn sql_for(expression: &str, row: &str) -> String {
 }
 
 /// Removes a group once no text, message reading or event reading names it.
-/// The shown rows name only pieces of the readings present, so a group no
+/// The session rows name only pieces of the readings present, so a group no
 /// reading names is named by nothing.
 pub(crate) fn release(conn: &Connection, group: i64) -> Result<()> {
     conn.prepare_cached(
@@ -278,11 +282,15 @@ pub(crate) fn release(conn: &Connection, group: i64) -> Result<()> {
 /// Stores a piece in a group of its own, for rows written without a reading
 /// (test archives).
 #[cfg(any(test, feature = "fixture"))]
-pub(crate) fn store_piece(conn: &Connection, body: &[u8], data: Option<&[u8]>) -> Result<Piece> {
+pub(crate) fn store_piece(
+    conn: &Connection,
+    body: &[u8],
+    data: Option<&[u8]>,
+) -> Result<ContentPiece> {
     let mut bytes = body.to_vec();
     bytes.extend_from_slice(data.unwrap_or_default());
     let group = store(conn, &Group::compress(&bytes)?)?;
-    Ok(Piece {
+    Ok(ContentPiece {
         group,
         start: 0,
         length: body.len() as i64,
@@ -306,7 +314,7 @@ pub(crate) fn rewrite_piece(
             "SELECT content_group,content_start,content_length,data_length FROM {table} WHERE pk=?1"
         ),
         [pk],
-        |r| Piece::of(r, 0),
+        |r| ContentPiece::of(r, 0),
     )?;
     let own = Reader::default().bytes(conn, stored.body())?.to_vec();
     let piece = store_piece(conn, body.unwrap_or(&own), data)?;
@@ -334,7 +342,7 @@ pub(crate) fn poison_bodies(
         let stored = conn.query_row(
             &format!("SELECT content_group,content_start,content_length,data_length FROM {table} WHERE pk=?1"),
             [pk],
-            |r| Piece::of(r, 0),
+            |r| ContentPiece::of(r, 0),
         )?;
         let data = match stored.data() {
             Some(data) => Some(Reader::default().bytes(conn, data)?.to_vec()),
@@ -380,7 +388,7 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    pub(crate) fn bytes(&mut self, conn: &Connection, stretch: Stretch) -> Result<&[u8]> {
+    pub(crate) fn bytes(&mut self, conn: &Connection, stretch: ContentRange) -> Result<&[u8]> {
         if self
             .last
             .as_ref()
@@ -404,7 +412,7 @@ impl Reader {
     pub(crate) fn json<T: serde::de::DeserializeOwned>(
         &mut self,
         conn: &Connection,
-        stretch: Stretch,
+        stretch: ContentRange,
     ) -> Result<T> {
         crate::encoding::read_json(self.bytes(conn, stretch)?)
     }

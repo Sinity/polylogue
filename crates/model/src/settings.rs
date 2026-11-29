@@ -82,7 +82,7 @@ pub const CATALOG: &[Declaration] = &[
         operator_only: None,
     },
     Declaration {
-        key: "signal.interrupts_per_hour",
+        key: "notice.interrupts_per_hour",
         kind: Kind::InterruptBudget,
         default: Some("4"),
         scope: Scope::Host,
@@ -223,20 +223,20 @@ impl Declaration {
 }
 /// One typed setting answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Current {
+pub struct SettingValue {
     pub key: String,
     pub kind: Kind,
     pub default: Option<Value>,
     pub scope: Scope,
     pub value: Option<Value>,
-    pub authored: Option<Authored>,
+    pub authored: Option<SettingAuthorship>,
     pub conflicts: Vec<crate::Reference>,
 }
 /// The selected setting, its declared choices and every stored revision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Details {
     #[serde(flatten)]
-    pub current: Current,
+    pub current: SettingValue,
     /// The host the setting applies to; none for archive-scoped keys.
     pub machine: Option<String>,
     /// The declaration's finite choices; empty for an open value type.
@@ -247,7 +247,7 @@ pub struct Details {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HistoryEntry {
-    pub authored: Authored,
+    pub authored: SettingAuthorship,
     pub value: Value,
     /// A current revision in its family, including conflicting heads.
     pub current: bool,
@@ -255,7 +255,7 @@ pub struct HistoryEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Authored {
+pub struct SettingAuthorship {
     pub reference: crate::Reference,
     pub machine: String,
     pub author: crate::Author,
@@ -427,7 +427,7 @@ enum SnapshotValue {
     Conflict(Vec<crate::Reference>),
 }
 impl Snapshot {
-    pub fn new(entries: impl IntoIterator<Item = Current>) -> Self {
+    pub fn new(entries: impl IntoIterator<Item = SettingValue>) -> Self {
         Self {
             values: entries
                 .into_iter()
@@ -475,7 +475,7 @@ impl Snapshot {
     pub fn standalone_attention(&self) -> Result<(Option<[u16; 2]>, usize), Error> {
         match (
             self.get("signal.quiet_hours")?,
-            self.get("signal.interrupts_per_hour")?,
+            self.get("notice.interrupts_per_hour")?,
         ) {
             (Some(Value::QuietHours(quiet)), Some(Value::InterruptBudget(limit))) => {
                 Ok((*quiet, *limit))

@@ -1207,7 +1207,7 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
     // Refused: no daemon listens on the socket.
     let missing = dir.path().join("missing.sock");
     let cause = exchange(&missing, &request, budget).unwrap_err();
-    assert!(matches!(cause, Unanswered::NotRunning(_)), "{cause:?}");
+    assert!(matches!(cause, HookNoAnswer::NotRunning(_)), "{cause:?}");
     assert!(
         cause.to_string().starts_with("the daemon is not running ("),
         "{cause}"
@@ -1233,7 +1233,7 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
         writeln!(stream, "not an answer").unwrap();
     });
     let cause = exchange(&garbled, &request, budget).unwrap_err();
-    assert!(matches!(cause, Unanswered::Undecodable(_)), "{cause:?}");
+    assert!(matches!(cause, HookNoAnswer::Undecodable(_)), "{cause:?}");
     assert!(
         cause
             .to_string()
@@ -1246,7 +1246,7 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
 #[test]
 fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_start() {
     use crate::daemon::server::Server;
-    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
     let startup = Startup::for_test(archive.config(), &archive.root);
     let spool = startup
         .engine
@@ -1504,7 +1504,7 @@ fn a_session_start_names_a_wrong_archive_path() {
 #[test]
 fn a_failed_spool_write_leaves_the_harness_running() {
     use crate::daemon::server::Server;
-    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
     let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     let mut server = Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
     let startup = Startup::for_test(

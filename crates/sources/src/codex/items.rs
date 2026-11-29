@@ -241,14 +241,14 @@ pub fn call_path(tool: &str, input: &Json) -> Option<String> {
 /// A command still running when its output was written; a later
 /// `write_stdin` or `wait` reports how it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Running {
+pub enum RunningCommand {
     /// A unified-exec process, continued by `write_stdin { session_id }`.
     Process(String),
     /// A code-mode script cell, continued by `wait { cell_id }`.
     Cell(String),
 }
 
-impl Running {
+impl RunningCommand {
     pub fn key(&self) -> String {
         match self {
             Self::Process(id) => format!("process {id}"),
@@ -330,7 +330,7 @@ fn number_after<'a>(header: &[&'a str], marker: &str) -> Option<&'a str> {
 }
 
 /// The outcome a tool output reports, and the command it left running.
-pub fn output_outcome(tool: &str, output: &str) -> (ToolOutcome, Option<Running>) {
+pub fn output_outcome(tool: &str, output: &str) -> (ToolOutcome, Option<RunningCommand>) {
     let head: Vec<&str> = harness_header(output).collect();
     if let Some(code) = number_after(&head, "Process exited with code")
         .or_else(|| number_after(&head, "Exit code:"))
@@ -339,10 +339,10 @@ pub fn output_outcome(tool: &str, output: &str) -> (ToolOutcome, Option<Running>
         return (exit(code), None);
     }
     if let Some(id) = number_after(&head, "Process running with session ID") {
-        return (running(), Some(Running::Process(id.to_owned())));
+        return (running(), Some(RunningCommand::Process(id.to_owned())));
     }
     if let Some(id) = number_after(&head, "Script running with cell ID") {
-        return (running(), Some(Running::Cell(id.to_owned())));
+        return (running(), Some(RunningCommand::Cell(id.to_owned())));
     }
     let first = output.lines().next().unwrap_or("").trim();
     if first == "Script completed" {
@@ -457,12 +457,12 @@ pub fn output_parts(output: &Json, blobs: &mut Vec<ExtractedBlob>) -> (String, V
 /// How a command or tool item recorded by the thread ended, from its
 /// `item_completed` record.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Completed {
+pub struct ItemCompletion {
     pub outcome: ToolOutcome,
     pub duration_ms: Option<u64>,
 }
 
-pub fn completed(item: &Json) -> Option<Completed> {
+pub fn completed(item: &Json) -> Option<ItemCompletion> {
     let status = item.str("status").filter(|s| !s.is_empty());
     let code = item.i64("exit_code");
     let outcome = match (status, code) {
@@ -482,7 +482,7 @@ pub fn completed(item: &Json) -> Option<Completed> {
         .get("duration")
         .and_then(duration_ms)
         .or_else(|| item.u64("durationMs"));
-    Some(Completed {
+    Some(ItemCompletion {
         outcome,
         duration_ms,
     })

@@ -31,7 +31,7 @@ stored_names! {
     pub enum DeliverySender {
         /// A harness hook wrote it to the harness: a brief, an advisory.
         Hook => "hook",
-        Signal => "signal",
+        Signal => "notice",
         /// A message, from whichever surface its author used.
         Send => "send",
         /// A live-session act from the command line, MCP or the web.

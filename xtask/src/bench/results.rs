@@ -117,7 +117,7 @@ impl Results {
 
 /// A results file as `bench compare` reads it.
 #[derive(Debug, Clone)]
-pub struct Recorded {
+pub struct BenchResults {
     pub path: PathBuf,
     pub workload: String,
     pub sample: Value,
@@ -127,7 +127,7 @@ pub struct Recorded {
     pub figures: Figures,
 }
 
-pub fn read(path: &Path) -> Result<Recorded, String> {
+pub fn read(path: &Path) -> Result<BenchResults, String> {
     let text = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let value: Value =
         serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -146,7 +146,7 @@ pub fn read(path: &Path) -> Result<Recorded, String> {
                 .push((name.clone(), kind, figure["value"].as_f64()));
         }
     }
-    Ok(Recorded {
+    Ok(BenchResults {
         path: path.to_owned(),
         workload: value["workload"].as_str().unwrap_or_default().to_owned(),
         sample: value["sample"].clone(),

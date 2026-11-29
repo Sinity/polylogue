@@ -1,7 +1,7 @@
 //! Empty members are backed by a receiving observation and encoded body.
 use super::*;
 use crate::OptionExt as _;
-use crate::capture_read::{CaptureRead, RawRange, ReadRoute};
+use crate::source_read::{RawRange, ReadRoute, SourceRead};
 use polylogue_model::BlobHash;
 
 pub(crate) fn source(
@@ -51,7 +51,7 @@ pub(crate) fn source(
             continue;
         };
         let import: ImportMember = serde_json::from_value(import.clone())?;
-        let read_record: CaptureRead = serde_json::from_value(capture_read.clone())?;
+        let read_record: SourceRead = serde_json::from_value(capture_read.clone())?;
         let key = crate::InputKey {
             id: input.to_owned(),
             format: format.clone(),

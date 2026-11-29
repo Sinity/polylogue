@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct TraceCard {
     pub item: Reference,
-    pub chain: Vec<ChainStep>,
+    pub chain: Vec<TraceStep>,
     pub missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ChainStep {
+pub enum TraceStep {
     Record {
         reference: Reference,
     },

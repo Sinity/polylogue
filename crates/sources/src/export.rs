@@ -428,7 +428,7 @@ pub trait ExportParser: Send {
         &mut self,
         _length: u64,
         _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::Step>, String> {
+    ) -> Result<Option<crate::parse::ParseStep>, String> {
         Ok(None)
     }
     /// File order unless the format defines another ordering.
@@ -478,7 +478,7 @@ pub fn parse_item(
     bytes: &[u8],
     range: Range<u64>,
     first_sessions: &mut dyn ExportState,
-) -> Result<crate::parse::Step, String> {
+) -> Result<crate::parse::ParseStep, String> {
     let mut output = crate::parse::Output::default();
     let mut records = crate::Records::default();
     parser.item(
@@ -512,7 +512,7 @@ pub fn parse_item(
     for event in &mut output.events {
         event.range.get_or_insert((range.start, range.end));
     }
-    Ok(crate::parse::Step {
+    Ok(crate::parse::ParseStep {
         output,
         counts: records.finish().map_err(|e| e.to_string())?,
         start: range.start,
@@ -600,13 +600,13 @@ fn first_repeated_key(bytes: &[u8]) -> Option<String> {
 
 /// One export element the parser could not read: counted as unreadable,
 /// with no rows, over that element's byte range.
-pub fn unreadable_item(error: String, range: Range<u64>) -> crate::parse::Step {
+pub fn unreadable_item(error: String, range: Range<u64>) -> crate::parse::ParseStep {
     let mut records = crate::Records::default();
     records.record(
         "export item",
         &polylogue_model::RecordOutcome::unreadable(error),
     );
-    crate::parse::Step {
+    crate::parse::ParseStep {
         output: Default::default(),
         counts: records.finish().expect("unreadable item counted"),
         start: range.start,
@@ -617,13 +617,13 @@ pub fn unreadable_item(error: String, range: Range<u64>) -> crate::parse::Step {
 
 /// The whole export is refused as malformed JSON: counted as one unreadable
 /// record over `length` bytes, with no rows.
-pub fn refused(error: String, length: u64) -> crate::parse::Step {
+pub fn refused(error: String, length: u64) -> crate::parse::ParseStep {
     let mut records = crate::Records::default();
     records.record(
         "export",
         &polylogue_model::RecordOutcome::unreadable(format!("malformed JSON: {error}")),
     );
-    crate::parse::Step {
+    crate::parse::ParseStep {
         output: Default::default(),
         counts: records.finish().expect("refusal counted"),
         start: 0,

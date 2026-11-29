@@ -23,7 +23,7 @@ fn seek_keeps_ordinals_and_separator_positions() {
         },
     };
     let container = Reference::parse("message:codex:example").unwrap();
-    let coverage = TextCoverage {
+    let coverage = TextFragmentRange {
         start: 30,
         end: 39,
         total_bytes: None,
@@ -97,7 +97,7 @@ fn accessible_empty_invents_no_body_or_coverage() {
     let container = Reference::parse("document:codex:example").unwrap();
     seek.validate(
         &container,
-        &TextCoverage {
+        &TextFragmentRange {
             start: 0,
             end: 0,
             total_bytes: Some(0),
@@ -107,7 +107,7 @@ fn accessible_empty_invents_no_body_or_coverage() {
     assert_eq!(
         seek.validate(
             &container,
-            &TextCoverage {
+            &TextFragmentRange {
                 start: 0,
                 end: 1,
                 total_bytes: None

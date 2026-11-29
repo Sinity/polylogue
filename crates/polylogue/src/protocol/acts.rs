@@ -76,7 +76,7 @@ polylogue_model::stored_names! {
 /// One session a message went to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Delivered {
+pub struct DeliveredSession {
     pub session: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
@@ -118,10 +118,10 @@ pub enum NotSentReason {
 /// started a role's instance) and each session it went to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Sent {
+pub struct SendReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    pub deliveries: Vec<Delivered>,
+    pub deliveries: Vec<DeliveredSession>,
     pub undo: String,
 }
 
@@ -129,8 +129,8 @@ pub struct Sent {
 /// turn held as a chat action.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
-pub enum Reached {
-    Session(Sent),
+pub enum SendTarget {
+    Session(SendReply),
     WebChat(ChatAnswer),
 }
 
@@ -138,13 +138,13 @@ pub enum Reached {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendReport {
-    pub reached: Vec<Reached>,
-    pub skipped: Vec<Skipped>,
+    pub reached: Vec<SendTarget>,
+    pub skipped: Vec<SkippedSession>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Skipped {
+pub struct SkippedSession {
     pub session: String,
     pub reason: SkipReason,
     pub line: String,
@@ -170,7 +170,7 @@ pub struct AnswerCancellation {
 /// An answer to a session's pending request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Answered {
+pub struct AnswerReply {
     pub delivery: String,
     /// The request answered, `request:SESSION#AT`
     pub request: String,
@@ -186,7 +186,7 @@ pub struct Answered {
 /// A stopped turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Interrupted {
+pub struct InterruptReply {
     pub session: SessionId,
     pub delivery: String,
     pub channel: Channel,
@@ -197,7 +197,7 @@ pub struct Interrupted {
 /// A session Polylogue started and hosts, over the protocol it holds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Started {
+pub struct StartedSession {
     pub session: SessionId,
     pub delivery: String,
     pub channel: Channel,
@@ -211,14 +211,14 @@ pub struct Started {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum StartReply {
-    Hosted(Started),
+    Hosted(StartedSession),
     WebChat(ChatAnswer),
 }
 
 /// A session's work continued in a new hosted session of another harness.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Continued {
+pub struct ContinueReply {
     pub session: SessionId,
     pub delivery: String,
     pub channel: Channel,
@@ -226,24 +226,24 @@ pub struct Continued {
     /// The message the new session continues from
     pub at: Option<String>,
     /// The interrupt of the source session, with `--stop-source`
-    pub stop_source: Option<command_surface::Answer<Interrupted>>,
+    pub stop_source: Option<command_surface::Answer<InterruptReply>>,
     pub undo: String,
 }
 
 /// What `answer`, `interrupt` and `resume --in` did to each session.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
-pub enum Acted {
-    Answered(Answered),
-    Interrupted(Interrupted),
-    Continued(Box<Continued>),
+pub enum ActReply {
+    Answered(AnswerReply),
+    Interrupted(InterruptReply),
+    Continued(Box<ContinueReply>),
     WebChat(ChatAnswer),
 }
 
 /// The messages and notices a hook takes for its session, each once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Claimed {
+pub struct ClaimedDeliveries {
     pub deliveries: Vec<ClaimedDelivery>,
 }
 
@@ -258,7 +258,7 @@ pub struct ClaimedDelivery {
 /// no standing answer applies, and the harness shows its own prompt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Decided {
+pub struct PermissionDecision {
     /// `approve` or `deny`
     pub decision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

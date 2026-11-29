@@ -1,4 +1,4 @@
-//! A failed sync of the register. After a sync fails the kernel may have
+//! A failed sync of the archive. After a sync fails the kernel may have
 //! marked the unwritten pages clean, so no later sync in this boot, in this
 //! process or another, can show that they reached the disk: the page cache
 //! that still holds them survives a process restart. Writing therefore stops

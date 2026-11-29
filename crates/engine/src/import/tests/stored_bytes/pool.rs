@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-/// Refused watched bytes commit no source rows; the blob their put
+/// RefusedPath watched bytes commit no source rows; the blob their put
 /// recorded stays.
 fn refused_watched_bytes_commit_no_source_rows() {
     for image in [false, true] {

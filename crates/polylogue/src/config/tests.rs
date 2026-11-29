@@ -37,12 +37,12 @@ fn explicit_configuration_selects_its_auxiliary_files_without_changing_xdg_paths
     deployment(root.path(), "invalid = [");
     let defaults = root.path().join("config/polylogue");
     std::fs::write(defaults.join("sinex.toml"), "invalid = [").unwrap();
-    std::fs::write(defaults.join("signals.toml"), "invalid = [").unwrap();
+    std::fs::write(defaults.join("notices.toml"), "invalid = [").unwrap();
     let selected = root.path().join("deployment");
     std::fs::create_dir(&selected).unwrap();
     std::fs::write(selected.join("polylogue.toml"), "archive='archive'\n").unwrap();
     std::fs::write(
-        selected.join("signals.toml"),
+        selected.join("notices.toml"),
         "[action_commands.refresh]\nprogram='bin/refresh'\narguments=['two words']\n",
     )
     .unwrap();
@@ -59,7 +59,7 @@ fn explicit_configuration_selects_its_auxiliary_files_without_changing_xdg_paths
     let command = &startup.config.signals.action_commands["refresh"];
     assert_eq!(command.program, selected.join("bin/refresh"));
     assert_eq!(command.arguments, ["two words"]);
-    let signals = selected.join("signals.toml");
+    let signals = selected.join("notices.toml");
     std::fs::write(&signals, "[notifications]\ndeadline_ms==100").unwrap();
     match loaded(&process, options()) {
         Err(Error::Invalid(message)) => assert_eq!(
@@ -234,9 +234,9 @@ fn output_and_grammar_inputs_need_no_deployment_or_machine_identity() {
 #[test]
 fn outlets_use_typed_arguments_and_stable_resolved_identity() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("signals.toml");
+    let path = root.path().join("notices.toml");
     std::fs::write(&path, "[notifications]\naway_command={program='./bin/../notify',arguments=['a b','literal;$HOME']}\n[value_targets.answer]\npath='./state/../answer'\n[action_commands.refresh]\nprogram='bin/refresh'\narguments=['--mode','once']\n").unwrap();
-    let config = SignalDeployment::read(&path).unwrap();
+    let config = NoticeDeployment::read(&path).unwrap();
     assert_eq!(
         config
             .notifications
@@ -262,7 +262,7 @@ fn outlets_use_typed_arguments_and_stable_resolved_identity() {
     );
     assert_eq!(
         config.identity().unwrap(),
-        SignalDeployment::read(&path).unwrap().identity().unwrap()
+        NoticeDeployment::read(&path).unwrap().identity().unwrap()
     );
     let before = config.identity().unwrap();
     std::fs::write(
@@ -271,11 +271,11 @@ fn outlets_use_typed_arguments_and_stable_resolved_identity() {
     )
     .unwrap();
     assert_ne!(
-        SignalDeployment::read(&path).unwrap().identity().unwrap(),
+        NoticeDeployment::read(&path).unwrap().identity().unwrap(),
         before
     );
     std::fs::write(&path, "[notifications]\nroute='command'\n").unwrap();
-    match SignalDeployment::read(&path).unwrap_err() {
+    match NoticeDeployment::read(&path).unwrap_err() {
         Error::Invalid(message) => assert_eq!(
             message,
             format!(
@@ -296,7 +296,7 @@ fn outlets_use_typed_arguments_and_stable_resolved_identity() {
         ),
     ] {
         std::fs::write(&path, text).unwrap();
-        match SignalDeployment::read(&path).unwrap_err() {
+        match NoticeDeployment::read(&path).unwrap_err() {
             Error::Invalid(message) => assert_eq!(message, expected),
             error => panic!("expected invalid signals configuration, got {error:?}"),
         }
@@ -346,7 +346,7 @@ fn the_client_loads_without_identity_clock_or_daemon_files() {
         "archive='file-archive'\n[http]\nauth_token_file='missing-token'\n[day]\nzone='Invalid/Zone'\nstart='04:00:00'\n",
     );
     let defaults = root.path().join("config/polylogue");
-    std::fs::write(defaults.join("signals.toml"), "invalid = [").unwrap();
+    std::fs::write(defaults.join("notices.toml"), "invalid = [").unwrap();
     std::fs::create_dir_all(root.path().join("config/polylogue/file-archive")).unwrap();
     std::fs::write(
         root.path().join("config/polylogue/file-archive/sinex.toml"),

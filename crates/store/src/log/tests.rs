@@ -26,7 +26,7 @@ fn the_journal_line_names_the_priority_and_the_daemon() {
 
 #[test]
 fn the_recent_records_keep_the_last_two_hundred_in_order() {
-    let mut recent = Recent::default();
+    let mut recent = RecentLogRecords::default();
     for n in 0..KEPT + 25 {
         recent.push(record(n, Priority::Info));
     }
@@ -62,7 +62,7 @@ fn a_logged_message_is_kept_with_its_priority() {
 
 #[test]
 fn information_records_do_not_displace_warnings_or_errors() {
-    let mut recent = Recent::default();
+    let mut recent = RecentLogRecords::default();
     recent.push(record(0, Priority::Warning));
     recent.push(record(1, Priority::Error));
     for n in 2..302 {

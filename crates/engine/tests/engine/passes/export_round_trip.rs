@@ -1,6 +1,6 @@
 //! An export imported into a fresh archive gives the same sessions and IDs,
 //! and the same user state: notes with their revisions, withdrawals and
-//! judgments, settings, kept results, deliveries, chat actions, import_job
+//! judgments, settings, saved results, deliveries, chat actions, import_job
 //! jobs, restored as recorded historical effects through the bundle.
 use super::*;
 use polylogue_model::annotation::{
@@ -260,7 +260,7 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         n.set(n.get() + 1);
         writes
             .archive()
-            .user(polylogue_store::writer::UserSubmission {
+            .user(polylogue_store::writer::CheckedRequest {
                 request: request(n.get(), w, author),
                 scope: None,
                 preparation: Some(polylogue_store::user_writes::PreparationContext::new(vec![

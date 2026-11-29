@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-/// The content name [`content_name`] gives, computed from hand-written
+/// The content name [`unnumbered_message_id`] gives, computed from hand-written
 /// canonical JSON of `[role, content]`, independently of the encoder.
 pub(crate) fn expected_name(session_native: &str, role: &str, canonical: &str) -> String {
     let mut bytes = b"polylogue-message-content\0".to_vec();

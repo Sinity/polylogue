@@ -1,68 +1,74 @@
 use super::*;
 use crate::parse::{run, run_document};
 
-fn side(path: &str) -> Side {
-    Side::from_path(Path::new(path)).unwrap_or_else(|| panic!("{path}"))
+fn side(path: &str) -> SideFileKind {
+    SideFileKind::from_path(Path::new(path)).unwrap_or_else(|| panic!("{path}"))
 }
 
 #[test]
 fn paths_name_their_side_file() {
     assert_eq!(
         side("/h/.claude/todos/s1-agent-a2.json"),
-        Side::Todos {
+        SideFileKind::Todos {
             session: "s1".into(),
             agent: Some("a2".into())
         }
     );
     assert_eq!(
         side("/h/.claude/todos/s1-agent-s1.json"),
-        Side::Todos {
+        SideFileKind::Todos {
             session: "s1".into(),
             agent: None
         }
     );
     assert_eq!(
         side("/h/.claude/tasks/s1/3.json"),
-        Side::Task {
+        SideFileKind::Task {
             session: "s1".into()
         }
     );
     assert_eq!(
         side("/h/.claude/projects/p/s1/subagents/agent-x.meta.json"),
-        Side::Meta {
+        SideFileKind::Meta {
             stem: "agent-x".into(),
             session: Some("s1".into())
         }
     );
     assert_eq!(
         side("/h/.claude/projects/p/s1/subagents/workflows/r/agent-y.meta.json"),
-        Side::Meta {
+        SideFileKind::Meta {
             stem: "agent-y".into(),
             session: Some("s1".into())
         }
     );
-    assert_eq!(side("/h/.claude/jobs/60eac085/state.json"), Side::JobState);
+    assert_eq!(
+        side("/h/.claude/jobs/60eac085/state.json"),
+        SideFileKind::JobState
+    );
     assert_eq!(
         side("/h/.claude/jobs/60eac085/timeline.jsonl"),
-        Side::JobTimeline
+        SideFileKind::JobTimeline
     );
     assert_eq!(
         side("/h/.claude/file-history/s1/abc@v2"),
-        Side::FileSnapshot {
+        SideFileKind::FileSnapshot {
             session: "s1".into(),
             name: "abc@v2".into()
         }
     );
     assert_eq!(
         side("/h/.claude/projects/p/s1/tool-results/toolu_1.txt"),
-        Side::ToolResult {
+        SideFileKind::ToolResult {
             session: "s1".into(),
             name: "toolu_1.txt".into()
         }
     );
-    assert_eq!(side("/h/.claude/plans/quiet-river.md"), Side::Plan);
-    assert_eq!(side("/h/.claude/projects/p/memory/MEMORY.md"), Side::Memory);
-    assert!(Side::from_path(Path::new("/h/.claude/projects/p/s1.jsonl")).is_none());
+    assert_eq!(side("/h/.claude/plans/quiet-river.md"), SideFileKind::Plan);
+    assert_eq!(
+        side("/h/.claude/projects/p/memory/MEMORY.md"),
+        SideFileKind::Memory
+    );
+    assert!(SideFileKind::from_path(Path::new("/h/.claude/projects/p/s1.jsonl")).is_none());
 }
 
 fn doc(path: &str, bytes: &[u8]) -> Output {
@@ -145,7 +151,13 @@ fn tool_results_and_file_snapshots_cite_their_bytes() {
 
 #[test]
 fn plans_and_memory_are_kept_with_a_reason() {
-    let step = run_document(&SideFile { side: Side::Plan }, b"# plan").unwrap();
+    let step = run_document(
+        &SideFile {
+            side: SideFileKind::Plan,
+        },
+        b"# plan",
+    )
+    .unwrap();
     assert!(step.output.events.is_empty());
     assert_eq!(step.counts.records, 1);
     assert_eq!(
@@ -157,7 +169,13 @@ fn plans_and_memory_are_kept_with_a_reason() {
         )]
     );
     assert!(step.counts.unreadable.is_empty());
-    let step = run_document(&SideFile { side: Side::Memory }, b"# memory").unwrap();
+    let step = run_document(
+        &SideFile {
+            side: SideFileKind::Memory,
+        },
+        b"# memory",
+    )
+    .unwrap();
     assert!(step.output.events.is_empty());
     assert_eq!(step.counts.records, 1);
     assert_eq!(
@@ -174,7 +192,7 @@ fn plans_and_memory_are_kept_with_a_reason() {
 fn malformed_json_is_refused_not_dropped() {
     let step = run_document(
         &SideFile {
-            side: Side::Task {
+            side: SideFileKind::Task {
                 session: "s1".into(),
             },
         },

@@ -38,7 +38,7 @@ pub use claude_home::{
     ClaudeHome, claude_assistant, claude_user, delete_index, install_empty_index,
 };
 #[cfg(feature = "archives")]
-pub use morrow::{Morrow, Set, morrow_dir, session, short};
+pub use morrow::{Morrow, MorrowSet, morrow_dir, session, short};
 #[cfg(target_os = "linux")]
 pub use process::ProcessExit;
 pub use process::{die_with_parent, spawn_daemon};

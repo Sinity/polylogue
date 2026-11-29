@@ -33,12 +33,12 @@ pub const LOCATIONS: &[&str] = &[".grok/sessions/*/*/chat_history.jsonl"];
 
 /// The session and working directory a history file belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Place {
+pub(crate) struct HistoryFilePlace {
     pub(crate) session: String,
     pub(crate) cwd: Option<String>,
 }
 
-impl Place {
+impl HistoryFilePlace {
     pub fn from_path(path: &Path) -> Option<Self> {
         if path.file_name()? != "chat_history.jsonl" {
             return None;
@@ -77,15 +77,15 @@ fn percent_decode(s: &str) -> String {
 
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
     let head = head.bytes;
-    Place::from_path(path).is_some() && first_key(head) == Some("type")
+    HistoryFilePlace::from_path(path).is_some() && first_key(head) == Some("type")
 }
 
 pub fn open(path: &Path) -> Option<Parse> {
-    Place::from_path(path).map(|place| Parse::Lines(Box::new(GrokCli { place })))
+    HistoryFilePlace::from_path(path).map(|place| Parse::Lines(Box::new(GrokCli { place })))
 }
 
 pub(crate) struct GrokCli {
-    pub(crate) place: Place,
+    pub(crate) place: HistoryFilePlace,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

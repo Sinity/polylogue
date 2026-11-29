@@ -1,6 +1,6 @@
 use super::*;
 use polylogue_model::bundle::fragments::{
-    TextCoverage, TextFragment, TextFragmentRecord, TextFragmentSource, TextSpanOrigin,
+    TextFragment, TextFragmentRange, TextFragmentRecord, TextFragmentSource, TextSpanOrigin,
 };
 use polylogue_model::{Reference, SpanUnit};
 
@@ -18,7 +18,7 @@ pub(crate) fn record(
             hash: version,
         },
         container: container.clone(),
-        coverage: TextCoverage {
+        coverage: TextFragmentRange {
             start,
             end,
             total_bytes: total,

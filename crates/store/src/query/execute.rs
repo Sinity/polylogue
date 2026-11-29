@@ -2,7 +2,7 @@
 use super::compile::{PageColumns, page_of};
 use super::{ColKind, Program};
 use crate::ResultExt as _;
-use crate::search::{SearchDriver, SnippetIndex, SnippetQuery, Within};
+use crate::search::{HitScope, SearchDriver, SnippetIndex, SnippetQuery};
 use crate::selection::{sql_value, values};
 use crate::{Reader, SqlValue, selection::SelectionError};
 use serde_json::Value;
@@ -704,9 +704,9 @@ pub fn snippets(
     if queries.is_empty() {
         return Ok(());
     }
-    let scope: fn(i64) -> Within = match program.unit {
-        polylogue_query::ast::Unit::Sessions => Within::Session,
-        polylogue_query::ast::Unit::Messages => Within::Message,
+    let scope: fn(i64) -> HitScope = match program.unit {
+        polylogue_query::ast::Unit::Sessions => HitScope::Session,
+        polylogue_query::ast::Unit::Messages => HitScope::Message,
         _ => return Ok(()),
     };
     let reuse = match &program.statements {

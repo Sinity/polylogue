@@ -275,9 +275,9 @@ fn through_pager(
     let mut input = BoldFirstLine {
         out,
         state: if format == polylogue_render::Format::Terminal && client.output.stdout_color() {
-            Bold::Before
+            FirstLineBold::Before
         } else {
-            Bold::Done
+            FirstLineBold::Done
         },
     };
     let mut code = answer.exit_code();
@@ -355,7 +355,7 @@ pub(crate) fn start_pager(
 }
 
 /// Where a stream is in bolding its first line.
-enum Bold {
+enum FirstLineBold {
     Before,
     Inside,
     Done,
@@ -365,7 +365,7 @@ enum Bold {
 /// [`polylogue_render::terminal::bold_first_line`] does for a whole text.
 struct BoldFirstLine<W> {
     out: W,
-    state: Bold,
+    state: FirstLineBold,
 }
 
 impl<W: Write> Write for BoldFirstLine<W> {
@@ -373,17 +373,17 @@ impl<W: Write> Write for BoldFirstLine<W> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        if let Bold::Before = self.state {
+        if let FirstLineBold::Before = self.state {
             self.out.write_all(b"\x1b[1m")?;
-            self.state = Bold::Inside;
+            self.state = FirstLineBold::Inside;
         }
-        if let Bold::Inside = self.state
+        if let FirstLineBold::Inside = self.state
             && let Some(end) = bytes.iter().position(|&b| b == b'\n')
         {
             self.out.write_all(&bytes[..end])?;
             self.out.write_all(b"\x1b[0m")?;
             self.out.write_all(&bytes[end..])?;
-            self.state = Bold::Done;
+            self.state = FirstLineBold::Done;
             return Ok(bytes.len());
         }
         self.out.write_all(bytes)?;

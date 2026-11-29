@@ -723,7 +723,7 @@ fn user_write_served_between_derive_commits() {
     .unwrap();
     let pause = sender.pause_user_dispatch_for_test(
         &object.id.to_string(),
-        crate::writer::DispatchPhase::BeforeParentCheck,
+        crate::writer::DispatchStage::BeforeParentCheck,
     );
     std::thread::scope(|scope| {
         let deriving = scope.spawn(|| sender.derive().unwrap());
@@ -994,7 +994,7 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    let run = super::fold::Run { conn: &index };
+    let run = super::ordered::OrderedSummaryDriver { conn: &index };
     let appended = run.session(pk, &super::Key(from.clone())).unwrap();
     assert_eq!(appended.read, 1);
     let whole = run.session(pk, &super::Key::start()).unwrap();
@@ -1118,7 +1118,7 @@ fn a_run_from_the_first_row_keeps_states_flat_in_the_rows() {
             |r| r.get(0),
         )
         .unwrap();
-    let run = super::fold::Run { conn: &index }
+    let run = super::ordered::OrderedSummaryDriver { conn: &index }
         .session(pk, &super::Key::start())
         .unwrap();
     assert!(run.read >= 2_000, "{}", run.read);
@@ -1160,7 +1160,7 @@ fn a_long_session_keeps_few_fold_states_and_no_large_end_state() {
         })
         .collect();
     let rows = 5_600;
-    let every = super::fold::EVERY;
+    let every = super::ordered::EVERY;
     // The end state is larger than the limit and was not kept.
     let largest = states.iter().map(|&(_, bytes)| bytes).max().unwrap();
     assert!(

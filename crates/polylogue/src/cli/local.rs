@@ -20,7 +20,7 @@ pub fn daemon(
     // `validate_local` has checked the arguments against their type.
     let arguments: arguments::Daemon =
         serde_json::from_value(v.request.arguments.clone()).unwrap_or_default();
-    let run = crate::daemon::server::Run {
+    let run = crate::daemon::server::DaemonRun {
         reads_sources: !arguments.no_sources,
         lifetime: if arguments.until_idle {
             polylogue_engine::Lifetime::UntilIdle
@@ -78,7 +78,7 @@ pub fn daemon(
 /// the boot is remembered as failed, so no way of stopping can skip either.
 #[derive(Debug, PartialEq, Eq)]
 enum DaemonEnd {
-    /// This process recorded a failed sync of the register. It comes first
+    /// This process recorded a failed sync of the archive. It comes first
     /// whatever else ended the run: a stop signal that arrives with the
     /// failure must not let the next start write again in this boot.
     StorageFailed(polylogue_store::storage_failure::StorageFailure),
@@ -104,10 +104,10 @@ enum DaemonEnd {
 
 impl DaemonEnd {
     fn of(
-        served: &Result<Option<polylogue_engine::RunSummary>, crate::daemon::server::Failed>,
+        served: &Result<Option<polylogue_engine::RunSummary>, crate::daemon::server::ServeFailure>,
         recorded: Option<polylogue_store::storage_failure::StorageFailure>,
     ) -> Self {
-        use crate::daemon::server::Failed;
+        use crate::daemon::server::ServeFailure;
         if let Some(failure) = recorded {
             return Self::StorageFailed(failure);
         }
@@ -140,8 +140,8 @@ impl DaemonEnd {
             _ => {}
         }
         match failed {
-            Failed::Run(_) => Self::Failed,
-            Failed::Start(error) => Self::StartFailed(match store {
+            ServeFailure::Run(_) => Self::Failed,
+            ServeFailure::Start(error) => Self::StartFailed(match store {
                 Some(store) => crate::protocol::store_failure(store).kind,
                 None => crate::protocol::failure(polylogue_model::Code::Io, error.to_string()).kind,
             }),

@@ -206,7 +206,7 @@ pub(crate) fn advancing(
     let mut accepted = BTreeMap::new();
     for mark in &proposed {
         if mark.at.index_instance != generation {
-            return Err(polylogue_model::Reason::SeenFromAnotherGeneration {}.into());
+            return Err(polylogue_model::Reason::SeenFromAnotherIndexInstance {}.into());
         }
         if !current.contains_key(&mark.target) {
             later_item(index, &mark.target, None, mark.item.as_deref())?;

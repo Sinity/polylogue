@@ -7,7 +7,7 @@ mod growing;
 use crate::FileCaptureWork;
 pub(crate) use growing::FrozenFile;
 use growing::GrowingFile;
-use polylogue_store::{FileFacts, capture_read::FileSnapshot};
+use polylogue_store::{FileFacts, source_read::FileSnapshot};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -40,7 +40,7 @@ pub(crate) fn read_source_range(
     start: u64,
     end: u64,
     expected: Option<FileFacts>,
-) -> io::Result<(Vec<u8>, polylogue_store::capture_read::FileSnapshot)> {
+) -> io::Result<(Vec<u8>, polylogue_store::source_read::FileSnapshot)> {
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
     let facts = FileFacts::of(&metadata);
@@ -239,13 +239,13 @@ pub(crate) fn read_after_growth<R: Read>(
 
 /// One imported blob, verified once and decoded forward. Only an incomplete
 /// record overlaps parser jobs; consuming a prefix releases that buffer.
-pub struct Imported {
+pub struct ImportedBlobReader {
     reader: Decoder,
     start: u64,
     pending: Vec<u8>,
 }
 
-impl std::fmt::Debug for Imported {
+impl std::fmt::Debug for ImportedBlobReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Imported")
             .field("start", &self.start)
@@ -287,7 +287,7 @@ impl Read for Decoder {
     }
 }
 
-impl Imported {
+impl ImportedBlobReader {
     /// A chain's stored bytes, opened when they are first read.
     pub fn from_chain(
         chain: polylogue_store::blobs::StoredChain,
@@ -337,8 +337,8 @@ impl Imported {
 /// capture read that read it.
 pub(crate) fn file_snapshot(
     metadata: &std::fs::Metadata,
-) -> std::io::Result<polylogue_store::capture_read::FileSnapshot> {
-    use polylogue_store::capture_read::{FileSnapshot, FileTime};
+) -> std::io::Result<polylogue_store::source_read::FileSnapshot> {
+    use polylogue_store::source_read::{FileSnapshot, FileTime};
     use std::os::unix::fs::MetadataExt;
     let time = |seconds, nanos: i64| -> std::io::Result<FileTime> {
         let nanos = u32::try_from(nanos)
