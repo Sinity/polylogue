@@ -370,7 +370,7 @@ proptest::proptest! {
         b in (proptest::option::of(proptest::num::i64::ANY), "[a-c]{0,3}", proptest::num::i64::ANY, -2i64..3),
     ) {
         let bytes = |(time, input, seq, position): &(Option<i64>, String, i64, i64)| {
-            session_order(*time, input, *seq, *position)
+            message_order_key(*time, input, *seq, *position)
         };
         let digest = |input: &str| blake3::hash(input.as_bytes()).as_bytes()[..16].to_vec();
         let fields = |(time, input, seq, position): &(Option<i64>, String, i64, i64)| {

@@ -18,7 +18,7 @@ pub(crate) struct FailureLog {
 }
 
 /// What a pass looked at, which decides what of the failing it can clear.
-pub(crate) struct Looked<'a> {
+pub(crate) struct PassScope<'a> {
     /// The files the pass planned to read: a file's failure that did not
     /// recur among them cleared. A file left alone (unchanged since it
     /// failed) clears nothing.
@@ -42,7 +42,7 @@ impl FailureLog {
     /// the clearing of failing conditions the pass looked at and did not
     /// meet again. A failure of one file or step is a warning; a whole
     /// turn's is an error.
-    pub(crate) fn pass_ended(&mut self, failures: &[Failure], looked: Looked<'_>) {
+    pub(crate) fn pass_ended(&mut self, failures: &[Failure], looked: PassScope<'_>) {
         let now: BTreeMap<Condition, &Failure> = failures
             .iter()
             .map(|failure| {

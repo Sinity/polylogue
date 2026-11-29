@@ -2,7 +2,7 @@
 //! as `examples/sources/claude-code*` and `examples/morrow/claude-code` show
 //! it.
 
-use super::{Activity, Body, Line, Part, changed_text};
+use super::{Activity, ActivityPart, Body, Line, changed_text};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -85,7 +85,7 @@ fn records(line: &Line<'_>) -> Vec<Value> {
                         .parts
                         .iter()
                         .map(|part| match part {
-                            Part::Text(text) => {
+                            ActivityPart::Text(text) => {
                                 let text = match line.change {
                                     Some(how) if !text_seen => changed_text(text, how),
                                     _ => text.clone(),
@@ -93,10 +93,10 @@ fn records(line: &Line<'_>) -> Vec<Value> {
                                 text_seen = true;
                                 json!({"type": "text", "text": text})
                             }
-                            Part::Thinking(text) => {
+                            ActivityPart::Thinking(text) => {
                                 json!({"type": "thinking", "thinking": text, "signature": "c2lnbmF0dXJl"})
                             }
-                            Part::Call { id, command } => json!({
+                            ActivityPart::Call { id, command } => json!({
                                 "type": "tool_use", "id": id, "name": "Bash",
                                 "input": {"command": command, "description": "Run a command"}
                             }),
@@ -108,7 +108,7 @@ fn records(line: &Line<'_>) -> Vec<Value> {
                         let calls = records
                             .iter()
                             .flat_map(|r| &r.parts)
-                            .any(|p| matches!(p, Part::Call { .. }));
+                            .any(|p| matches!(p, ActivityPart::Call { .. }));
                         if calls { "tool_use" } else { "end_turn" }
                     });
                     let value = with(

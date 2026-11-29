@@ -7,7 +7,7 @@ use crate::{InputKey, Observation};
 
 type Start = fn(&Archive) -> crate::Result<Arc<dyn Bytes>>;
 
-/// The byte home, started on an archive.
+/// The byte store, started on an archive.
 fn homes() -> [(&'static str, Start); 1] {
     [("segments", |archive| {
         Ok(Arc::new(Segments::start(archive)?))
@@ -58,7 +58,7 @@ fn after(archive: &Archive, position: Position) -> Vec<ArchiveRow> {
     let pool = crate::ReadPool::open(archive).unwrap();
     pool.reader()
         .unwrap()
-        .after(position, Followed::ALL)
+        .after(position, FollowedRows::ALL)
         .unwrap()
 }
 
@@ -185,7 +185,7 @@ fn a_repeated_request_id_answers_the_first_commit_and_writes_nothing() {
 fn accepted_deliveries_are_pending_until_their_commit() {
     let archive = crate::fixture::writer::WriterArchive::new();
     let sender = archive.writer.archive().clone();
-    let pause = sender.pause_user_dispatch_for_test("delivery-one", DispatchPhase::Owned);
+    let pause = sender.pause_user_dispatch_for_test("delivery-one", DispatchStage::Owned);
     let delivery = UserRequest {
         id: "delivery-one".into(),
         write: UserWrite::Deliver(polylogue_model::user::Delivery {

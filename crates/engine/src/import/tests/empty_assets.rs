@@ -2,7 +2,7 @@ use super::*;
 use polylogue_model::{BlobHash, MessageId};
 use polylogue_store::Batch;
 use polylogue_store::assets::{AssetMatch, AttachmentState, ObservedMember};
-use polylogue_store::capture_read::{RawRange, ReadRoute};
+use polylogue_store::source_read::{RawRange, ReadRoute};
 use polylogue_testkit::ClaudeHome;
 use std::io::{Read, Seek, SeekFrom, Write};
 

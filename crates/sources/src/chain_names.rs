@@ -21,7 +21,7 @@
 //!   target is stored that way too, so one lookup resolves any name.
 //!
 //! What a step needs from earlier steps of its chain it reads through
-//! [`EarlierRows`]: the store's rows of the chain, or [`Formed`], the rows
+//! [`EarlierRows`]: the store's rows of the chain, or [`ChainNames`], the rows
 //! settled earlier in the same run.
 
 /// Version of the rows this module produces.
@@ -122,7 +122,7 @@ impl EarlierRows for NoEarlierRows {
 
 /// The rows settled earlier in one run over a chain, in front of the rows
 /// the chain held before the run (`before`).
-pub struct Formed<B> {
+pub struct ChainNames<B> {
     pub before: B,
     responses: HashMap<(SessionId, String), MessageRow>,
     aliases: HashMap<MessageId, Option<MessageId>>,
@@ -136,7 +136,7 @@ pub struct Formed<B> {
     sessions: HashMap<MessageId, SessionId>,
 }
 
-impl<B: EarlierRows> Formed<B> {
+impl<B: EarlierRows> ChainNames<B> {
     pub fn new(before: B) -> Self {
         Self {
             before,
@@ -183,7 +183,7 @@ impl<B: EarlierRows> Formed<B> {
     }
 }
 
-impl<B: EarlierRows> EarlierRows for Formed<B> {
+impl<B: EarlierRows> EarlierRows for ChainNames<B> {
     type Error = B::Error;
     fn response(
         &mut self,
@@ -229,7 +229,7 @@ impl<B: EarlierRows> EarlierRows for Formed<B> {
 }
 
 /// A message given a new occurrence number in this step.
-pub struct Numbered {
+pub struct RenumberedMessage {
     name: String,
     written_at: u64,
     source_start: u64,
@@ -242,7 +242,7 @@ pub struct Numbered {
 pub fn settle<E>(
     out: &mut Output,
     earlier: &mut dyn EarlierRows<Error = E>,
-) -> Result<Vec<Numbered>, SettleError<E>> {
+) -> Result<Vec<RenumberedMessage>, SettleError<E>> {
     join(out, earlier)?;
     let written = number_content(out, earlier)?;
     let mut seen = std::collections::HashSet::new();
@@ -256,7 +256,7 @@ pub fn settle<E>(
 fn number_content<E>(
     out: &mut Output,
     earlier: &mut dyn EarlierRows<Error = E>,
-) -> Result<Vec<Numbered>, SettleError<E>> {
+) -> Result<Vec<RenumberedMessage>, SettleError<E>> {
     let mut next: HashMap<String, u64> = HashMap::new();
     let mut given: HashMap<MessageId, MessageId> = HashMap::new();
     let mut written = Vec::new();
@@ -274,7 +274,7 @@ fn number_content<E>(
         };
         let id = content_ids::numbered(row.message.id.origin().as_str(), &name, *number)
             .ok_or("a content name does not form an ID")?;
-        written.push(Numbered {
+        written.push(RenumberedMessage {
             name,
             written_at: position,
             source_start: row.offset,
@@ -397,7 +397,7 @@ fn rename_in<E>(
 /// One thing a step states, at the start of its record. Within one record
 /// its aliases come first, then its events, which follow what came before the
 /// record, then its messages.
-enum Stated {
+enum StatedThing {
     Message(usize),
     Alias(usize),
     Event(usize),
@@ -416,16 +416,16 @@ fn join<E>(
     out: &mut Output,
     earlier: &mut dyn EarlierRows<Error = E>,
 ) -> Result<(), SettleError<E>> {
-    let mut stated: Vec<(u64, u8, usize, Stated)> = Vec::new();
+    let mut stated: Vec<(u64, u8, usize, StatedThing)> = Vec::new();
     for (index, row) in out.messages.iter().enumerate() {
-        stated.push((row.offset, 2, index, Stated::Message(index)));
+        stated.push((row.offset, 2, index, StatedThing::Message(index)));
     }
     for (index, alias) in out.aliases.iter().enumerate() {
-        stated.push((alias.offset, 0, index, Stated::Alias(index)));
+        stated.push((alias.offset, 0, index, StatedThing::Alias(index)));
     }
     for (index, event) in out.events.iter().enumerate() {
         let start = event.range.map_or(u64::MAX, |(start, _)| start);
-        stated.push((start, 1, index, Stated::Event(index)));
+        stated.push((start, 1, index, StatedThing::Event(index)));
     }
     stated.sort_by_key(|(offset, order, index, _)| (*offset, *order, *index));
 
@@ -438,14 +438,14 @@ fn join<E>(
     let mut sessions: HashMap<MessageId, SessionId> = HashMap::new();
     for (_, _, _, item) in stated {
         match item {
-            Stated::Alias(index) => {
+            StatedThing::Alias(index) => {
                 let alias = &mut out.aliases[index];
                 if let Some(target) = alias.target.take() {
                     alias.target = resolve(&names, earlier, target)?;
                 }
                 names.insert(alias.name.clone(), alias.target.clone());
             }
-            Stated::Event(index) => {
+            StatedThing::Event(index) => {
                 let event = &mut out.events[index];
                 if let Some(after) = event.after.take() {
                     let resolved = resolve(&names, earlier, after.clone())?;
@@ -468,7 +468,7 @@ fn join<E>(
                     };
                 }
             }
-            Stated::Message(index) => {
+            StatedThing::Message(index) => {
                 let row = &mut out.messages[index];
                 if row.response.is_some()
                     && row.id_kind == polylogue_model::IdKind::Native

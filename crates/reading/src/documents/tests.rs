@@ -1,7 +1,7 @@
 use super::*;
 use crate::output;
 use polylogue_model::{BlobHash, Document, DocumentPurpose, DocumentRow, Output, read::*};
-use polylogue_render::pager::{PageBuilder, Push};
+use polylogue_render::pager::{PageBuilder, PagerPush};
 use polylogue_store::{ReadPool, StoreError, fixture::writer::WriterArchive};
 
 fn fixture() -> (WriterArchive, DocumentId) {
@@ -118,7 +118,7 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
             &mut |record, at, local| {
                 let value = item(record);
                 seen.push((value.clone(), at, local));
-                Ok(page.push_at(at, local.unwrap(), value).unwrap() != Push::Full)
+                Ok(page.push_at(at, local.unwrap(), value).unwrap() != PagerPush::Full)
             }
         )
         .unwrap()
@@ -202,7 +202,7 @@ fn document_after_and_before_seek_original_blocks_and_keep_full_item_digest_chec
                 &mut |record, at, local| {
                     assert_eq!(
                         page.push_at(at, local.unwrap(), item(record)).unwrap(),
-                        Push::Accepted
+                        PagerPush::Accepted
                     );
                     Ok(true)
                 }
@@ -274,7 +274,7 @@ fn document_block_decode_obeys_cancellation_and_generation_changes_between_items
                     assert_eq!(item(record), expected(&id, 0, "first"));
                     emitted += 1;
                     if reset {
-                        writer.archive.advance_generation_for_test().unwrap();
+                        writer.archive.advance_index_instance_for_test().unwrap();
                     } else {
                         cancellation.cancel();
                     }

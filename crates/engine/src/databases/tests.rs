@@ -93,13 +93,13 @@ fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() 
             format: "codex-database".into(),
             route: polylogue_model::Route::Live,
         },
-        source_read: crate::capture_read::SourceReadContext {
-            source: polylogue_store::capture_read::SourceSelector {
+        source_read: crate::source_read::SourceReadContext {
+            source: polylogue_store::source_read::SourceSelector {
                 origin: "codex-database".into(),
                 machine: "test-machine".into(),
                 path_bytes: db.as_os_str().as_encoded_bytes().to_vec(),
             },
-            route: polylogue_store::capture_read::ReadRoute::NativeCapture,
+            route: polylogue_store::source_read::ReadRoute::NativeCapture,
             facts: None,
             clock: polylogue_model::WallClock::fixed(jiff::Timestamp::from_millisecond(1).unwrap()),
         },
@@ -353,7 +353,7 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
     let mut discovering = Pass::default();
     let (deferred, changed) = engine
         .capture_databases(
-            &[collect::Found {
+            &[collect::FoundFile {
                 path: db.clone(),
                 origin,
             }],

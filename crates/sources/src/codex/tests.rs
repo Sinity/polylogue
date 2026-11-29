@@ -1,5 +1,5 @@
 use super::*;
-use crate::parse::{Step, run};
+use crate::parse::{ParseStep, run};
 use polylogue_model::{ErrorReason, UnknownReason};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -126,7 +126,7 @@ fn turn() -> Vec<Json> {
 
 /// Applies steps the way the writer does for one input: a row at the same
 /// offset replaces the earlier one.
-fn final_messages(steps: &[Step]) -> Vec<Message> {
+fn final_messages(steps: &[ParseStep]) -> Vec<Message> {
     let mut rows: BTreeMap<u64, Message> = BTreeMap::new();
     for step in &crate::chain_names::tests::settled(steps) {
         for row in &step.output.messages {
@@ -138,7 +138,7 @@ fn final_messages(steps: &[Step]) -> Vec<Message> {
 
 /// The events and links of steps, in a canonical order: the session facts
 /// written when a pass ends move with where the pass ends.
-fn facts(steps: &[&Step]) -> Vec<String> {
+fn facts(steps: &[&ParseStep]) -> Vec<String> {
     let mut facts: Vec<String> = steps
         .iter()
         .flat_map(|step| {
@@ -204,7 +204,7 @@ fn a_turn_becomes_one_message_per_item() {
     assert_eq!(session.tool_version.as_deref(), Some("0.160.0"));
 }
 
-fn readings(step: &Step) -> Vec<polylogue_model::UsageReport> {
+fn readings(step: &ParseStep) -> Vec<polylogue_model::UsageReport> {
     step.output
         .events
         .iter()
@@ -621,7 +621,7 @@ fn only_starting_a_subagent_states_a_spawn() {
         activity(6, "act_complete", Some("completed"), child),
         activity(7, "act_unspecified", None, PARENT),
     ];
-    let assert_activity = |steps: &[Step]| {
+    let assert_activity = |steps: &[ParseStep]| {
         let links = steps
             .iter()
             .flat_map(|step| &step.output.links)

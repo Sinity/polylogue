@@ -56,7 +56,7 @@ fn every_way_of_reading_gives_the_same_answer() {
             save_rows(&reader, ask(text)).unwrap()
         };
         let id = format!("kept-{n}");
-        w.fx.kept_result(&id, text, &kept.to_string()).unwrap();
+        w.fx.saved_result(&id, text, &kept.to_string()).unwrap();
         let read_back = q(&w, &format!("result:{id}"));
         assert_eq!(read_back["count"], whole["count"], "{text}");
         assert_eq!(identities(&read_back), expected, "{text}, kept");

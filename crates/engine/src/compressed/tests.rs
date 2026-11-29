@@ -7,7 +7,7 @@ impl Engine {
     /// Captures a rollout on this thread, as the pass does on a worker.
     pub(crate) fn capture_rollout(
         &mut self,
-        found: &collect::Found,
+        found: &collect::FoundFile,
         facts: FileFacts,
         pass: &mut Pass,
     ) -> Result<Option<Plan>, EngineError> {
@@ -825,11 +825,11 @@ fn a_moving_rollout_retries_after_other_queued_rollouts() {
     let dir = home.home.join(".codex/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let origin = polylogue_sources::origin::by_name("codex").unwrap();
-    let moving = collect::Found {
+    let moving = collect::FoundFile {
         path: dir.join("rollout-moving.jsonl"),
         origin,
     };
-    let other = collect::Found {
+    let other = collect::FoundFile {
         path: dir.join("rollout-other.jsonl"),
         origin,
     };
@@ -839,7 +839,7 @@ fn a_moving_rollout_retries_after_other_queued_rollouts() {
     std::fs::write(&moving.path, &moving_bytes).unwrap();
     std::fs::write(&other.path, &other_bytes).unwrap();
     let (mut engine, _lock) = engine(&home, 1 << 20);
-    let mut plan = |found: &collect::Found| {
+    let mut plan = |found: &collect::FoundFile| {
         let facts = FileFacts::of(&std::fs::metadata(&found.path).unwrap());
         let RolloutStep::Capture(capture) = engine
             .rollout_step(found, facts, pool::Priority::Bulk)

@@ -1,5 +1,5 @@
 use super::*;
-fn parse(bytes: &[u8]) -> Step {
+fn parse(bytes: &[u8]) -> ParseStep {
     crate::export::fixture::parse(&mut open(Path::new("traces.json")).unwrap(), bytes).unwrap()
 }
 use serde_json::json;

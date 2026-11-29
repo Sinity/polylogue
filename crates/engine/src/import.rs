@@ -3,7 +3,7 @@
 //! fixes the origins of its members before any bytes are committed.
 
 use super::*;
-use polylogue_model::chain::{ChainFacts, ChainState, ChainStatus, Due};
+use polylogue_model::chain::{ChainFacts, ChainState, ChainStatus, ParseNeed};
 use polylogue_sources::origin::Arrival;
 use polylogue_store::staging::StoredInput;
 use std::collections::BTreeSet;
@@ -250,7 +250,7 @@ impl Engine {
             let name = member.container_name();
             let authored_bytes = (origin.name == polylogue_sources::polylogue_bundle::ORIGIN)
                 .then(|| member.bytes.clone());
-            let mut captured = Captured {
+            let mut captured = StagedImport {
                 prepared: member.bytes,
                 member: None,
                 container: None,
@@ -301,7 +301,12 @@ impl Engine {
 
     fn store_import_group(
         &mut self,
-        items: Vec<(PathBuf, &'static OriginSpec, Option<FileFacts>, Captured)>,
+        items: Vec<(
+            PathBuf,
+            &'static OriginSpec,
+            Option<FileFacts>,
+            StagedImport,
+        )>,
         report: &mut ImportReport,
     ) -> Result<(BTreeSet<String>, Vec<StoredImport>), EngineError> {
         // Every explicit import reaches the writer, including stored bytes:
@@ -465,19 +470,20 @@ impl Engine {
         // The replay carries errors as text: a failed write is kept typed
         // beside it, so only the bundle's own bytes count against its chain.
         let mut restore_failed = None;
-        let replayed = authored::replay(stored.reader(Arc::clone(&self.blobs)), |entry| {
-            let outcome = entry.restore(&self.writer).map_err(|error| {
-                let text = error.to_string();
-                restore_failed = Some(error);
-                text
-            })?;
-            if outcome.repeat {
-                pass.authored.present += 1;
-            } else {
-                pass.authored.applied += 1;
-            }
-            Ok(())
-        });
+        let replayed =
+            authored::read_authored_log(stored.reader(Arc::clone(&self.blobs)), |entry| {
+                let outcome = entry.restore(&self.writer).map_err(|error| {
+                    let text = error.to_string();
+                    restore_failed = Some(error);
+                    text
+                })?;
+                if outcome.repeat {
+                    pass.authored.present += 1;
+                } else {
+                    pass.authored.applied += 1;
+                }
+                Ok(())
+            });
         if let Some(error) = restore_failed {
             return Err(error.into());
         }
@@ -493,7 +499,7 @@ impl Engine {
         report: &mut ImportReport,
     ) -> Result<(), EngineError> {
         let mut restore_failed = None;
-        let result = authored::replay(file, |entry| {
+        let result = authored::read_authored_log(file, |entry| {
             let outcome = entry.restore(&self.writer).map_err(|error| {
                 let text = error.to_string();
                 restore_failed = Some(error);
@@ -545,10 +551,10 @@ impl Engine {
             self.source_read_context(
                 path,
                 origin.name,
-                polylogue_store::capture_read::ReadRoute::ExplicitImport,
+                polylogue_store::source_read::ReadRoute::ExplicitImport,
             )
             .finish(
-                polylogue_store::capture_read::RawRange {
+                polylogue_store::source_read::RawRange {
                     start: 0,
                     end: size,
                 },
@@ -572,14 +578,14 @@ impl Engine {
         }
         let reader = self.import_reads.reader()?;
         let state = reader.chain_state(&input.id, stored.chain)?;
-        let due = polylogue_model::chain::due(&state, &import_chain_facts(origin, stored));
-        if due == Due::No {
+        let due = polylogue_model::chain::parse_need(&state, &import_chain_facts(origin, stored));
+        if due == ParseNeed::No {
             return Ok(None);
         }
         let parser = (origin.open)(path);
         // A line import interrupted at a record boundary goes on from there.
         let resume_from = match due {
-            Due::Extend { from }
+            ParseNeed::Extend { from }
                 if matches!(parser.as_ref(), Some(polylogue_sources::Parse::Lines(_)))
                     && (1..size).contains(&from) =>
             {
@@ -601,7 +607,7 @@ impl Engine {
             if matches!(parser, Some(polylogue_sources::Parse::Export(_))) {
                 pool::Bytes::Stored(Arc::new(chain))
             } else {
-                pool::Bytes::Import(Arc::new(Mutex::new(read::Imported::from_chain(
+                pool::Bytes::Import(Arc::new(Mutex::new(read::ImportedBlobReader::from_chain(
                     chain,
                     Arc::clone(&self.blobs),
                 ))))
@@ -741,7 +747,7 @@ fn unchanged(file: &std::fs::File, before: FileFacts, length: u64) -> std::io::R
 }
 
 /// A completed import: its bytes hashed and compressed into a private file.
-pub(crate) struct Captured {
+pub(crate) struct StagedImport {
     prepared: polylogue_store::staging::PreparedBytes,
     member: Option<polylogue_store::ImportMember>,
     container: Option<polylogue_store::InContainer>,

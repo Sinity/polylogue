@@ -141,7 +141,7 @@ fn record(row: AnnotationRow) -> Result<Annotation> {
             valid_until: row.valid_until.map(|at| decode_time(9, at)).transpose()?,
             links: Vec::new(),
         },
-        commit_seq: row.commit_number,
+        commit_number: row.commit_number,
     })
 }
 fn links(conn: &Connection, id: &str) -> Result<Vec<AnnotationLink>> {
@@ -343,7 +343,7 @@ fn target(revision: &RevisionReference) -> Target {
 
 /// Stores facts with their links and slots and brings `annotation_current` up to
 /// date for every root they can affect. The caller owns the transaction,
-/// including its write counter. An exact repeat of a stored fact changes
+/// including its commit number. An exact repeat of a stored fact changes
 /// nothing; a different fact under a stored ID is refused.
 pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: i64) -> Result<()> {
     if counter < 0 {
@@ -478,12 +478,12 @@ fn check_read() -> Result<()> {
 /// records written by a time.
 pub(crate) struct StoredLinks<'a> {
     conn: &'a Connection,
-    until: Option<Until>,
+    until: Option<UntilBound>,
     through: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
-struct Until {
+struct UntilBound {
     millis: i64,
     inclusive: bool,
 }
@@ -507,7 +507,7 @@ impl<'a> StoredLinks<'a> {
             polylogue_model::read::AnnotationAt::Time(until) => Self::as_of(conn, until),
         }
     }
-    /// Facts accepted through one local archive write counter.
+    /// Facts accepted through one local archive commit number.
     pub(crate) fn at_commit(conn: &'a Connection, through: i64) -> Result<Self> {
         Ok(Self {
             through: Some(through),
@@ -520,7 +520,7 @@ impl<'a> StoredLinks<'a> {
     /// Records written at or before `until`, by the writer's clock.
     pub(crate) fn as_of(conn: &'a Connection, until: Timestamp) -> Result<Self> {
         Ok(Self {
-            until: Some(Until {
+            until: Some(UntilBound {
                 millis: until.unix_ms(),
                 inclusive: true,
             }),
@@ -530,7 +530,7 @@ impl<'a> StoredLinks<'a> {
     /// Records written strictly before `until`.
     pub(crate) fn before(conn: &'a Connection, until: Timestamp) -> Result<Self> {
         Ok(Self {
-            until: Some(Until {
+            until: Some(UntilBound {
                 millis: until.unix_ms(),
                 inclusive: false,
             }),
@@ -540,11 +540,11 @@ impl<'a> StoredLinks<'a> {
     fn in_view(&self, created_at: Option<i64>) -> bool {
         match self.until {
             None => true,
-            Some(Until {
+            Some(UntilBound {
                 millis,
                 inclusive: true,
             }) => created_at.is_some_and(|at| at <= millis),
-            Some(Until {
+            Some(UntilBound {
                 millis,
                 inclusive: false,
             }) => created_at.is_some_and(|at| at < millis),

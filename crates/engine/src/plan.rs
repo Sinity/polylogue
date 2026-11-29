@@ -1,7 +1,7 @@
 //! What the loop knows about each input between passes, and one input's
 //! work in a pass.
 
-use crate::pool::{self, Done, Job, Priority};
+use crate::pool::{self, Job, JobResult, Priority};
 use polylogue_model::Json;
 use polylogue_sources::OriginSpec;
 use polylogue_store::{Batch, Change, FileFacts, InputKey, LatestChain, Observation};
@@ -77,12 +77,12 @@ impl InputState {
 
 /// What a watched input's stored chain needs, judged from its committed
 /// parse state ([`polylogue_model::chain::due`]).
-pub(crate) fn chain_due(
+pub(crate) fn chain_parse_need(
     origin: &OriginSpec,
     stored: u64,
     latest: &LatestChain,
-) -> polylogue_model::chain::Due {
-    polylogue_model::chain::due(
+) -> polylogue_model::chain::ParseNeed {
+    polylogue_model::chain::parse_need(
         &latest.state,
         &polylogue_model::chain::ChainFacts {
             stored,
@@ -145,7 +145,7 @@ pub(crate) struct Plan {
     pub(crate) read_to: u64,
     /// How the file's new bytes are recorded as read, for a task that
     /// stores them on a worker (an export's file).
-    pub(crate) source_read: Option<crate::capture_read::SourceReadContext>,
+    pub(crate) source_read: Option<crate::source_read::SourceReadContext>,
 }
 
 impl Plan {
@@ -272,7 +272,7 @@ impl Plan {
         }
     }
 
-    pub(crate) fn apply(&mut self, d: Done, parsed: bool) {
+    pub(crate) fn apply(&mut self, d: JobResult, parsed: bool) {
         if let Some(file) = d.frozen_file {
             self.frozen_file = Some(file);
         }

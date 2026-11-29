@@ -10,7 +10,7 @@ use super::*;
 use polylogue_model::hex;
 pub use polylogue_store::python_polylogue::vectors::request_address as address;
 use polylogue_store::python_polylogue::vectors::{Layout, VectorStore};
-use polylogue_store::vectors::{Restored, StoredVector};
+use polylogue_store::vectors::{StoredVector, VectorRestoreOutcome};
 use std::collections::{BTreeSet, HashMap};
 use unicode_normalization::UnicodeNormalization;
 
@@ -81,13 +81,13 @@ fn embedding_key(model: &str, dims: usize) -> Option<String> {
 }
 
 impl PythonImportReport {
-    fn tally(&mut self, class: &str, outcome: &Restored, row: &str) {
+    fn tally(&mut self, class: &str, outcome: &VectorRestoreOutcome, row: &str) {
         let count = self.classes.entry(class.to_owned()).or_default();
         count.found += 1;
         match outcome {
-            Restored::Stored => count.stored += 1,
-            Restored::Present => count.present += 1,
-            Restored::Refused(reason) => {
+            VectorRestoreOutcome::Stored => count.stored += 1,
+            VectorRestoreOutcome::Present => count.present += 1,
+            VectorRestoreOutcome::Refused(reason) => {
                 count.refused += 1;
                 self.refused.push(RefusedRow {
                     class: class.to_owned(),
@@ -163,11 +163,13 @@ impl Engine {
                 keys.insert(identity.model.clone(), key);
             }
         }
-        let by_address: HashMap<[u8; 32], &polylogue_store::python_polylogue::vectors::Addressed> =
-            identities
-                .iter()
-                .map(|identity| (identity.address, identity))
-                .collect();
+        let by_address: HashMap<
+            [u8; 32],
+            &polylogue_store::python_polylogue::vectors::VectorAddress,
+        > = identities
+            .iter()
+            .map(|identity| (identity.address, identity))
+            .collect();
 
         // Every prose text here, by the address its embedding request would
         // have had under each model the store holds.

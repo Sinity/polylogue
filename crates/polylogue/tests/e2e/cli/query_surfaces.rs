@@ -333,7 +333,7 @@ fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
     }
 }
 
-fn same_question(actual: &str, expected: &str) {
+fn same_query(actual: &str, expected: &str) {
     let catalog = polylogue_query::catalog::catalog(&[]);
     let identity = |text: &str| {
         let query = query_language::parse::parse(text, &catalog).unwrap();
@@ -381,7 +381,7 @@ fn every_surface_preserves_query_words_unit_corrections_and_closed_sets() {
             let Some(command_surface::Suggestion::Query(corrected)) = failure.suggestion() else {
                 panic!("missing typed correction: {failure:?}");
             };
-            same_question(corrected, expected);
+            same_query(corrected, expected);
             let found = surface_answer(&env, &mut mcp, surface, corrected);
             assert_eq!(found.exit_code(), 1, "{surface} {corrected}: {found:?}");
             assert_eq!(listing(found.value().unwrap().clone())["count"], 0);
@@ -508,7 +508,7 @@ fn a_degraded_answer_keeps_its_outcome_and_notes_on_every_surface() {
 
 #[test]
 fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
-    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
     let env = crate::Fixture::new(
         &morrow.root,
         &morrow.home,

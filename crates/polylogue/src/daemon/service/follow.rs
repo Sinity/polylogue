@@ -19,7 +19,7 @@ pub(crate) fn run(
     output: &mut dyn std::io::Write,
 ) -> Result<Marks, Failure> {
     let d = call.daemon;
-    let interests = polylogue_store::completion::Committed {
+    let interests = polylogue_store::completion::CommittedParts {
         content: true,
         authored: true,
         query_records: false,
@@ -28,7 +28,7 @@ pub(crate) fn run(
     // waiting for the next commit at once.
     let commits = super::wait::Commits::of(d.writes.completion_commits_with_wake(interests, || {}));
     let mut marks = marks.unwrap_or_default();
-    // The index write counter of the last look; before the first look every
+    // The index commit number of the last look; before the first look every
     // selected session is looked at.
     let mut looked: Option<i64> = None;
     loop {
@@ -111,9 +111,9 @@ fn select(
         return Ok(vec![session.to_string()]);
     }
     let fields = ["id".to_owned()];
-    let ask = crate::daemon::query::Ask {
+    let ask = crate::daemon::query::QueryRequest {
         fields: &fields,
-        ..crate::daemon::query::Ask::new(query, Arc::clone(operation))
+        ..crate::daemon::query::QueryRequest::new(query, Arc::clone(operation))
     };
     let mut options = crate::daemon::query::options(reader, &ask, 0)?;
     options.clock = query_language::time::Clock::new(
@@ -134,7 +134,7 @@ fn select(
             }
             Ok(std::ops::ControlFlow::Continue(()))
         })?;
-        Ok(polylogue_reading::execution::Completed {
+        Ok(polylogue_reading::execution::InvocationResult {
             count: Some(out.len() as u64),
             exact: prepared.program().incomplete.is_empty(),
             value: out,

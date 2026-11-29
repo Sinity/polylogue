@@ -22,7 +22,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "pass.admit",
     "pool.chain_reply",
     "read.annotation_validity",
-    "read.chains_behind_index",
+    "read.pending_chains",
     "read.query",
     "read.source_range",
     "read.watched_inputs",
@@ -45,8 +45,8 @@ pub const DECLARED_POINTS: &[&str] = &[
     "write.coverage",
     "write.index_commit",
     "write.input",
-    "write.register_sync",
-    "write.replay_rows",
+    "write.archive_sync",
+    "write.catch_up_rows",
     "write.user",
 ];
 
@@ -117,16 +117,16 @@ mod armed {
     /// observed).
     pub fn clear() {
         POINTS.locked().clear();
-        *HOLD.locked() = Hold::default();
+        *HOLD.locked() = FaultHold::default();
         RECORDED.locked().clear();
     }
 
     #[derive(Default)]
-    struct Hold {
+    struct FaultHold {
         held: bool,
         released: bool,
     }
-    static HOLD: Mutex<Hold> = Mutex::new(Hold {
+    static HOLD: Mutex<FaultHold> = Mutex::new(FaultHold {
         held: false,
         released: false,
     });

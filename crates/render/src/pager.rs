@@ -26,7 +26,7 @@ impl std::fmt::Display for PageError {
 }
 impl std::error::Error for PageError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Push {
+pub enum PagerPush {
     Accepted,
     Full,
 }
@@ -96,7 +96,7 @@ impl PageBuilder {
         selection: SelectionLocator,
         ordinal: u64,
         item: ReadItem,
-    ) -> Result<Push, PageError> {
+    ) -> Result<PagerPush, PageError> {
         if self.next.is_some() {
             return Err(PageError::AlreadyFull);
         }
@@ -108,7 +108,7 @@ impl PageBuilder {
                 return Err(PageError::InvalidPosition);
             }
             if ordinal < start.item {
-                return Ok(Push::Accepted);
+                return Ok(PagerPush::Accepted);
             }
             if ordinal > start.item {
                 return Err(PageError::InvalidPosition);
@@ -131,11 +131,11 @@ impl PageBuilder {
         if from == 0 && self.fits_whole(&encoded, cost) {
             self.accept(item, encoded.len(), cost, position);
             self.start = None;
-            return Ok(Push::Accepted);
+            return Ok(PagerPush::Accepted);
         }
         if !self.items.is_empty() {
             self.stop(position);
-            return Ok(Push::Full);
+            return Ok(PagerPush::Full);
         }
         let text = String::from_utf8(encoded).expect("JSON is UTF-8");
         let total = text.chars().count();
@@ -165,9 +165,9 @@ impl PageBuilder {
                 character: lo as u64,
                 ..position
             });
-            Ok(Push::Full)
+            Ok(PagerPush::Full)
         } else {
-            Ok(Push::Accepted)
+            Ok(PagerPush::Accepted)
         }
     }
     fn push_before(
@@ -175,7 +175,7 @@ impl PageBuilder {
         selection: SelectionLocator,
         ordinal: u64,
         item: ReadItem,
-    ) -> Result<Push, PageError> {
+    ) -> Result<PagerPush, PageError> {
         if self.previous_input.is_some_and(|last| {
             backward_order(selection, ordinal) >= backward_order(last.0, last.1)
         }) {
@@ -206,7 +206,7 @@ impl PageBuilder {
         self.start = None;
         self.previous_input = Some((selection, ordinal));
         if until == 0 {
-            return Ok(Push::Accepted);
+            return Ok(PagerPush::Accepted);
         }
         let position = ItemPlace {
             selection,
@@ -217,11 +217,11 @@ impl PageBuilder {
         let cost = item_cost(&item, &encoded);
         if until == total && self.fits_whole(&encoded, cost) {
             self.accept(item, encoded.len(), cost, position);
-            return Ok(Push::Accepted);
+            return Ok(PagerPush::Accepted);
         }
         if !self.items.is_empty() {
             self.stop(*self.first_position().expect("accepted item boundary"));
-            return Ok(Push::Full);
+            return Ok(PagerPush::Full);
         }
         let text = String::from_utf8(encoded).expect("JSON is UTF-8");
         let boundaries = char_boundaries(&text);
@@ -249,9 +249,9 @@ impl PageBuilder {
         self.accept_fragment(fragment, lower)?;
         if lo < until {
             self.stop(lower);
-            Ok(Push::Full)
+            Ok(PagerPush::Full)
         } else {
-            Ok(Push::Accepted)
+            Ok(PagerPush::Accepted)
         }
     }
     /// Whether a whole item of this encoding and token cost still fits.

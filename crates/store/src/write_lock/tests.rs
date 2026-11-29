@@ -41,7 +41,7 @@ fn readers_start_and_see_a_commit_while_its_log_syncs() {
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let mut conn = crate::archive::open_archive_writer(&archive, ArchiveSchema::Authored).unwrap();
     let paths = archive.paths.clone();
-    crate::fault::arm("write.register_sync", "", crate::fault::Action::Hold, 0, 1);
+    crate::fault::arm("write.archive_sync", "", crate::fault::Action::Hold, 0, 1);
     let committer = std::thread::spawn(move || {
         let tx = conn.transaction().unwrap();
         tx.execute(

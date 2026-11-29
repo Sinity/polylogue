@@ -11,11 +11,11 @@ pub const WHOLE_FILES: u64 = 64 << 20;
 pub struct Schedule {
     /// The most one job of the engine reads.
     pub chunk: u64,
-    pub steps: Vec<Step>,
+    pub steps: Vec<ScheduleStep>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
+pub enum ScheduleStep {
     /// Appends the file's bytes from where the last write ended up to `end`.
     Write { file: usize, end: usize },
     /// Runs the engine until nothing is due.
@@ -30,15 +30,15 @@ pub enum Step {
 impl Schedule {
     /// Every file written whole, in order, then stored once.
     pub fn whole(files: &[File]) -> Self {
-        let mut steps: Vec<Step> = files
+        let mut steps: Vec<ScheduleStep> = files
             .iter()
             .enumerate()
-            .map(|(file, f)| Step::Write {
+            .map(|(file, f)| ScheduleStep::Write {
                 file,
                 end: f.bytes.len(),
             })
             .collect();
-        steps.push(Step::Store);
+        steps.push(ScheduleStep::Store);
         Self {
             chunk: WHOLE_FILES,
             steps,
@@ -59,7 +59,7 @@ impl ClaudeHome {
         let mut engine = Some(self.engine(schedule.chunk));
         for step in &schedule.steps {
             match *step {
-                Step::Write { file, end } => {
+                ScheduleStep::Write { file, end } => {
                     let f = &files[file];
                     let path = self.path_of(f);
                     std::fs::create_dir_all(path.parent().expect("a source directory")).unwrap();
@@ -72,15 +72,15 @@ impl ClaudeHome {
                         .unwrap();
                     written[file] = end;
                 }
-                Step::Store => {
+                ScheduleStep::Store => {
                     let (engine, _) = engine.as_mut().expect("an engine");
                     store_pass(engine);
                 }
-                Step::Restart => {
+                ScheduleStep::Restart => {
                     drop(engine.take());
                     engine = Some(self.engine(schedule.chunk));
                 }
-                Step::Rebuild => {
+                ScheduleStep::Rebuild => {
                     drop(engine.take());
                     delete_index(&self.root);
                     let (mut e, lock) = self.engine(schedule.chunk);

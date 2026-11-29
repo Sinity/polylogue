@@ -102,7 +102,7 @@ fn span_and_parties_match_a_hand_computed_session() {
     );
     assert_eq!(
         (
-            <crate::summary::span::SessionSpan as crate::summary::fold::Fold>::VERSION,
+            <crate::summary::span::SessionSpan as crate::summary::ordered::OrderedSummary>::VERSION,
             serde_json::to_value(&span).unwrap()
         ),
         (
@@ -718,7 +718,7 @@ fn a_stored_prefix_changes_shape_only_with_a_new_rule_version() {
     };
     assert_eq!(
         (
-            <crate::summary::span::SessionSpan as crate::summary::fold::Fold>::VERSION,
+            <crate::summary::span::SessionSpan as crate::summary::ordered::OrderedSummary>::VERSION,
             serde_json::to_value(&prefix).unwrap()
         ),
         (

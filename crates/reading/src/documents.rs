@@ -1,6 +1,6 @@
 //! Page presentation seeks original document blocks without making a partial
 //! stored Document. Full record transfer keeps the strict record adapter.
-use super::{Emit, Error, attachment_facts, layout_facts};
+use super::{EmitRecord, Error, attachment_facts, layout_facts};
 use polylogue_model::{
     Block, DocumentId,
     read::{
@@ -34,7 +34,7 @@ fn emit_items(
     items: Vec<ReadItem>,
     start: Option<ItemPlace>,
     layout: &layout_facts::Layout<'_>,
-    emit: &mut Emit<'_>,
+    emit: &mut EmitRecord<'_>,
 ) -> Result<bool, Error> {
     let at = position(row, ordinal);
     let page_start = start.filter(|start| start.selection == at);
@@ -124,7 +124,7 @@ pub(super) fn visit(
     row: u64,
     start: Option<ItemPlace>,
     layout: &layout_facts::Layout<'_>,
-    emit: &mut Emit<'_>,
+    emit: &mut EmitRecord<'_>,
 ) -> Result<bool, Error> {
     still_wanted(reader)?;
     let selected = reader

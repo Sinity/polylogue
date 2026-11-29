@@ -2,7 +2,7 @@
 //! attachment's bytes. Its next pages are `rows` calls carrying the same
 //! step with the next cursor, so a reading continues in the grammar it
 //! started in.
-use super::{Given, RowRule, Selection, StepDone, Verb};
+use super::{LineSubject, RowRule, Selection, StepDone, Verb};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
@@ -12,7 +12,7 @@ use crate::protocol::steps::ReadStep;
 use command_surface::{Answer, Deadline, RunnableRequest};
 use polylogue_model::read::{Format, HeaderKind, ReadBudget, ReadFooter, ReadPage, ReadyCall};
 use polylogue_model::{Reason, Reference};
-use polylogue_reading::{AttachmentPlace, Compile, Error, ReadRequest, ReadServices};
+use polylogue_reading::{AttachmentPlace, CompileInput, Error, ReadRequest, ReadServices};
 use polylogue_store::{Reader, WriterSender};
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ impl Verb for Read {
         if step.follow {
             return Err(Reason::FollowStreams {}.into());
         }
-        if let Given::Reference(Reference::Attachment {
+        if let LineSubject::Reference(Reference::Attachment {
             message,
             block,
             attachment,
@@ -268,7 +268,7 @@ fn record_seen(
     invocation: &polylogue_reading::operation::Invocation,
     marks: Vec<polylogue_model::user::SeenMark>,
 ) {
-    use polylogue_store::writer::Queued;
+    use polylogue_store::writer::SubmitOutcome;
     if marks.is_empty() {
         return;
     }
@@ -279,8 +279,10 @@ fn record_seen(
     );
     match writes.archive().try_submit(request) {
         // A dropped receiver leaves commit ownership with the writer, which records a failure.
-        Ok(Queued::Committing(_)) => {}
-        Ok(Queued::Full(_)) => polylogue_store::log!(warning, "seen marks: writer queue is full"),
+        Ok(SubmitOutcome::Committing(_)) => {}
+        Ok(SubmitOutcome::Full(_)) => {
+            polylogue_store::log!(warning, "seen marks: writer queue is full")
+        }
         Err(error) => polylogue_store::log!(error, "seen marks: {error}"),
     }
 }
@@ -411,7 +413,7 @@ impl ReadServices for LineReads<'_> {
         reader: &Reader<'_>,
         operation: &Arc<polylogue_reading::operation::Context>,
         target: &str,
-        run: impl FnOnce(Compile<'_>) -> Result<T, Error>,
+        run: impl FnOnce(CompileInput<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         ReadServices::compiled(self.daemon, reader, operation, target, run)
     }

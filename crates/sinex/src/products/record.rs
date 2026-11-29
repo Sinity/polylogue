@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 /// The parser reading and exact source chain that produced a fact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Reading {
+pub struct ParseSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,7 +27,7 @@ pub struct Reading {
     pub failure: Option<polylogue_model::ChainFailure>,
 }
 
-impl Reading {
+impl ParseSource {
     pub fn from_step(
         input: &polylogue_store::InputKey,
         chain: i64,
@@ -86,7 +86,7 @@ pub struct Material {
 pub enum Product {
     /// Reconstructible native eligibility, without a copied local model value.
     Interpreted {
-        reading: Reading,
+        reading: ParseSource,
         record: SourceRecord,
     },
 
@@ -96,11 +96,11 @@ pub enum Product {
     },
     Blob(Material),
     Session {
-        reading: Reading,
+        reading: ParseSource,
         facts: Session,
     },
     Message {
-        reading: Reading,
+        reading: ParseSource,
         facts: Box<MessageRow>,
         order: Option<u64>,
         projection: Option<polylogue_model::bundle::ShownBlocks>,
@@ -113,45 +113,45 @@ pub enum Product {
             Option<Vec<polylogue_model::attachment_binding::AttachmentBinding>>,
     },
     ToolCall {
-        reading: Reading,
+        reading: ParseSource,
         facts: Box<ToolCall>,
     },
     Document {
-        reading: Reading,
+        reading: ParseSource,
         facts: DocumentRow,
     },
     Fragment {
-        reading: Reading,
+        reading: ParseSource,
         facts: Box<polylogue_model::batch::FragmentRow>,
     },
     Event {
         id: String,
-        reading: Reading,
+        reading: ParseSource,
         facts: Event,
         imported: Option<polylogue_model::bundle::ImportedEventIdentity>,
     },
     Link {
-        reading: Reading,
+        reading: ParseSource,
         facts: Link,
     },
     PrefixCopy {
-        reading: Reading,
+        reading: ParseSource,
         facts: polylogue_model::PrefixCopy,
     },
     PrefixMember {
-        reading: Reading,
+        reading: ParseSource,
         facts: polylogue_model::PrefixMember,
     },
     Background {
-        reading: Reading,
+        reading: ParseSource,
         facts: BackgroundUpdate,
     },
     Repository {
-        reading: Reading,
+        reading: ParseSource,
         facts: RepoLookup,
     },
     ParseProgress {
-        reading: Reading,
+        reading: ParseSource,
         counts: RecordCounts,
     },
     Query {
@@ -171,11 +171,11 @@ pub enum Product {
         fact: polylogue_model::annotation::AnnotationFact,
         import: Option<polylogue_model::authored::ImportAttribution>,
     },
-    Coverage(polylogue_model::capture::Coverage),
+    Coverage(polylogue_model::capture::FileWalk),
 }
 
 impl Product {
-    pub fn reading(&self) -> Option<&Reading> {
+    pub fn reading(&self) -> Option<&ParseSource> {
         match self {
             Self::Interpreted { reading, .. }
             | Self::Session { reading, .. }
@@ -373,7 +373,7 @@ pub fn parse(
         ));
     }
     step.validate_export()?;
-    let reading = Reading::from_step(input, chain, source_length, step);
+    let reading = ParseSource::from_step(input, chain, source_length, step);
     let mut products = Vec::new();
     products.extend(output.sessions.into_iter().map(|facts| Product::Session {
         reading: reading.clone(),

@@ -120,7 +120,7 @@ pub(crate) fn sync_at_start(paths: &HomePaths, schema: ArchiveSchema) -> Result<
 }
 
 fn sync_log(log: &Path) -> Result<()> {
-    crate::fault::check("write.register_sync", "")?;
+    crate::fault::check("write.archive_sync", "")?;
     File::open(log)?.sync_data()?;
     Ok(())
 }

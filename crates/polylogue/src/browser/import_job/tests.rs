@@ -27,10 +27,10 @@ fn a_start_names_a_provider_with_a_conversation_list_and_an_optional_date() {
     assert_eq!(new_job("grok", None).unwrap().since, None);
     assert_eq!(
         new_job("gemini", None).unwrap_err(),
-        Refused(polylogue_model::Code::UnsupportedProvider)
+        ChatActionRefusal(polylogue_model::Code::UnsupportedProvider)
     );
     assert_eq!(
         new_job("chatgpt", Some("last week")).unwrap_err(),
-        Refused(polylogue_model::Code::SinceIsADateOrTime)
+        ChatActionRefusal(polylogue_model::Code::SinceIsADateOrTime)
     );
 }

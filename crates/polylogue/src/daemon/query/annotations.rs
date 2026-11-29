@@ -1,7 +1,7 @@
 //! Annotations read through the single query backend for briefings, resume and
 //! signal definitions. Every caller sees the same current revisions and visibility.
 
-use super::{Ask, run};
+use super::{QueryRequest, run};
 use polylogue_model::{Reference, RevisionReference, annotation::Annotation};
 use polylogue_store::{Reader, StoreError};
 
@@ -59,9 +59,9 @@ pub(crate) fn ids(
 ) -> Result<Vec<RevisionReference>, StoreError> {
     let text = text(conditions);
     let fields = FIELDS.map(str::to_owned);
-    let ask = Ask {
+    let ask = QueryRequest {
         fields: &fields,
-        ..Ask::new(&text, std::sync::Arc::clone(context))
+        ..QueryRequest::new(&text, std::sync::Arc::clone(context))
     };
     let mut ids = Vec::new();
     (|| -> Result<(), crate::daemon::Failure> {
@@ -90,9 +90,9 @@ fn page(
     let fields = FIELDS.map(str::to_owned);
     run(
         reader,
-        Ask {
+        QueryRequest {
             fields: &fields,
-            ..Ask::new(text, std::sync::Arc::clone(context))
+            ..QueryRequest::new(text, std::sync::Arc::clone(context))
         },
     )
     .and_then(|answer| answer.value.into_rows())

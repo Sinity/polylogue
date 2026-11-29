@@ -242,7 +242,7 @@ impl Worker {
 
     fn finish(&self, fence: &Fence) -> Result<()> {
         // Walk the prefix present at the writer's boundary. New work above
-        // `through`, or requeued behind this cursor, belongs to later upkeep.
+        // `through`, or requeued behind this cursor, belongs to later catch-up.
         let mut after = FIRST_SEARCH_KEY;
         while let Some(next) = self.batch(after, fence.through)? {
             after = next;
@@ -273,9 +273,9 @@ impl Worker {
         self.stop.check()?;
         let written = crate::text_rows::write_file_entries(file, index, entries)?;
         self.queue
-            .ask(|reply| Msg::SearchSettle(Box::new(written), reply))?;
+            .ask(|reply| IndexWriterMessage::SearchSettle(Box::new(written), reply))?;
         // A later commit that overtook this read leaves its queue row for
-        // ordinary upkeep. It cannot keep the older request here.
+        // ordinary catch-up. It cannot keep the older request here.
         Ok(Some(last))
     }
 }

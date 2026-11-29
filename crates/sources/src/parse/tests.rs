@@ -143,7 +143,7 @@ fn a_damaged_capture_log_keeps_the_captures_around_it_and_reports_the_damage() {
         frame.extend(body);
         frame
     };
-    let unreadable = |step: &Step| step.counts.unreadable.clone();
+    let unreadable = |step: &ParseStep| step.counts.unreadable.clone();
     let reason = |text: &str| {
         [(format!("capture: invalid capture log: {text}"), 1)]
             .into_iter()

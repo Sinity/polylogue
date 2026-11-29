@@ -1,8 +1,8 @@
 //! Relational stage boundaries. Logical output names are independent of SQL slots.
 use super::*;
-use polylogue_query::bound::{RelationCondition, RelationLeaf, RelationTest, StageBinding};
+use polylogue_query::bound::{RelationCondition, RelationLeaf, RelationTest, TransformBinding};
 use polylogue_query::filter::Filter;
-use polylogue_query::stages::{Stage, StageKind};
+use polylogue_query::transform_spans::{TransformSpan, TransformSpanKind};
 
 mod order;
 
@@ -64,7 +64,7 @@ impl Relation {
                 match column.kind {
                     ColKind::DurationSeconds => format!("({sql}) * 1000.0"),
                     ColKind::Time if self.program.time_text_columns.contains(name) => {
-                        format!("pl_kept_time({sql})")
+                        format!("pl_saved_time({sql})")
                     }
                     _ => sql,
                 },
@@ -187,9 +187,9 @@ pub(super) fn as_of_unavailable() -> QueryError {
 impl<'a> Compiler<'a> {
     pub(super) fn program_with(
         self,
-        bound: &Bound,
+        bound: &QueryBinding,
         preset: Option<MatchRel>,
-        reading: Reading,
+        reading: RowPurpose,
     ) -> Result<Program, QueryError> {
         let query = &bound.query;
         let Some(selection) = &bound.selection else {
@@ -214,7 +214,7 @@ impl<'a> Compiler<'a> {
         let mut compiler = self.nested(self.text);
         let unit_stages = &query.transforms[selection.stages_from.min(first)..first];
         // The stages read the selection's rows whole.
-        let reading = Reading {
+        let reading = RowPurpose {
             answer: false,
             ..reading
         };
@@ -239,8 +239,8 @@ impl<'a> Compiler<'a> {
     /// before it by name.
     pub(super) fn finish_relations(
         mut self,
-        bound: &Bound,
-        stages: &[Stage],
+        bound: &QueryBinding,
+        stages: &[TransformSpan],
         mut relation: Relation,
         source_order: Option<&RelationCondition>,
     ) -> Result<Program, QueryError> {
@@ -251,13 +251,13 @@ impl<'a> Compiler<'a> {
         for stage in stages {
             let transforms = &query.transforms[stage.transforms.clone()];
             match (stage.kind, transforms) {
-                (StageKind::Fusion, _) => {
+                (TransformSpanKind::Fusion, _) => {
                     let mut pending = combine::PendingFusion::default();
                     for (offset, transform) in transforms.iter().enumerate() {
                         let TransformKind::Combine { how, query: other } = &transform.kind else {
                             unreachable!("a fusion holds unions and fuses");
                         };
-                        let StageBinding::Query(other_bound) =
+                        let TransformBinding::Query(other_bound) =
                             &bound.stages[stage.transforms.start + offset]
                         else {
                             unreachable!("a combination binds its query");
@@ -275,7 +275,7 @@ impl<'a> Compiler<'a> {
                     }
                     self.fuse_pending(pending, &mut relation)?;
                 }
-                (StageKind::PerGroup, [group, then]) => {
+                (TransformSpanKind::PerGroup, [group, then]) => {
                     let TransformKind::Group { keys } = &group.kind else {
                         unreachable!("a per-group stage starts with its grouping");
                     };
@@ -297,7 +297,7 @@ impl<'a> Compiler<'a> {
                     relation.program.derived_mut().count = None;
                     relation.program.derived_mut().members = None;
                 }
-                (_, [transform]) => self.relation_stage(
+                (_, [transform]) => self.relation_transform_span(
                     &mut relation,
                     transform,
                     &bound.stages[stage.transforms.start],
@@ -378,15 +378,15 @@ impl<'a> Compiler<'a> {
         relation.program.derived_mut().members = None;
     }
 
-    fn relation_stage(
+    fn relation_transform_span(
         &mut self,
         relation: &mut Relation,
         stage: &Transform,
-        binding: &StageBinding,
+        binding: &TransformBinding,
     ) -> Result<(), QueryError> {
         let at = stage.span.start;
         let other = || match binding {
-            StageBinding::Query(bound) => bound.as_ref().map_err(Clone::clone),
+            TransformBinding::Query(bound) => bound.as_ref().map_err(Clone::clone),
             _ => unreachable!("this transform binds its query"),
         };
         match &stage.kind {
@@ -427,7 +427,7 @@ impl<'a> Compiler<'a> {
                 relation.open_fields = false;
             }
             TransformKind::Where { .. } => {
-                let StageBinding::Where(condition) = binding else {
+                let TransformBinding::Where(condition) = binding else {
                     unreachable!("a where stage binds its condition");
                 };
                 self.relation_where(relation, condition)?;
@@ -510,7 +510,7 @@ impl<'a> Compiler<'a> {
                 let target = bind_unit(unit)?;
                 self.relation_scope(relation, target, binding, at)?
             }
-            _ => self.relation_unit_rows_stage(relation, stage, binding)?,
+            _ => self.relation_unit_rows_group(relation, stage, binding)?,
         }
         if !matches!(
             stage.kind,
@@ -561,8 +561,11 @@ impl<'a> Compiler<'a> {
                     unit: source.unit,
                     a: self.fresh(),
                 };
-                let predicate =
-                    self.lower(&condition.unit_filter()?, &context, Cx::plain(false))?;
+                let predicate = self.lower(
+                    &condition.unit_filter()?,
+                    &context,
+                    LoweringContext::plain(false),
+                )?;
                 let key = context.a.expand(units::spec(context.unit).key);
                 return Ok(format!(
                     "(SELECT ({predicate}) FROM {} WHERE {key} = r.{})",
@@ -696,7 +699,7 @@ impl<'a> Compiler<'a> {
 }
 
 impl Compiler<'_> {
-    /// Bound the selected keys before projecting rows. A LIMIT over answer
+    /// QueryBinding the selected keys before projecting rows. A LIMIT over answer
     /// expressions would decode every candidate body while finding a page.
     fn relation_window(&mut self, relation: &mut Relation, window: &str) {
         let input = self.input(relation);
@@ -1051,11 +1054,11 @@ impl Compiler<'_> {
 }
 
 impl Compiler<'_> {
-    fn relation_unit_rows_stage(
+    fn relation_unit_rows_group(
         &mut self,
         relation: &mut Relation,
         stage: &Transform,
-        binding: &StageBinding,
+        binding: &TransformBinding,
     ) -> Result<(), QueryError> {
         if !matches!(relation.program.row_kind, RowKind::UnitRows { .. })
             || !relation
@@ -1070,7 +1073,7 @@ impl Compiler<'_> {
                 how: Combination::Intersect | Combination::Except,
                 ..
             },
-            StageBinding::Query(other),
+            TransformBinding::Query(other),
         ) = (&stage.kind, binding)
         {
             let other = self.other_query(
@@ -1093,7 +1096,7 @@ impl Compiler<'_> {
             self.relation_filter(relation, &predicate);
             return Ok(());
         }
-        let StageBinding::UnitRows(selection) = binding else {
+        let TransformBinding::UnitRows(selection) = binding else {
             unreachable!("a unit transform binds its unit rows");
         };
         let parent_unit = relation.program.unit;
@@ -1122,9 +1125,9 @@ impl Compiler<'_> {
             selection,
             &std::slice::from_ref(stage)[selection.stages_from..],
             None,
-            Reading {
+            RowPurpose {
                 within: Some(parent_input.rows().to_owned()),
-                ..Reading::whole()
+                ..RowPurpose::whole()
             },
         )?;
         if matches!(stage.kind, TransformKind::Matches) {
@@ -1169,7 +1172,7 @@ impl Compiler<'_> {
     fn relation_diff(
         &mut self,
         relation: &mut Relation,
-        query: &Bound,
+        query: &QueryBinding,
         at: usize,
     ) -> Result<(), QueryError> {
         let mut before = Relation::new(self.other_query(query, at, None)?);
@@ -1280,7 +1283,7 @@ impl Compiler<'_> {
         &mut self,
         relation: &mut Relation,
         target: Unit,
-        binding: &StageBinding,
+        binding: &TransformBinding,
         at: usize,
     ) -> Result<(), QueryError> {
         let Some(source) = relation
@@ -1351,7 +1354,7 @@ impl Compiler<'_> {
             base_from(target, &target_context.a),
             column_sql(&source.key),
         );
-        let StageBinding::Query(related) = binding else {
+        let TransformBinding::Query(related) = binding else {
             unreachable!("a scope stage binds the related unit's query");
         };
         let related = related.as_ref().map_err(Clone::clone)?;
@@ -1360,7 +1363,7 @@ impl Compiler<'_> {
         compiler.similar_text = self.similar_text.clone().or(relation.program.near.clone());
         let mut program = compiler.program(
             related,
-            Reading {
+            RowPurpose {
                 answer: false,
                 within: Some(keys),
                 similar: false,

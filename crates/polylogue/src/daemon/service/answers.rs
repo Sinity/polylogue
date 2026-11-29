@@ -1,6 +1,6 @@
 //! Typed answers and the authored writes they perform.
 use super::Daemon;
-use crate::brief::{self, Ask};
+use crate::brief::{self, BriefRequest};
 use crate::daemon::Failure;
 use command_surface::{Answer, Outcome};
 use polylogue_model::user::{Delivery, UserWrite};
@@ -172,16 +172,16 @@ pub(crate) fn advisory_silence() -> Answer<crate::brief::BriefReply> {
 pub(crate) fn context(
     d: &Daemon,
     request_id: String,
-    ask: &Ask,
+    ask: &BriefRequest,
     for_hook: bool,
     budget_tokens: command_surface::TokenBudget,
     operation: &Arc<Context>,
 ) -> Answer<crate::brief::BriefReply> {
     use polylogue_store::read::limit::ReadLimit;
-    let is_advisory = matches!(ask, Ask::Advisory { .. });
+    let is_advisory = matches!(ask, BriefRequest::Advisory { .. });
     // One advisory at a time per recipient session, and none within its
     // cooldown; other sessions' advisories go on beside it.
-    let reservation = if let Ask::Advisory { session, .. } = ask {
+    let reservation = if let BriefRequest::Advisory { session, .. } = ask {
         match d
             .advisories
             .reserve(session, operation.clock.now.as_millisecond())
@@ -209,7 +209,7 @@ pub(crate) fn context(
         .collect();
     let request_limit = ReadLimit::current();
     let brief_limit = match (ask, &request_limit) {
-        (Ask::SessionStart { .. }, Some(limit)) => limit.deadline().map(|deadline| {
+        (BriefRequest::SessionStart { .. }, Some(limit)) => limit.deadline().map(|deadline| {
             let left = deadline.saturating_duration_since(Instant::now());
             ReadLimit::at(
                 deadline
@@ -243,10 +243,10 @@ pub(crate) fn context(
             .read_position()
             .map_err(|e| Box::new(store_error(&e)))?;
         let prepared_position = position.clone();
-        let coverage = matches!(ask, Ask::SessionStart { .. })
+        let coverage = matches!(ask, BriefRequest::SessionStart { .. })
             .then(|| {
                 d.missing(&reader)
-                    .map(|missing| brief::ArchiveCoverage { position, missing })
+                    .map(|missing| brief::BriefArchiveScope { position, missing })
             })
             .transpose()
             .map_err(|e| Box::new(store_error(&e)))?;
@@ -268,7 +268,7 @@ pub(crate) fn context(
         .map_err(|e| match &request_limit {
             Some(limit) if limit.check().is_err() => {
                 let text = match ask {
-                    Ask::Words { text, .. } => Some(text.as_str()),
+                    BriefRequest::Words { text, .. } => Some(text.as_str()),
                     _ => None,
                 };
                 Box::new(crate::daemon::execution::stopped_read(
@@ -318,7 +318,7 @@ pub(crate) fn context(
         && let Err(error) = limit.check()
     {
         let text = match ask {
-            Ask::Words { text, .. } => Some(text.as_str()),
+            BriefRequest::Words { text, .. } => Some(text.as_str()),
             _ => None,
         };
         return crate::daemon::execution::stopped_read(&error, "context", text, limit);
@@ -443,7 +443,7 @@ pub(crate) fn submit_result(
     let request = invocation.request(request_id, w);
     let preparation = authored_preparation();
     match writes.archive().submit(
-        polylogue_store::writer::UserSubmission {
+        polylogue_store::writer::CheckedRequest {
             request,
             scope: selected_scope,
             preparation: Some(preparation),
@@ -482,7 +482,7 @@ pub(crate) fn write_from_read(
     )
 }
 
-pub(crate) fn browser_refusal<T>(refused: crate::browser::actions::Refused) -> Answer<T> {
+pub(crate) fn browser_refusal<T>(refused: crate::browser::actions::ChatActionRefusal) -> Answer<T> {
     error(refused.0, refused.0.as_str())
 }
 
@@ -563,7 +563,7 @@ pub(crate) fn query_targets_in(
     use polylogue_model::query_objects::{ExecutionPresentation, QueryRun, RunBinding};
     crate::daemon::query::with_ranking(reader, &d.warm, &d.config, |ranking_identity, near| {
         let operation = d.resolve_operation_context(invocation.clone())?;
-        let ask = crate::daemon::query::Ask::new(query, Arc::clone(&operation))
+        let ask = crate::daemon::query::QueryRequest::new(query, Arc::clone(&operation))
             .ranked(ranking_identity.clone(), near);
         let options = crate::daemon::query::execution_options(
             reader,
@@ -675,7 +675,7 @@ pub(crate) fn query_targets_in(
                     }
                     let count = u64::try_from(targets.len())
                         .map_err(|_| Failure::internal("selected row count exceeds u64"))?;
-                    Ok(polylogue_reading::execution::Completed {
+                    Ok(polylogue_reading::execution::InvocationResult {
                         value: targets,
                         count: Some(count),
                         exact: selection.program().incomplete.is_empty(),

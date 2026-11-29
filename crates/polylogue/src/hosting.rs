@@ -700,7 +700,7 @@ fn stop_host(pid: u32) {
 
 /// The callback a queued message's outcome is reported through: its
 /// delivery, and whether it was written to the agent.
-pub(crate) type Sent = Arc<dyn Fn(&str, Result<(), SendFailure>) + Send + Sync>;
+pub(crate) type SendCallback = Arc<dyn Fn(&str, Result<(), SendFailure>) + Send + Sync>;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum SendFailure {
@@ -726,7 +726,7 @@ struct StdioState {
     /// delivery it carries.
     queued: VecDeque<(String, Option<String>)>,
     /// Reports the outcome of a queued message once it is sent or dropped.
-    on_sent: Option<Sent>,
+    on_sent: Option<SendCallback>,
     /// Claude Code: user messages written and not yet answered by a result;
     /// all but the first wait for the running turn.
     turns: usize,
@@ -1139,7 +1139,7 @@ impl HostedStdio {
     }
 
     /// Reports queued messages' outcomes through `on_sent`.
-    pub(crate) fn on_sent(&self, on_sent: Sent) {
+    pub(crate) fn on_sent(&self, on_sent: SendCallback) {
         self.state.0.locked().on_sent = Some(on_sent);
     }
 

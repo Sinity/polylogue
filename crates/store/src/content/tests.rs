@@ -70,8 +70,8 @@ fn a_stored_group_is_one_row_per_body_and_leaves_once_nothing_names_it() {
     let mut packer = Packer::default();
     let placed = packer.add(b"{\"fields\":true}").unwrap();
     let groups = packer.finish().unwrap();
-    let first = Stored::new(&groups).place(&conn, placed).unwrap();
-    let again = Stored::new(&groups).place(&conn, placed).unwrap();
+    let first = StoredGroupRows::new(&groups).place(&conn, placed).unwrap();
+    let again = StoredGroupRows::new(&groups).place(&conn, placed).unwrap();
     assert_eq!(first, again);
     let count = |conn: &Connection| -> i64 {
         conn.query_row("SELECT count(*) FROM content_group", [], |r| r.get(0))
@@ -95,6 +95,6 @@ fn a_stored_group_is_one_row_per_body_and_leaves_once_nothing_names_it() {
     let mut packer = Packer::default();
     let placed = packer.add(b"{\"other\":true}").unwrap();
     let groups = packer.finish().unwrap();
-    let second = Stored::new(&groups).place(&conn, placed).unwrap();
+    let second = StoredGroupRows::new(&groups).place(&conn, placed).unwrap();
     assert!(second.group > first.group);
 }

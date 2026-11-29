@@ -129,7 +129,7 @@ fn assert_single_object_run(d: &Daemon, reference: &str, begin: &ReadHeader) {
 #[test]
 fn no_effect_request_read_records_one_object_run_and_roundtrips_through_directory_import() {
     let mut d = test_daemon::start("synthetic input");
-    d.pause_signals();
+    d.pause_notices();
     repeat_write_with_no_effect(&d.daemon, "no-effect");
     let (begin, record, complete) = streamed(&d, "no-effect");
     assert_eq!(complete.counts.authored, 1);
@@ -152,7 +152,7 @@ fn no_effect_request_read_records_one_object_run_and_roundtrips_through_director
     sink.push(record).unwrap();
     sink.finish(complete).unwrap();
     let mut receiver = test_daemon::start("independent receiving source");
-    receiver.pause_signals();
+    receiver.pause_notices();
     let limit = polylogue_store::read::limit::ReadLimit::new(
         crate::daemon::execution::default_read_deadline(),
         Default::default(),
@@ -194,7 +194,7 @@ impl Write for Interrupt<'_> {
 fn object_stream_stops_on_scope_reset_and_cancellation_before_record_body() {
     for scope_reset in [false, true] {
         let mut d = test_daemon::start("synthetic input");
-        d.pause_signals();
+        d.pause_notices();
         repeat_write_with_no_effect(&d.daemon, "interrupted-object");
         let operation = d.daemon.operation_context(&actor()).unwrap();
         let limit = polylogue_store::read::limit::ReadLimit::new(
@@ -207,7 +207,7 @@ fn object_stream_stops_on_scope_reset_and_cancellation_before_record_body() {
             bytes: vec![],
             action: Some(Box::new(move || {
                 if scope_reset {
-                    archive.advance_generation_for_test().unwrap();
+                    archive.advance_index_instance_for_test().unwrap();
                 } else {
                     cancellation.cancel();
                 }
@@ -275,7 +275,7 @@ fn assert_object_page_run(daemon: &Daemon, page: &ReadPage) {
 #[test]
 fn object_read_pages_past_its_budget() {
     let mut daemon = test_daemon::start("synthetic object pages");
-    daemon.pause_signals();
+    daemon.pause_notices();
     let request = daemon.daemon.invocation(&actor()).request(
         "large-object".into(),
         UserWrite::Assert {

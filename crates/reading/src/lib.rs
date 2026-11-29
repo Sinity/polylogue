@@ -1,4 +1,4 @@
-//! Reading stored sessions and records as pages and streams.
+//! ResolvedRead stored sessions and records as pages and streams.
 mod error;
 pub mod execution;
 pub mod operation;
@@ -8,7 +8,7 @@ use operation::Context;
 use polylogue_model::Reason;
 use polylogue_model::bundle::ReadSnapshot;
 use polylogue_model::{MessageId, missing::Missing, read::*};
-use polylogue_render::pager::{PageBuilder, PageError, Push};
+use polylogue_render::pager::{PageBuilder, PageError, PagerPush};
 use polylogue_store::{Reader, WriterSender, selection::NearFn};
 use polylogue_store::{selection::PreparedSelection, writer::HistorySlot};
 use query_language::cursor::OrderPosition;
@@ -165,13 +165,13 @@ pub trait ReadServices {
     fn requests(&self) -> &polylogue_model::user::RequestMetadata;
     /// What this reader's snapshot is missing.
     fn missing(&self, reader: &Reader<'_>) -> polylogue_store::Result<Vec<Missing>>;
-    /// Compile options for `target` with this archive's ranking.
+    /// CompileInput options for `target` with this archive's ranking.
     fn compiled<T>(
         &self,
         reader: &Reader<'_>,
         operation: &Arc<Context>,
         target: &str,
-        run: impl FnOnce(Compile<'_>) -> Result<T, Error>,
+        run: impl FnOnce(CompileInput<'_>) -> Result<T, Error>,
     ) -> Result<T, Error>;
     fn continuation(
         &self,
@@ -182,7 +182,7 @@ pub trait ReadServices {
     fn attachment_call(&self, at: &AttachmentPlace) -> Result<ReadyCall, Error>;
     fn writer(&self) -> Option<&WriterSender>;
 }
-pub struct Compile<'a> {
+pub struct CompileInput<'a> {
     pub options: polylogue_store::query::Options,
     pub ranking_identity: Option<String>,
     pub near: &'a NearFn<'a>,
@@ -278,7 +278,7 @@ struct RowKeys {
 }
 
 /// The resolved reading of a row-path request.
-struct Reading {
+struct ResolvedRead {
     options: ReadOptions,
     alternates: Vec<String>,
     format: Format,
@@ -288,7 +288,7 @@ struct Reading {
     digest: String,
 }
 
-fn reading(request: &ReadRequest) -> Result<(Reading, Option<&str>), Error> {
+fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error> {
     let ReadRequest {
         target,
         options,
@@ -309,7 +309,7 @@ fn reading(request: &ReadRequest) -> Result<(Reading, Option<&str>), Error> {
         return Err(Reason::StreamHasNoContinuation {}.into());
     }
     Ok((
-        Reading {
+        ResolvedRead {
             digest: options_digest(&(options, format, &request.references)),
             references: request.references.clone(),
             options: options.clone(),
@@ -324,7 +324,7 @@ fn reading(request: &ReadRequest) -> Result<(Reading, Option<&str>), Error> {
 
 /// A reading's target as compiled against the reader: the selection the
 /// reading visits, and what its run record is built from.
-struct Compiled<'a> {
+struct CompiledTarget<'a> {
     selection: &'a PreparedSelection<'a>,
     options: &'a polylogue_store::query::Options,
     ranking_identity: Option<String>,
@@ -335,8 +335,13 @@ fn prepared<T>(
     reader: &Reader<'_>,
     services: &impl ReadServices,
     operation: &Arc<Context>,
-    reading: &Reading,
-    run: impl FnOnce(&Compiled<'_>, ReadSnapshot, ReadHeader, Option<&NearFn<'_>>) -> Result<T, Error>,
+    reading: &ResolvedRead,
+    run: impl FnOnce(
+        &CompiledTarget<'_>,
+        ReadSnapshot,
+        ReadHeader,
+        Option<&NearFn<'_>>,
+    ) -> Result<T, Error>,
 ) -> Result<T, Error> {
     services.compiled(reader, operation, &reading.target, |compile| {
         polylogue_store::read::limit::ReadLimit::set_stage("read preparation");
@@ -400,7 +405,7 @@ fn prepared<T>(
         };
         polylogue_store::read::limit::ReadLimit::set_stage("read records");
         run(
-            &Compiled {
+            &CompiledTarget {
                 selection: &selection,
                 options: &compile.options,
                 ranking_identity: compile.ranking_identity,
@@ -413,7 +418,8 @@ fn prepared<T>(
     })
 }
 
-type Emit<'a> = dyn FnMut(&ReadRecord, SelectionLocator, Option<u64>) -> Result<bool, Error> + 'a;
+type EmitRecord<'a> =
+    dyn FnMut(&ReadRecord, SelectionLocator, Option<u64>) -> Result<bool, Error> + 'a;
 
 fn selected_source(
     reader: &Reader<'_>,
@@ -448,7 +454,7 @@ struct Rendering<'a> {
 }
 
 /// A paged read has a budget; only page delivery sets one.
-fn require_page_delivery(reading: &Reading) -> Result<(), Error> {
+fn require_page_delivery(reading: &ResolvedRead) -> Result<(), Error> {
     if reading.budget.is_none() {
         return Err(Reason::PagedReadNeedsPageDelivery {}.into());
     }
@@ -476,8 +482,8 @@ fn record_compiled(
     services: &impl ReadServices,
     operation: &Arc<crate::operation::Context>,
     request: &ReadRequest,
-    reading: &Reading,
-    compiled: &Compiled<'_>,
+    reading: &ResolvedRead,
+    compiled: &CompiledTarget<'_>,
     history: Option<polylogue_store::writer::HistorySlot>,
 ) -> Result<(), Error> {
     use polylogue_model::query_objects::{QueryRunOutcome, RunOutcome};
@@ -499,7 +505,7 @@ fn record_compiled(
 }
 
 /// Direct addresses and an already accepted population read stored records.
-fn executes_query(reading: &Reading, compiled: &Compiled<'_>) -> bool {
+fn executes_query(reading: &ResolvedRead, compiled: &CompiledTarget<'_>) -> bool {
     reading.references.is_none()
         && compiled.selection.direct_target().is_none()
         && !matches!(
@@ -512,8 +518,8 @@ fn compiled_run(
     reader: &Reader<'_>,
     operation: &Arc<Context>,
     request: &ReadRequest,
-    reading: &Reading,
-    compiled: &Compiled<'_>,
+    reading: &ResolvedRead,
+    compiled: &CompiledTarget<'_>,
 ) -> Result<
     (
         polylogue_model::query_objects::QueryObject,
@@ -523,7 +529,7 @@ fn compiled_run(
 > {
     use polylogue_model::query_objects::{ExecutionPresentation, QueryRun, RunBinding};
     let ReadRequest { delivery, .. } = request;
-    let Compiled {
+    let CompiledTarget {
         selection,
         options,
         ranking_identity,
@@ -576,9 +582,9 @@ fn record_read<T>(
     services: &impl ReadServices,
     operation: &Arc<Context>,
     request: &ReadRequest,
-    reading: &Reading,
-    compiled: &Compiled<'_>,
-    execute: impl FnOnce() -> Result<execution::Completed<T>, Error>,
+    reading: &ResolvedRead,
+    compiled: &CompiledTarget<'_>,
+    execute: impl FnOnce() -> Result<execution::InvocationResult<T>, Error>,
 ) -> Result<T, Error> {
     let writer = services
         .writer()
@@ -603,8 +609,8 @@ fn record_stream(
     services: &impl ReadServices,
     operation: &Arc<Context>,
     request: &ReadRequest,
-    reading: &Reading,
-    compiled: &Compiled<'_>,
+    reading: &ResolvedRead,
+    compiled: &CompiledTarget<'_>,
     execute: impl FnOnce() -> Result<ReadFooter, Error>,
 ) -> Result<ReadFooter, Error> {
     record_read(
@@ -616,7 +622,7 @@ fn record_stream(
         compiled,
         || {
             let footer = execute()?;
-            Ok(execution::Completed {
+            Ok(execution::InvocationResult {
                 next: footer.next.clone(),
                 value: footer,
                 count: None,
@@ -644,7 +650,7 @@ fn record_addressed_page(
     services: &impl ReadServices,
     operation: &Arc<Context>,
     request: &ReadRequest,
-    reading: &Reading,
+    reading: &ResolvedRead,
     reference: polylogue_model::Reference,
     history: Option<HistorySlot>,
 ) -> Result<(), Error> {
@@ -660,7 +666,7 @@ fn record_addressed_page(
             operation,
             request,
             reading,
-            &Compiled {
+            &CompiledTarget {
                 selection: &selection,
                 options: &compile.options,
                 ranking_identity: compile.ranking_identity,
@@ -760,7 +766,7 @@ fn validate_at(reader: &Reader<'_>, request: &ReadRequest) -> Result<(), Error> 
     if let Some(position) = request.options.annotation_position() {
         let current = reader.read_position()?;
         if position.index_instance != current.index_instance {
-            return Err(Reason::PositionFromAnotherGeneration {}.into());
+            return Err(Reason::PositionFromAnotherIndexInstance {}.into());
         }
         if position.index > current.index
             || position.inputs > current.inputs
@@ -931,7 +937,7 @@ pub fn page(
                             compiled,
                             || {
                                 let page = execute()?;
-                                Ok(execution::Completed {
+                                Ok(execution::InvocationResult {
                                     next: page.document.footer.next.clone(),
                                     value: page,
                                     count: None,
@@ -956,7 +962,7 @@ fn rows_page(
     services: &impl ReadServices,
     request: &ReadRequest,
     operation: &Arc<Context>,
-    reading: &Reading,
+    reading: &ResolvedRead,
     selected: &rows::Rows<'_>,
     snapshot: ReadSnapshot,
     header: ReadHeader,
@@ -1073,7 +1079,7 @@ fn rows_page(
         Ok(pager
             .push_at(at, ordinal, item.clone())
             .map_err(Error::from)?
-            != Push::Full)
+            != PagerPush::Full)
     };
     let start = rows::RowStart {
         row: opened.as_ref().and_then(|(row, _, _, _)| row.clone()),
@@ -1228,7 +1234,7 @@ fn rows_stream(
     reader: &Reader<'_>,
     services: &impl ReadServices,
     request: &ReadRequest,
-    reading: &Reading,
+    reading: &ResolvedRead,
     selected: &rows::Rows<'_>,
     snapshot: ReadSnapshot,
     header: ReadHeader,

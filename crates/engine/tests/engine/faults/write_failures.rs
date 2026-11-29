@@ -196,7 +196,7 @@ fn status_is_correct_after_a_writer_killed_mid_transaction() {
         assert_eq!(engine.run_pass().unwrap().errors, []);
     }
 
-    let status = || w.read(|reader| reader.status(&polylogue_engine::reading_contracts()));
+    let status = || w.read(|reader| reader.status(&polylogue_engine::parser_contracts()));
     let figures = |status: &polylogue_store::read::Status| {
         (
             status.sessions,

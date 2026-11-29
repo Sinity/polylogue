@@ -15,7 +15,7 @@ use crate::document::{Sink, message_id, session_id};
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{MessageRow, Output, Parse, Step};
+use crate::parse::{MessageRow, Output, Parse, ParseStep};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, Event, Json, Message, PromptKind, Role, Session,
@@ -130,7 +130,7 @@ impl ExportParser for Export {
         Ok(stats)
     }
 
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<Step>, String> {
+    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
         let metadata = self
             .metadata
             .take()
@@ -145,7 +145,7 @@ impl ExportParser for Export {
                 RecordOutcome::unreadable("Grok export has no conversations array")
             },
         );
-        Ok(Some(Step {
+        Ok(Some(ParseStep {
             output: Output::default(),
             counts: records.finish().map_err(|error| error.to_string())?,
             start: 0,

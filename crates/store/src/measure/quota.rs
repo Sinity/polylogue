@@ -7,7 +7,7 @@
 
 use super::{Selection, UsageMeasure, usage};
 use crate::{Reader, Result};
-use polylogue_model::{QuotaLimit, QuotaReading, Timestamp};
+use polylogue_model::{QuotaLimit, QuotaSample, Timestamp};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -88,11 +88,11 @@ pub struct ToolQuota {
     pub plan: Option<String>,
     pub credits: Option<Credits>,
     pub windows: Vec<Window>,
-    /// Readings that cannot be placed in a provider window.
+    /// QuotaSamples that cannot be placed in a provider window.
     pub unplaced: Vec<Observation>,
-    /// Readings whose reset is earlier than the reading itself: ignored for
+    /// QuotaSamples whose reset is earlier than the reading itself: ignored for
     /// windows and burn.
-    pub stale_readings: usize,
+    pub stale_parses: usize,
     /// Recorded usage whose spend time cannot be assigned to a window.
     pub recorded_usage: usage::RecordedUsage,
 }
@@ -106,7 +106,7 @@ pub struct Quota {
 /// Every limit reading of one response. A reading whose window length is
 /// not a positive number of minutes whose arithmetic fits cannot place a
 /// window and is left out.
-fn observations(tool: &str, at: Option<i64>, reading: &QuotaReading) -> Vec<Observation> {
+fn observations(tool: &str, at: Option<i64>, reading: &QuotaSample) -> Vec<Observation> {
     reading
         .windows
         .iter()
@@ -185,14 +185,14 @@ fn blocks(
 /// The quota readings of the archive, embedded in responses or recorded as
 /// reports, by tool.
 #[derive(Default)]
-struct Readings {
+struct QuotaSamples {
     obs: Vec<Observation>,
     plans: Vec<(String, String)>,
     credits: Vec<(String, Credits)>,
     tools: Vec<String>,
 }
 
-impl Readings {
+impl QuotaSamples {
     /// One reading of `tool`, emitted at `recorded_at` and measured at
     /// `measured_at`.
     fn add(
@@ -200,7 +200,7 @@ impl Readings {
         tool: &str,
         recorded_at: Option<i64>,
         measured_at: Option<i64>,
-        reading: &QuotaReading,
+        reading: &QuotaSample,
     ) {
         if let Some(plan) = &reading.plan {
             self.plans.push((tool.to_owned(), plan.clone()));
@@ -230,9 +230,9 @@ impl Readings {
 /// whether or not a reading named them.
 pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> Result<Quota> {
     let conn = reader.conn()?;
-    let mut readings = Readings {
+    let mut readings = QuotaSamples {
         tools: known.iter().map(|(t, _)| (*t).to_owned()).collect(),
-        ..Readings::default()
+        ..QuotaSamples::default()
     };
     {
         let mut stmt = conn.prepare(
@@ -245,7 +245,7 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
         let rows = stmt.query_map([], |r| <(String, i64, String)>::try_from(r))?;
         for row in rows {
             let (tool, at, reading) = row?;
-            let reading: QuotaReading = serde_json::from_str(&reading)?;
+            let reading: QuotaSample = serde_json::from_str(&reading)?;
             readings.add(&tool, Some(at), Some(at), &reading);
         }
     }
@@ -265,7 +265,7 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
             Ok(())
         },
     )?;
-    let Readings {
+    let QuotaSamples {
         mut obs,
         plans,
         credits,
@@ -281,7 +281,7 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
     for tool in &tools {
         let tool = tool.as_str();
         let mine: Vec<&Observation> = obs.iter().filter(|o| o.tool == tool).collect();
-        let stale_readings = stale.iter().filter(|o| o.tool == tool).count();
+        let stale_parses = stale.iter().filter(|o| o.tool == tool).count();
         let mut limits: Vec<(String, i64, bool)> = mine
             .iter()
             .map(|o| (o.limit.clone(), o.window_minutes, o.from_first_response))
@@ -354,7 +354,7 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
                 .filter(|o| o.resets_at.is_none() && o.measured_at.is_none())
                 .map(|o| (*o).clone())
                 .collect(),
-            stale_readings,
+            stale_parses,
             recorded_usage: usage::recorded(reader, &Selection::default().for_origin(tool))?,
         });
     }
@@ -578,12 +578,12 @@ impl CurrentWindow {
 /// generation, session row, and content revision. The provider events are
 /// still read from the current snapshot, because they may be reparsed.
 #[derive(Default)]
-pub struct CurrentReadings {
+pub struct CurrentQuotaSamples {
     index: String,
-    sessions: HashMap<i64, SessionReadings>,
+    sessions: HashMap<i64, SessionQuotaSamples>,
 }
 
-struct SessionReadings {
+struct SessionQuotaSamples {
     changed: i64,
     since: i64,
     latest: Arc<[Observation]>,
@@ -623,7 +623,7 @@ pub fn current_cached(
     reader: &Reader<'_>,
     now: i64,
     known: &[(&str, &[QuotaLimit])],
-    cache: &mut CurrentReadings,
+    cache: &mut CurrentQuotaSamples,
 ) -> Result<Vec<CurrentWindow>> {
     let index = reader.read_position()?.index_instance;
     let mut sessions_seen = HashMap::new();
@@ -714,7 +714,7 @@ pub fn current_cached(
                 })?;
                 for row in rows {
                     let (at, reading) = row?;
-                    let reading: QuotaReading = serde_json::from_str(&reading)?;
+                    let reading: QuotaSample = serde_json::from_str(&reading)?;
                     for reading in observations(&tool, Some(at), &reading) {
                         offer(&mut latest, reading);
                     }
@@ -726,7 +726,7 @@ pub fn current_cached(
             }
             sessions_seen.insert(
                 session,
-                SessionReadings {
+                SessionQuotaSamples {
                     changed,
                     since: read_since,
                     latest,

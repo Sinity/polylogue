@@ -1,4 +1,4 @@
-//! Reads that context assembly needs beyond the scope index: what a listed
+//! Reads that context assembly needs beyond the map of sessions by directory: what a listed
 //! session did, whether sessions are hidden, a session's own prompts, what
 //! it left open, earlier deliveries and settings.
 
@@ -460,7 +460,7 @@ impl Reader<'_> {
     pub fn settings_catalog(
         &self,
         machine: &str,
-    ) -> Result<Vec<polylogue_model::settings::Current>> {
+    ) -> Result<Vec<polylogue_model::settings::SettingValue>> {
         let mut keys: Vec<String> = polylogue_model::settings::CATALOG
             .iter()
             .filter(|spec| !spec.key.ends_with('*'))
@@ -517,10 +517,10 @@ impl Reader<'_> {
             &serde_json::json!({"directories":directories,"session":session}),
         )?;
         let candidates = self.deliveries(
-            &format!("WHERE d.sender='signal' AND d.notice IS NULL AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id) AND (d.recipient_id=json_extract(?1,'$.session') OR (d.recipient_id IS NULL AND d.cwd IS NOT NULL AND (EXISTS (SELECT 1 FROM json_each(?1,'$.directories') scope WHERE {}))))", crate::session_sql::path_under_column("d.cwd", "scope.value")),
+            &format!("WHERE d.sender='notice' AND d.notice IS NULL AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id) AND (d.recipient_id=json_extract(?1,'$.session') OR (d.recipient_id IS NULL AND d.cwd IS NOT NULL AND (EXISTS (SELECT 1 FROM json_each(?1,'$.directories') scope WHERE {}))))", crate::session_sql::path_under_column("d.cwd", "scope.value")),
             &selection,
         )?;
-        let inspect_count: i64 = self.conn()?.scalar("SELECT count(*) FROM authored.delivery d WHERE d.sender='signal' AND ((d.recipient_id IS NULL AND d.cwd IS NULL) OR d.notice IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id)", [])?;
+        let inspect_count: i64 = self.conn()?.scalar("SELECT count(*) FROM authored.delivery d WHERE d.sender='notice' AND ((d.recipient_id IS NULL AND d.cwd IS NULL) OR d.notice IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id)", [])?;
         self.check()?;
         Ok((
             candidates,
@@ -538,12 +538,12 @@ impl Reader<'_> {
     ) -> Result<(u64, Vec<(DeliveryRow, String)>)> {
         let conn = self.conn()?;
         let count = conn.scalar(
-            "SELECT count(*) FROM authored.delivery WHERE sender='signal' AND at >= ?1",
+            "SELECT count(*) FROM authored.delivery WHERE sender='notice' AND at >= ?1",
             [since],
         )?;
         let ids: Vec<String> = conn
             .prepare_cached(
-                "SELECT id FROM authored.delivery WHERE sender = 'signal' AND at >= ?1
+                "SELECT id FROM authored.delivery WHERE sender = 'notice' AND at >= ?1
                   ORDER BY at DESC, commit_number DESC LIMIT ?2",
             )?
             .query_map(rusqlite::params![since, latest as i64], |r| r.get(0))?

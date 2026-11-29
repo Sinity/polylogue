@@ -28,7 +28,7 @@ fn query(outcome: Outcome, notes: &[&str]) -> QueryAnswer {
             ranked: false,
             notes: vec![],
             incomplete: vec![],
-            resolved: crate::protocol::query::Resolved {
+            resolved: crate::protocol::query::ResolvedQuery {
                 context: synthetic_context().run_context(),
                 times: vec![],
                 run: None,

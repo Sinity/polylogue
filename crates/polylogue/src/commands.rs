@@ -206,7 +206,7 @@ pub type OutputHandler = fn(
 
 /// What the command line does in place of one request and its answer: it
 /// writes a file or a directory, or follows a stream.
-pub type Deliver = fn(
+pub type LocalDelivery = fn(
     &command_surface::ParsedCommand,
     &crate::config::Client,
     &command_surface::RunnableRequest,
@@ -214,17 +214,17 @@ pub type Deliver = fn(
 
 /// What runs a command.
 #[derive(Clone, Copy)]
-pub enum Run {
+pub enum CommandRunner {
     /// The daemon answers through the row's operation.
     Daemon(&'static dyn Row),
     /// Runs in the calling process (the CLI only), with `--json`.
-    Local(Local),
+    Local(LocalCommand),
 }
 
 /// A command the calling process runs: its action, and its arguments'
 /// declaration and check, both read from its argument type.
 #[derive(Clone, Copy)]
-pub struct Local {
+pub struct LocalCommand {
     pub run: LocalRun,
     pub declare: fn(&mut command_surface::DeclarationsBuilder, &'static Command),
     pub validate: fn(&Value) -> Result<(), String>,
@@ -253,8 +253,8 @@ pub enum LocalRun {
 
 const fn runs_here<A: command_surface::JsonSchema + serde::de::DeserializeOwned>(
     run: LocalRun,
-) -> Run {
-    Run::Local(Local {
+) -> CommandRunner {
+    CommandRunner::Local(LocalCommand {
         run,
         declare: declare_local::<A>,
         validate: validate_local::<A>,
@@ -267,17 +267,17 @@ const fn local_command<A: command_surface::JsonSchema + serde::de::DeserializeOw
         crate::config::OutputConfig,
         bool,
     ) -> ExitCode,
-) -> Run {
+) -> CommandRunner {
     runs_here::<A>(LocalRun::Alone(run))
 }
 const fn configured_local<A: command_surface::JsonSchema + serde::de::DeserializeOwned>(
     run: fn(&Command, &command_surface::ParsedCommand, &crate::config::Startup, bool) -> ExitCode,
-) -> Run {
+) -> CommandRunner {
     runs_here::<A>(LocalRun::Deployment(run))
 }
 const fn client_local<A: command_surface::JsonSchema + serde::de::DeserializeOwned>(
     run: fn(&Command, &command_surface::ParsedCommand, &crate::config::Client, bool) -> ExitCode,
-) -> Run {
+) -> CommandRunner {
     runs_here::<A>(LocalRun::Client(run))
 }
 fn validate_local<A: serde::de::DeserializeOwned>(arguments: &Value) -> Result<(), String> {
@@ -314,7 +314,7 @@ pub struct Command {
     pub calling_process: Option<fn() -> schemars::Schema>,
     /// Command lines on the Morrow archive that help shows under the row.
     pub examples: &'static [&'static str],
-    pub run: Run,
+    pub run: CommandRunner,
     pub cli: Cli,
     /// The MCP tool that offers this command as an operation.
     pub tool: Option<Tool>,
@@ -327,7 +327,7 @@ pub struct Command {
     pub output: Option<OutputHandler>,
     /// What the command line does in place of one request and its printed
     /// answer: `dev feed` follows its events.
-    pub deliver: Option<Deliver>,
+    pub deliver: Option<LocalDelivery>,
     /// Answers the command line in its own process, without the daemon,
     /// from the declarations alone (`help`); MCP and HTTP reach the same
     /// function through the row's operation.
@@ -341,8 +341,8 @@ impl Command {
     /// The operation of a row the daemon answers.
     pub(crate) fn operation(&self) -> Option<&'static dyn Row> {
         match self.run {
-            Run::Daemon(operation) => Some(operation),
-            Run::Local(_) => None,
+            CommandRunner::Daemon(operation) => Some(operation),
+            CommandRunner::Local(_) => None,
         }
     }
 
@@ -371,7 +371,7 @@ const CLI: Command = Command {
     help: "",
     calling_process: None,
     examples: &[],
-    run: local_command::<local::arguments::Empty>(local::no_action),
+    run: local_command::<local::arguments::NoArguments>(local::no_action),
     cli: Cli::Subcommand,
     tool: None,
     http: false,
@@ -399,7 +399,7 @@ pub static COMMANDS: &[Command] = &[
         examples: &["polylogue help units"],
         help: "Read a topic or verb's help, or the full reference with --all",
         reason: "Describe the command and query language",
-        run: Run::Daemon(daemon::<H::Help>()),
+        run: CommandRunner::Daemon(daemon::<H::Help>()),
         answer_here: Some(crate::explain::help),
         tool: Some(Tool::Read),
         http: true,
@@ -413,7 +413,7 @@ pub static COMMANDS: &[Command] = &[
         ],
         reason: "Preview embedding work and build it only after confirmation",
         help: "Preview selected texts and cost; --query selects sessions (including | limit N), --yes builds their embedding vectors",
-        run: Run::Daemon(daemon::<H::Embed>()),
+        run: CommandRunner::Daemon(daemon::<H::Embed>()),
         tool: Some(Tool::Act),
         http: true,
         writes: true,
@@ -431,7 +431,7 @@ pub static COMMANDS: &[Command] = &[
         reason: "Acts on selected rows with verbs, in order, on every surface",
         latency: command_surface::LatencyClass::Search,
         help: "A selection and the verbs that act on its rows, in order: the line every surface carries",
-        run: Run::Daemon(daemon::<line::Line>()),
+        run: CommandRunner::Daemon(daemon::<line::Line>()),
         cli: Cli::Line,
         tool: Some(Tool::Read),
         http: true,
@@ -445,7 +445,7 @@ pub static COMMANDS: &[Command] = &[
         latency: command_surface::LatencyClass::Local,
         help: "Observe stored inputs at idle priority; default: latest revisions of every origin",
         calling_process: Some(calling_process::schema::<calling_process::SchemaOutput>),
-        run: Run::Daemon(daemon::<H::SchemaInfer>()),
+        run: CommandRunner::Daemon(daemon::<H::SchemaInfer>()),
         output: Some(crate::cli::schema::output),
         tool: Some(Tool::Read),
         http: true,
@@ -458,7 +458,7 @@ pub static COMMANDS: &[Command] = &[
         latency: command_surface::LatencyClass::Read,
         help: "Show stored wire paths neither read nor kept, with drift and coverage",
         calling_process: Some(calling_process::schema::<calling_process::SchemaOutput>),
-        run: Run::Daemon(daemon::<H::SchemaUnread>()),
+        run: CommandRunner::Daemon(daemon::<H::SchemaUnread>()),
         output: Some(crate::cli::schema::output),
         tool: Some(Tool::Read),
         http: true,
@@ -491,7 +491,7 @@ pub static COMMANDS: &[Command] = &[
         examples: &["polylogue dev recompute summary --json"],
         help: "Recompute one index table group (session, summary, live, capture_facts, search) as a stage status shows, and reply with how it ended and how long it took",
         reason: "Measure or redo the recompute of one index table group on demand",
-        run: Run::Daemon(daemon::<H::Recompute>()),
+        run: CommandRunner::Daemon(daemon::<H::Recompute>()),
         writes: true,
         ..CLI
     },
@@ -500,7 +500,7 @@ pub static COMMANDS: &[Command] = &[
         examples: &["polylogue dev reparse codex --json"],
         help: "Parse every stored input of one origin again, newest first, as a stage status shows, and reply when done with how long it took",
         reason: "Measure or redo the parse of one origin's stored inputs on demand",
-        run: Run::Daemon(daemon::<H::Reparse>()),
+        run: CommandRunner::Daemon(daemon::<H::Reparse>()),
         writes: true,
         ..CLI
     },
@@ -521,7 +521,7 @@ pub static COMMANDS: &[Command] = &[
         help: "What the archive holds and what the daemon is doing; --vectors counts stored vectors, --verify checks every stored byte at idle priority (CLI only)",
         reason: "Orient the caller with measured archive and daemon state",
         latency: command_surface::LatencyClass::Status,
-        run: Run::Daemon(daemon::<H::Status>()),
+        run: CommandRunner::Daemon(daemon::<H::Status>()),
         output: Some(crate::cli::status_output),
         tool: Some(Tool::Read),
         http: true,
@@ -542,7 +542,7 @@ pub static COMMANDS: &[Command] = &[
         help: "Store explicit files, directories and bundles through the daemon. The typed report lists imported and already stored paths, classifications and refusals, packages and authored restoration counts, and for a Python Polylogue vector store what became of each vector. Primary authored restores awaiting confirmation are pending. One web chat's name (chatgpt, claude-ai, grok) has the browser extension import its history instead: one job per provider, --since, --cancel, --wait; a file named like one is ./chatgpt",
         reason: "Capture explicitly selected source bytes and restore the notes and other user records a bundle carries",
         latency: command_surface::LatencyClass::Aggregate,
-        run: Run::Daemon(daemon::<H::Import>()),
+        run: CommandRunner::Daemon(daemon::<H::Import>()),
         tool: Some(Tool::Write),
         http: true,
         writes: true,
@@ -553,7 +553,7 @@ pub static COMMANDS: &[Command] = &[
         reason: "Offer one operator-judged file pointer without delaying the prompt",
         latency: command_surface::LatencyClass::Read,
         help: "One current operator-judged decision or correction for a file named in a prompt; silent when unavailable within 20 ms or on cooldown",
-        run: Run::Daemon(daemon::<H::Advisory>()),
+        run: CommandRunner::Daemon(daemon::<H::Advisory>()),
         tool: None,
         http: true,
         cli: Cli::Hidden,
@@ -565,7 +565,7 @@ pub static COMMANDS: &[Command] = &[
         help: "List the typed runtime settings catalog, read KEY, or write KEY VALUE. Includes reading.alternates, browser.actions, embed.* and plan.*. Standalone attention settings are local; in primary mode Sinex holds attention settings",
         reason: "Inspect declared runtime settings and author changes at their declared scope",
         latency: command_surface::LatencyClass::Write,
-        run: Run::Daemon(daemon::<H::Setting>()),
+        run: CommandRunner::Daemon(daemon::<H::Setting>()),
         tool: Some(Tool::Write),
         http: true,
         writes: true,
@@ -576,7 +576,7 @@ pub static COMMANDS: &[Command] = &[
         reason: "Give a consumer every change since its last applied position, once",
         examples: &["polylogue dev feed"],
         help: "A finite JSON-lines change feed; persist its new position only after applying the complete batch",
-        run: Run::Daemon(daemon::<feeds::Changes>()),
+        run: CommandRunner::Daemon(daemon::<feeds::Changes>()),
         deliver: Some(crate::cli::changes::run),
         http: true,
         ..CLI
@@ -589,7 +589,7 @@ pub static COMMANDS: &[Command] = &[
         ],
         help: "Start a session Polylogue hosts on the harness's control protocol (Codex's app-server, Claude Code stream-json, Gemini CLI and Hermes ACP): its approvals, questions and turns can then be answered, steered and interrupted from anywhere, and it survives a daemon restart. With --role, an instance of that role: its harness, with its instructions. With --in chatgpt, the browser extension drafts a new web conversation (--model, --effort, --project, --attach); --submit sends it, held for the operator's answer when anyone else asks",
         reason: "Starts a harness session; no query selects one that does not exist yet",
-        run: Run::Daemon(daemon::<acts::StartSession>()),
+        run: CommandRunner::Daemon(daemon::<acts::StartSession>()),
         tool: Some(Tool::Act),
         http: true,
         writes: true,
@@ -600,7 +600,7 @@ pub static COMMANDS: &[Command] = &[
         name: "dev import-status",
         help: "Check recorded inputs by their BLAKE3 addresses and report their parser and readability state from the serving index",
         reason: "Recover the current state of an import after a lost reply without importing its bytes again",
-        run: Run::Daemon(daemon::<H::ImportStatus>()),
+        run: CommandRunner::Daemon(daemon::<H::ImportStatus>()),
         ..CLI
     },
     Command {
@@ -609,7 +609,7 @@ pub static COMMANDS: &[Command] = &[
         help: "Read-only SQL. Programs read the views v1_sessions, v1_messages, v1_tool_calls, v1_links and v1_annotations, whose names and columns stay; the tables change with the index format",
         reason: "Run expert read-only queries over the stable archive views",
         latency: command_surface::LatencyClass::Aggregate,
-        run: Run::Daemon(daemon::<H::Sql>()),
+        run: CommandRunner::Daemon(daemon::<H::Sql>()),
         http: true,
         tool: Some(Tool::Read),
         ..CLI
@@ -617,13 +617,13 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "web",
         help: "Open the web reader",
-        run: client_local::<local::arguments::Empty>(local::web),
+        run: client_local::<local::arguments::NoArguments>(local::web),
         ..CLI
     },
     Command {
         name: "internal browser-host",
         help: "The browser extension's native messaging host; Chrome starts it",
-        run: configured_local::<local::arguments::Empty>(local::browser_host),
+        run: configured_local::<local::arguments::NoArguments>(local::browser_host),
         cli: Cli::Hidden,
         tool: None,
         ..CLI
@@ -631,7 +631,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "mcp",
         help: "Serve MCP over stdio",
-        run: client_local::<local::arguments::Empty>(local::mcp),
+        run: client_local::<local::arguments::NoArguments>(local::mcp),
         ..CLI
     },
     Command {
@@ -655,7 +655,7 @@ pub static COMMANDS: &[Command] = &[
         reason: "Complete an unfinished query at its cursor position",
         latency: command_surface::LatencyClass::Completion,
         help: "Complete a query at a UTF-8 byte offset using its full scope and suffix",
-        run: Run::Daemon(daemon::<H::Complete>()),
+        run: CommandRunner::Daemon(daemon::<H::CompleteOperation>()),
         cli: Cli::Hidden,
         http: true,
         tool: None,
@@ -667,7 +667,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal delivery-event",
         reason: "A hook reports what happened to a delivery it was handed",
         help: "Record what happened to a delivery after it was handed out",
-        run: Run::Daemon(daemon::<H::DeliveryEvent>()),
+        run: CommandRunner::Daemon(daemon::<H::DeliveryEvent>()),
         cli: Cli::Hidden,
         writes: true,
         tool: None,
@@ -678,7 +678,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal mail-claim",
         reason: "A session's hook takes the messages and notices waiting for it",
         help: "Take the messages and notices pending for a session",
-        run: Run::Daemon(daemon::<acts::MailClaim>()),
+        run: CommandRunner::Daemon(daemon::<acts::MailClaim>()),
         cli: Cli::Hidden,
         writes: true,
         tool: None,
@@ -689,7 +689,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal permission",
         reason: "The synchronous permission hook asks for a decision given ahead",
         help: "A decision given ahead for a session's pending tool request",
-        run: Run::Daemon(daemon::<acts::StandingPermission>()),
+        run: CommandRunner::Daemon(daemon::<acts::StandingPermission>()),
         cli: Cli::Hidden,
         writes: true,
         tool: None,
@@ -700,7 +700,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal chat claim",
         reason: "The extension takes the oldest queued chat action",
         help: "Take the oldest queued chat action for an extension instance",
-        run: Run::Daemon(daemon::<browser::ChatClaim>()),
+        run: CommandRunner::Daemon(daemon::<browser::ChatClaim>()),
         cli: Cli::Hidden,
         writes: true,
         tool: None,
@@ -711,7 +711,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal chat report",
         reason: "The extension reports the progress or outcome of a chat action",
         help: "Report a held chat action's progress or outcome",
-        run: Run::Daemon(daemon::<browser::ChatReport>()),
+        run: CommandRunner::Daemon(daemon::<browser::ChatReport>()),
         cli: Cli::Hidden,
         writes: true,
         tool: None,
@@ -722,7 +722,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal chat answer",
         reason: "The extension's popup gives the operator's answer to a held turn",
         help: "Allow or deny a held chat action, as `answer allow|deny` does",
-        run: Run::Daemon(daemon::<browser::HeldTurnAnswer>()),
+        run: CommandRunner::Daemon(daemon::<browser::HeldTurnAnswer>()),
         cli: Cli::Hidden,
         writes: true,
         tool: None,
@@ -733,7 +733,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal chat attachment",
         reason: "The extension fetches the bytes of a file a chat action attaches",
         help: "The bytes of a chat action's attachment, base64",
-        run: Run::Daemon(daemon::<browser::ChatAttachment>()),
+        run: CommandRunner::Daemon(daemon::<browser::ChatAttachment>()),
         cli: Cli::Hidden,
         tool: None,
         ..CLI
@@ -742,7 +742,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal import claim",
         reason: "The extension takes the import job it holds or the oldest waiting one",
         help: "Take an import job for an extension instance",
-        run: Run::Daemon(daemon::<browser::ImportJobClaim>()),
+        run: CommandRunner::Daemon(daemon::<browser::ImportJobClaim>()),
         cli: Cli::Hidden,
         writes: true,
         tool: None,
@@ -753,7 +753,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal import report",
         reason: "The extension reports an import job's progress",
         help: "Report a held import job's progress or outcome",
-        run: Run::Daemon(daemon::<browser::ImportJobReport>()),
+        run: CommandRunner::Daemon(daemon::<browser::ImportJobReport>()),
         cli: Cli::Hidden,
         writes: true,
         tool: None,
@@ -764,7 +764,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal conversations",
         reason: "The extension asks what the archive holds of the conversations it lists",
         help: "What the archive holds of some of a web chat's conversations",
-        run: Run::Daemon(daemon::<browser::Conversations>()),
+        run: CommandRunner::Daemon(daemon::<browser::Conversations>()),
         cli: Cli::Hidden,
         tool: None,
         ..CLI
@@ -773,7 +773,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal reader-url",
         reason: "The extension opens the running reader",
         help: "The running reader's authenticated address",
-        run: Run::Daemon(daemon::<browser::ReaderUrl>()),
+        run: CommandRunner::Daemon(daemon::<browser::ReaderUrl>()),
         cli: Cli::Hidden,
         tool: None,
         ..CLI
@@ -782,7 +782,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal capture-files",
         reason: "The extension reads attachment names with the capture parser",
         help: "Read the conversation and attachment names in a capture",
-        run: Run::Daemon(daemon::<browser::CaptureFiles>()),
+        run: CommandRunner::Daemon(daemon::<browser::CaptureFiles>()),
         cli: Cli::Hidden,
         tool: None,
         ..CLI
@@ -791,7 +791,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal stored-files",
         reason: "The extension skips downloading files whose bytes the archive holds",
         help: "The files of a web chat's conversation whose bytes the archive holds",
-        run: Run::Daemon(daemon::<browser::StoredFiles>()),
+        run: CommandRunner::Daemon(daemon::<browser::StoredFiles>()),
         cli: Cli::Hidden,
         tool: None,
         ..CLI
@@ -800,7 +800,7 @@ pub static COMMANDS: &[Command] = &[
         name: "internal selection-note",
         reason: "A selection in a chat web page becomes the operator's note on its message",
         help: "Save a browser selection as a note on its message",
-        run: Run::Daemon(daemon::<H::SelectionNote>()),
+        run: CommandRunner::Daemon(daemon::<H::SelectionNote>()),
         cli: Cli::Hidden,
         writes: true,
         tool: None,
@@ -901,8 +901,10 @@ pub fn declarations() -> &'static std::sync::Arc<command_surface::OperationDecla
             }
             for command in COMMANDS.iter() {
                 match command.run {
-                    Run::Local(local) => (local.declare)(&mut declarations, command),
-                    Run::Daemon(operation) => operation.declare(&mut declarations, command),
+                    CommandRunner::Local(local) => (local.declare)(&mut declarations, command),
+                    CommandRunner::Daemon(operation) => {
+                        operation.declare(&mut declarations, command)
+                    }
                 }
                 if command.cli == Cli::Line {
                     declarations

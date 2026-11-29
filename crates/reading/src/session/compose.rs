@@ -48,8 +48,8 @@ pub(super) struct CardAfterEntry {
 
 /// One composed session reading: its parts, each with the index of its
 /// session, and the link problems found while composing.
-pub(super) struct Composed {
-    pub parts: Vec<Part>,
+pub(super) struct ComposedSession {
+    pub parts: Vec<CompositionPart>,
     pub indexes: Vec<Arc<SessionIndex>>,
     pub issues: Vec<ParentIssue>,
     /// A copied prefix whose source session is not stored.
@@ -59,11 +59,11 @@ pub(super) struct Composed {
     pub after: Vec<CardAfterEntry>,
 }
 /// A part that reads a spawned session inline.
-pub(super) fn spawned(part: &Part) -> bool {
+pub(super) fn spawned(part: &CompositionPart) -> bool {
     part.joined_by.as_deref() == Some("spawn")
 }
 
-impl Composed {
+impl ComposedSession {
     /// The counts of a part's session before `seq`.
     pub(super) fn counts_at(
         &self,
@@ -110,9 +110,9 @@ impl Composed {
     }
     /// Which parts share a context with `part`: an inline spawned session
     /// has its own; the reading's other parts share one.
-    pub(super) fn same_context(&self, part: usize) -> impl Fn(&Part) -> bool + '_ {
+    pub(super) fn same_context(&self, part: usize) -> impl Fn(&CompositionPart) -> bool + '_ {
         let own = &self.parts[part];
-        move |other: &Part| {
+        move |other: &CompositionPart| {
             if spawned(own) {
                 other.session == own.session
             } else {
@@ -122,7 +122,7 @@ impl Composed {
     }
     /// The parts with every part outside `part`'s context made empty, so
     /// places keep their part numbers.
-    pub(super) fn context_parts(&self, part: usize) -> Vec<Part> {
+    pub(super) fn context_parts(&self, part: usize) -> Vec<CompositionPart> {
         let same = self.same_context(part);
         self.parts
             .iter()
@@ -130,7 +130,7 @@ impl Composed {
                 if same(other) {
                     other.clone()
                 } else {
-                    Part {
+                    CompositionPart {
                         end: other.start,
                         ..other.clone()
                     }
@@ -175,7 +175,7 @@ fn spawning_calls(
 pub(super) fn prefix(
     reader: &Reader<'_>,
     session: &SessionId,
-    composed: &mut Composed,
+    composed: &mut ComposedSession,
 ) -> Result<(), Error> {
     let (parts, parents, unstored) = reader.parent_parts(session)?;
     composed.issues.extend(parents.issues);
@@ -196,7 +196,7 @@ pub(super) fn compose(
     reader: &Reader<'_>,
     scope: &Scope,
     options: &ReadOptions,
-) -> Result<Composed, Error> {
+) -> Result<ComposedSession, Error> {
     loop {
         let restarts = reader.restarts();
         let composed = compose_once(reader, scope, options)?;
@@ -210,11 +210,11 @@ fn compose_once(
     reader: &Reader<'_>,
     scope: &Scope,
     options: &ReadOptions,
-) -> Result<Composed, Error> {
+) -> Result<ComposedSession, Error> {
     let around = options.around.unwrap_or(0) as usize;
     let own = session_index(reader, &scope.session)?
         .ok_or_else(|| Error::not_found(format!("no session {}", scope.session)))?;
-    let mut composed = Composed {
+    let mut composed = ComposedSession {
         parts: Vec::new(),
         indexes: Vec::new(),
         issues: Vec::new(),
@@ -263,7 +263,7 @@ fn compose_once(
             )
         }
     };
-    composed.parts.push(Part {
+    composed.parts.push(CompositionPart {
         session: scope.session.clone(),
         start,
         end,
@@ -282,7 +282,11 @@ fn compose_once(
 /// each after a `continues` line; forks and spawned sessions appear as cards
 /// at their branch point or spawning call. The walk is iterative and visits
 /// each session once.
-fn children(reader: &Reader<'_>, scope: &Scope, composed: &mut Composed) -> Result<(), Error> {
+fn children(
+    reader: &Reader<'_>,
+    scope: &Scope,
+    composed: &mut ComposedSession,
+) -> Result<(), Error> {
     let mut visited: HashSet<SessionId> = HashSet::from([scope.session.clone()]);
     let mut at = composed.parts.len() - 1;
     while at < composed.parts.len() {
@@ -329,7 +333,7 @@ fn children(reader: &Reader<'_>, scope: &Scope, composed: &mut Composed) -> Resu
                             },
                         });
                 }
-                composed.parts.push(Part {
+                composed.parts.push(CompositionPart {
                     session: child,
                     start: 0,
                     end: child_index.entries as usize,
@@ -381,7 +385,7 @@ fn children(reader: &Reader<'_>, scope: &Scope, composed: &mut Composed) -> Resu
 /// card, so the walk ends.
 fn inline_spawns(
     reader: &Reader<'_>,
-    composed: &mut Composed,
+    composed: &mut ComposedSession,
     depth: Option<u32>,
 ) -> Result<(), Error> {
     let deepest = depth.unwrap_or(u32::MAX);
@@ -426,7 +430,7 @@ fn inline_spawns(
         }
         spawned.sort_by_key(|(entry, _, _)| *entry);
         // (part, its index, its spawn level, whether its spawns are placed)
-        let mut pieces: Vec<(Part, Arc<SessionIndex>, u32, bool)> = Vec::new();
+        let mut pieces: Vec<(CompositionPart, Arc<SessionIndex>, u32, bool)> = Vec::new();
         let mut cut = part.start;
         for (entry, child, link) in spawned {
             still_wanted(reader)?;
@@ -447,7 +451,7 @@ fn inline_spawns(
                 continue;
             };
             pieces.push((
-                Part {
+                CompositionPart {
                     start: cut,
                     end: entry + 1,
                     ..part.clone()
@@ -458,7 +462,7 @@ fn inline_spawns(
             ));
             let end = child_index.entries as usize;
             pieces.push((
-                Part {
+                CompositionPart {
                     session: child,
                     start: 0,
                     end,
@@ -478,7 +482,7 @@ fn inline_spawns(
         }
         if cut < part.end {
             pieces.push((
-                Part {
+                CompositionPart {
                     start: cut,
                     ..part.clone()
                 },
@@ -512,7 +516,7 @@ fn inline_spawns(
 pub(super) fn logical_header(
     reader: &Reader<'_>,
     root: &SessionId,
-    composed: &Composed,
+    composed: &ComposedSession,
 ) -> Result<HeaderKind, Error> {
     let messages = |inherited: bool| -> Result<u64, Error> {
         let mut total = 0;
@@ -551,7 +555,7 @@ pub(super) struct Runs {
 
 pub(super) fn runs(
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     options: &ReadOptions,
 ) -> Result<Runs, Error> {
     if options.view != View::Context || composed.parts.iter().all(|part| part.start == part.end) {
@@ -583,7 +587,7 @@ pub(super) fn runs(
         })
         .collect::<Result<_, Error>>()?;
     let entries = |part: usize| loaded[part].as_slice();
-    let keys = |places: &[Place]| -> Vec<EntryKey> {
+    let keys = |places: &[CompositionPlace]| -> Vec<EntryKey> {
         places
             .iter()
             .map(|place| loaded[place.part][place.entry].key.clone())
@@ -591,11 +595,11 @@ pub(super) fn runs(
     };
     let last = composed.parts.len() - 1;
     // The composition ends at the selected message, or the session's latest.
-    let at = Place {
+    let at = CompositionPlace {
         part: last,
         entry: composed.parts[last].end.saturating_sub(1),
     };
-    let place_of = |message: &MessageId| -> Result<Place, Error> {
+    let place_of = |message: &MessageId| -> Result<CompositionPlace, Error> {
         find(&composed.parts, entries, &EntryKey::header(message))
             .ok_or_else(|| Error::not_found(format!("message {message} is not in the reading")))
     };
@@ -622,7 +626,7 @@ pub(super) fn runs(
         let mut boundaries = Vec::new();
         for (part_at, part) in composed.parts.iter().enumerate() {
             for entry in part.start..part.end {
-                let place = Place {
+                let place = CompositionPlace {
                     part: part_at,
                     entry,
                 };
@@ -638,7 +642,7 @@ pub(super) fn runs(
         if boundary.entry == composed.parts[boundary.part].start {
             return Err(Error::not_found("the compaction is the first entry"));
         }
-        Place {
+        CompositionPlace {
             part: boundary.part,
             entry: boundary.entry - 1,
         }
@@ -666,7 +670,7 @@ pub(super) fn runs(
 }
 
 /// Places as runs of consecutive entries of one part.
-fn spans(places: &[Place]) -> Vec<(usize, usize, usize)> {
+fn spans(places: &[CompositionPlace]) -> Vec<(usize, usize, usize)> {
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
     for place in places {
         match spans.last_mut() {

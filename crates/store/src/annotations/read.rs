@@ -376,7 +376,7 @@ fn markup(conn: &Connection, id: &str) -> Result<Option<Annotation>> {
             valid_until: None,
             links,
         },
-        commit_seq: 0,
+        commit_number: 0,
     }))
 }
 

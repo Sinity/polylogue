@@ -83,8 +83,8 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
     apply_step(&mut conn, 2, &item).unwrap();
     let saved = state(&conn);
     assert_eq!(
-        serde_json::from_str::<Reading>(&saved).unwrap().status(),
-        CoverageStatus::Partial
+        serde_json::from_str::<ChainParse>(&saved).unwrap().status(),
+        ParseStatus::Partial
     );
     apply_step(&mut conn, 2, &header).unwrap();
     apply_step(&mut conn, 2, &item).unwrap();
@@ -137,8 +137,8 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
         item.delivery.unwrap().prefix_hash,
     );
     apply_step(&mut conn, 2, &complete).unwrap();
-    let reading: Reading = serde_json::from_str(&state(&conn)).unwrap();
-    assert_eq!(reading.status(), CoverageStatus::Complete);
+    let reading: ChainParse = serde_json::from_str(&state(&conn)).unwrap();
+    assert_eq!(reading.status(), ParseStatus::Complete);
     assert_eq!(reading.parsed_to, 2);
     assert!(matches!(
         reading.last.covered,
@@ -211,17 +211,17 @@ fn unreadable_header_keeps_diagnostics_without_a_cursor_and_new_length_can_resta
         .unwrap();
     apply_step(&mut conn, 1, &refused).unwrap();
     let original = state(&conn);
-    let reading: Reading = serde_json::from_str(&original).unwrap();
+    let reading: ChainParse = serde_json::from_str(&original).unwrap();
     assert!(reading.refused_export && reading.export_cursor.is_none() && !reading.reached_end);
-    assert_eq!(reading.status(), CoverageStatus::Unreadable);
+    assert_eq!(reading.status(), ParseStatus::Unreadable);
     assert_eq!(reading.parsed_to, 0);
     conn.execute_batch("INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting) VALUES(1,1,'crate::export::VERSION=2','parsed',0,0);").unwrap();
     let report = read(&conn, Scope::current(Some("fixture"))).unwrap();
     assert_eq!(report.coverage.len(), 1);
-    assert_eq!(report.coverage[0].status(), CoverageStatus::Unreadable);
+    assert_eq!(report.coverage[0].status(), ParseStatus::Unreadable);
     assert_eq!(
         report.coverage[0].states,
-        BTreeMap::from([(CoverageStatus::Unreadable, 1)])
+        BTreeMap::from([(ParseStatus::Unreadable, 1)])
     );
     assert_eq!(report.coverage[0].parsed_bytes, 0);
     assert_eq!(report.coverage[0].known_source_bytes, 1);
@@ -248,8 +248,8 @@ fn unreadable_header_keeps_diagnostics_without_a_cursor_and_new_length_can_resta
         header.delivery.unwrap().prefix_hash,
     );
     apply_step(&mut conn, 2, &complete).unwrap();
-    let reading: Reading = serde_json::from_str(&state(&conn)).unwrap();
-    assert_eq!(reading.status(), CoverageStatus::Complete);
+    let reading: ChainParse = serde_json::from_str(&state(&conn)).unwrap();
+    assert_eq!(reading.status(), ParseStatus::Complete);
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn header_line_failures_preserve_counts_and_allow_valid_items_and_complete() {
         .unwrap();
     assert!(!is_refusal(&header));
     apply_step(&mut conn, 2, &header).unwrap();
-    let started: Reading = serde_json::from_str(&state(&conn)).unwrap();
+    let started: ChainParse = serde_json::from_str(&state(&conn)).unwrap();
     assert!(!started.refused_export);
     assert_eq!(started.export_cursor.unwrap().last_ordinal, 0);
     let item = callback(
@@ -306,13 +306,13 @@ fn header_line_failures_preserve_counts_and_allow_valid_items_and_complete() {
     );
     apply_step(&mut conn, 2, &complete).unwrap();
     let saved = state(&conn);
-    let finished: Reading = serde_json::from_str(&saved).unwrap();
+    let finished: ChainParse = serde_json::from_str(&saved).unwrap();
     assert!(!finished.refused_export);
     assert!(finished.reached_end);
     assert_eq!(finished.parsed_to, 2);
     assert_eq!(finished.export_cursor.unwrap().last_ordinal, 2);
     assert_eq!(finished.unreadable, 1);
-    assert_eq!(finished.status(), CoverageStatus::Unreadable);
+    assert_eq!(finished.status(), ParseStatus::Unreadable);
     for step in [&header, &item, &complete] {
         apply_step(&mut conn, 2, step).unwrap();
     }

@@ -116,7 +116,7 @@ pub fn run(
         );
         figures.time(format!("{phase}.first_status_seconds"), Some(first_status));
         figures.time(format!("{phase}.first_read_seconds"), Some(first_read));
-        let steps = daemon::opening_steps(&daemon::log_after(&run.log, mark));
+        let steps = daemon::opening_stages(&daemon::log_after(&run.log, mark));
         for (step, seconds) in &steps {
             figures.time(format!("{phase}.opening.{step}"), Some(*seconds));
         }

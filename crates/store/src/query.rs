@@ -21,8 +21,9 @@ pub mod ast {
     }
 }
 pub use compile::{
-    Attach, ColKind, Column, ColumnReference, Definition, DerivedRows, IdCheck, Kept, KeyedRows,
-    Measure, Near, OrderKey, PageColumns, Param, Program, RANK_FUSION_OFFSET, RowKind, SavedQuery,
-    Shape, SnippetTerms, Statements, WhyClause, compile, lower, lower_bound,
+    AttachedRowsPlan, ColKind, Column, ColumnReference, Definition, DerivedRows, IdCheck,
+    KeyedRows, Measure, OrderKey, PageColumns, Param, Program, RANK_FUSION_OFFSET, RowKind,
+    SavedQuery, SavedResultSource, SemanticMatch, Shape, SnippetTerms, Statements, WhyClause,
+    compile, lower, lower_bound,
 };
 pub use polylogue_query::{Options, QueryError, catalog, parse};

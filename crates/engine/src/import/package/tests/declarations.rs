@@ -2,7 +2,7 @@
 //! input (`examples/sources/<origin>/<case>/`), and the cases where the
 //! engine's earlier rules and the parsers' rules disagreed.
 use super::*;
-use polylogue_sources::origin::{Alone, Package};
+use polylogue_sources::origin::{Package, StandaloneRule};
 
 fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sources")
@@ -68,19 +68,19 @@ fn every_origin_s_golden_input_is_recognized_as_that_origin() {
                         Some(origin.name),
                     )
                 }
-                Alone::Structure(_) => (
+                StandaloneRule::Structure(_) => (
                     file(recorded),
                     recorded.to_path_buf(),
                     None,
                     Some(origin.name),
                 ),
-                Alone::Named => (
+                StandaloneRule::Named => (
                     file(recorded),
                     recorded.to_path_buf(),
                     Some(origin.name),
                     Some(origin.name),
                 ),
-                Alone::Layout | Alone::LayoutOrRecordedId(_) => {
+                StandaloneRule::Layout | StandaloneRule::LayoutOrRecordedId(_) => {
                     let at_root = Path::new(origin.root.default).join(recorded);
                     let kept = [recorded.to_path_buf(), at_root]
                         .into_iter()
@@ -90,7 +90,7 @@ fn every_origin_s_golden_input_is_recognized_as_that_origin() {
                         None => (file(recorded), recorded.to_path_buf(), None, None),
                     }
                 }
-                Alone::No => match origin.import.member.as_ref().map(|m| m.package) {
+                StandaloneRule::No => match origin.import.member.as_ref().map(|m| m.package) {
                     Some(Package::Takeout) => {
                         let path = Path::new(Package::TAKEOUT).join(recorded);
                         (

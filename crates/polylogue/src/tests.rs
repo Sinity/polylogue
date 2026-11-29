@@ -26,7 +26,7 @@ fn deployment_flags_preserve_daemon_signal_policy() {
 /// consumer produces; a key nothing reads does not belong in the catalog.
 #[test]
 fn every_catalog_key_changes_an_output() {
-    use polylogue_model::settings::{CATALOG, Current, SettingMode, Snapshot, Value, current};
+    use polylogue_model::settings::{CATALOG, SettingMode, SettingValue, Snapshot, Value, current};
     let snapshot = |overrides: &[(&str, &str)]| {
         let mut keys: Vec<&str> = CATALOG
             .iter()
@@ -44,7 +44,7 @@ fn every_catalog_key_changes_an_output() {
                 .iter()
                 .find(|(name, _)| *name == key)
                 .map(|(_, value)| *value);
-            Current {
+            SettingValue {
                 key: key.into(),
                 kind: declaration.kind,
                 default: declaration.default.map(|text| {
@@ -113,7 +113,7 @@ fn every_catalog_key_changes_an_output() {
             &[],
             |s| format!("{:?}", s.standalone_attention()),
         ),
-        ("signal.interrupts_per_hour", "9", &[], |s| {
+        ("notice.interrupts_per_hour", "9", &[], |s| {
             format!("{:?}", s.standalone_attention())
         }),
         ("embed.provider", "local", &[], provider_output),

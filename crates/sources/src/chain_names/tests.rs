@@ -1,12 +1,12 @@
 use super::*;
-use crate::parse::{Parse, Step};
+use crate::parse::{Parse, ParseStep};
 use polylogue_model::{Block, Message, Role, Session};
 use proptest::prelude::*;
 use std::path::{Path, PathBuf};
 
 /// Settles a run of steps over one chain in order, as the engine does.
-pub(crate) fn settled(steps: &[Step]) -> Vec<Step> {
-    let mut names = Formed::new(NoEarlierRows);
+pub(crate) fn settled(steps: &[ParseStep]) -> Vec<ParseStep> {
+    let mut names = ChainNames::new(NoEarlierRows);
     steps
         .iter()
         .cloned()
@@ -35,7 +35,7 @@ struct Reading {
     background: Vec<Json>,
 }
 
-fn reading(steps: &[Step]) -> Reading {
+fn reading(steps: &[ParseStep]) -> Reading {
     let mut sessions: BTreeMap<String, Session> = BTreeMap::new();
     let mut reading = Reading {
         messages: BTreeMap::new(),
@@ -101,7 +101,7 @@ fn reading(steps: &[Step]) -> Reading {
 
 /// Parses `bytes` in steps ending at `cuts`, carrying the parser state as
 /// JSON between them, as appends to a growing file are parsed.
-fn parse_in_steps(parser: &Parse, bytes: &[u8], cuts: &[usize]) -> Vec<Step> {
+fn parse_in_steps(parser: &Parse, bytes: &[u8], cuts: &[usize]) -> Vec<ParseStep> {
     let mut steps = Vec::new();
     let mut state: Option<Json> = None;
     let mut done = 0usize;
@@ -193,7 +193,7 @@ proptest! {
             let (whole, _) = parser.step(None, &bytes, 0).unwrap();
             let cut = (cut * bytes.len() as f64) as usize;
             let (prefix, _) = parser.step(None, &bytes[..cut], 0).unwrap();
-            let within = |step: &Step| ranged_rows(step, prefix.consumed);
+            let within = |step: &ParseStep| ranged_rows(step, prefix.consumed);
             prop_assert_eq!(
                 within(&prefix),
                 within(&whole),
@@ -251,7 +251,7 @@ fn repeated_content_keeps_its_occurrence_at_each_line_boundary() {
 }
 
 /// The rows a step holds that end within `end`, as values.
-fn ranged_rows(step: &Step, end: u64) -> Vec<Json> {
+fn ranged_rows(step: &ParseStep, end: u64) -> Vec<Json> {
     let out = &step.output;
     let mut rows = Vec::new();
     rows.extend(
@@ -352,8 +352,8 @@ fn content_row(text: &str, position: u64) -> MessageRow {
     }
 }
 
-fn step_of(rows: Vec<MessageRow>) -> Step {
-    Step {
+fn step_of(rows: Vec<MessageRow>) -> ParseStep {
+    ParseStep {
         output: Output {
             messages: rows,
             ..Output::default()
@@ -365,7 +365,7 @@ fn step_of(rows: Vec<MessageRow>) -> Step {
     }
 }
 
-fn ids(steps: &[Step]) -> Vec<String> {
+fn ids(steps: &[ParseStep]) -> Vec<String> {
     settled(steps)
         .iter()
         .flat_map(|step| &step.output.messages)

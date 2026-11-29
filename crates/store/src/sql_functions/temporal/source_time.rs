@@ -102,11 +102,11 @@ fn read_stored(bytes: Option<&[u8]>, storage: TimeStorage) -> Result<SourceTime,
 }
 
 #[derive(Clone, Copy)]
-enum Upper {
+enum UpperBound {
     Bounded { at: Timestamp, inclusive: bool },
     Unbounded,
 }
-impl Upper {
+impl UpperBound {
     fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Unbounded, _) | (_, Self::Unbounded) => Self::Unbounded,
@@ -144,23 +144,23 @@ impl Upper {
 #[derive(Default)]
 pub(super) struct LatestState {
     lower: Option<Timestamp>,
-    upper: Option<Upper>,
+    upper: Option<UpperBound>,
     // There is at most one bound per member of the closed TimeQuality set.
-    qualities: Vec<(TimeQuality, Upper)>,
+    qualities: Vec<(TimeQuality, UpperBound)>,
 }
 impl LatestState {
     fn add(&mut self, time: SourceTime) {
         let Some(at) = time.at else { return };
         let upper = match time.period() {
-            Some(Time::Instant { at }) => Upper::Bounded {
+            Some(Time::Instant { at }) => UpperBound::Bounded {
                 at: at.into(),
                 inclusive: true,
             },
-            Some(Time::Span { end, .. }) => Upper::Bounded {
+            Some(Time::Span { end, .. }) => UpperBound::Bounded {
                 at: end.into(),
                 inclusive: false,
             },
-            None => Upper::Unbounded,
+            None => UpperBound::Unbounded,
         };
         self.lower = Some(self.lower.map_or(at, |old| old.max(at)));
         self.upper = Some(self.upper.map_or(upper, |old| old.merge(upper)));
@@ -182,9 +182,11 @@ impl LatestState {
             .next()
             .and_then(|(quality, _)| candidates.next().is_none().then_some(quality));
         let (precision, until) = match self.upper? {
-            Upper::Unbounded => (None, None),
-            Upper::Bounded { at: end, .. } if end > at => (Some(Precision::Bounded), Some(end)),
-            Upper::Bounded { .. } => (Some(Precision::Instant), None),
+            UpperBound::Unbounded => (None, None),
+            UpperBound::Bounded { at: end, .. } if end > at => {
+                (Some(Precision::Bounded), Some(end))
+            }
+            UpperBound::Bounded { .. } => (Some(Precision::Instant), None),
         };
         Some(SourceTime {
             at: Some(at),
@@ -195,8 +197,8 @@ impl LatestState {
     }
 }
 
-pub(super) struct Latest;
-impl Aggregate<LatestState, Option<Vec<u8>>> for Latest {
+pub(super) struct LatestSourceTime;
+impl Aggregate<LatestState, Option<Vec<u8>>> for LatestSourceTime {
     fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<LatestState> {
         Ok(LatestState::default())
     }

@@ -8,7 +8,7 @@ use std::cell::RefCell;
 
 /// What the rows a selection lowers to are for.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Reading {
+pub(super) struct RowPurpose {
     /// The answer itself, whose rows are read key first and whose ranked
     /// text search may run by one of its plans; otherwise the input of a
     /// stage or combination, read whole.
@@ -20,7 +20,7 @@ pub(super) struct Reading {
     pub similar: bool,
 }
 
-impl Reading {
+impl RowPurpose {
     pub fn answer() -> Self {
         Self {
             answer: true,
@@ -42,7 +42,7 @@ impl Reading {
 /// Where a condition is lowered: inside a measured selection or not, and
 /// at the selection's own top level or below it.
 #[derive(Clone, Copy)]
-pub(crate) struct Cx<'l> {
+pub(crate) struct LoweringContext<'l> {
     /// A measured population keeps the sessions a default would hide.
     pub measured: bool,
     /// At the top level, where the first term over the search leg's index
@@ -57,7 +57,7 @@ pub(crate) struct Cx<'l> {
     pub alternates: Option<&'l [String]>,
 }
 
-impl<'l> Cx<'l> {
+impl<'l> LoweringContext<'l> {
     pub fn plain(measured: bool) -> Self {
         Self {
             measured,
@@ -101,14 +101,14 @@ impl TopLevel {
 pub(crate) struct TextRank {
     pub expression: String,
     pub source: Option<units::HitSource>,
-    pub leg: Option<SearchLeg>,
+    pub leg: Option<FullTextPart>,
 }
 
 /// A ranked text term that search plans can read: the statements that
 /// read it differ only in the CTEs from `ctes.start` to `ctes.end` of the
 /// compiler's list, which select the hits.
 #[derive(Debug, Clone)]
-pub(crate) struct SearchLeg {
+pub(crate) struct FullTextPart {
     pub index: SnippetIndex,
     /// The match expression and its parameter.
     pub expression: String,
@@ -123,7 +123,7 @@ pub(crate) struct SearchLeg {
     pub spans: Vec<Span>,
 }
 
-impl SearchLeg {
+impl FullTextPart {
     /// The `(text_id, rank)` CTE over the whole index, or its best `limit`
     /// texts.
     pub fn indexed(&self, limit: Option<&str>) -> String {
@@ -188,7 +188,7 @@ impl Ranking {
         }
     }
 
-    pub fn leg(&self) -> Option<&SearchLeg> {
+    pub fn leg(&self) -> Option<&FullTextPart> {
         match self {
             Ranking::Text(text) => text.leg.as_ref(),
             _ => None,

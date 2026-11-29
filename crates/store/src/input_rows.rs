@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 pub struct InputRows {
     /// Receiver-owned evidence for the acquired body, independent of overlap trimming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture_read: Option<crate::capture_read::CaptureRead>,
+    pub capture_read: Option<crate::source_read::SourceRead>,
     pub input: String,
     /// The origin that parses it (`claude-code`).
     pub origin: String,
@@ -37,7 +37,7 @@ pub struct InputRows {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Revision {
     pub number: i64,
-    pub produced: Produced,
+    pub produced: RevisionKind,
     pub chain: i64,
     pub length: i64,
     /// When its bytes were read, by Polylogue's clock, and the file's
@@ -67,7 +67,7 @@ pub struct ObservationRow {
     pub host: String,
     /// The location's bytes as read; shown as text where it is shown.
     pub path_bytes: Vec<u8>,
-    pub seen: Seen,
+    pub seen: ObservationEffect,
     pub device: Option<i64>,
     pub inode: Option<i64>,
     pub size: Option<i64>,
@@ -87,7 +87,7 @@ polylogue_model::stored_names! {
     /// What made a revision: a location's first bytes, an imported file,
     /// bytes appended to its chain, or a rewrite that starts a chain.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    pub enum Produced {
+    pub enum RevisionKind {
         First => "first",
         Imported => "imported",
         Appended => "appended",
@@ -95,7 +95,7 @@ polylogue_model::stored_names! {
     }
 }
 
-impl Produced {
+impl RevisionKind {
     /// Whether a revision of this kind may start its own chain. A rewrite
     /// back to the bytes of an earlier chain continues that chain instead.
     pub fn starts_chain(self) -> bool {
@@ -123,24 +123,24 @@ polylogue_model::stored_names! {
 /// observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "class", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Seen {
+pub enum ObservationEffect {
     /// A revision this observation stored: a location's first, an import, a
     /// rewrite, or an append found at another location than the last.
     Stored {
-        produced: Produced,
+        produced: RevisionKind,
         revision: i64,
         length: i64,
     },
-    /// Seen again holding exactly a stored revision.
+    /// ObservationEffect again holding exactly a stored revision.
     Back { revision: i64, length: i64 },
-    /// Seen holding a prefix of a stored chain: no byte the chain lacks,
+    /// ObservationEffect holding a prefix of a stored chain: no byte the chain lacks,
     /// `length` of its bytes.
     Prefix { chain: i64, length: i64 },
     /// Gone from its location.
     Deleted,
 }
 
-impl Seen {
+impl ObservationEffect {
     /// The stored columns: class, revision, chain, length. The one encoder.
     pub fn columns(self) -> (ObservationClass, Option<i64>, Option<i64>, Option<i64>) {
         match self {
@@ -150,10 +150,10 @@ impl Seen {
                 length,
             } => (
                 match produced {
-                    Produced::First => ObservationClass::First,
-                    Produced::Imported => ObservationClass::Imported,
-                    Produced::Appended => ObservationClass::Appended,
-                    Produced::Rewritten => ObservationClass::Rewritten,
+                    RevisionKind::First => ObservationClass::First,
+                    RevisionKind::Imported => ObservationClass::Imported,
+                    RevisionKind::Appended => ObservationClass::Appended,
+                    RevisionKind::Rewritten => ObservationClass::Rewritten,
                 },
                 Some(revision),
                 None,
@@ -193,10 +193,10 @@ impl Seen {
             }
             (class, Some(revision), None, Some(length)) => Self::Stored {
                 produced: match class {
-                    ObservationClass::First => Produced::First,
-                    ObservationClass::Imported => Produced::Imported,
-                    ObservationClass::Appended => Produced::Appended,
-                    ObservationClass::Rewritten => Produced::Rewritten,
+                    ObservationClass::First => RevisionKind::First,
+                    ObservationClass::Imported => RevisionKind::Imported,
+                    ObservationClass::Appended => RevisionKind::Appended,
+                    ObservationClass::Rewritten => RevisionKind::Rewritten,
                     ObservationClass::Back | ObservationClass::Deleted => return Err(refused()),
                 },
                 revision,
@@ -207,7 +207,7 @@ impl Seen {
     }
 }
 
-impl Seen {
+impl ObservationEffect {
     /// The revision it names, if it names one.
     pub fn revision(self) -> Option<i64> {
         self.columns().1
@@ -303,7 +303,7 @@ impl InputRows {
         }
         if let Some(o) = &self.observation {
             let details = self.observation_details(o)?;
-            if let Seen::Prefix { chain, length } = o.seen {
+            if let ObservationEffect::Prefix { chain, length } = o.seen {
                 let length = u64::try_from(length).map_err(|_| {
                     crate::StoreError::internal(
                         "a prefix observation needs its observed byte length",
@@ -425,7 +425,7 @@ impl InputRows {
         let length = source_read.range.length()?;
         let inconsistent =
             || crate::StoreError::internal("the capture read does not describe these source rows");
-        if source_read.version != crate::capture_read::CaptureRead::VERSION
+        if source_read.version != crate::source_read::SourceRead::VERSION
             || source_read.source.origin != self.origin
             || source_read.source.machine.is_empty()
         {

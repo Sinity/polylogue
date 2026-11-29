@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::handler::{Bound, Policy, within_limit};
+use crate::daemon::handler::{Policy, ReadTimeLimit, within_limit};
 use crate::test_daemon;
 use std::time::{Duration, Instant};
 
@@ -174,7 +174,7 @@ fn write_requests_do_not_enter_a_read_scope_even_with_an_expired_cancelled_limit
         crate::test_daemon::Call::new("embed", serde_json::json!({"yes":true})),
     ] {
         let policy = policy(&request);
-        assert_eq!(policy.bound, Bound::None, "{}", request.operation);
+        assert_eq!(policy.bound, ReadTimeLimit::None, "{}", request.operation);
         let response = within_limit(&limit, false, false, "write", &|| None, || {
             assert!(ReadLimit::current().is_none());
             super::super::service::ok(serde_json::json!({"done": true}))
@@ -193,7 +193,7 @@ fn streamed_read_has_no_default_deadline_and_explicit_deadlines_still_apply() {
         serde_json::json!({"selection":"sessions", "steps":[{"verb":"read", "delivery":"stream", "format":"json"}]}),
     );
     let policy = policy(&call);
-    assert_eq!(policy.bound, Bound::CallerOnly);
+    assert_eq!(policy.bound, ReadTimeLimit::CallerOnly);
     let row = crate::commands::command("rows").unwrap();
     let limit_for = |deadline, caller: &crate::operation::Caller| {
         crate::daemon::handler::limit(deadline, &policy, row.latency, caller)
@@ -250,7 +250,7 @@ fn a_brief_is_a_read_with_the_whole_deadline() {
     .channel(command_surface::Via::Mcp);
     let policy = policy(&request);
     // A brief writes nothing (agent-context.md#deliveries).
-    assert!(!policy.changes_archive && policy.bound == Bound::Whole);
+    assert!(!policy.changes_archive && policy.bound == ReadTimeLimit::Whole);
     let response = request
         .within(&ReadLimit::new(Duration::ZERO, Default::default()))
         .answer(&daemon.daemon);

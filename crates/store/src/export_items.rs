@@ -29,7 +29,7 @@ pub enum Order {
     Alternate,
 }
 
-pub struct Item {
+pub struct ExportItem {
     pub range: Range<u64>,
     pub reader: Box<dyn Read>,
 }
@@ -171,7 +171,7 @@ impl ExportItems {
         Ok(())
     }
 
-    pub fn source_item(&self, source_key: &str) -> Result<Option<Item>> {
+    pub fn source_item(&self, source_key: &str) -> Result<Option<ExportItem>> {
         let row = self
             .db
             .query_row(
@@ -186,7 +186,7 @@ impl ExportItems {
         .transpose()
     }
 
-    pub fn next_item(&mut self) -> Result<Option<Item>> {
+    pub fn next_item(&mut self) -> Result<Option<ExportItem>> {
         self.ensure_no_open_scan()?;
         let (sort, ordinal) = self.cursor.clone().unwrap_or((vec![], -1));
         let column = match self.order {
@@ -221,14 +221,14 @@ impl ExportItems {
         end: i64,
         compressed_start: i64,
         compressed_end: i64,
-    ) -> Result<Item> {
+    ) -> Result<ExportItem> {
         let file = RangeReader {
             file: self.payload.try_clone()?,
             offset: compressed_start as u64,
             end: compressed_end as u64,
         };
         let reader = zstd::stream::read::Decoder::new(file)?;
-        Ok(Item {
+        Ok(ExportItem {
             range: start as u64..end as u64,
             reader: Box::new(reader),
         })

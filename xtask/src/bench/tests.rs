@@ -682,11 +682,11 @@ fn the_median_interval_states_its_coverage() {
     assert_eq!(compare::median(&mut [3.0, 1.0, 2.0, 10.0]), Some(2.5));
 }
 
-fn recorded(cpu: f64, wall: f64) -> results::Recorded {
+fn recorded(cpu: f64, wall: f64) -> results::BenchResults {
     let mut figures = results::Figures::default();
     figures.time("wall_seconds", Some(wall));
     figures.work("cpu_seconds", Some(cpu));
-    results::Recorded {
+    results::BenchResults {
         path: PathBuf::from(format!("/r/{cpu}")),
         workload: "cold".into(),
         sample: json!({"manifest_hash": "h"}),
@@ -877,7 +877,7 @@ fn grouped_counts_name_their_origin_and_count() {
 fn the_product_s_own_records_are_read_from_its_output() {
     let log = "<6>polylogue: opening: locking the archive took 0.013 s\n<6>polylogue: serving x\n<6>polylogue: opening: binding the socket took 1.5 s\n";
     assert_eq!(
-        daemon::opening_steps(log),
+        daemon::opening_stages(log),
         [
             ("locking the archive".to_owned(), 0.013),
             ("binding the socket".to_owned(), 1.5)

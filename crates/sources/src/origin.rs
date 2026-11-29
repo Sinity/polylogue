@@ -96,7 +96,7 @@ pub const TOOL_DATABASE: &str = "tool-database";
 pub struct Import {
     /// A file on its own, or a member of a package that is no provider's
     /// export.
-    pub alone: Alone,
+    pub alone: StandaloneRule,
     /// The provider export this origin's files arrive in, and which of its
     /// members are this origin's.
     pub member: Option<Member>,
@@ -106,7 +106,7 @@ pub struct Import {
 }
 
 /// How a file on its own is recognized as an origin's.
-pub enum Alone {
+pub enum StandaloneRule {
     /// Never on its own.
     No,
     /// Wherever it lies, by the origin's `recognize`: a declared structure,
@@ -214,15 +214,15 @@ impl Package {
 
     /// What becomes of a member of this package that no origin's member
     /// rule takes.
-    pub fn others(self, path: &str) -> Others {
+    pub fn others(self, path: &str) -> UnclaimedMemberRule {
         match self {
-            Package::ChatGpt | Package::ClaudeAi => Others::Kept,
+            Package::ChatGpt | Package::ClaudeAi => UnclaimedMemberRule::Kept,
             // Other Takeout products are refused members.
             Package::Takeout if TAKEOUT_KEPT.iter().any(|product| path.contains(product)) => {
-                Others::Kept
+                UnclaimedMemberRule::Kept
             }
-            Package::Takeout => Others::Refused,
-            Package::AiderPair => Others::Alone,
+            Package::Takeout => UnclaimedMemberRule::Refused,
+            Package::AiderPair => UnclaimedMemberRule::Alone,
         }
     }
 }
@@ -243,7 +243,7 @@ pub(crate) fn conversations_name(name: &str) -> bool {
 
 /// What becomes of a package member no origin's member rule takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Others {
+pub enum UnclaimedMemberRule {
     /// Stored as a member of the export, with no parser.
     Kept,
     /// Refused: counted and not stored.
@@ -259,14 +259,14 @@ fn always(_: &Path) -> bool {
 impl Import {
     /// A file import never takes on its own; no export holds it.
     pub const NOT_IMPORTED: Import = Import {
-        alone: Alone::No,
+        alone: StandaloneRule::No,
         member: None,
         holds_package: always,
     };
 
     /// A tool's file, recognized outside its root by its layout.
     pub const LAYOUT: Import = Import {
-        alone: Alone::Layout,
+        alone: StandaloneRule::Layout,
         member: None,
         holds_package: always,
     };
@@ -776,7 +776,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::LayoutOrRecordedId("Codex rollout"),
+            alone: StandaloneRule::LayoutOrRecordedId("Codex rollout"),
             member: None,
             holds_package: always,
         },
@@ -853,7 +853,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("Hermes session files"),
+            alone: StandaloneRule::Structure("Hermes session files"),
             member: None,
             holds_package: always,
         },
@@ -987,7 +987,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("Codex Cloud tasks"),
+            alone: StandaloneRule::Structure("Codex Cloud tasks"),
             member: Some(Member {
                 package: Package::ChatGpt,
                 is: |_, name, _| name == crate::codex_cloud::EXPORT,
@@ -1002,7 +1002,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::No,
+            alone: StandaloneRule::No,
             member: Some(Member {
                 package: Package::AiderPair,
                 is: |_, name, _| name == crate::aider::HISTORY || name == crate::aider::COMPANION,
@@ -1032,7 +1032,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("ChatGPT conversation"),
+            alone: StandaloneRule::Structure("ChatGPT conversation"),
             member: Some(Member {
                 package: Package::ChatGpt,
                 is: |_, name, _| conversations_name(name),
@@ -1060,7 +1060,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("claude.ai conversation"),
+            alone: StandaloneRule::Structure("claude.ai conversation"),
             member: Some(Member {
                 package: Package::ClaudeAi,
                 is: |path, name, _| {
@@ -1089,7 +1089,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("Claude Design chat"),
+            alone: StandaloneRule::Structure("Claude Design chat"),
             member: Some(Member {
                 package: Package::ClaudeAi,
                 is: |path, _, alone| alone && path.contains("/design_chats/"),
@@ -1104,7 +1104,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("AI Studio prompt"),
+            alone: StandaloneRule::Structure("AI Studio prompt"),
             member: Some(Member {
                 package: Package::Takeout,
                 is: |path, _, alone| alone && path.contains("Drive/Google AI Studio/"),
@@ -1136,7 +1136,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::No,
+            alone: StandaloneRule::No,
             member: Some(Member {
                 package: Package::Takeout,
                 is: |path, name, _| {
@@ -1165,7 +1165,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("Grok account export"),
+            alone: StandaloneRule::Structure("Grok account export"),
             member: None,
             holds_package: always,
         },
@@ -1186,7 +1186,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("OpenTelemetry GenAI"),
+            alone: StandaloneRule::Structure("OpenTelemetry GenAI"),
             member: None,
             holds_package: always,
         },
@@ -1198,7 +1198,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("OpenRouter room"),
+            alone: StandaloneRule::Structure("OpenRouter room"),
             member: None,
             holds_package: always,
         },
@@ -1212,7 +1212,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     // origin that recognizes the same file is tried first.
     OriginSpec {
         import: Import {
-            alone: Alone::Named,
+            alone: StandaloneRule::Named,
             member: None,
             holds_package: always,
         },

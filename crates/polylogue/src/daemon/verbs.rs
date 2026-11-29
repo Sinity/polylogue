@@ -199,7 +199,7 @@ impl From<Answer<StepAnswer>> for StepDone {
 
 /// The selection as the line gave it and the rows it resolved to.
 pub(crate) struct Selection {
-    pub given: Given,
+    pub given: LineSubject,
     /// The rows, resolved once before the first step; absent when the line
     /// does not resolve (a single read-only step streams as it reads).
     pub resolved: Option<Vec<Reference>>,
@@ -210,7 +210,7 @@ pub(crate) struct Selection {
 
 /// What the line names.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Given {
+pub(crate) enum LineSubject {
     None,
     Query(String),
     Reference(Reference),
@@ -225,10 +225,10 @@ impl Selection {
             return Some(joined(resolved));
         }
         match &self.given {
-            Given::None => None,
-            Given::Query(text) => Some(text.clone()),
-            Given::Reference(reference) => Some(reference.to_string()),
-            Given::References(references) => Some(joined(references)),
+            LineSubject::None => None,
+            LineSubject::Query(text) => Some(text.clone()),
+            LineSubject::Reference(reference) => Some(reference.to_string()),
+            LineSubject::References(references) => Some(joined(references)),
         }
     }
 
@@ -236,10 +236,10 @@ impl Selection {
     pub fn references(&self) -> Result<&[Reference], Failure> {
         match (&self.resolved, &self.given) {
             (Some(resolved), _) => Ok(resolved),
-            (None, Given::Reference(reference)) => Ok(std::slice::from_ref(reference)),
-            (None, Given::References(references)) => Ok(references),
-            (None, Given::None) => Err(Reason::StepNeedsRows {}.into()),
-            (None, Given::Query(_)) => Err(Failure::internal(
+            (None, LineSubject::Reference(reference)) => Ok(std::slice::from_ref(reference)),
+            (None, LineSubject::References(references)) => Ok(references),
+            (None, LineSubject::None) => Err(Reason::StepNeedsRows {}.into()),
+            (None, LineSubject::Query(_)) => Err(Failure::internal(
                 "a step over a query's rows ran before the line resolved them",
             )),
         }
@@ -259,12 +259,12 @@ impl Selection {
             count => format!("{count} rows"),
         };
         match (&self.given, self.count()) {
-            (Given::None, _) => "with no selection".into(),
-            (Given::Reference(reference), _) => reference.to_string(),
-            (Given::Query(text), Some(count)) => format!("{} of {text:?}", rows(count)),
-            (Given::Query(text), None) => format!("the rows of {text:?}"),
-            (Given::References(_), Some(count)) => rows(count),
-            (Given::References(_), None) => "the named rows".into(),
+            (LineSubject::None, _) => "with no selection".into(),
+            (LineSubject::Reference(reference), _) => reference.to_string(),
+            (LineSubject::Query(text), Some(count)) => format!("{} of {text:?}", rows(count)),
+            (LineSubject::Query(text), None) => format!("the rows of {text:?}"),
+            (LineSubject::References(_), Some(count)) => rows(count),
+            (LineSubject::References(_), None) => "the named rows".into(),
         }
     }
 }

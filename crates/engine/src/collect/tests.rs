@@ -177,7 +177,7 @@ fn scans_exactly_the_claude_code_layout() {
     fs::write(p.join("notes.txt"), "x").unwrap();
     fs::write(p.join("s1/subagents/other.jsonl"), "{}\n").unwrap();
     fs::write(p.join("s1/other.jsonl"), "{}\n").unwrap();
-    let scan = scan_with_coverage(&config(home.path()));
+    let scan = scan_with_file_counts(&config(home.path()));
     let (found, unreadable) = (scan.found, scan.unreadable);
     let names: Vec<_> = found
         .iter()
@@ -244,7 +244,7 @@ fn a_tool_directory_variable_moves_the_root() {
     fs::write(own.join("projects/-proj/s1.jsonl"), "{}\n").unwrap();
     let mut c = config(home.path());
     c.tool_dirs.insert("CLAUDE_CONFIG_DIR".into(), own.clone());
-    let found = scan_with_coverage(&c).found;
+    let found = scan_with_file_counts(&c).found;
     assert_eq!(found.len(), 1);
     assert!(found[0].path.starts_with(&own));
     let own_roots: Vec<_> = roots(&c)
@@ -275,7 +275,7 @@ fn classes_partition_files_and_rename_moves_class() {
     fs::write(root.join("auth.json"), "secret").unwrap();
     fs::write(root.join("novel.xyz"), "unknown").unwrap();
     let c = config(home.path());
-    let first = scan_with_coverage(&c);
+    let first = scan_with_file_counts(&c);
     let totals = |scan: &Scan, class| {
         coverage(scan)
             .iter()
@@ -305,7 +305,7 @@ fn classes_partition_files_and_rename_moves_class() {
         root.join("memories/guide.xyz"),
     )
     .unwrap();
-    let second = scan_with_coverage(&c);
+    let second = scan_with_file_counts(&c);
     assert_eq!(
         (
             totals(&second, Class::Collected),
@@ -325,7 +325,7 @@ fn root_follows_tool_variable_and_hermes_profiles_are_full_homes() {
     fs::write(own.join("profiles/research/memories/MEMORY.md"), "memory").unwrap();
     let mut c = config(home.path());
     c.tool_dirs.insert("HERMES_HOME".into(), own.clone());
-    let scan = scan_with_coverage(&c);
+    let scan = scan_with_file_counts(&c);
     assert_eq!(scan.found.len(), 2);
     assert!(scan.found.iter().all(|file| file.path.starts_with(&own)));
     assert_eq!(coverage(&scan).iter().map(|row| row.files).sum::<u64>(), 2);
@@ -341,7 +341,7 @@ fn a_symlinked_hermes_profile_is_not_followed_by_the_walk_or_its_coverage() {
     fs::write(own.join("SOUL.md"), "context").unwrap();
     fs::write(outside.join("memories/MEMORY.md"), "memory").unwrap();
     std::os::unix::fs::symlink(&outside, own.join("profiles/linked")).unwrap();
-    let scan = scan_with_coverage(&config(home.path()));
+    let scan = scan_with_file_counts(&config(home.path()));
     let found: Vec<_> = scan.found.iter().map(|file| file.path.clone()).collect();
     assert_eq!(found, [own.join("SOUL.md")]);
     let links: Vec<_> = coverage(&scan)
@@ -367,7 +367,7 @@ fn known_locations_fully_recognized() {
             written.insert(path);
         }
     }
-    let scan = scan_with_coverage(&c);
+    let scan = scan_with_file_counts(&c);
     let rows = coverage(&scan);
     let total = |class| {
         rows.iter()
@@ -400,7 +400,7 @@ fn a_user_project_inside_claude_home_is_ignored_with_its_reason() {
     fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(project.join("code.jsonl"), "{}\n").unwrap();
     let c = config(home.path());
-    let scan = scan_with_coverage(&c);
+    let scan = scan_with_file_counts(&c);
     assert!(scan.found.is_empty());
     let entries = coverage(&scan);
     let mut rows: Vec<_> = entries
@@ -453,7 +453,7 @@ fn transcripts_inside_a_git_repository_are_collected() {
         fs::write(path, "{}\n").unwrap();
     }
     let c = config(home.path());
-    let scan = scan_with_coverage(&c);
+    let scan = scan_with_file_counts(&c);
     let found: Vec<_> = scan.found.iter().map(|f| f.path.clone()).collect();
     let mut expected = transcripts.to_vec();
     expected.sort();
@@ -504,7 +504,7 @@ fn completed_walk_distinguishes_accessible_empty_absent_and_unavailable_roots() 
     std::fs::create_dir_all(home.home.join(".codex")).unwrap();
     // A self-referential symlink is a real metadata failure even as root.
     std::os::unix::fs::symlink(".gemini", home.home.join(".gemini")).unwrap();
-    let scan = scan_with_coverage(&config);
+    let scan = scan_with_file_counts(&config);
     let root = |name: &str| {
         scan.roots
             .iter()
@@ -546,7 +546,7 @@ fn unknown_directories_share_a_bounded_bucket_and_links_are_explicitly_ignored()
     let file_link = root.join("sessions/rollout-linked.jsonl");
     std::os::unix::fs::symlink(&external, &directory_link).unwrap();
     std::os::unix::fs::symlink(external.join("rollout-outside.jsonl"), &file_link).unwrap();
-    let scan = scan_with_coverage(&config);
+    let scan = scan_with_file_counts(&config);
     let entries = coverage(&scan);
     let unknown = entries
         .iter()
@@ -605,7 +605,7 @@ fn a_located_file_its_origin_declines_is_not_counted_as_collected() {
     write("stray/b.bin", b"345");
     write("stray/c.txt", b"6");
     write("notes.md", b"78");
-    let scan = scan_with_coverage(&config);
+    let scan = scan_with_file_counts(&config);
     assert!(scan.found.iter().any(|f| f.path == valid));
     assert!(scan.found.iter().all(|f| f.path != broken));
     let rows: Vec<_> = coverage(&scan)
@@ -682,7 +682,7 @@ fn codex_s_sqlite_home_is_classified_with_codex_s_ignored_list() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"x").unwrap();
     }
-    let scan = scan_with_coverage(&config);
+    let scan = scan_with_file_counts(&config);
     assert!(
         scan.found
             .iter()

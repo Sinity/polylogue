@@ -117,7 +117,7 @@ fn the_operator_accepts_or_rejects_an_agents_note() {
         },
         &d.daemon.scope,
         &[],
-        &crate::brief::Ask::SessionStart {
+        &crate::brief::BriefRequest::SessionStart {
             cwd: "/nonexistent/dir".into(),
             session: Some(polylogue_model::SessionId::parse("claude-code:s1").unwrap()),
             source: crate::brief::StartSource::Startup,

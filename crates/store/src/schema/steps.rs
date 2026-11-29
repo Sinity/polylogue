@@ -6,10 +6,10 @@
 //! change only by additions ([`super::ArchiveFile`]).
 
 /// One in-place step of one index group.
-pub struct Step {
+pub struct InPlaceStep {
     pub name: &'static str,
     pub group: &'static str,
     pub sql: &'static str,
 }
 
-pub const STEPS: &[Step] = &[];
+pub const STEPS: &[InPlaceStep] = &[];

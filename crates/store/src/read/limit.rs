@@ -13,12 +13,12 @@ thread_local! {
 }
 
 #[derive(Clone, Debug, Default)]
-struct Stages {
+struct ReadStages {
     current: Option<(&'static str, Instant)>,
     totals: Vec<(&'static str, Duration)>,
 }
 
-impl Stages {
+impl ReadStages {
     fn close(&mut self, now: Instant) {
         if let Some((name, began)) = self.current.take() {
             let spent = now.saturating_duration_since(began);
@@ -36,7 +36,7 @@ pub struct ReadLimit {
     /// An earlier stop set after the limit was made, shared by its clones.
     earlier: Arc<Mutex<Option<Instant>>>,
     steps: Arc<AtomicU64>,
-    stages: Arc<Mutex<Stages>>,
+    stages: Arc<Mutex<ReadStages>>,
     scopes: Arc<Mutex<Vec<super::scope::ReadScopeToken>>>,
     pub cancellation: Cancellation,
 }

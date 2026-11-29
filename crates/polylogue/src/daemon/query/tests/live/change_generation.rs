@@ -24,7 +24,7 @@ fn a_rebuilt_index_refuses_old_change_cursors_before_query_composition() {
     engine
         .writer()
         .archive()
-        .user(polylogue_store::writer::UserSubmission {
+        .user(polylogue_store::writer::CheckedRequest {
             request: UserRequest {
                 authorship: polylogue_model::authorship::Authorship {
                     author: polylogue_model::Author::Operator,

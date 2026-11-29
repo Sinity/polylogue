@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn sqlite_and_io_failures_are_classified_by_what_ends_them() {
-    use polylogue_model::{Cause, Caused as _};
+    use polylogue_model::{Cause, HasCause as _};
     for (code, cause) in [
         (rusqlite::ffi::SQLITE_BUSY, Cause::Transient),
         (rusqlite::ffi::SQLITE_LOCKED, Cause::Transient),
@@ -43,7 +43,7 @@ fn sqlite_and_io_failures_are_classified_by_what_ends_them() {
 
 #[test]
 fn a_group_member_keeps_the_group_failure_cause_and_code() {
-    use polylogue_model::{Cause, Caused as _, Code};
+    use polylogue_model::{Cause, Code, HasCause as _};
     let busy = StoreError::Sqlite(rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
         None,

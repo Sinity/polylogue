@@ -24,7 +24,7 @@ fn replayed_evaluation_time_never_rewrites_the_accepting_invocation() {
     .unwrap();
     let context = Context::standalone(invocation.clone(), day.clone());
     let replay = context
-        .replay_clock(Clock::new("2026-10-28T08:00:00Z".parse().unwrap(), day))
+        .rerun_clock(Clock::new("2026-10-28T08:00:00Z".parse().unwrap(), day))
         .unwrap();
     let request = replay.request(
         "same-step".into(),
@@ -52,7 +52,7 @@ fn replayed_evaluation_time_never_rewrites_the_accepting_invocation() {
         )
         .unwrap(),
     );
-    assert!(context.replay_clock(changed).is_err());
+    assert!(context.rerun_clock(changed).is_err());
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn accepted_request_survives_context_replay() {
         .unwrap();
         let context = Context::standalone(invocation, day.clone());
         let replay = context
-            .replay_clock(Clock::new("2026-10-28T08:00:00Z".parse().unwrap(), day))
+            .rerun_clock(Clock::new("2026-10-28T08:00:00Z".parse().unwrap(), day))
             .unwrap();
         assert_eq!(replay.accepted_request(), Some(envelope.as_ref()));
         assert_eq!(
@@ -152,7 +152,7 @@ fn parent_lifetime_survives_context_conversion_and_replay_without_becoming_publi
     .unwrap();
     let context = Context::standalone(invocation, day.clone());
     let replay = context
-        .replay_clock(Clock::new("2026-10-28T08:00:00Z".parse().unwrap(), day))
+        .rerun_clock(Clock::new("2026-10-28T08:00:00Z".parse().unwrap(), day))
         .unwrap();
     assert!(Arc::ptr_eq(replay.parent.as_ref().unwrap(), &parent));
     assert!(Arc::ptr_eq(
@@ -196,7 +196,7 @@ fn a_later_invocation_keeps_cursor_versions_and_its_replayed_cutoff() {
     let first = operation(before);
     let refreshed = operation(after);
     assert_eq!(refreshed.cursor_versions(), first.cursor_versions());
-    let continued = refreshed.replay_clock(first.clock.clone()).unwrap();
+    let continued = refreshed.rerun_clock(first.clock.clone()).unwrap();
     assert_eq!(continued.clock.now, first.clock.now);
     assert_eq!(continued.ran_at, after);
     assert_eq!(continued.cursor_versions(), first.cursor_versions());
@@ -214,7 +214,7 @@ fn caller_working_directory_survives_replay_without_becoming_wire_context() {
         .with_working_directory(Some("/home/op/morrow".into()));
     let context = Context::standalone(invocation, day.clone());
     let replay = context
-        .replay_clock(Clock::new(
+        .rerun_clock(Clock::new(
             "2026-10-28T08:00:00Z".parse().unwrap(),
             day.clone(),
         ))

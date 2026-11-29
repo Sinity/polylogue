@@ -109,7 +109,7 @@ const B: f64 = 0.75;
 
 /// What one statement's `pl_bm25` computes once: each phrase's IDF and the
 /// average row length, from the summed statistics.
-struct Prepared {
+struct Bm25Statistics {
     idf: Vec<f64>,
     average: f64,
     frequency: Vec<f64>,
@@ -118,7 +118,7 @@ struct Prepared {
 unsafe extern "C" fn drop_prepared(data: *mut c_void) {
     // SAFETY: the pointer was made by `Box::into_raw` in `bm25` and FTS5
     // frees it once.
-    drop(unsafe { Box::from_raw(data.cast::<Prepared>()) });
+    drop(unsafe { Box::from_raw(data.cast::<Bm25Statistics>()) });
 }
 
 /// The statistics blob as integers.
@@ -171,7 +171,7 @@ unsafe extern "C" fn bm25(
         ) else {
             return fail(ctx, c"FTS5 lacks a function pl_bm25 needs");
         };
-        let mut prepared = get(fts, 0).cast::<Prepared>();
+        let mut prepared = get(fts, 0).cast::<Bm25Statistics>();
         if prepared.is_null() {
             if count != 1 {
                 return fail(ctx, c"pl_bm25 takes the table and its statistics");
@@ -191,7 +191,7 @@ unsafe extern "C" fn bm25(
                     if idf <= 0.0 { 1e-6 } else { idf }
                 })
                 .collect();
-            let made = Box::into_raw(Box::new(Prepared {
+            let made = Box::into_raw(Box::new(Bm25Statistics {
                 idf,
                 average: tokens as f64 / rows as f64,
                 frequency: vec![0.0; phrase_count],

@@ -15,7 +15,7 @@ fn alternate() -> Alternate {
         method: None,
         machine: "synthetic-machine".into(),
         created_at: Timestamp::from_unix_ms(0).unwrap(),
-        commit_seq: 1,
+        commit_number: 1,
     }
 }
 
@@ -33,7 +33,7 @@ fn absent_optional_fields_are_left_out_and_unknown_keys_are_refused() {
         keys,
         [
             "author",
-            "commit_seq",
+            "commit_number",
             "created_at",
             "id",
             "kind",
@@ -55,6 +55,6 @@ fn absent_optional_fields_are_left_out_and_unknown_keys_are_refused() {
         serde_json::from_value::<Alternate>(extra)
             .unwrap_err()
             .to_string(),
-        "unknown field `extra`, expected one of `id`, `root`, `base`, `source`, `source_hash`, `kind`, `from_lang`, `to_lang`, `author`, `via`, `method`, `machine`, `created_at`, `commit_seq`"
+        "unknown field `extra`, expected one of `id`, `root`, `base`, `source`, `source_hash`, `kind`, `from_lang`, `to_lang`, `author`, `via`, `method`, `machine`, `created_at`, `commit_number`"
     );
 }

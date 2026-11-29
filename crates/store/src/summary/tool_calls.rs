@@ -2,7 +2,7 @@
 //! call), and the outcome reason a call without a result earns once its
 //! session moved on. The call's action comes from its origin's parser.
 
-use super::fold::{Context, Flow, Fold, SessionRow};
+use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use super::{Kind, Output, Summary, Version};
 use crate::Result;
 use rusqlite::{Connection, Transaction, params};
@@ -67,7 +67,7 @@ pub(crate) struct State {
     open: Vec<i64>,
 }
 
-impl Fold for Reasons {
+impl OrderedSummary for Reasons {
     type State = State;
     const NAME: &'static str = "tool_calls";
     const VERSION: i64 = 1;
@@ -77,9 +77,9 @@ impl Fold for Reasons {
         row: &SessionRow,
         _: &Context<'_>,
         out: &mut Output,
-    ) -> Result<Flow> {
+    ) -> Result<ResumeCheck> {
         let SessionRow::Message(m) = row else {
-            return Ok(Flow::Continue);
+            return Ok(ResumeCheck::Continue);
         };
         if m.role == "assistant" && m.written_by == "model" && !m.boundary_unknown {
             for call in state.open.drain(..) {
@@ -105,7 +105,7 @@ impl Fold for Reasons {
                 state.open.push(call.pk);
             }
         }
-        Ok(Flow::Continue)
+        Ok(ResumeCheck::Continue)
     }
 
     fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {

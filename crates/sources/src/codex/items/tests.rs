@@ -66,12 +66,12 @@ fn running_commands_name_their_handle() {
             reason: UnknownReason::RunningInBackground
         }
     );
-    assert_eq!(r, Some(Running::Process("56246".into())));
+    assert_eq!(r, Some(RunningCommand::Process("56246".into())));
     let (_, r) = output_outcome(
         "exec",
         "Script running with cell ID 4\nWall time 11.0 seconds",
     );
-    assert_eq!(r, Some(Running::Cell("4".into())));
+    assert_eq!(r, Some(RunningCommand::Cell("4".into())));
 }
 
 #[test]

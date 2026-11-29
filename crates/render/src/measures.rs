@@ -180,7 +180,7 @@ fn quota_text(o: &Value) -> String {
         }
         out.push('\n');
         out.push_str(&recorded_usage(&t["recorded_usage"], "  "));
-        if let Some(n) = t["stale_readings"].as_u64().filter(|&n| n > 0) {
+        if let Some(n) = t["stale_parses"].as_u64().filter(|&n| n > 0) {
             out.push_str(&format!(
                 "  {n} stale readings ignored (reset earlier than the reading)\n"
             ));

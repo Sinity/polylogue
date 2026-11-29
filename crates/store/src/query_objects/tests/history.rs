@@ -15,7 +15,7 @@ fn completed_history_acknowledges_one_committed_record() {
     let sender = archive.writer.sender();
     let pause = sender.pause_user_dispatch_for_test(
         expected.id.as_str(),
-        crate::writer::DispatchPhase::BeforeParentCheck,
+        crate::writer::DispatchStage::BeforeParentCheck,
     );
     let slot = sender.archive().reserve_history().unwrap();
     let limit = crate::read::limit::ReadLimit::without_deadline(Default::default());

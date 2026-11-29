@@ -42,17 +42,17 @@ pub struct PreparedRequest {
 pub struct AuthoredEffect {
     pub annotations: Vec<crate::annotation::AnnotationFact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub signal_checkpoints: Vec<crate::signal::Checkpoint>,
+    pub signal_checkpoints: Vec<crate::notice::Checkpoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub signal_events: Vec<crate::signal::EventRecord>,
+    pub signal_events: Vec<crate::notice::EventRecord>,
     pub alternates: crate::AlternateEffect,
-    pub saved_rows: Vec<KeptResult>,
+    pub saved_rows: Vec<SavedResult>,
     pub deliveries: Vec<DeliveryChange>,
     pub chats: Vec<ChatChange>,
     pub import_jobs: Vec<ImportJobChange>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct KeptResult {
+pub struct SavedResult {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -72,7 +72,7 @@ pub struct DeliveryEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeliveryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal: Option<crate::signal::Metadata>,
+    pub signal: Option<crate::notice::Metadata>,
     pub id: String,
     pub prepared: Delivery,
     pub at: Timestamp,

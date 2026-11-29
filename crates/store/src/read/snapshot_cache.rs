@@ -7,10 +7,10 @@ use polylogue_model::LockExt as _;
 use std::sync::Mutex;
 
 pub(super) struct SnapshotCache<T> {
-    held: Mutex<Option<Held<T>>>,
+    held: Mutex<Option<CachedSnapshot<T>>>,
 }
 
-struct Held<T> {
+struct CachedSnapshot<T> {
     scope: ReadScopeToken,
     index_instance: String,
     value: T,
@@ -57,7 +57,7 @@ impl<T> SnapshotCache<T> {
         }) {
             return;
         }
-        *held = Some(Held {
+        *held = Some(CachedSnapshot {
             scope,
             index_instance,
             value,

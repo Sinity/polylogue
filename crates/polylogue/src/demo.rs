@@ -17,7 +17,7 @@ const PARSER: &str = "claude-code:7f3a2c10-0002-4000-8000-000000000002";
 const RESUME: &str = "claude-code:7f3a2c10-0004-4000-8000-000000000004";
 
 #[derive(Serialize)]
-struct Step {
+struct TourStep {
     title: String,
     description: String,
     command: String,
@@ -32,7 +32,7 @@ struct Step {
 struct Tour {
     preparation_seconds: f64,
     first_query_seconds: f64,
-    steps: Vec<Step>,
+    steps: Vec<TourStep>,
     transcript: String,
 }
 
@@ -189,7 +189,7 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
                     )
                     .map_err(|failure| failure.message)?
             };
-            steps.push(Step {
+            steps.push(TourStep {
                 title: title.into(),
                 description: description.into(),
                 command: command.into(),

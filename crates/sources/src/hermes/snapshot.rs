@@ -7,7 +7,7 @@ parser_modules! {}
 use crate::document::{Sink, message_id, time_of};
 use crate::export::{self, ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
 use crate::fields::{ExpectedType as T, Fields, Rule};
-use crate::parse::{Output, Parse, Step};
+use crate::parse::{Output, Parse, ParseStep};
 use crate::{RecordOutcome, Records, content_ids};
 use polylogue_model::{Event, IdKind, Json, JsonExt, MessageRow, Session, SessionId, SessionKind};
 use std::collections::HashMap;
@@ -124,7 +124,7 @@ impl ExportParser for Snapshot {
         Ok(stats)
     }
 
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<Step>, String> {
+    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
         let metadata = self
             .metadata
             .take()
@@ -157,7 +157,7 @@ impl ExportParser for Snapshot {
                 &RecordOutcome::unreadable("expected a Hermes session ID and messages array"),
             ),
         }
-        Ok(Some(Step {
+        Ok(Some(ParseStep {
             output,
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,

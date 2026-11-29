@@ -711,7 +711,7 @@ impl Reader<'_> {
         }
         let position = self.read_position()?;
         if program
-            .change_generations
+            .index_instance_changes
             .iter()
             .any(|generation| generation != &position.index_instance)
         {
@@ -754,7 +754,7 @@ impl Reader<'_> {
         }
         Ok(())
     }
-    /// The saved queries and kept results `text` names, read from this
+    /// The saved queries and saved results `text` names, read from this
     /// pinned snapshot, and nothing else (see [`prepare::named_definitions`]).
     pub fn selection_definitions(
         &self,
@@ -767,22 +767,22 @@ impl Reader<'_> {
         values
     }
 
-    /// Lower a plan against the kept results it reads as this snapshot holds
+    /// Lower a plan against the saved results it reads as this snapshot holds
     /// them: lowering checks each against the plan's bound columns.
     pub fn lower_plan(&self, plan: &Plan, options: &Options) -> Result<Program, SelectionError> {
         let conn = self.conn()?;
         let mut options = options.clone();
-        options.kept = kept_results_named(conn, plan.bindings().kept.keys().map(String::as_str))?;
+        options.kept = saved_results_named(conn, plan.bindings().kept.keys().map(String::as_str))?;
         self.conn()?;
         Ok(crate::query::lower(plan, &options)?)
     }
 }
 /// The saved results with these ids, read from their stored columns; an id
 /// with no stored result is absent from the map.
-pub(crate) fn kept_results_named<'a>(
+pub(crate) fn saved_results_named<'a>(
     conn: &rusqlite::Connection,
     ids: impl IntoIterator<Item = &'a str>,
-) -> crate::Result<BTreeMap<String, polylogue_query::Kept>> {
+) -> crate::Result<BTreeMap<String, polylogue_query::SavedResultSource>> {
     let ids: Vec<&str> = ids.into_iter().collect();
     if ids.is_empty() {
         return Ok(BTreeMap::new());
@@ -810,7 +810,7 @@ pub(crate) fn kept_results_named<'a>(
                 .get::<_, String>(column)
                 .map_err(|error| damaged(field, &error))?)
         };
-        let kept = polylogue_query::Kept {
+        let kept = polylogue_query::SavedResultSource {
             unit: row.get(1)?,
             shape,
             columns: serde_json::from_str(&json(3, "columns_json")?)
@@ -829,7 +829,7 @@ pub(crate) fn kept_results_named<'a>(
 /// The parts of a reply body a saved result stores; each row is kept as the
 /// exact JSON text the reply held.
 #[derive(serde::Deserialize)]
-struct KeptBody<'a> {
+struct SavedResultBody<'a> {
     #[serde(borrow)]
     unit: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow)]
@@ -862,7 +862,7 @@ pub(crate) struct SavedRow {
 /// `saved_result_row` store.
 #[derive(Debug)]
 pub(crate) struct SavedParts {
-    pub(crate) kept: polylogue_query::Kept,
+    pub(crate) kept: polylogue_query::SavedResultSource,
     pub(crate) rows: Vec<SavedRow>,
     pub(crate) matches: Vec<SavedRow>,
     /// What the reply said it was missing, JSON (`[]` when complete).
@@ -872,9 +872,9 @@ pub(crate) struct SavedParts {
 /// The one decoder of a saved result's reply body (`Save.rows_json`), shared
 /// by the writers, which refuse a body it cannot read and store the parts it
 /// returns, and by every check of a recorded Save.
-pub(crate) fn decode_kept_body(id: &str, body: &str) -> crate::Result<SavedParts> {
+pub(crate) fn decode_saved_result_body(id: &str, body: &str) -> crate::Result<SavedParts> {
     let damaged = |field: &str, message: &dyn std::fmt::Display| {
-        StoreError::from(polylogue_model::Reason::BadKeptResult {
+        StoreError::from(polylogue_model::Reason::BadSavedResult {
             id: id.to_owned(),
             field: field.into(),
             problem: message.to_string(),
@@ -885,7 +885,7 @@ pub(crate) fn decode_kept_body(id: &str, body: &str) -> crate::Result<SavedParts
     }
     let mut parser = serde_json::Deserializer::from_str(body);
     parser.disable_recursion_limit();
-    let parts = <KeptBody<'_> as serde::Deserialize>::deserialize(&mut parser)
+    let parts = <SavedResultBody<'_> as serde::Deserialize>::deserialize(&mut parser)
         .and_then(|parts| parser.end().map(|()| parts))
         .map_err(|error| damaged("rows_json", &error))?;
     fn part<T: serde::de::DeserializeOwned>(
@@ -908,7 +908,7 @@ pub(crate) fn decode_kept_body(id: &str, body: &str) -> crate::Result<SavedParts
         part(parts.shape).map_err(|error| damaged("shape", &error))?;
     let rows = parts
         .rows
-        .ok_or(polylogue_model::Reason::KeptRowsMissing {})?;
+        .ok_or(polylogue_model::Reason::SavedRowsMissing {})?;
     let identities: Option<Vec<&serde_json::value::RawValue>> = match parts.identities {
         Some(identities) if identities.get().starts_with('[') => Some(
             serde_json::from_str(identities.get())
@@ -952,7 +952,7 @@ pub(crate) fn decode_kept_body(id: &str, body: &str) -> crate::Result<SavedParts
             .map(|row| stored(row, None))
             .collect(),
         coverage,
-        kept: polylogue_query::Kept {
+        kept: polylogue_query::SavedResultSource {
             output_metadata,
             shape,
             row_identity,

@@ -231,11 +231,11 @@ fn footer(enter: &str) -> String {
 
 /// Dropping a request cancels its future and disconnects its reply. A later
 /// result therefore has no path back into the displayed selection.
-struct Work<T> {
+struct PickerWork<T> {
     task: tokio::task::JoinHandle<()>,
     reply: mpsc::Receiver<Result<T>>,
 }
-impl<T: Send + 'static> Work<T> {
+impl<T: Send + 'static> PickerWork<T> {
     fn start(
         runtime: &tokio::runtime::Runtime,
         work: impl Future<Output = Result<T>> + Send + 'static,
@@ -256,7 +256,7 @@ impl<T: Send + 'static> Work<T> {
         }
     }
 }
-impl<T> Drop for Work<T> {
+impl<T> Drop for PickerWork<T> {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -275,7 +275,7 @@ enum CurrentPage {
     /// The page was asked for and has not arrived. Replacing this value drops
     /// the request, and with it the highlight chosen for that request.
     Loading {
-        request: Work<Page>,
+        request: PickerWork<Page>,
         highlight: Highlight,
     },
     Loaded {
@@ -308,7 +308,7 @@ enum Overview {
     /// Replacing this value drops the request, so its reply is never drawn.
     Loading {
         row: (String, u16),
-        request: Work<String>,
+        request: PickerWork<String>,
     },
     /// The text is the overview, or why there is none.
     Arrived { row: (String, u16), text: String },
@@ -430,17 +430,17 @@ impl State {
         &self,
         source: Arc<S>,
         runtime: &tokio::runtime::Runtime,
-    ) -> Work<Page> {
+    ) -> PickerWork<Page> {
         let request = self.request();
         if self.mode == Mode::Fuzzy
             && let Some(rows) = &self.ambiguous
         {
             let rows = rows.clone();
-            return Work::start(runtime, async move {
+            return PickerWork::start(runtime, async move {
                 fuzzy_page(rows, &request, CANDIDATE_PAGE)
             });
         }
-        Work::start(runtime, async move { source.page(request).await })
+        PickerWork::start(runtime, async move { source.page(request).await })
     }
 
     // The page's transitions: `load` from any state to loading, `settle` from
@@ -727,8 +727,8 @@ fn start_overview<S: Source>(
     source: Arc<S>,
     runtime: &tokio::runtime::Runtime,
     (reference, width): (String, u16),
-) -> Work<String> {
-    Work::start(runtime, async move {
+) -> PickerWork<String> {
+    PickerWork::start(runtime, async move {
         let request = PreviewRequest {
             reference,
             width,

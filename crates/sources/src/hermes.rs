@@ -20,7 +20,7 @@ use crate::fields::ExpectedType as T;
 use crate::document::{Sink, message_id, session_id};
 use crate::export::{ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
 use crate::fields::{Fields, Rule};
-use crate::parse::{MessageRow, Output, Parse, Step};
+use crate::parse::{MessageRow, Output, Parse, ParseStep};
 use crate::row_dump::{GONE_SKIPPED, Line};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
@@ -128,14 +128,14 @@ struct Database {
     refusal: Option<String>,
     unbound: bool,
     rows_seen: bool,
-    sessions: BTreeMap<String, Facts>,
-    selected: HashMap<String, Selected>,
+    sessions: BTreeMap<String, HermesSessionFacts>,
+    selected: HashMap<String, HermesSelection>,
     superseded: BTreeMap<String, u64>,
     order: HashMap<String, u64>,
 }
 
 #[derive(Clone)]
-struct Facts {
+struct HermesSessionFacts {
     model: Option<String>,
     parent: Option<String>,
     branch: Option<LinkKind>,
@@ -146,7 +146,7 @@ struct Facts {
     leaf: Option<MessageId>,
     activity_known: bool,
 }
-struct Selected {
+struct HermesSelection {
     session: Option<String>,
     number: Option<i64>,
     seed: Option<String>,
@@ -351,7 +351,7 @@ impl ExportParser for Database {
                     let source = text(row, "source");
                     self.sessions.insert(
                         id,
-                        Facts {
+                        HermesSessionFacts {
                             model: text(row, "model"),
                             parent: native(row, "parent_session_id"),
                             branch: if config
@@ -381,7 +381,7 @@ impl ExportParser for Database {
                         },
                     );
                 }
-                Selected {
+                HermesSelection {
                     session: None,
                     number: None,
                     seed: None,
@@ -390,7 +390,7 @@ impl ExportParser for Database {
                     active: None,
                 }
             } else {
-                Selected {
+                HermesSelection {
                     session: native(row, "session_id"),
                     number: row.i64("id"),
                     seed: message::seed(row),
@@ -462,7 +462,7 @@ impl ExportParser for Database {
         })?;
         Ok(stats)
     }
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<Step>, String> {
+    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
         let mut records = Records::default();
         for (kind, count) in &self.superseded {
             for _ in 0..*count {
@@ -472,7 +472,7 @@ impl ExportParser for Database {
                 );
             }
         }
-        Ok(Some(Step {
+        Ok(Some(ParseStep {
             output: Output::default(),
             counts: records.finish().map_err(|error| error.to_string())?,
             start: 0,

@@ -24,7 +24,7 @@ row! {
 }
 
 row! {
-    struct KeptResultRow {
+    struct SavedRowsRow {
         name: Option<String>,
         query: String,
         ran_at: i64,
@@ -109,9 +109,9 @@ fn time(at: i64) -> Result<Timestamp> {
 }
 /// The saved result a Save request wrote, carrying the reply body the
 /// request holds: the stored rows are that body taken apart.
-fn kept(conn: &Connection, id: &str, rows_json: &str) -> Result<KeptResult> {
-    let row = conn.one(&KeptResultRow::OF_ID, [id])?;
-    Ok(KeptResult {
+fn kept(conn: &Connection, id: &str, rows_json: &str) -> Result<SavedResult> {
+    let row = conn.one(&SavedRowsRow::OF_ID, [id])?;
+    Ok(SavedResult {
         id: id.into(),
         name: row.name,
         query: row.query,
@@ -160,7 +160,7 @@ pub(super) fn delivery_from(conn: &Connection, id: &str) -> Result<DeliveryRecor
     let sender = decode_name(2, row.sender)?;
     let event = decode_name(3, row.event)?;
     Ok(DeliveryRecord {
-        signal: crate::signals::metadata(conn, id)?,
+        signal: crate::notices::metadata(conn, id)?,
         id: id.into(),
         prepared: polylogue_model::user::Delivery {
             recipient_kind: row.recipient_kind,
@@ -207,7 +207,7 @@ pub(crate) fn capture(
         .into_iter()
         .map(|row| row.id)
         .collect();
-    delivery_ids.extend(crate::signals::capture(
+    delivery_ids.extend(crate::notices::capture(
         conn,
         request,
         counter,
@@ -253,8 +253,12 @@ pub(crate) fn capture(
 /// Every saved result passes here: its reply body is taken apart by the one
 /// decoder into the header row and one row per reply row, so every later
 /// read pages it by ordinal.
-pub(crate) fn insert_kept(conn: &Connection, value: &KeptResult, counter: i64) -> Result<()> {
-    let decoded = crate::selection::decode_kept_body(&value.id, &value.rows_json)?;
+pub(crate) fn insert_saved_result(
+    conn: &Connection,
+    value: &SavedResult,
+    counter: i64,
+) -> Result<()> {
+    let decoded = crate::selection::decode_saved_result_body(&value.id, &value.rows_json)?;
     let kept = &decoded.kept;
     conn.execute(
         "INSERT INTO authored.saved_result(id,name,query,ran_at,read_position,unit,shape,columns_json,
@@ -463,7 +467,7 @@ pub(super) fn apply(
     crate::alternates::apply(conn, &effect.alternates, counter)?;
     crate::annotations::apply(conn, &effect.annotations, counter)?;
     for value in &effect.saved_rows {
-        insert_kept(conn, value, counter)?;
+        insert_saved_result(conn, value, counter)?;
     }
     for value in &effect.deliveries {
         insert_delivery(conn, &value.delivery, counter, historical)?;
@@ -473,7 +477,7 @@ pub(super) fn apply(
         insert_chat(conn, &value.action, counter, historical)?;
         append_chat(conn, &value.action.id, &value.action.events, counter)?;
     }
-    crate::signals::apply(conn, effect, counter, historical)?;
+    crate::notices::apply(conn, effect, counter, historical)?;
     for value in &effect.import_jobs {
         insert_import_job(conn, &value.job, counter, historical)?;
         append_import_job_events(conn, &value.job.id, &value.job.events, counter)?;
@@ -484,7 +488,7 @@ pub(super) fn apply(
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<AuthoredIdRow>();
-    check.row::<KeptResultRow>();
+    check.row::<SavedRowsRow>();
     check.row::<DeliveryEventRow>();
     check.row::<DeliveryRow>();
     check.row::<EventRequestRow>();

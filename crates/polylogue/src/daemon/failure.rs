@@ -133,8 +133,8 @@ impl<T> From<Failure> for command_surface::Answer<T> {
     }
 }
 
-impl From<polylogue_model::Panicked> for Failure {
-    fn from(panic: polylogue_model::Panicked) -> Self {
+impl From<polylogue_model::CaughtPanic> for Failure {
+    fn from(panic: polylogue_model::CaughtPanic) -> Self {
         Self::new(
             polylogue_model::Code::Internal,
             format!(

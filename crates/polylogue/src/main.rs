@@ -24,12 +24,12 @@ mod live_events;
 mod mailbox;
 mod manual;
 mod mcp;
+mod notices;
 mod operation;
 mod protocol;
 mod resume;
 mod row_numbers;
 mod runtime_dir;
-mod signals;
 mod socket;
 #[cfg(test)]
 mod test_answers;

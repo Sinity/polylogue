@@ -60,7 +60,7 @@ fn an_older_chain_parse_failure_waits_across_restart_until_the_parser_version_ch
         assert!(unchanged.errors.is_empty(), "{unchanged:?}");
         assert_eq!(unchanged.bytes_read, 0, "{unchanged:?}");
         assert_eq!(w.texts("history"), ["current sibling"]);
-        polylogue_store::fixture::older_reading(&restarted.archive, "claude-code").unwrap();
+        polylogue_store::fixture::older_parse(&restarted.archive, "claude-code").unwrap();
         let after = restarted.run_pass().unwrap();
         assert!(after.errors.is_empty(), "{:?}", after.errors);
         assert_eq!(after.bytes_stored, 0, "{after:?}");
