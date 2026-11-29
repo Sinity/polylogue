@@ -388,6 +388,11 @@ impl Engine {
             }
         }
         report.packages.push(run.package);
+        // What the writer did for this path (syncs, blobs) since the last
+        // flush a parse made, so the import's record counts every group.
+        if !options.dry_run {
+            report.pass.record_writes(self.flush_writes()?);
+        }
         Ok(run.stored)
     }
 
