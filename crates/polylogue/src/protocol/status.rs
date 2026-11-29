@@ -145,7 +145,9 @@ pub struct Version {
     /// The source revision it was built from, when the build recorded one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
-    /// Each origin with a reader and its parser version.
+    /// Each origin with a reader and its parser version; with `--details`
+    /// only, as the view's READERS section.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parsers: BTreeMap<String, String>,
 }
 

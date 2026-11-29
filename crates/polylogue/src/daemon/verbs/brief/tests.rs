@@ -9,7 +9,7 @@ fn brief_routes_by_selection_form() {
         if let Some(selection) = selection {
             rows["selection"] = Value::from(selection);
         }
-        crate::test_answers::ok(Call::new("rows", rows).answer(&d.daemon))
+        crate::test_answers::line(Call::new("rows", rows).answer(&d.daemon))
     };
     let directory = brief(None);
     assert_eq!(

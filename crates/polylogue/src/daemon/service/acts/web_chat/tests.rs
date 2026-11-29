@@ -38,7 +38,7 @@ fn step(
         .authorship(operator())
         .channel(surface)
         .answer(&d.daemon);
-    let report = crate::test_answers::ok(answer);
+    let report = crate::test_answers::line(answer);
     let outcome = &report["reply"]["steps"][0]["outcome"];
     if outcome["status"] == "failed" {
         return Err(serde_json::from_value(outcome["error"].clone()).unwrap());

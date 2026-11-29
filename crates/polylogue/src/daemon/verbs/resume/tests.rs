@@ -82,7 +82,7 @@ fn resume_over_several_is_ambiguous_with_candidates() {
         1,
         2,
     );
-    let answer = crate::test_answers::ok(
+    let answer = crate::test_answers::line(
         Call::new(
             "rows",
             json!({
@@ -177,7 +177,7 @@ fn resume_refuses_a_running_session() {
         1,
         2,
     );
-    let running = crate::test_answers::ok(
+    let running = crate::test_answers::line(
         Call::new(
             "rows",
             json!({

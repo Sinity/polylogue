@@ -23,6 +23,9 @@ pub struct Runtime {
     scope: Option<crate::daemon::scope::ScopeWorker>,
     pub(super) engine: Option<JoinHandle<(std::io::Result<()>, Engine)>>,
     storage: Option<(polylogue_store::cancellation::Cancellation, JoinHandle<()>)>,
+    /// Loads the vectors `similar:` ranks by; joined at stop, since it holds
+    /// the daemon while it reads.
+    warm: Option<JoinHandle<()>>,
     lock: Option<polylogue_store::ArchiveLock>,
     pub(super) worker_events: tokio::sync::watch::Sender<Option<&'static str>>,
     /// Set once by a loop run until idle, when it ends.
@@ -177,6 +180,13 @@ impl Runtime {
                 }
             }
         }
+        if let Some(warm) = self.warm.take() {
+            // The closed reader pool ends its reads.
+            steps.next("vector warming");
+            if warm.join().is_err() {
+                failure.get_or_insert_with(|| std::io::Error::other("vector warming panicked"));
+            }
+        }
         if let Some((stop, watcher)) = self.storage.take() {
             // A write already handed over can fail its sync during the drain.
             steps.next("storage watcher");
@@ -326,6 +336,7 @@ pub fn start(
         scope: None,
         engine: None,
         storage: None,
+        warm: None,
         lock: Some(lock),
         worker_events,
         idle: Arc::new(tokio::sync::watch::channel(None).0),
@@ -409,7 +420,7 @@ pub fn start(
     })?);
     // Load the vectors `similar:` ranks by before the first query needs them.
     let daemon = Arc::clone(&runtime.daemon);
-    polylogue_model::spawn_named("polylogue-warm", move || {
+    runtime.warm = Some(polylogue_model::spawn_named("polylogue-warm", move || {
         let Ok(reader) = daemon.reads.reader() else {
             return;
         };
@@ -421,6 +432,6 @@ pub fn start(
         {
             let _ = daemon.warm.vectors(&reader, &provider);
         }
-    })?;
+    })?);
     Ok(runtime)
 }
