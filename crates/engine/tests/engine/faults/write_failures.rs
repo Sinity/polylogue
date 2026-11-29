@@ -35,14 +35,17 @@ fn failed_write_child() {
         BTreeSet::from([String::new()]),
         "{point}: the armed fault did not fire"
     );
+    // The file's capture and the stored chain's catch-up parse in the same
+    // pass may each meet the failing write.
     assert_eq!(
         failed
             .errors
             .iter()
             .map(|error| (error.cause, error.code))
-            .collect::<Vec<_>>(),
-        [(polylogue_model::Cause::Transient, polylogue_model::Code::Io)],
-        "{point}: a failed write must be reported"
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([(polylogue_model::Cause::Transient, polylogue_model::Code::Io)]),
+        "{point}: a failed write must be reported: {:?}",
+        failed.errors
     );
     // Exit without dropping the engine: no shutdown work may change the archive.
     std::process::exit(86);

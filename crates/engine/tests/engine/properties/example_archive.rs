@@ -242,7 +242,7 @@ fn a_corrupt_blob_fails_its_read() {
             "SELECT DISTINCT b.location FROM extent e JOIN blob b ON b.hash=e.blob
          JOIN observation o ON o.input=e.input WHERE CAST(o.path_bytes AS TEXT)=?1
          AND e.chain=(SELECT chain FROM revision WHERE input=e.input ORDER BY number DESC LIMIT 1)
-         ORDER BY e.offset LIMIT 1",
+         ORDER BY e.chain_offset LIMIT 1",
         )
         .unwrap()
         .query_map([file.to_string_lossy()], |r| r.get(0))
@@ -251,7 +251,10 @@ fn a_corrupt_blob_fails_its_read() {
         .unwrap();
     let extent =
         hashed_blobs::Extent::decode(descriptors.first().expect("stored blob extent")).unwrap();
-    let path = w.root.join(&extent.segment);
+    let path = Archive::at(&w.root)
+        .paths()
+        .archive_dir()
+        .join(&extent.segment);
     use std::os::unix::fs::FileExt;
     let stored = fs::OpenOptions::new()
         .read(true)

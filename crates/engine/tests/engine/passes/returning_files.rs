@@ -214,22 +214,31 @@ fn capture_log_with_mixed_captures_is_read_to_its_end() {
     );
 }
 
-/// Chains of one input that hold the same bytes share their blobs: the
-/// segment log holds each content once, whatever number of chains cite it
-/// (docs/archive.md, stored inputs).
+/// A rewrite whose bytes are exactly those of an earlier chain of the same
+/// input continues that chain with a revision of its own and no new extent:
+/// the same bytes never make a second chain, and the segment log holds each
+/// content once (docs/archive.md, stored inputs).
 #[test]
-fn chains_with_the_same_bytes_store_them_once() {
+fn a_rewrite_equal_to_an_earlier_chain_continues_it() {
     let w = ClaudeHome::new();
     let one = user("u1", "same", "the same body every time");
     let other = user("u1", "same", "a different body");
     let path = w.file("same.jsonl");
     let (mut engine, _lock) = w.engine(64 << 20);
-    for bytes in [&one, &other, &one, &other, &one] {
+    for (bytes, text) in [
+        (&one, "the same body every time"),
+        (&other, "a different body"),
+        (&one, "the same body every time"),
+        (&other, "a different body"),
+        (&one, "the same body every time"),
+    ] {
         fs::write(&path, bytes).unwrap();
         assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert_eq!(w.texts("same"), [text]);
     }
-    assert_eq!(chains(&w), 5);
-    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.extent"), 5);
+    assert_eq!(chains(&w), 2);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 5);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.extent"), 2);
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.blob"), 2);
     assert_eq!(
         w.count("SELECT sum(size) AS n FROM inputs.blob"),

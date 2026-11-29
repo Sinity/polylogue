@@ -16,18 +16,25 @@ use polylogue_model::user::{ImportJobCounts, ImportJobReport, NewImportJob};
 use polylogue_model::{Author, DeliveryOutcome, Reference, Timestamp};
 use std::io::Write;
 
-/// The user-state tables, row by row, without the write counter, which
-/// counts this archive's own transactions. Whether an action may run here is
+/// The user-state tables, row by row, without commit numbers, which
+/// count this archive's own transactions. Whether an action may run here is
 /// checked separately: imported chat and import job histories are historical.
 const USER_STATE: &[(&str, &str)] = &[
-    ("client_request", "id, content_hash, created_at, request"),
+    (
+        "request",
+        "id, content_hash, created_at, request, outcome, effect",
+    ),
     (
         "annotation",
         "id,root,kind,key,value,author,via,machine,created_at,valid_until",
     ),
     ("annotation_link", "annotation,role,ref,seen_hash,quote"),
-    ("revision_state", "*"),
-    ("saved_rows", "*"),
+    ("annotation_current", "*"),
+    (
+        "saved_result",
+        "id, name, query, ran_at, read_position, unit, shape, columns_json, match_columns_json, output_json, row_identity, coverage_json, row_count",
+    ),
+    ("saved_result_row", "*"),
     (
         "delivery",
         "id, recipient_kind, recipient_id, sender, event, cwd, at, content_hash, bytes, body, refs_json, left_out_json",
@@ -40,12 +47,12 @@ const USER_STATE: &[(&str, &str)] = &[
     ("chat_action_attachment", "*"),
     (
         "chat_action_event",
-        "action, position, at, kind, phase, detail, by, receipt_json",
+        "action, at, kind, phase, detail, by, receipt_json",
     ),
     ("import_job", "id, provider, since, created_at"),
     (
         "import_job_event",
-        "job, position, at, kind, by, provider_position, listed, captured, unchanged, failed, detail",
+        "job, at, kind, by, provider_position, listed, captured, unchanged, failed, detail",
     ),
 ];
 
@@ -56,7 +63,7 @@ fn user_state(w: &ClaudeHome) -> Vec<(String, serde_json::Value)> {
         .iter()
         .map(|(table, columns)| {
             let mut rows: Vec<String> = reader
-                .query(&format!("SELECT {columns} FROM a.{table}"), &[])
+                .query(&format!("SELECT {columns} FROM authored.{table}"), &[])
                 .unwrap()
                 .iter()
                 .map(ToString::to_string)
@@ -180,13 +187,13 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
         }
     }
     let commits: std::collections::BTreeMap<_, _> = reader
-        .query("SELECT id,commit_seq FROM authored.request", &[])
+        .query("SELECT id,commit_number FROM authored.request", &[])
         .unwrap()
         .into_iter()
         .map(|row| {
             (
                 row["id"].as_str().unwrap().to_owned(),
-                row["commit_seq"].as_u64().unwrap(),
+                row["commit_number"].as_u64().unwrap(),
             )
         })
         .collect();

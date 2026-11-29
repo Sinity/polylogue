@@ -6,7 +6,8 @@
 //! a missed event and every few minutes), when the parser versions differ
 //! from the last sweep's, when an import leaves chains to it, and when a
 //! sweep that met a failure not of a chain's own bytes is due to be tried
-//! again. Files that change while the loop runs are parsed by the
+//! again. A turn whose file work met such a failure runs no sweep: the
+//! chains it left pending are tried again in a later turn, not at once. Files that change while the loop runs are parsed by the
 //! live path, not by a new sweep; errors of other work never make the
 //! archive be planned again.
 

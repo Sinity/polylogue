@@ -806,7 +806,14 @@ impl Engine {
         if !plans.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading changed files");
         }
+        let errors_before = pass.errors.len();
         self.execute_plans(plans, &mut pass)?;
+        // Chains this turn's file work failed on for something other than
+        // their bytes are tried again in a later turn, not by this turn's
+        // sweep.
+        let plans_failed = pass.errors[errors_before..]
+            .iter()
+            .any(|failure| failure.cause != polylogue_model::Cause::Content);
         if self.yielding() {
             pass.capture_pending = true;
             return Ok((pass, seen));
@@ -816,7 +823,7 @@ impl Engine {
         }
         // Stored chains pending a parse, newest first, until a watched
         // source changes or a request needs the loop.
-        let live_waiting = if self.poll_request() {
+        let live_waiting = if plans_failed || self.poll_request() {
             false
         } else {
             progress.enter("parsing stored files");

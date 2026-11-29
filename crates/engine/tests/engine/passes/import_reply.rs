@@ -20,7 +20,13 @@ fn an_import_answers_after_its_bytes_commit_and_catch_up_reads_the_rest() {
     let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
     let mut engine = Engine::new(config, archive).unwrap();
     let report = engine
-        .import_with_options(std::slice::from_ref(&file), &ImportOptions::default())
+        .import_with_options(
+            std::slice::from_ref(&file),
+            &ImportOptions {
+                origin: Some("claude-code".into()),
+                ..ImportOptions::default()
+            },
+        )
         .unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
     assert_eq!(report.imported, [file.clone()]);

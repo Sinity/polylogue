@@ -22,6 +22,11 @@ struct StoredImport {
     stored: StoredInput,
 }
 
+/// Most members of one import committed in one group.
+const IMPORT_GROUP_MEMBERS: usize = 4096;
+/// Most input bytes of one import's group, past which the group closes.
+const IMPORT_GROUP_BYTES: u64 = 64 << 20;
+
 impl Engine {
     /// Imports immutable content identified by the BLAKE3 of its original
     /// bytes. The writer confirms a matching stored extent or commits the
@@ -330,12 +335,27 @@ impl Engine {
         if group.is_empty() {
             return Ok((BTreeSet::new(), Vec::new()));
         }
-        let outcomes = self
-            .writer
-            .store_group(group)?
-            .into_iter()
-            .map(|outcome| outcome.map(|committed| committed.stored))
-            .collect();
+        // Members commit in bounded groups, so one transaction stays small
+        // for a folder of many files and an interrupted import keeps the
+        // groups it committed.
+        let mut outcomes = Vec::with_capacity(group.len());
+        let mut members = group.into_iter().peekable();
+        while members.peek().is_some() {
+            let mut part = Vec::new();
+            let mut bytes = 0;
+            while let Some(member) =
+                members.next_if(|_| part.len() < IMPORT_GROUP_MEMBERS && bytes < IMPORT_GROUP_BYTES)
+            {
+                bytes += member.batch.length;
+                part.push(member);
+            }
+            outcomes.extend(
+                self.writer
+                    .store_group(part)?
+                    .into_iter()
+                    .map(|outcome| outcome.map(|committed| committed.stored)),
+            );
+        }
         self.finish_import_group(metadata, outcomes, report)
     }
 
