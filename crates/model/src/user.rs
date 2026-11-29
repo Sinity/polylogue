@@ -44,7 +44,7 @@ pub struct LineSelection {
     pub matches: Option<serde_json::Value>,
 }
 
-/// One Save step's accepted rows and optional named question and watch.
+/// One Save step's accepted rows and optional named query and watch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Save {
@@ -115,7 +115,7 @@ pub enum UserWrite {
         retained: Option<Box<LineSelection>>,
     },
     /// A trusted daemon checkpoint with its immutable signal pending_delivery and receipts.
-    SignalCommit(Box<crate::notice::Commit>),
+    NoticeCommit(Box<crate::notice::Commit>),
     Alternate {
         alternate: crate::NewAlternate,
     },

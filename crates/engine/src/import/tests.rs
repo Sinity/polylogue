@@ -651,7 +651,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
     let inputs = [
         (
             "first.jsonl",
-            claude_user("shared", "session", "first reading"),
+            claude_user("shared", "session", "first parse"),
         ),
         (
             "second.jsonl",

@@ -1,7 +1,7 @@
 //! The status view for each situation the daemon can be in
 //! (layout of docs/operations.md#status), written from the expected text.
 use super::*;
-use crate::protocol::status::{AnswersFrom, NotReadSince, PendingWrites, Version, Warm};
+use crate::protocol::status::{CacheSummary, FiguresFrom, NotReadSince, PendingWrites, Version};
 use polylogue_model::Timestamp;
 use polylogue_store::activity::{EstimateFrom, Stage, Unit};
 use polylogue_store::log::Record;
@@ -44,7 +44,7 @@ fn answer() -> Answer {
                 .map(|(origin, version)| (origin.to_owned(), version.to_owned()))
                 .collect(),
         },
-        figures_from: AnswersFrom::Snapshot {
+        figures_from: FiguresFrom::Snapshot {
             read_at: at(NOW - MINUTE),
         },
         changes: 0,
@@ -73,7 +73,7 @@ fn answer() -> Answer {
             last_error: None,
         },
         loop_status: polylogue_engine::LoopStatus::default(),
-        signals: None,
+        notice_rules: None,
         notices: Some(Notices::Measured {
             last_day: 0,
             latest: Vec::new(),
@@ -82,8 +82,8 @@ fn answer() -> Answer {
             waiting: 0,
             sessions: Vec::new(),
         }),
-        warm: Warm {
-            scope_index_loaded: true,
+        cache: CacheSummary {
+            sessions_by_directory_loaded: true,
             vectors: None,
             vector_loads: 0,
             query_vectors_reused: 0,
@@ -232,7 +232,7 @@ polylogue  ✓ up to date · checked 13:58, nothing new
 ARCHIVE    18,204 sessions · 1.92M messages · 412,330 tool calls · 3,110 documents
 
 FILES      147,390 stored (41.2 GiB)
-           112,592 read into sessions
+           112,592 parsed into sessions
            34,100 side files, kept beside their sessions (30,402 linked to one):
              claude-code 31,240: tool outputs 18,410 · file history 9,102 · todos and tasks 2,215
                · shell snapshots 1,020 · debug logs 493
@@ -260,12 +260,12 @@ fn catching_up_after_a_start() {
         ("codex", FileState::Read, 12_592),
         ("codex", FileState::NotRead, 34_800),
     ]));
-    let mut reading = rated(
-        stage(stages::READING, Unit::Files, 112_592, 147_392, 6),
+    let mut parsing = rated(
+        stage(stages::PARSING, Unit::Files, 112_592, 147_392, 6),
         61.2,
         [600, 600],
     );
-    reading.reached = Some(at(NOW - 52 * DAY));
+    parsing.reached = Some(at(NOW - 52 * DAY));
     let details = rated(
         stage(stages::SESSION_DETAILS, Unit::Sessions, 8_804, 18_204, 6),
         30.,
@@ -277,7 +277,7 @@ fn catching_up_after_a_start() {
         [1_500, 1_500],
     );
     search.reached = Some(at(NOW - 10 * DAY));
-    status.work = vec![reading, details, search];
+    status.work = vec![parsing, details, search];
     status.missing = vec![
         left(
             Missing::files(MissingKind::FilesNotRead, "codex", 34_800),
@@ -298,9 +298,9 @@ fn catching_up_after_a_start() {
 polylogue  ◐ catching up · about 25 min left
            daemon 4479 · up 6m · polylogue 0.41.0 · /home/op/archive
 
-NOW        reading stored files, newest first
+NOW        parsing stored files, newest first
            ######################........  76%  112,592 of 147,392 files · 61 files/s · about 10 min left
-           read back to 3 Oct: sessions since then are complete; older ones appear as they are read
+           parsed back to 3 Oct: sessions since then are complete; older ones appear as they are parsed
 
            computing titles, counts and transcript lines
            ##############................  48%  8,804 of 18,204 sessions · 30 sessions/s · 5 to 7 min left
@@ -312,7 +312,7 @@ NOW        reading stored files, newest first
 ARCHIVE    11,980 sessions so far · 1.24M messages · 270,114 tool calls · 2,040 documents
 
 FILES      147,392 stored (41.2 GiB)
-           112,592 read into sessions · 34,800 being read
+           112,592 parsed into sessions · 34,800 being parsed
 "
     );
     assert_eq!(line(&status, &[], NOW), "catching up · about 25 min left");
@@ -393,7 +393,7 @@ PROBLEMS   ⚠ /home/op/.codex/sessions: cannot be read
     status.files = Some(files(&[("codex", FileState::Failed, 12)]));
     assert!(
         plain(&status, &[problem])
-            .contains("           12 could not be read (PROBLEMS says which)\n")
+            .contains("           12 could not be parsed (PROBLEMS says which)\n")
     );
 }
 
@@ -403,26 +403,26 @@ PROBLEMS   ⚠ /home/op/.codex/sessions: cannot be read
 fn a_stalled_stage() {
     let mut status = answer();
     status.caught_up = false;
-    let mut reading = rated(
-        stage(stages::READING, Unit::Files, 60_400, 147_392, 30),
+    let mut parsing = rated(
+        stage(stages::PARSING, Unit::Files, 60_400, 147_392, 30),
         12.,
         [7_000, 7_000],
     );
-    reading.last_progress = Some(at(NOW - 14 * MINUTE));
-    reading.subject = Some("/home/op/.codex/sessions/rollout.jsonl.zst".into());
-    status.work = vec![reading];
+    parsing.last_progress = Some(at(NOW - 14 * MINUTE));
+    parsing.subject = Some("/home/op/.codex/sessions/rollout.jsonl.zst".into());
+    status.work = vec![parsing];
     status.missing = vec![Missing::files(MissingKind::FilesNotRead, "codex", 86_992)];
     assert_eq!(
-        plain(&status, &["reading stored files: no progress for 14 min"]),
+        plain(&status, &["parsing stored files: no progress for 14 min"]),
         "\
-polylogue  ⚠ reading stored files: no progress for 14 min
+polylogue  ⚠ parsing stored files: no progress for 14 min
            daemon 4479 · up 17h35m · polylogue 0.41.0 · /home/op/archive
 
-NOW        reading stored files
+NOW        parsing stored files
            ############..................  40%  60,400 of 147,392 files · no progress for 14m
            last: /home/op/.codex/sessions/rollout.jsonl.zst
 
-PROBLEMS   ⚠ reading stored files: no progress for 14 min
+PROBLEMS   ⚠ parsing stored files: no progress for 14 min
 "
     );
 }
@@ -433,7 +433,7 @@ PROBLEMS   ⚠ reading stored files: no progress for 14 min
 #[test]
 fn a_reply_without_figures_and_stages_to_come() {
     let mut status = answer();
-    status.figures_from = AnswersFrom::NotReadYet {
+    status.figures_from = FiguresFrom::NotReadYet {
         since: NotReadSince::Start,
     };
     status.store = None;
@@ -496,7 +496,7 @@ fn a_long_line_is_cut_to_the_width_with_a_mark() {
 #[test]
 fn archived_text_is_escaped_in_the_view() {
     let mut status = answer();
-    status.signals = Some(crate::protocol::status::NoticeRules::Observed {
+    status.notice_rules = Some(crate::protocol::status::NoticeRules::Observed {
         rules: vec![crate::protocol::status::NoticeRule {
             id: "rule-1".into(),
             name: "\x1b]0;title\x07\x7f".into(),
@@ -566,7 +566,7 @@ fn color_marks_the_state_and_the_running_stage() {
     let mut status = answer();
     status.caught_up = false;
     status.work = vec![rated(
-        stage(stages::READING, Unit::Files, 5, 10, 2),
+        stage(stages::PARSING, Unit::Files, 5, 10, 2),
         1.,
         [300, 300],
     )];
@@ -581,7 +581,7 @@ fn color_marks_the_state_and_the_running_stage() {
         "{text:?}"
     );
     assert!(
-        text.contains("\x1b[1mreading stored files\x1b[0m"),
+        text.contains("\x1b[1mparsing stored files\x1b[0m"),
         "{text:?}"
     );
     assert!(text.contains("\x1b[1mabout 5 min left\x1b[0m"), "{text:?}");
@@ -632,7 +632,7 @@ fn catching_up_with_status_estimating_the_time_left() {
         kind,
         pending,
         unit: unit.into(),
-        estimated: kind == WorkKind::Reading,
+        estimated: kind == WorkKind::Parsing,
         at_least: false,
         per_second: Some(600.),
         rate_seconds: Some(300.),
@@ -651,11 +651,11 @@ fn catching_up_with_status_estimating_the_time_left() {
     status.time_left = Some(TimeLeft {
         kinds: vec![
             kind(
-                WorkKind::Reading,
+                WorkKind::Parsing,
                 520_000,
                 "messages",
                 Some([720, 1_080]),
-                "about 12 to 18 min left for reading stored files (an estimated 520,000 messages in 34,800 files, 600/s)",
+                "about 12 to 18 min left for parsing stored files (an estimated 520,000 messages in 34,800 files, 600/s)",
             ),
             kind(
                 WorkKind::Search,
@@ -677,7 +677,7 @@ fn catching_up_with_status_estimating_the_time_left() {
         text.contains(
             "\
 NOW        not enough yet to say how long in all
-           about 12 to 18 min left for reading stored files (an estimated 520,000 messages in 34,800 files, 600/s)
+           about 12 to 18 min left for parsing stored files (an estimated 520,000 messages in 34,800 files, 600/s)
            not enough yet to say how long search will take (more than 10,000 texts)
 "
         ),

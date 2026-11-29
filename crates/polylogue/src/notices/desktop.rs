@@ -16,7 +16,7 @@ async fn connect(d: &Daemon) -> Option<zbus::Connection> {
 async fn persist_update(d: &Daemon, update: &NotificationUpdate) -> Result<bool, HeldNoticeBody> {
     let context = d
         .resolve_operation_context(d.invocation(
-            &polylogue_reading::operation::Context::worker_authorship("polylogue-signals"),
+            &polylogue_reading::operation::Context::worker_authorship("polylogue-notices"),
         ))
         .map_err(HeldNoticeBody::from)?;
     let reader = d.reads.reader()?;
@@ -140,7 +140,7 @@ async fn drive(
             _ = stop.cancelled() => return Ok(()),
             connection = connect(d) => connection,
         };
-        let deliverer = Deliverer::new(connection, d.config.signals.notification_config(), state);
+        let deliverer = Deliverer::new(connection, d.config.notices.notification_config(), state);
         // The worker ends when the request channel closes; stopping drops it.
         Some(tokio::spawn(signal_delivery::run(
             deliverer, receiver, updates,
@@ -164,7 +164,7 @@ async fn drive(
             let now = d.config.requests.now().unix_ms();
             due = now.saturating_add(30_000);
             let authorship =
-                polylogue_reading::operation::Context::worker_authorship("polylogue-signals");
+                polylogue_reading::operation::Context::worker_authorship("polylogue-notices");
             if stop.is_cancelled() {
                 break;
             }

@@ -13,7 +13,7 @@ fn built_in_catalog() -> Arc<Catalog> {
 }
 
 /// The version of the built-in declarations, independent of transport vocabulary.
-/// This belongs in execution bindings, never in question identity.
+/// This belongs in execution bindings, never in query identity.
 /// The built-in catalog is fixed for the life of the process, so it is hashed once.
 pub fn catalog_fingerprint() -> &'static str {
     static FINGERPRINT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -66,7 +66,7 @@ fn parse_id(name: &str) -> Result<QuestionId, QueryError> {
 pub fn query_id_from_reference(reference: &str) -> Result<QuestionId, QueryError> {
     polylogue_model::Reference::parse(reference)
         .ok()
-        .and_then(|reference| reference.question_id())
+        .and_then(|reference| reference.query_id())
         .ok_or_else(|| QueryError::invalid("expected an exact lowercase query:<hash> reference"))
 }
 /// Saved names used by typed source and condition nodes, including nested
@@ -259,15 +259,15 @@ fn dependencies(edges: &[QueryEdge]) -> Vec<QuestionId> {
 /// unless one with its identity is already there.
 fn add_inline_definition(
     query: &Query,
-    question: QuestionId,
+    query_id: QuestionId,
     catalog: &Catalog,
     definitions: &mut Vec<SavedQueryDefinition>,
 ) -> Result<(), QueryError> {
-    if definitions.iter().any(|node| node.query_id == question) {
+    if definitions.iter().any(|node| node.query_id == query_id) {
         return Ok(());
     }
     definitions.push(SavedQueryDefinition {
-        query_id: question,
+        query_id,
         normal_form: identity::normal_form(query, catalog).map_err(language)?,
         parameters: BTreeMap::new(),
         query: query.clone(),
@@ -292,8 +292,8 @@ pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
                 first = false;
                 return Ok(());
             }
-            let question = inline_identity(query, catalog)?;
-            add_inline_definition(query, question, catalog, &mut saved_definitions)
+            let query_id = inline_identity(query, catalog)?;
+            add_inline_definition(query, query_id, catalog, &mut saved_definitions)
         },
         &mut |_| Ok(()),
     )?;
@@ -301,7 +301,7 @@ pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
     saved_definitions.dedup_by_key(|node| node.query_id);
     let edges = edges(&plan.identity, catalog)?;
     let object = QueryObject {
-        id: plan.question_id,
+        id: plan.query_id,
         normal_form: identity::normal_form(&plan.identity, catalog).map_err(language)?,
         parameters: BTreeMap::new(),
         query: plan.identity.clone(),
@@ -376,16 +376,16 @@ pub(super) fn root_definition(object: &QueryObject) -> SavedQueryDefinition {
 /// Select a saved node and exactly its dependencies.
 pub(super) fn definition_with_dependencies(
     object: &QueryObject,
-    question: QuestionId,
+    query_id: QuestionId,
 ) -> Result<(SavedQueryDefinition, Vec<SavedQueryDefinition>), QueryError> {
     validate_object(object)?;
-    let node = if question == object.id {
+    let node = if query_id == object.id {
         root_definition(object)
     } else {
         object
             .definitions
             .iter()
-            .find(|node| node.query_id == question)
+            .find(|node| node.query_id == query_id)
             .cloned()
             .ok_or_else(|| QueryError::invalid("saved query differs from its declared hash"))?
     };
@@ -646,7 +646,7 @@ pub fn validate_object(object: &QueryObject) -> Result<(), QueryError> {
     let _ = expand(&object.query, &catalog, &bindings)?;
     Ok(())
 }
-/// Rebuild the same question from accepted execution inputs, without resolving
+/// Rebuild the same query from accepted execution inputs, without resolving
 /// saved names against a newer catalog snapshot.
 pub fn rerun_binding(
     binding: &polylogue_model::query_objects::RerunBinding,
@@ -672,11 +672,11 @@ pub fn rerun_binding(
         walk(
             &mut query,
             &mut |query| {
-                let question = inline_identity(query, &catalog)?;
-                if question == binding.context.question {
+                let query_id = inline_identity(query, &catalog)?;
+                if query_id == binding.context.question {
                     return Ok(());
                 }
-                add_inline_definition(query, question, &catalog, &mut definitions)
+                add_inline_definition(query, query_id, &catalog, &mut definitions)
             },
             &mut |_| Ok(()),
         )?;
@@ -712,7 +712,7 @@ pub fn rerun_binding(
             name: definition.name.clone(),
             revision: definition.revision.clone(),
             root: definition.root.clone(),
-            question_id: definition.query_id,
+            query_id: definition.query_id,
         })
         .collect();
     Ok(plan)
@@ -743,6 +743,6 @@ pub fn rerun(object: &QueryObject) -> Result<Plan, QueryError> {
         definitions: vec![],
         saved_definitions: object.definitions.clone(),
         identity_catalog: catalog,
-        question_id: object.id,
+        query_id: object.id,
     })
 }

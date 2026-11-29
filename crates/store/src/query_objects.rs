@@ -1,4 +1,4 @@
-//! Stored questions (query objects), their runs and run outcomes.
+//! Stored queries (query objects), their runs and run outcomes.
 
 use crate::ConnExt as _;
 use crate::{Reader, Result, StoreError};
@@ -9,7 +9,7 @@ use query_language::identity::{QuestionId, question_id_from_normal_form};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 
-fn question_id(
+fn query_id(
     normal_form: &serde_json::Value,
     parameters: &BTreeMap<String, String>,
 ) -> Result<QuestionId> {
@@ -24,14 +24,14 @@ pub(crate) fn validate_object(object: &QueryObject) -> Result<()> {
 }
 
 pub(crate) fn validate_integrity(object: &QueryObject) -> Result<()> {
-    if question_id(&object.normal_form, &object.parameters)? != object.id {
+    if query_id(&object.normal_form, &object.parameters)? != object.id {
         return Err(crate::StoreError::internal(
             "query hash does not identify its normal form",
         ));
     }
     let mut definitions = BTreeMap::new();
     for definition in &object.definitions {
-        if question_id(&definition.normal_form, &definition.parameters)? != definition.query_id {
+        if query_id(&definition.normal_form, &definition.parameters)? != definition.query_id {
             return Err(crate::StoreError::internal(
                 "query definition hash does not identify its normal form",
             ));
@@ -138,9 +138,7 @@ pub(crate) fn validate_run(run: &QueryRun) -> Result<()> {
         RunBinding::Original { execution } => validate_execution(run, execution),
         RunBinding::OriginalObject { execution } => {
             if run.query_id.is_some() {
-                return Err(crate::StoreError::internal(
-                    "an object read has no query question",
-                ));
+                return Err(crate::StoreError::internal("an object read has no query"));
             }
             execution
                 .validate()
@@ -180,7 +178,7 @@ fn validate_execution(run: &QueryRun, execution: &ExecutionBinding) -> Result<()
 }
 
 pub(crate) fn equivalent(left: &QueryObject, right: &QueryObject) -> bool {
-    // Alias labels and source spans do not create a second question.
+    // Alias labels and source spans do not create a second query.
     left.id == right.id
         && left.normal_form == right.normal_form
         && left.parameters == right.parameters
@@ -218,19 +216,19 @@ fn pack(value: &impl serde::Serialize) -> Result<Vec<u8>> {
     Ok(crate::encoding::pack_bytes(&serde_json::to_vec(value)?)?)
 }
 
-/// The first run of a question: the least start time among its begin
+/// The first run of a query: the least start time among its begin
 /// records, then the least run ID. Both are carried in each run's record, so
 /// every host picks the same run whatever order the records arrived in;
 /// queries.db's commit numbers order only the local change feed.
-pub(crate) fn first_run(conn: &Connection, question: &str) -> Result<Option<String>> {
+pub(crate) fn first_run(conn: &Connection, query_id: &str) -> Result<Option<String>> {
     conn.scalar_optional(
         "SELECT id FROM queries.query_run WHERE query=?1 AND started_at IS NOT NULL
          ORDER BY started_at, id LIMIT 1",
-        [question],
+        [query_id],
     )
 }
 
-/// Stores a question and its dependencies in the caller's queries.db transaction.
+/// Stores a query and its dependencies in the caller's queries.db transaction.
 pub(crate) fn apply_object(
     conn: &Connection,
     object: &QueryObject,
@@ -444,9 +442,9 @@ impl Reader<'_> {
         Ok(found)
     }
 
-    /// The ID of a question's first run, if it has run.
-    pub fn query_first_run(&self, question: &str) -> Result<Option<String>> {
-        let found = first_run(self.conn()?, question)?;
+    /// The ID of a query's first run, if it has run.
+    pub fn query_first_run(&self, query_id: &str) -> Result<Option<String>> {
+        let found = first_run(self.conn()?, query_id)?;
         self.check()?;
         Ok(found)
     }

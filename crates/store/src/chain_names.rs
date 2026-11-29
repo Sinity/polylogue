@@ -1,8 +1,8 @@
 //! A chain's committed rows, read to settle the names that belong to the
-//! chain when its reading is extended (`polylogue_sources::chain_names`),
+//! chain when its parse is extended (`polylogue_sources::chain_names`),
 //! and the alias rows readers resolve a record's name through.
 //!
-//! Three things a reading's rows keep for this, each as the source wrote
+//! Three things a parse's rows keep for this, each as the source wrote
 //! it: the response key of a message (`message_parse.response_key`), the
 //! content name of a content-named message (`message_parse.content_name`)
 //! and the alias rows (`message_alias`).
@@ -20,9 +20,9 @@ pub struct ChainRows {
 }
 
 impl ChainRows {
-    /// The rows of `chain` of `input`, when its committed reading is under
+    /// The rows of `chain` of `input`, when its committed parse is under
     /// `parse_version` and stands exactly at `cursor`. `None` otherwise:
-    /// the step does not continue that reading and is read from the start.
+    /// the step does not continue that parse and is read from the start.
     pub fn open(
         archive: &Archive,
         input: &str,

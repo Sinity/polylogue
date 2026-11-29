@@ -233,7 +233,7 @@ impl Fixture {
     }
 
     /// The summary worker writes each session's transcript lines once it
-    /// is due; fixture rows are written directly and mark nothing, so the
+    /// is pending; fixture rows are written directly and mark nothing, so the
     /// lines of every session changed since they were written are written
     /// before reads open.
     pub fn reads(&self) -> Result<ReadPool> {
@@ -274,7 +274,7 @@ impl Fixture {
             ],
         )?;
         let pk = self.index.last_insert_rowid();
-        // As the writer does: a new session's lineage is due.
+        // As the writer does: a new session's lineage is pending.
         crate::lineage::mark_pending(&self.index, s.id)?;
         Ok(pk)
     }
@@ -1068,7 +1068,7 @@ impl Fixture {
 }
 
 /// The parser version the writer fixtures parse `claude-code` chains under,
-/// as the reading contract status and completeness judge them by.
+/// as the parse contract status and completeness judge them by.
 pub fn synthetic_contracts() -> Vec<crate::ParserContract> {
     vec![crate::ParserContract::Expected {
         origin: "claude-code".into(),
@@ -1076,7 +1076,7 @@ pub fn synthetic_contracts() -> Vec<crate::ParserContract> {
     }]
 }
 
-/// Marks one origin's readings as older, in an isolated test or benchmark archive.
+/// Marks one origin's parses as older, in an isolated test or benchmark archive.
 /// The caller serializes writes and keeps the archive lock.
 pub fn older_parse(archive: &Archive, origin: &str) -> Result<(u64, u64)> {
     let conn = open_write(&archive.paths.index_db(), crate::archive::cache::SETUP)?;
@@ -1096,7 +1096,7 @@ pub fn older_parse(archive: &Archive, origin: &str) -> Result<(u64, u64)> {
     )?;
     let tx = conn.unchecked_transaction()?;
     tx.execute(
-        "UPDATE parse_state SET parser_version = 'older reading'
+        "UPDATE parse_state SET parser_version = 'older parse'
          WHERE input_pk IN (SELECT pk FROM input_key WHERE origin = ?1)",
         [origin],
     )?;

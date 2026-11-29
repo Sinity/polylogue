@@ -1,4 +1,4 @@
-//! Immutable questions and the bindings of their executions.
+//! Immutable queries and the bindings of their executions.
 
 use crate::bundle::{
     TextFragmentError, TextFragmentRange, TextSourceVersion, TextSpanOrigin,
@@ -15,7 +15,7 @@ use query_language::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Semantic source declaration captured with a question.
+/// Semantic source declaration captured with a query.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceOutput {
@@ -150,7 +150,7 @@ pub enum ExecutionPresentation {
     },
 }
 
-/// An exact object read has no semantic query or invented question identity.
+/// An exact object read has no semantic query or invented query identity.
 /// Serialized fields record inputs; only a current pinned Reader derives them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -448,7 +448,7 @@ fn metadata_hash(tag: &str, value: &impl Serialize) -> Result<crate::BlobHash, s
         .map_err(serde::ser::Error::custom)
 }
 
-/// Composition is recorded in semantic question coordinates, not mutable names.
+/// Composition is recorded in semantic query coordinates, not mutable names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "how", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QueryEdge {
@@ -459,7 +459,7 @@ pub enum QueryEdge {
 }
 
 stored_names! {
-    /// How a question uses what an edge names: the `how` of a [`QueryEdge`].
+    /// How a query uses what an edge names: the `how` of a [`QueryEdge`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum QueryEdgeKind {
         Saved => "saved",

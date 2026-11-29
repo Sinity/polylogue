@@ -25,14 +25,14 @@ pub fn open_cursor(
     seal: &CursorSeal,
     current: &str,
     cursor: &SealedCursor,
-    question: QuestionId,
+    query_id: QuestionId,
     resolve_zone: impl FnOnce(&str) -> Result<jiff::tz::TimeZone, Error>,
     available: impl FnOnce(&CursorContext) -> bool,
 ) -> Result<Continuation, Error> {
-    authenticate(seal, current, cursor)?.bind(question, resolve_zone, available)
+    authenticate(seal, current, cursor)?.bind(query_id, resolve_zone, available)
 }
 
-/// Authenticate a cursor before resolving the run that owns its question.
+/// Authenticate a cursor before resolving the run that owns its query.
 pub fn authenticate(
     seal: &CursorSeal,
     current: &str,

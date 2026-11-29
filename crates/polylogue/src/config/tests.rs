@@ -56,21 +56,21 @@ fn explicit_configuration_selects_its_auxiliary_files_without_changing_xdg_paths
     assert_eq!(startup.config.paths.config, root.path().join("config"));
     assert_eq!(startup.config.paths.home, root.path().join("home"));
     assert!(startup.mode_refusal.is_none());
-    let command = &startup.config.signals.action_commands["refresh"];
+    let command = &startup.config.notices.action_commands["refresh"];
     assert_eq!(command.program, selected.join("bin/refresh"));
     assert_eq!(command.arguments, ["two words"]);
-    let signals = selected.join("notices.toml");
-    std::fs::write(&signals, "[notifications]\ndeadline_ms==100").unwrap();
+    let notices = selected.join("notices.toml");
+    std::fs::write(&notices, "[notifications]\ndeadline_ms==100").unwrap();
     match loaded(&process, options()) {
         Err(Error::Invalid(message)) => assert_eq!(
             message,
             format!(
                 "{}: TOML parse error at line 2, column 13\n  |\n2 | deadline_ms==100\n  |             ^\nextra `=`, expected nothing\n",
-                signals.display()
+                notices.display()
             )
         ),
-        Err(error) => panic!("expected invalid signals configuration, got {error:?}"),
-        Ok(_) => panic!("accepted an extra equals sign in signals configuration"),
+        Err(error) => panic!("expected invalid notices configuration, got {error:?}"),
+        Ok(_) => panic!("accepted an extra equals sign in notices configuration"),
     }
 }
 
@@ -298,7 +298,7 @@ fn outlets_use_typed_arguments_and_stable_resolved_identity() {
         std::fs::write(&path, text).unwrap();
         match NoticeDeployment::read(&path).unwrap_err() {
             Error::Invalid(message) => assert_eq!(message, expected),
-            error => panic!("expected invalid signals configuration, got {error:?}"),
+            error => panic!("expected invalid notices configuration, got {error:?}"),
         }
     }
 }
@@ -334,8 +334,8 @@ fn fixture_configuration_uses_explicit_engine_inputs_and_has_no_external_outlets
     assert_eq!(startup.client.clock.now(), engine.clock.now());
     assert_eq!(startup.config.standalone_day().unwrap().zone_name(), "UTC");
     assert!(startup.config.notification_bus_address.is_none());
-    assert!(startup.config.signals.action_commands.is_empty());
-    assert!(startup.config.signals.value_targets.is_empty());
+    assert!(startup.config.notices.action_commands.is_empty());
+    assert!(startup.config.notices.value_targets.is_empty());
 }
 
 #[test]
@@ -438,7 +438,7 @@ fn synthetic_archive_gets_an_explicit_day_without_operator_outlets() {
     assert_eq!(separate.archive, root.path().join("sample"));
     assert_eq!(separate.standalone_day().unwrap(), &day);
     assert!(separate.notification_bus_address.is_none());
-    assert!(separate.signals.action_commands.is_empty());
+    assert!(separate.notices.action_commands.is_empty());
     match startup
         .config
         .standalone_for_archive("relative".into(), day)

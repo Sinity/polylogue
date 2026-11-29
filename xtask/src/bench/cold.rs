@@ -261,11 +261,9 @@ impl Judged<'_> {
     pub fn summarized(&self) -> bool {
         self.parsed()
             && !missing_any(self.status, &["session_details"])
-            // `summaries_due`, renamed `summaries_pending` in the rename
-            // tables; either name is read.
-            && [&self.status["store"]["summaries_due"], &self.status["store"]["summaries_pending"]]
-                .iter()
-                .all(|count| count.as_u64().is_none_or(|n| n == 0))
+            && self.status["store"]["summaries_pending"]
+                .as_u64()
+                .is_none_or(|n| n == 0)
     }
 
     /// Everything read, searchable and summarized, with nothing else

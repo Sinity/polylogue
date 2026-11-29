@@ -35,9 +35,9 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
         .to_string();
     let out = cli(&env, &["--json", "dev", "import-status", &digest]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let reading = json(&out);
-    assert_eq!(reading["inputs"][0]["input"], digest);
-    let stored = &reading["inputs"][0]["stored"];
+    let report = json(&out);
+    assert_eq!(report["inputs"][0]["input"], digest);
+    let stored = &report["inputs"][0]["stored"];
     assert_eq!(stored["state"], "done");
     assert_eq!(stored["readable"], true);
     assert!(stored["parser_version"].is_string());

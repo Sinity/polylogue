@@ -130,8 +130,8 @@ fn stale_reveal_cannot_restore_an_old_version_or_retracted_message() {
         let (mut world, conn, session, message) = hidden();
         let reveal = duplicate_write(&conn, session, message, None);
         if retract {
-            let mut reading = Replacement::new().unwrap();
-            reading
+            let mut replacement = Replacement::new().unwrap();
+            replacement
                 .push(&mut ParsePart::new(
                     polylogue_model::Output::default(),
                     polylogue_model::RecordCounts::default(),
@@ -149,7 +149,7 @@ fn stale_reveal_cannot_restore_an_old_version_or_retracted_message() {
                     },
                     1,
                     world.offset(),
-                    reading,
+                    replacement,
                 )
                 .unwrap();
             world.writer.derive().unwrap();

@@ -455,7 +455,7 @@ fn spawns_read_inline_at_their_call_to_the_asked_depth() {
         },
     );
     let one_texts = texts(&one);
-    let question = one_texts
+    let prompt = one_texts
         .iter()
         .position(|text| text == "root question")
         .expect("the root's question");
@@ -463,7 +463,7 @@ fn spawns_read_inline_at_their_call_to_the_asked_depth() {
         .iter()
         .position(|text| text == "do the subtask")
         .expect("the spawned session inline");
-    assert!(question < subtask, "{one_texts:?}");
+    assert!(prompt < subtask, "{one_texts:?}");
     assert!(!one_texts.iter().any(|text| text == "the nested subtask"));
     let card_at = one
         .document

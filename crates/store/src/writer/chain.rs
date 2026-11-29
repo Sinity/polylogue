@@ -1,4 +1,4 @@
-//! Parsed readings wait on disk before their single replacement transaction.
+//! Parsed parses wait on disk before their single replacement transaction.
 use super::*;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
@@ -57,7 +57,7 @@ impl Replacement {
         step.start_chain_part(self.first)?;
         write_append(
             self.file.as_mut().ok_or_else(|| {
-                StoreError::Invalid("a completed reading cannot be extended".into())
+                StoreError::Invalid("a completed parse cannot be extended".into())
             })?,
             step,
         )?;
@@ -87,17 +87,17 @@ impl Replacement {
         Ok(())
     }
 
-    /// A replacement names a valid chain and holds a reading whose events
+    /// A replacement names a valid chain and holds a parse whose events
     /// name their records.
     pub(crate) fn check(&mut self, input: &str, chain: i64) -> Result<()> {
         if chain < 1 {
             return Err(StoreError::Invalid(
-                "a reading must name a valid input chain".into(),
+                "a parse must name a valid input chain".into(),
             ));
         }
         if self.first {
             return Err(StoreError::Invalid(
-                "a chain replacement has no reading".into(),
+                "a chain replacement has no parse".into(),
             ));
         }
         self.visit_source(|step| step.check_events(input))?;
@@ -173,7 +173,7 @@ impl IndexWriterThread {
         input: InputKey,
         chain: i64,
         length: u64,
-        mut reading: Replacement,
+        mut replacement: Replacement,
     ) -> Result<u64> {
         let exists: bool = self.archive.exists(
             "SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND chain=?2 AND length>=?3)",
@@ -184,7 +184,7 @@ impl IndexWriterThread {
                 "a chain replacement must name stored bytes".into(),
             ));
         }
-        if !reading.decoded.is_empty() {
+        if !replacement.decoded.is_empty() {
             return Err(StoreError::internal(
                 "a replacement's decoded bytes are stored before its rows reach the index writer",
             ));
@@ -193,7 +193,7 @@ impl IndexWriterThread {
         let mut version = None;
         let mut complete = false;
         let mut refused_or_failed = false;
-        reading.visit_source(|step| {
+        replacement.visit_source(|step| {
             if version
                 .as_ref()
                 .is_some_and(|version| version != &step.parse_version)
@@ -214,9 +214,9 @@ impl IndexWriterThread {
             ));
         }
         if refused_or_failed {
-            self.replace_index(input, chain, length, reading)
+            self.replace_index(input, chain, length, replacement)
         } else {
-            self.until_stopped(|inner| inner.replace_index(input, chain, length, reading))?
+            self.until_stopped(|inner| inner.replace_index(input, chain, length, replacement))?
                 .ok_or(StoreError::Stopped)
         }
     }
@@ -226,9 +226,9 @@ impl IndexWriterThread {
         input: InputKey,
         chain: i64,
         length: u64,
-        reading: Replacement,
+        replacement: Replacement,
     ) -> Result<u64> {
-        let file = std::fs::File::open(&reading.path)?;
+        let file = std::fs::File::open(&replacement.path)?;
         let mut reader = BufReader::new(file);
         let mut all_applied = true;
         let mut has_step = false;
@@ -259,7 +259,7 @@ impl IndexWriterThread {
                     &input,
                     chain,
                     length,
-                    &reading,
+                    &replacement,
                     touched,
                 )
             },
@@ -267,7 +267,7 @@ impl IndexWriterThread {
     }
 }
 
-/// What a chain's reading is written with.
+/// What a chain's parse is written with.
 pub(crate) struct ParseWrite<'a> {
     /// Answers which attachment bytes the archive holds.
     pub inputs: &'a Connection,
@@ -298,7 +298,7 @@ impl crate::parse::ParseSink for Replacement {
     }
 }
 
-/// A chain's steps written in order into the reading tables of an index.
+/// A chain's steps written in order into the parse tables of an index.
 pub(crate) struct ChainAppends {
     batch: Batch,
     chain: i64,
@@ -335,7 +335,7 @@ impl ChainAppends {
         attachments::remember(step, w.inputs, &HashMap::new(), &mut self.known)
     }
 
-    /// Writes the next step, which resets the chain's reading when it is the
+    /// Writes the next step, which resets the chain's parse when it is the
     /// first.
     pub(crate) fn write(
         &mut self,
@@ -378,14 +378,14 @@ impl ChainAppends {
     pub(crate) fn finish(&self) -> Result<()> {
         if self.first {
             return Err(StoreError::Invalid(
-                "a chain replacement has no reading".into(),
+                "a chain replacement has no parse".into(),
             ));
         }
         Ok(())
     }
 }
 
-/// Writes a chain's reading, step by step from its first record, into the
+/// Writes a chain's parse, step by step from its first record, into the
 /// reading tables of `tx`'s index, recording what it states in `touched`.
 fn write_parse(
     tx: &Transaction<'_>,
@@ -393,11 +393,11 @@ fn write_parse(
     input: &InputKey,
     chain: i64,
     length: u64,
-    reading: &Replacement,
+    replacement: &Replacement,
     touched: &mut super::parses::ChangedNames,
 ) -> Result<()> {
     let mut steps = ChainAppends::new(input, chain, length);
-    let mut reader = BufReader::new(std::fs::File::open(&reading.path)?);
+    let mut reader = BufReader::new(std::fs::File::open(&replacement.path)?);
     let mut replaced_events = None;
     if let Some(first) = read_append(&mut reader)? {
         if first.delivery.is_none() {

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// No inputs commit bound: every stored row counts.
 const ALL: u64 = i64::MAX as u64;
 
-/// A chain due a whole parse; `parsed_to` names a parse it has under
+/// A chain pending a whole parse; `parsed_to` names a parse it has under
 /// version `v`, which a whole parse replaces.
 /// `input` names the input and its activity time.
 fn expected(
@@ -410,7 +410,7 @@ fn pages_follow_activity_then_input_and_go_on_past_inputs_with_nothing_pending()
             vec![],
             // The same activity time: input descending.
             vec![chain("c", 1, true)],
-            // An older parser's parse is due again.
+            // An older parser's parse is pending again.
             vec![chain("a", 2, true), chain("a", 1, false)],
             // Unknown activity after every known one.
             vec![chain("e", 1, true)],

@@ -97,7 +97,7 @@ impl Reader<'_> {
         Ok(derived)
     }
 
-    /// The import inputs with transcript summaries still due in this read.
+    /// The import inputs with transcript summaries still pending in this read.
     pub fn import_inputs_with_pending_summaries(
         &self,
         inputs: &[String],

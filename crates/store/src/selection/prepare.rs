@@ -23,8 +23,8 @@ impl ProvisionalQueries {
         self.objects.entry(object.id.to_string()).or_insert(object);
         Ok(())
     }
-    /// The one prepared question whose id starts with `prefix`; two are
-    /// ambiguous, as they are among stored questions.
+    /// The one prepared query whose id starts with `prefix`; two are
+    /// ambiguous, as they are among stored queries.
     fn by_prefix(&self, prefix: &str) -> Result<Option<QuestionId>, QueryError> {
         let matching: Vec<QuestionId> = self
             .objects
@@ -78,23 +78,23 @@ pub(crate) fn prepare_query_plan_on(
                 format!("no saved run {id}"),
             )
         })?;
-        let question = run.query_id.ok_or_else(|| {
+        let query_id = run.query_id.ok_or_else(|| {
             SelectionError::invalid(
                 polylogue_model::Code::BadRequest,
-                "this run read an object and has no query question to run again",
+                "this run read an object and has no query to run again",
             )
         })?;
-        let object = crate::query_objects::query_object_on(original, &question.to_string())?
-            .or_else(|| provisional.and_then(|prepared| prepared.object(question).cloned()))
+        let object = crate::query_objects::query_object_on(original, &query_id.to_string())?
+            .or_else(|| provisional.and_then(|prepared| prepared.object(query_id).cloned()))
             .ok_or_else(|| QueryError::Unavailable {
-                reason: format!("run:{id} question query:{question} is unavailable"),
+                reason: format!("run:{id}: query:{query_id} is unavailable"),
             })?;
-        // Only the immutable question is reused. Lowering resolves time, here
+        // Only the immutable query is reused. Lowering resolves time, here
         // and private reading marks with this invocation's execution options.
         return Ok(polylogue_query::plan::rerun(&object)?);
     }
     let bindings = named_definitions(original, authored, text, &supplied.origins, provisional)?;
-    // `self` stays in the question: the compiler binds it to the calling
+    // `self` stays in the query: the compiler binds it to the calling
     // session of each execution, so a saved query follows whoever runs it.
     Ok(polylogue_query::plan::prepare(text, &bindings, |_| Ok(()))?)
 }
@@ -141,7 +141,7 @@ fn unquote(text: &str) -> Option<String> {
 }
 
 /// The definitions a query names, and only those: its saved names with
-/// their saved dependencies, the saved questions it names by hash or by
+/// their saved dependencies, the saved queries it names by hash or by
 /// prefix, and the saved results it or those definitions read. Other saved
 /// queries and kept bodies are never read, so an unrelated query costs the
 /// same however many of them are stored.
@@ -212,7 +212,7 @@ pub(crate) fn named_definitions(
         }
     }
     // `query:<prefix>`: a unique prefix of 8 or more hex characters names the
-    // saved question it starts. Saved names are never all hex, so a prefix
+    // saved query it starts. Saved names are never all hex, so a prefix
     // cannot shadow one.
     for name in &names {
         let prefix = (8..64).contains(&name.len())
@@ -307,7 +307,7 @@ fn named_saved_result_bindings<'a>(
             .optional()?
             .ok_or_else(|| StoreError::Selection {
                 code: polylogue_model::Code::NotFound,
-                message: format!("no kept result named {name}"),
+                message: format!("no saved result named {name}"),
             })?;
         names.insert(name.to_owned(), id);
     }

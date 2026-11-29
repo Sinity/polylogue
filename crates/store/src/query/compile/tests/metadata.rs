@@ -76,7 +76,7 @@ fn matches_declarations_follow_the_producer_columns() {
         assert!(!String::from_utf8_lossy(&bytes).contains("match_outputs"));
         let restored = serde_json::from_slice(&bytes).unwrap();
         let replay = polylogue_query::plan::rerun(&restored).unwrap();
-        assert_eq!(replay.question_id(), plan.question_id());
+        assert_eq!(replay.query_id(), plan.query_id());
         assert_eq!(
             lower(&replay, &options).unwrap().columns,
             lower(&plan, &options).unwrap().columns,
@@ -199,7 +199,7 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
             .iter()
             .any(|field| field.name == "session.repo")
     );
-    assert_eq!(replay.question_id(), plan.question_id());
+    assert_eq!(replay.query_id(), plan.query_id());
     let mut forged = restored.clone();
     forged.source_outputs[0]
         .schema
@@ -346,7 +346,7 @@ fn forwarded_saved_conditions_keep_suffixes_defaults_and_reject_cycles() {
 fn an_error_inside_an_expanded_saved_query_names_its_position_in_the_saved_text() {
     let options = opts(&[("by-kind", "sessions where repo:x kind:$kind")]);
     let text = "repo:y OR query:by-kind(kind=bogus)";
-    // Positions are in the questions as binding writes them out.
+    // Positions are in the queries as binding writes them out.
     let written = polylogue_query::compile(text, &options).unwrap();
     let saved = options.saved["by-kind"][0].executable_text().unwrap();
     match compile(text, &options) {

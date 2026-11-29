@@ -146,7 +146,7 @@ struct RelationScope<'s> {
     typing: Option<&'s TypingAt<'s>>,
 }
 
-/// The shared binder's scopes and operand types for a whole question, and
+/// The shared binder's scopes and operand types for a whole query, and
 /// where in it each query nested in a condition or a stage sits, so a
 /// nested query is typed from them rather than bound again.
 pub struct QueryTyping<'t> {
@@ -154,7 +154,7 @@ pub struct QueryTyping<'t> {
     nested: std::collections::HashMap<NestedQueryPlace, NodePath>,
 }
 
-/// A query nested in the question, by the position of the condition or
+/// A query nested in the query, by the position of the condition or
 /// stage holding it: positions in one text tell its nodes apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NestedQueryPlace {
@@ -171,7 +171,7 @@ impl NestedQueryPlace {
     }
 }
 
-/// The shared binder's typing for one query: the question's typing read
+/// The shared binder's typing for one query: the query's typing read
 /// under the path of the query's root.
 pub struct TypingAt<'t> {
     pub typing: &'t Typing,
@@ -198,7 +198,7 @@ impl<'t> QueryTyping<'t> {
         Self { typing, nested }
     }
 
-    /// The typing of the query nested at `at`, if this question holds one.
+    /// The typing of the query nested at `at`, if this query holds one.
     pub fn at(&self, at: NestedQueryPlace) -> Option<TypingAt<'t>> {
         self.nested.get(&at).map(|base| TypingAt {
             typing: self.typing,

@@ -475,7 +475,7 @@ impl ExportStep {
     /// metadata is identical for first parsing and archived replacement.
     /// The completing step of a row dump also commits the comparison of the
     /// whole stored chain, whether the rows were parsed on arrival or again
-    /// for a replacement reading.
+    /// for a replacement parse.
     pub(crate) fn into_parse(
         self,
         plan: &Plan,

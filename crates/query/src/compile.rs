@@ -46,7 +46,7 @@ pub struct SavedQuery {
     pub revision: String,
     /// The annotation family's root identity.
     pub root: String,
-    /// The question identity the current annotation declares.
+    /// The query identity the current annotation declares.
     pub hash: query_language::identity::QuestionId,
     pub denominator: Option<query_language::identity::QuestionId>,
     /// Every current head when the owning family forks, across all names.
@@ -234,7 +234,7 @@ pub struct Bindings {
     pub origins: Vec<String>,
     pub saved: std::collections::BTreeMap<String, Vec<SavedQuery>>,
     pub kept: std::collections::BTreeMap<String, SavedResultSource>,
-    /// Names resolved in this snapshot, before the question is identified.
+    /// Names resolved in this snapshot, before the query is identified.
     pub kept_names: std::collections::BTreeMap<String, String>,
 }
 impl Bindings {

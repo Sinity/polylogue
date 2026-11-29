@@ -106,7 +106,7 @@ fn source_time_quality_does_not_become_an_instant() {
         for product in [
             product.clone(),
             Product::Document {
-                reading: reading("input-a", 0),
+                parse: parse("input-a", 0),
                 facts: polylogue_model::DocumentRow {
                     offset: 0,
                     end: 1,
@@ -114,7 +114,7 @@ fn source_time_quality_does_not_become_an_instant() {
                 },
             },
             Product::Event {
-                reading: reading("input-a", 0),
+                parse: parse("input-a", 0),
                 id: "captured-event".into(),
                 facts: event,
                 imported: None,
@@ -153,7 +153,7 @@ fn session_identity_and_time_accuracy_are_declared() {
         )
         .unwrap();
     let product = Product::Session {
-        reading: reading("input-a", 0),
+        parse: parse("input-a", 0),
         facts: session,
     };
     let payload = products::payload(&product).unwrap();
@@ -201,12 +201,12 @@ fn tool_facts_keep_original_coordinates_and_only_their_sessions_observed_context
     let mut step = polylogue_store::ParsePart::new(output, Default::default(), 0..150, true);
     step.parse_version = "reader-3".into();
     step.prepare();
-    let input = reading("input-a", 0).input;
+    let input = parse("input-a", 0).input;
     let mut products = crate::products::parse(&input, 1, Some(150), &step).unwrap();
     let context = |session, process, window| {
         Product::Event {
         id: format!("context-{process}"),
-        reading: reading("input-a", 0),
+        parse: parse("input-a", 0),
         imported: None,
         facts: serde_json::from_value(json!({
             "session":session,"kind":"native_context","range":[0,40],

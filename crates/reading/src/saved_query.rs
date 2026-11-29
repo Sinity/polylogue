@@ -69,12 +69,12 @@ pub(super) fn prepare(
         return Ok(None);
     }
     let dependents = reader.dependent_saved_queries(&query.dependents)?;
-    let self_query_id = format!("query:{}", selection.question_id());
+    let self_query_id = format!("query:{}", selection.query_id());
     if !dependents
         .iter()
         .any(|dependent| format!("query:{}", dependent.value.hash) == self_query_id)
     {
-        // Queuing this read's own question must not change its own history.
+        // Queuing this read's own query must not change its own history.
         // A current saved query remains a real dependent with its Save call.
         query
             .dependents
@@ -86,11 +86,11 @@ pub(super) fn prepare(
             name: query.name.clone(),
             selected_revision,
             query_id: Reference::Query {
-                key: definition.question_id.to_string(),
+                key: definition.query_id.to_string(),
                 parameters: vec![],
             },
         },
-        selection_query_id: selection.question_id(),
+        selection_query_id: selection.query_id(),
         query,
         dependents,
     }))

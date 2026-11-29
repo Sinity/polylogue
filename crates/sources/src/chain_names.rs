@@ -1,9 +1,9 @@
-//! Names that belong to one chain, settled when its reading is formed.
+//! Names that belong to one chain, settled when its parse is formed.
 //!
 //! A parser writes names as the source writes them. Three kinds of name only
 //! make sense inside one chain, and are settled here from the chain's rows
 //! alone, so a chain read in one step and the same chain read in many give
-//! the same reading:
+//! the same parse:
 //!
 //! - **Responses.** A response written as several records (Claude Code
 //!   writes one record per content block, sharing `message.id`) yields one
@@ -33,7 +33,7 @@ use crate::content_ids;
 use polylogue_model::{Alias, Json, MessageId, MessageRow, Output, SessionId};
 use std::collections::{BTreeMap, HashMap};
 
-/// The rows a chain's reading already holds before the step being settled.
+/// The rows a chain's parse already holds before the step being settled.
 pub trait EarlierRows {
     /// Why the earlier rows could not be read.
     type Error;
@@ -94,7 +94,7 @@ impl SettleError<std::convert::Infallible> {
     }
 }
 
-/// A step that starts a chain's reading, or restates whole conversations
+/// A step that starts a chain's parse, or restates whole conversations
 /// (a capture frame), has no earlier rows to name things by.
 pub struct NoEarlierRows;
 

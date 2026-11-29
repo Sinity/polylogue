@@ -41,7 +41,7 @@ fn send(archive: &Archive, writer: &Writer, mut b: Batch) {
     let mut stored = writer
         .store_group(vec![crate::staging::PreparedBatch { batch: b, files }])
         .unwrap();
-    stored.pop().expect("one source reading").unwrap();
+    stored.pop().expect("one source parse").unwrap();
     assert!(writer.flush().unwrap().errors.is_empty());
 }
 

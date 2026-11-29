@@ -295,7 +295,7 @@ reasons! {
     WatchDuration "watch_duration" => BadValue { text: String }
         "a watch needs a duration such as 20m, not `{text}`";
     SavedRowsMissing "saved_rows_missing" => BadRequest {}
-        "a kept result needs its rows";
+        "a saved result needs its rows";
     BadSavedName "bad_saved_name" => BadValue { name: String }
         "`{name}` is not a saved query name";
     /// A reference that names an annotation family where one exact
@@ -418,7 +418,7 @@ reasons! {
         "withdrawals of {revision} form a cycle";
     /// A saved result whose stored body does not have the kept shape.
     BadSavedResult "bad_saved_result" => BadRequest { id: String, field: String, problem: String }
-        "kept result `{id}` field {field}: {problem}";
+        "saved result `{id}` field {field}: {problem}";
     /// The daemon did not answer a request a surface forwarded to it.
     DaemonDidNotAnswer "daemon_did_not_answer" => DaemonRequired {}
         "the Polylogue daemon did not answer; it is stopped or busy";

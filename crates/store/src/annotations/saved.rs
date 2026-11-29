@@ -427,7 +427,7 @@ impl crate::Reader<'_> {
         Ok(target)
     }
 
-    /// Current unambiguous names for these dependent question identities.
+    /// Current unambiguous names for these dependent query identities.
     /// The authored text keeps the names a re-save must resolve again.
     pub fn dependent_saved_queries(
         &self,
@@ -503,7 +503,7 @@ impl crate::Reader<'_> {
                 .to_string(),
                 rows: row
                     .rows
-                    .ok_or_else(|| StoreError::stored_data("kept result has no rows"))?,
+                    .ok_or_else(|| StoreError::stored_data("saved result has no rows"))?,
                 at: Timestamp::from_unix_ms(row.ran_at)
                     .ok_or_else(|| StoreError::stored_data("kept time is out of range"))?,
             });

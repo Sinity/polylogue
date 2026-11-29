@@ -27,7 +27,7 @@ const KNOWN: &[(&str, &[QuotaLimit])] = &[
 ];
 
 /// A quota reading of one window, as a parser stores it.
-fn reading(
+fn sample(
     limit: &str,
     minutes: i64,
     from_first_response: bool,
@@ -164,7 +164,7 @@ fn unpriced_models_stay_unknown_and_credits_stay_apart() {
         T0,
         &tokens(1_000_000, 0, Some(0), 0),
     );
-    let mut credits = reading("codex", 10_080, false, Some(10.0), T0 + DAY, None);
+    let mut credits = sample("codex", 10_080, false, Some(10.0), T0 + DAY, None);
     credits["plan"] = json!("pro");
     credits["credits"] = json!("38816.6156015000");
     let pk = model_message(
@@ -296,12 +296,12 @@ fn quota_reads_reported_windows_and_projects_exhaustion() {
             at,
             &tokens(10, 0, None, 10),
         );
-        let q = reading("codex", 300, false, Some(pct), reset, None);
+        let q = sample("codex", 300, false, Some(pct), reset, None);
         f.usage(pk, &tokens(10, 0, None, 10), Some(q)).unwrap();
         f.derive().unwrap();
     }
     let claude = session(&mut f, "claude-code:s");
-    let rejected = reading(
+    let rejected = sample(
         "seven_day",
         10_080,
         false,
@@ -392,7 +392,7 @@ fn the_five_hour_block_phase_follows_the_chain_start() {
     );
 }
 
-/// A reading whose reset is earlier than the reading is ignored and counted;
+/// A sample whose reset is earlier than the sample is ignored and counted;
 /// the window shows the last good reading.
 #[test]
 fn a_stale_reading_is_counted_and_never_shown() {
@@ -415,7 +415,7 @@ fn a_stale_reading_is_counted_and_never_shown() {
             at,
             &tokens(10, 0, None, 10),
         );
-        let q = reading("codex", 300, false, Some(pct), reset, None);
+        let q = sample("codex", 300, false, Some(pct), reset, None);
         f.usage(pk, &tokens(10, 0, None, 10), Some(q)).unwrap();
         f.derive().unwrap();
     }
@@ -444,7 +444,7 @@ fn quota_projects_exhaustion_before_the_reset() {
             at,
             &tokens(10, 0, None, 10),
         );
-        let q = reading("codex", 300, false, Some(pct), reset, None);
+        let q = sample("codex", 300, false, Some(pct), reset, None);
         f.usage(pk, &tokens(10, 0, None, 10), Some(q)).unwrap();
         f.derive().unwrap();
     }
@@ -834,7 +834,7 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
     let codex = session(&mut f, "codex:s");
     for (id, at, used) in [("codex:a", T0, 10.0), ("codex:b", T0 + 30 * minute, 25.0)] {
         let pk = model_message(&mut f, codex, id, "gpt-5", at, &tokens(1, 0, None, 1));
-        let q = reading("codex", 300, false, Some(used), T0 + 2 * hour, None);
+        let q = sample("codex", 300, false, Some(used), T0 + 2 * hour, None);
         f.usage(pk, &tokens(1, 0, None, 1), Some(q)).unwrap();
     }
     let claude = session(&mut f, "claude-code:s");
@@ -846,7 +846,7 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
         T0 + 10 * minute,
         &tokens(1, 0, Some(0), 1),
     );
-    let rejected = reading(
+    let rejected = sample(
         "seven_day",
         10_080,
         false,
@@ -870,7 +870,7 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
         "five_hour",
         300,
         CurrentUse::NotMeasured {
-            reason: NotMeasured::NoReading,
+            reason: NotMeasured::NoSample,
         },
     );
     let seven_day = window(
@@ -929,14 +929,14 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
                 "claude-code".to_owned(),
                 "five_hour".to_owned(),
                 CurrentUse::NotMeasured {
-                    reason: NotMeasured::NoReading
+                    reason: NotMeasured::NoSample
                 }
             ),
             (
                 "claude-code".to_owned(),
                 "seven_day".to_owned(),
                 CurrentUse::NotMeasured {
-                    reason: NotMeasured::NoReading
+                    reason: NotMeasured::NoSample
                 }
             ),
         ]

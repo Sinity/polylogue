@@ -766,7 +766,7 @@ fn a_shorter_compressed_copy_is_seen_back_and_starts_no_chain() {
 }
 
 /// A shorter copy that differs from the stored chain in one byte inside the
-/// stored length is another reading of the rollout: it starts a chain.
+/// stored length is another parse of the rollout: it starts a chain.
 #[test]
 fn a_shorter_copy_differing_inside_the_stored_length_starts_a_chain() {
     let w = ClaudeHome::new();

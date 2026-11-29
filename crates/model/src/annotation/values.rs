@@ -504,7 +504,7 @@ pub fn decode(
                 if let DecisionValue::Assignment(value) = &decision {
                     let assignment = &value;
                     if !matches!(assignment.units, Reference::Result { row: None, .. }) {
-                        return Err("assignment units must name a kept result".into());
+                        return Err("assignment units must name a saved result".into());
                     }
                     let arms: BTreeSet<_> = assignment.arms.iter().map(String::as_str).collect();
                     if arms.len() < 2
@@ -593,7 +593,7 @@ pub fn decode(
                 if pass.population.as_ref().is_some_and(|reference| {
                     !matches!(reference, Reference::Result { row: None, .. })
                 }) {
-                    return Err("pass population must name a kept result".into());
+                    return Err("pass population must name a saved result".into());
                 }
                 Value::Pass(Box::new(pass))
             }
@@ -614,7 +614,7 @@ pub fn decode(
                 if saved.denominator.as_ref().is_some_and(|reference| {
                     Reference::parse(reference)
                         .ok()
-                        .and_then(|reference| reference.question_id())
+                        .and_then(|reference| reference.query_id())
                         .is_none()
                 }) {
                     return Err("saved denominator must be an exact query:<hash> reference".into());

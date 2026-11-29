@@ -449,7 +449,7 @@ fn recorded_directory_follows_turn_context_and_ignores_relative_cwd() {
 }
 
 /// An append to a stored rollout is looked through for local files from
-/// where its reading resumes: a relative reference in the appended records
+/// where its parse resumes: a relative reference in the appended records
 /// resolves against the directory recorded before them, and records read
 /// before are not reported again.
 #[test]

@@ -89,7 +89,7 @@ pub fn bind_execution(
             let saved = object
                 .definitions
                 .iter()
-                .find(|saved| saved.query_id == definition.question_id)
+                .find(|saved| saved.query_id == definition.query_id)
                 .ok_or_else(|| {
                     SelectionError::invalid(
                         polylogue_model::Code::Internal,
@@ -100,7 +100,7 @@ pub fn bind_execution(
                 name: definition.name.clone(),
                 root: definition.root.clone(),
                 revision: definition.revision.clone(),
-                query_id: definition.question_id,
+                query_id: definition.query_id,
                 ast: saved.query.clone(),
             })
         })

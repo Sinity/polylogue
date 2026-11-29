@@ -1243,13 +1243,13 @@ fn session_start(
         targets.push(Reference::Session(s.clone()));
     }
     let scope_loaded = found.is_some();
-    let scope_behind = brief.coverage.is_some_and(|coverage| {
+    let scope_incomplete = brief.coverage.is_some_and(|coverage| {
         found
             .as_ref()
             .and_then(|(_, index)| *index)
             .is_some_and(|index| index < coverage.position.index)
     });
-    let no_sessions = !scope_behind && found.as_ref().is_some_and(|(h, _)| h.no_sessions);
+    let no_sessions = !scope_incomplete && found.as_ref().is_some_and(|(h, _)| h.no_sessions);
     let (recent, live, beads) = match found {
         Some((h, _)) => (h.recent, Some(h.live), Some(h.beads)),
         None => {
@@ -1305,7 +1305,7 @@ fn session_start(
             "The archive has not caught up yet: {reason}. `polylogue status` shows the rest."
         );
     }
-    if scope_behind {
+    if scope_incomplete {
         header.push_str("The directory list may omit sessions committed since it was refreshed.\n");
     }
     if let Some(p) = &previous {

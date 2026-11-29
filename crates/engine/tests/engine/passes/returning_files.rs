@@ -161,7 +161,7 @@ fn a_growing_capture_log_appends_to_one_chain() {
     );
 }
 
-/// A reading declares one field shapes per record kind and path (docs/archive.md,
+/// A parse declares one field shapes per record kind and path (docs/archive.md,
 /// the wire-shape tables). A capture log whose early range holds a capture
 /// read from the page's turns and whose later range holds one read from the
 /// provider's own conversation is read to its end: the two session

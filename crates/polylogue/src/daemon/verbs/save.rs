@@ -19,7 +19,7 @@ impl Verb for Save {
         let rows = selection
             .query_text()
             .ok_or_else(|| Failure::bad_request("save needs rows"))?;
-        let mut question = selection.query.clone().unwrap_or_else(|| rows.clone());
+        let mut query = selection.query.clone().unwrap_or_else(|| rows.clone());
         if let (Some(name), Some(retained), super::LineSubject::Query(selected)) =
             (&step.name, selection.retained.as_deref(), &selection.given)
             && (selected == name || selected.strip_prefix("query:") == Some(name.as_str()))
@@ -45,10 +45,10 @@ impl Verb for Save {
                     .ok_or_else(|| Failure::internal("saved query has no value"))?,
             )
             .map_err(|error| Failure::internal(error.to_string()))?;
-            question = value.text;
+            query = value.text;
         }
         super::committed_step(
-            handlers::save_selection(step, question, selection, call)?,
+            handlers::save_selection(step, query, selection, call)?,
             call.request_id,
             |result| {
                 let mut report = result

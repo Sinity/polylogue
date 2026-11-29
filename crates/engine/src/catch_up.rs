@@ -5,7 +5,7 @@
 //! began. A sweep runs with each walk of every source (at the start, after
 //! a missed event and every few minutes), when the parser versions differ
 //! from the last sweep's, when an import leaves chains to it, and when a
-//! sweep that met a failure not of a chain's own bytes is due to be tried
+//! sweep that met a failure not of a chain's own bytes is pending to be tried
 //! again. A turn whose file work met such a failure runs no sweep: the
 //! chains it left pending are tried again in a later turn, not at once. Files that change while the loop runs are parsed by the
 //! live path, not by a new sweep; errors of other work never make the
@@ -59,14 +59,14 @@ impl CatchUp {
         self.running.is_some()
     }
 
-    /// Another sweep is due once the running one ends: chains were left
+    /// Another sweep is pending once the running one ends: chains were left
     /// pending that no live plan reads (an import's, past its wait).
     pub(crate) fn sweep_again(&mut self) {
         self.finished = None;
         self.again = self.running.is_some();
     }
 
-    fn due(&self, versions: &[(String, String)]) -> bool {
+    fn has_pending(&self, versions: &[(String, String)]) -> bool {
         self.running.is_some()
             || self.retry_at.is_some_and(|at| Instant::now() >= at)
             || self
@@ -85,7 +85,7 @@ fn inputs_commit(reader: &polylogue_store::Reader<'_>) -> Result<u64, EngineErro
 impl Engine {
     /// Whether the catch-up sweep has work to look at.
     pub(crate) fn catch_up_pending(&self) -> Result<bool, EngineError> {
-        Ok(self.catch_up.due(&crate::parser_versions()))
+        Ok(self.catch_up.has_pending(&crate::parser_versions()))
     }
 
     /// Parses pending stored chains, a page of inputs at a time, newest
@@ -94,7 +94,7 @@ impl Engine {
     /// after the last page it finished.
     pub(crate) fn catch_up(&mut self, pass: &mut Pass) -> Result<bool, EngineError> {
         let versions = crate::parser_versions();
-        if !self.catch_up.due(&versions) {
+        if !self.catch_up.has_pending(&versions) {
             return Ok(false);
         }
         if self.catch_up.running.is_none() {
@@ -108,7 +108,7 @@ impl Engine {
             });
         }
         let stage = polylogue_store::activity::StageHandle::start(
-            polylogue_model::missing::stages::READING,
+            polylogue_model::missing::stages::PARSING,
         )
         .unit(polylogue_store::activity::Unit::Files)
         .newest_first();
@@ -134,7 +134,7 @@ impl Engine {
             // The page names the chains the sweep's bound admits; each is
             // planned from its state now. A chain the live path read further
             // meanwhile is planned from there, or not at all once it is
-            // parsed, so catch-up never replaces a newer reading with a
+            // parsed, so catch-up never replaces a newer parse with a
             // shorter one.
             let chains = {
                 let reader = self.reads.reader()?;

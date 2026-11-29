@@ -20,7 +20,7 @@ assert files(sys.argv[1]) == {
         },
         "day": {"zone": "Europe/Warsaw", "start": "03:00:00"},
     },
-    "signals": {
+    "notices": {
         "notifications": {
             "away_command": {"program": "/bin/notify", "arguments": ["two words", "--"]},
             "deadline_ms": 1200,
@@ -31,6 +31,6 @@ assert files(sys.argv[1]) == {
 }
 assert files(sys.argv[2]) == {
     "polylogue": {"archive": "/srv/primary", "http": {}},
-    "signals": {"notifications": {}, "value_targets": {}, "action_commands": {}},
+    "notices": {"notifications": {}, "value_targets": {}, "action_commands": {}},
     "sinex": {"mode": "primary"},
 }

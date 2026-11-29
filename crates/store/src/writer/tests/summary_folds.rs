@@ -288,8 +288,8 @@ fn reparse(w: &WriterArchive, records: &[Record], stored: &[(usize, u64)]) {
     }
     let mut step = ParsePart::new(output(records, stored), counts, 0..length, true);
     step.parse_version = "synthetic=1".into();
-    let mut reading = Replacement::new().unwrap();
-    reading.push(&mut step).unwrap();
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(&mut step).unwrap();
     w.writer
         .replace_chain(
             InputKey {
@@ -299,7 +299,7 @@ fn reparse(w: &WriterArchive, records: &[Record], stored: &[(usize, u64)]) {
             },
             1,
             length,
-            reading,
+            replacement,
         )
         .unwrap();
     w.writer.derive().unwrap();

@@ -342,8 +342,8 @@ fn a_run_outcome_is_ok_or_error() {
 #[test]
 fn a_session_outcome_accepts_the_note_values_and_absence() {
     for state in ["solved", "partial", "abandoned", "none"] {
-        let question = format!("sessions where outcome:{state}");
-        assert!(compile(&question, &opts(&[])).is_ok(), "{question}");
+        let query = format!("sessions where outcome:{state}");
+        assert!(compile(&query, &opts(&[])).is_ok(), "{query}");
     }
     assert!(
         compile_err("sessions where outcome:pending").contains("solved, partial, abandoned, none")

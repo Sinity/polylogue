@@ -48,12 +48,12 @@ impl DeriveThread {
         let (requests, rx) = channel::<DeriveWaiter>();
         let asking = Arc::clone(&queue.location.summaries);
         let asked = Mutex::new(requests.clone());
-        let registration = asking.serve(move |question| {
+        let registration = asking.serve(move |request| {
             if let Ok(asked) = asked.lock()
-                && let Err(refused) = asked.send(DeriveWaiter::Session(question))
-                && let DeriveWaiter::Session(question) = refused.0
+                && let Err(refused) = asked.send(DeriveWaiter::Session(request))
+                && let DeriveWaiter::Session(request) = refused.0
             {
-                question.answer(Ok(false));
+                request.answer(Ok(false));
             }
         });
         let interrupt = Arc::new(Mutex::new(None));
@@ -94,7 +94,7 @@ impl DeriveThread {
                 ));
                 let _ = reply.send(Ok(*report));
             }
-            Some(DeriveWaiter::Session(question)) => question.answer(Err(StoreError::WriterGone)),
+            Some(DeriveWaiter::Session(request)) => request.answer(Err(StoreError::WriterGone)),
             Some(DeriveWaiter::Nobody) | None => {}
         }
     }
@@ -192,7 +192,7 @@ impl Worker {
                 asked
                     .into_iter()
                     .filter_map(|w| match w {
-                        DeriveWaiter::Session(question) => Some(question),
+                        DeriveWaiter::Session(request) => Some(request),
                         _ => None,
                     })
                     .collect(),
@@ -207,7 +207,7 @@ impl Worker {
                 let mut asked = Vec::new();
                 for w in requests.try_iter() {
                     match w {
-                        DeriveWaiter::Session(question) => asked.push(question),
+                        DeriveWaiter::Session(request) => asked.push(request),
                         other => later.borrow_mut().push(other),
                     }
                 }
@@ -267,8 +267,8 @@ impl Worker {
             Ok(pass) => pass,
             Err(e) => {
                 let failure = polylogue_model::Failure::new("derive", &e);
-                for question in asked {
-                    question.answer(Err(StoreError::Failed(failure.clone())));
+                for request in asked {
+                    request.answer(Err(StoreError::Failed(failure.clone())));
                 }
                 return;
             }
