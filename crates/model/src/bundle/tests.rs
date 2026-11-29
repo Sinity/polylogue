@@ -7,10 +7,12 @@ fn manifest() -> Manifest {
         query: format!("query:{}", "a".repeat(64)),
         query_text: "sessions".into(),
         ran_at: Timestamp::from_unix_ms(1).unwrap(),
-        read_position: ChangePosition {
+        read_position: ReadPosition {
             index_instance: "generation".into(),
             index: 2,
-            archive: 3,
+            inputs: 3,
+            authored: 4,
+            queries: 5,
         },
         missing: vec![crate::missing::Missing::new(
             crate::missing::MissingKind::SearchText,
@@ -62,7 +64,13 @@ fn manifest_refuses_a_query_that_is_no_question_or_run_and_a_bad_position() {
     value.read_position.index = -1;
     assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
     let mut value = manifest();
-    value.read_position.archive = -1;
+    value.read_position.inputs = -1;
+    assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
+    let mut value = manifest();
+    value.read_position.authored = -1;
+    assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
+    let mut value = manifest();
+    value.read_position.queries = -1;
     assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
 }
 

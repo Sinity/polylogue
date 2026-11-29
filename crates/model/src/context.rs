@@ -16,10 +16,4 @@ pub struct RunContext {
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SinexContext {
     Standalone,
-    Primary {
-        settings_identity: String,
-        settings_revision: u64,
-        observed_at: Timestamp,
-        received_seconds_ago: f64,
-    },
 }

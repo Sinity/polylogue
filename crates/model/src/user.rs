@@ -65,7 +65,6 @@ pub struct SaveReport {
     pub saved_rows: crate::saved_queries::KeptSummary,
     pub watch: Option<WatchPart>,
     pub repeat: bool,
-    pub pending: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -97,7 +96,7 @@ pub struct SaveWatch {
 pub struct SeenMark {
     pub target: String,
     pub item: Option<String>,
-    pub at: crate::ChangePosition,
+    pub at: crate::ReadPosition,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -276,8 +275,6 @@ pub struct UserOutcome {
     pub id: String,
     /// The request had already been written; nothing changed.
     pub repeat: bool,
-    #[serde(default)]
-    pub pending: bool,
 }
 
 /// A bulk annotation retains the exact resolved target population count.
@@ -287,10 +284,8 @@ pub struct AssertQueryOutcome {
     /// Absent when every row was already tagged and no write was submitted.
     pub id: Option<String>,
     pub repeat: bool,
-    pub pending: bool,
     pub targets: usize,
-    /// Revisions in the accepting request's recorded effects; confirmation
-    /// is still reported separately by `pending`.
+    /// Revisions in the accepting request's recorded effects.
     pub written: usize,
     /// Human reference spellings for targets skipped by the original request.
     pub already: Vec<String>,
@@ -305,7 +300,6 @@ impl AssertQueryOutcome {
         Self {
             id: Some(outcome.id),
             repeat: outcome.repeat,
-            pending: outcome.pending,
             targets,
             written,
             already: already.iter().map(ToString::to_string).collect(),
@@ -315,7 +309,6 @@ impl AssertQueryOutcome {
         Self {
             id: None,
             repeat: false,
-            pending: false,
             targets: already.len(),
             written: 0,
             already: already.iter().map(ToString::to_string).collect(),

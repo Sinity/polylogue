@@ -44,7 +44,7 @@ pub struct ReadPage {
 pub struct ReadPageSnapshot {
     pub query: String,
     pub ran_at: crate::Timestamp,
-    pub read_position: crate::ChangePosition,
+    pub read_position: crate::ReadPosition,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<crate::missing::Missing>,
     /// A semantic ranking that could not run.

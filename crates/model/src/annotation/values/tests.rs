@@ -541,7 +541,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             K::Seen,
             Some("session:codex:session"),
             Some(
-                serde_json::json!({"position":{"item":"message:codex:item","at":"generation:2:3"}}),
+                serde_json::json!({"position":{"item":"message:codex:item","at":"generation:2:3:4:5"}}),
             ),
         ),
         (K::Withdrawal, None, None),
@@ -717,7 +717,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             K::Seen => Value::Seen(Box::new(Structured::plain(Seen {
                 position: SeenPosition {
                     item: Some("message:codex:item".into()),
-                    at: "generation:2:3".into(),
+                    at: "generation:2:3:4:5".into(),
                 },
             }))),
         };
@@ -935,11 +935,11 @@ fn checked_claims_and_experiment_assignments_keep_their_declared_shapes() {
 }
 
 #[test]
-fn seen_values_require_a_reference_and_a_valid_change_position() {
+fn seen_values_require_a_reference_and_a_valid_read_position() {
     use crate::annotation::AnnotationKind;
     let target = "session:codex:session";
     let item = "message:codex:item";
-    let position = "generation:2:3";
+    let position = "generation:2:3:4:5";
     let valid = serde_json::json!({"position":{"item":item,"at":position}});
     assert_eq!(
         decode(AnnotationKind::Seen, Some(target), Some(&valid)),
@@ -960,7 +960,7 @@ fn seen_values_require_a_reference_and_a_valid_change_position() {
             },
         }))))
     );
-    let bad_position = "seen position needs INDEX_INSTANCE:INDEX:ARCHIVE";
+    let bad_position = "seen position needs INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES";
     for (invalid, expected) in [
         (serde_json::json!({}), "missing field `position`"),
         (
@@ -972,7 +972,7 @@ fn seen_values_require_a_reference_and_a_valid_change_position() {
             bad_position,
         ),
         (
-            serde_json::json!({"position":{"item":null,"at":"generation:-1:3"}}),
+            serde_json::json!({"position":{"item":null,"at":"generation:-1:3:4:5"}}),
             bad_position,
         ),
         (

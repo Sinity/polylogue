@@ -32,15 +32,11 @@ stored_names! {
         NotBuilt => "not_built",
         NotYetAvailable => "not_yet_available",
         IndexBuilding => "index_building",
-        PrimaryContextMissing => "primary_context_missing",
-        PrimaryContextPending => "primary_context_pending",
-        PrimaryContextStale => "primary_context_stale",
         Refused => "refused",
         OperatorRequired => "operator_required",
         EmbeddingsOff => "embeddings_off",
         Confirm => "confirm",
         Rejected => "rejected",
-        PrimaryContextRefused => "primary_context_refused",
         NotFound => "not_found",
         UnknownChatAction => "unknown_chat_action",
         UnknownChatActionAttachment => "unknown_chat_action_attachment",
@@ -77,9 +73,6 @@ stored_names! {
         Internal => "internal",
         Import => "import",
         Embed => "embed",
-        SinexUnavailable => "sinex_unavailable",
-        PrimaryContextUnavailable => "primary_context_unavailable",
-        PrimaryContextInvalid => "primary_context_invalid",
     }
 }
 impl From<query_language::ErrorKind> for Code {

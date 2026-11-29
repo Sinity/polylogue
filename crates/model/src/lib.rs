@@ -27,7 +27,6 @@ pub mod bundle;
 pub mod capture;
 pub mod capture_log;
 pub mod chain;
-mod change_position;
 pub mod clock;
 pub mod missing;
 mod read_position;
@@ -76,7 +75,6 @@ pub use block::{
     Attachment, AttachmentDirection, AttachmentFailure, Block, BlockKind, CallOutcome, ErrorReason,
     ToolAction, ToolOutcome, UnknownReason,
 };
-pub use change_position::ChangePosition;
 pub use delivery::{DELIVERY_STATES, DeliveryEvent, DeliveryOutcome, DeliverySender};
 pub use document::{Document, DocumentAuthorship, DocumentPurpose};
 pub use event::{

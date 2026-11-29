@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum ReadAt {
-    Position(crate::ChangePosition),
+    Position(crate::ReadPosition),
     Time(crate::Timestamp),
     /// A time in the shared time grammar, resolved against the accepted
     /// read's clock.
@@ -26,7 +26,7 @@ impl TryFrom<String> for ReadAt {
                 None => Self::TimeExpression(text),
             });
         }
-        if let Some(position) = crate::ChangePosition::parse(&text) {
+        if let Some(position) = crate::ReadPosition::parse(&text) {
             return Ok(Self::Position(position));
         }
         if text.trim().is_empty() {
@@ -389,7 +389,7 @@ impl ReadOptions {
             }
     }
 
-    pub fn annotation_position(&self) -> Option<&crate::ChangePosition> {
+    pub fn annotation_position(&self) -> Option<&crate::ReadPosition> {
         match &self.at {
             Some(ReadAt::Position(position)) => Some(position),
             _ => None,
@@ -398,7 +398,7 @@ impl ReadOptions {
 
     pub fn annotation_at(&self) -> Option<AnnotationAt> {
         match self.at.as_ref()? {
-            ReadAt::Position(position) => Some(AnnotationAt::Position(position.archive)),
+            ReadAt::Position(position) => Some(AnnotationAt::Position(position.authored)),
             ReadAt::Time(at) => Some(AnnotationAt::Time(*at)),
             ReadAt::TimeExpression(_) => None,
         }

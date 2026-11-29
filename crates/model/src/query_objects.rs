@@ -4,7 +4,7 @@ use crate::bundle::{
     TextCoverage, TextFragmentError, TextSourceVersion, TextSpanOrigin,
     fragments::seek::SourceSpanSeek,
 };
-use crate::{ChangePosition, Timestamp, authorship::Authorship};
+use crate::{ReadPosition, Timestamp, authorship::Authorship};
 use query_language::{
     ast::Query,
     catalog::{OutputSchema, OutputSource},
@@ -312,7 +312,7 @@ pub struct QueryRun {
     pub id: crate::RunId,
     pub query_id: Option<QuestionId>,
     pub at: Timestamp,
-    pub read_position: ChangePosition,
+    pub read_position: ReadPosition,
     pub machine: String,
     pub authorship: Authorship,
     pub binding: RunBinding,

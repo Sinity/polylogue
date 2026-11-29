@@ -1,7 +1,7 @@
 //! Portable readings over the domain records. Provider bytes stay
 //! in their archive; imported stated sources never become local byte extents.
 
-use crate::{Author, BlobHash, ChangePosition, Document, Event, Link, Message, Session, Timestamp};
+use crate::{Author, BlobHash, Document, Event, Link, Message, ReadPosition, Session, Timestamp};
 use serde::{Deserialize, Serialize};
 
 pub mod fragments;
@@ -21,7 +21,7 @@ pub struct ReadSnapshot {
     pub query: String,
     pub query_text: String,
     pub ran_at: Timestamp,
-    pub read_position: ChangePosition,
+    pub read_position: ReadPosition,
     /// The work the daemon had not finished when this was written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<crate::missing::Missing>,
@@ -43,7 +43,7 @@ pub struct Manifest {
     pub query: String,
     pub query_text: String,
     pub ran_at: Timestamp,
-    pub read_position: ChangePosition,
+    pub read_position: ReadPosition,
     /// The work the daemon had not finished when this was written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<crate::missing::Missing>,
@@ -526,7 +526,9 @@ impl Manifest {
         }
         if self.read_position.index_instance.is_empty()
             || self.read_position.index < 0
-            || self.read_position.archive < 0
+            || self.read_position.inputs < 0
+            || self.read_position.authored < 0
+            || self.read_position.queries < 0
         {
             return Err(BundleError::InvalidPosition);
         }

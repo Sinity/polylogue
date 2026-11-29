@@ -663,8 +663,8 @@ pub fn decode(
             ValueShape::Setting => Value::Setting(Box::new(parse(required()?)?)),
             ValueShape::Seen => {
                 let seen: Structured<Seen> = parse(required()?)?;
-                crate::ChangePosition::parse(&seen.fields.position.at).ok_or_else(|| {
-                    "seen position needs INDEX_INSTANCE:INDEX:ARCHIVE".to_string()
+                crate::ReadPosition::parse(&seen.fields.position.at).ok_or_else(|| {
+                    "seen position needs INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES".to_string()
                 })?;
                 if let Some(item) = &seen.fields.position.item {
                     Reference::parse(item).map_err(|error| error.to_string())?;

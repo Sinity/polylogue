@@ -436,7 +436,7 @@ pub enum Card {
     Trace(Box<super::TraceCard>),
     Run {
         query_id: Option<crate::Reference>,
-        read_position: crate::ChangePosition,
+        read_position: crate::ReadPosition,
         author: Author,
         count: Option<u64>,
         exact: Option<bool>,
