@@ -218,8 +218,8 @@ fn alternate_text_is_derived_and_tracks_source_lifecycle() {
         .execute_batch(&crate::source::schema().unwrap().ddl)
         .unwrap();
     apply(&index, &effect, 7).unwrap();
-    project(&index).unwrap();
-    project(&index).unwrap();
+    project(&index, None).unwrap();
+    project(&index, None).unwrap();
     let count: i64 = index
         .query_row(
             "SELECT count(*) FROM alternate_fts WHERE alternate_fts MATCH 'uniquely'",
@@ -239,7 +239,7 @@ fn alternate_text_is_derived_and_tracks_source_lifecycle() {
         .execute("DELETE FROM source_alternate_part", [])
         .unwrap();
     index.execute("DELETE FROM source_alternate", []).unwrap();
-    project(&index).unwrap();
+    project(&index, None).unwrap();
     assert_eq!(
         index
             .query_row(

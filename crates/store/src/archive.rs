@@ -438,6 +438,12 @@ fn check_existing_formats(archive: &Archive) -> Result<()> {
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        // Closing the last connection would otherwise checkpoint a serving
+        // archive's committed log into the database file.
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
         conn.pragma_update(None, "query_only", true)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         if schema::version(&conn)? != 0 {

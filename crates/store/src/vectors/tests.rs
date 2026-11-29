@@ -227,8 +227,11 @@ fn readers_share_one_budget_with_their_single_optional_vector_connection() {
         assert!(reader.vectors().is_err());
         assert!(reader.vectors_writer().is_err());
     }
+    // Each reader slot holds four equal shares: index, archive, the
+    // full-text files together, and vectors. Three are counted here.
+    let share = budget / (3 * 4 * 1024) * 1024;
     assert!(total <= budget);
-    assert!(budget - total < 3 * 3 * 1024);
+    assert_eq!(total, 3 * 3 * share);
 }
 
 #[test]
@@ -248,7 +251,7 @@ fn vector_write_upgrade_keeps_its_cache_and_its_read_results() {
         .conn
         .pragma_query_value(None, "mmap_size", |r| r.get(0))
         .unwrap();
-    assert_eq!(cache, -1024);
+    assert_eq!(cache, -768);
     assert_eq!(mmap, 0);
     vectors
         .put(
@@ -273,7 +276,7 @@ fn the_smallest_vector_writer_budget_gives_the_writer_one_cache_share() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(&dir.path().join("a")).unwrap();
     texts(&archive, &[&[1; 32], &[2; 32]]);
-    let pool = crate::ReadPool::with_budget(&archive, 1, 3 * 1024).unwrap();
+    let pool = crate::ReadPool::with_budget(&archive, 1, 4 * 1024).unwrap();
     let reader = pool.reader().unwrap();
     let mut vectors = reader.vectors_writer().unwrap();
     let main: i64 = vectors

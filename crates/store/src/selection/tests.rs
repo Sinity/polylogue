@@ -799,7 +799,7 @@ fn selection_and_listing_agree_when_every_row_is_committed() {
         all_rows(&reader, &prepared)
             .into_iter()
             .map(|row| row.target.unwrap().to_string())
-            .collect()
+            .collect::<Vec<_>>()
     };
     let listed = |text: &str| {
         let plan = reader.prepare_query_plan(text, &options).unwrap();

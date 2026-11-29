@@ -56,7 +56,10 @@ fn current_quota_tracks_replaced_readings_and_time_in_pinned_snapshots() {
     assert!(
         matches!(after[0].state, CurrentUse::Measured { used_percent, .. } if used_percent == 60.0)
     );
-    assert_eq!(after, current(&new, T0, &known).unwrap());
+    assert_eq!(
+        after,
+        current_cached(&new, T0, &known, &mut CurrentReadings::default()).unwrap()
+    );
     assert_eq!(
         current_cached(&old, T0, &known, &mut cache).unwrap(),
         before
@@ -64,7 +67,7 @@ fn current_quota_tracks_replaced_readings_and_time_in_pinned_snapshots() {
     let later = T0 + WEEK * MINUTE + 1;
     assert_eq!(
         current_cached(&new, later, &known, &mut cache).unwrap(),
-        current(&new, later, &known).unwrap()
+        current_cached(&new, later, &known, &mut CurrentReadings::default()).unwrap()
     );
 }
 

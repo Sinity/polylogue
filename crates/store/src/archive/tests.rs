@@ -785,12 +785,23 @@ fn private_index_readers_recover_journals_without_accepting_writes() {
                 database: None,
             };
             let mut output = Vec::new();
-            let report = crate::tool_databases::DatabaseReader::default()
-                .capture(&provider, &archive, &input, &observation, |bytes, _| {
-                    output.extend(bytes);
-                    Ok(())
-                })
-                .unwrap()
+            let mut reader = crate::tool_databases::DatabaseReader::default();
+            reader
+                .recall(&provider, &archive, &input, &observation)
+                .unwrap();
+            let due = reader.observe(&provider).unwrap();
+            let report = reader
+                .read(
+                    &provider,
+                    &archive,
+                    &input,
+                    &observation,
+                    due,
+                    |bytes, _| {
+                        output.extend(bytes);
+                        Ok(())
+                    },
+                )
                 .unwrap();
             assert_eq!(report.changed, 1);
             assert!(String::from_utf8(output).unwrap().contains("sentinel"));

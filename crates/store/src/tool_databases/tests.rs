@@ -415,12 +415,11 @@ fn a_stopped_read_needs_no_archive_and_can_be_retried() {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut reader = DatabaseReader::default();
     reader.stop_when(std::sync::Arc::clone(&stop));
-    let result = reader.capture(
+    let result = reader.recall(
         &t.db,
         &Archive::at(&t.dir.path().join("absent")),
         &t.input,
         &t.observation,
-        |_, _| panic!("stopped read sent bytes"),
     );
     assert!(matches!(result, Err(DatabaseError::Stopped)));
     stop.store(false, std::sync::atomic::Ordering::Relaxed);

@@ -167,8 +167,8 @@ fn reads_switching_between_groups_return_each_groups_text() {
         )
         .unwrap();
     assert_eq!(text, "alpha two");
-    assert!(slice(body, start, 64).is_err());
-    assert!(slice(b"not zstd", 0, 1).is_err());
+    assert!(crate::content::text(body, start, 64).is_err());
+    assert!(crate::content::text(b"not zstd", 0, 1).is_err());
 }
 
 #[test]
