@@ -74,7 +74,7 @@ fn declared_names_are_the_serde_form() {
         serde_json::from_value::<DeliverySender>(serde_json::json!("Send"))
             .unwrap_err()
             .to_string(),
-        "unknown variant `Send`, expected one of `hook`, `mcp`, `signal`, `send`, `act`"
+        "unknown variant `Send`, expected one of `hook`, `signal`, `send`, `act`"
     );
 }
 

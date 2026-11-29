@@ -138,8 +138,8 @@ fn hook_brief_records_one_delivery() {
     assert_eq!(row.recipient_id.as_deref(), Some("claude-code:newcomer"));
     assert_eq!(row.events, ["delivered"]);
     assert_eq!(
-        row.read_position.map(|position| position.to_string()),
-        reply["record"]["read_position"].as_str().map(str::to_owned)
+        serde_json::to_value(row.read_position).unwrap(),
+        reply["record"]["read_position"]
     );
 }
 

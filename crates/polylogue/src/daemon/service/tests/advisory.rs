@@ -272,6 +272,16 @@ fn advisory_records_its_delivery() {
         .channel(command_surface::Via::Hook)
         .answer(&w.daemon),
     );
+    // The receipt is queued; a synchronous write commits after it.
+    operator(
+        &w,
+        "after-recorded-advisory",
+        polylogue_model::user::UserWrite::SetSetting {
+            key: "browser.actions".into(),
+            value: "on".into(),
+            machine: None,
+        },
+    );
     assert_eq!(count(&w), 1);
     let reader = w.daemon.reads.reader().unwrap();
     let (row, body) = reader.delivery("recorded-advisory").unwrap().unwrap();

@@ -488,10 +488,10 @@ fn named_context_budget_and_identity_survive_the_socket() {
         "context-budget-example",
     );
     envelope.budget_tokens = command_surface::TokenBudget::Tokens(200);
-    // A hook's brief records its delivery, so it writes; its read phase
-    // still has a deadline.
+    // A hook's brief writes nothing: its delivery is recorded from the
+    // hook's receipt (agent-context.md#deliveries). It has a deadline.
     let hook = policy("rows", envelope.arguments.clone(), Channel::Hook).unwrap();
-    assert!(hook.changes_archive && hook.bound == Bound::Whole);
+    assert!(!hook.changes_archive && hook.bound == Bound::Whole);
     let person = policy("rows", envelope.arguments.clone(), Channel::Cli).unwrap();
     assert!(!person.changes_archive);
     for (budget, option) in [

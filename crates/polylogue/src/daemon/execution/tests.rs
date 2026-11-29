@@ -240,7 +240,7 @@ fn other_read_requests_use_their_operation_name_in_refusals() {
 }
 
 #[test]
-fn context_writes_keep_the_read_phase_deadline() {
+fn a_brief_is_a_read_with_the_whole_deadline() {
     let daemon = test_daemon::start("synthetic context deadline");
     let request = crate::test_daemon::Call::new(
         "rows",
@@ -249,7 +249,8 @@ fn context_writes_keep_the_read_phase_deadline() {
     .id("synthetic-context")
     .channel(command_surface::Via::Mcp);
     let policy = policy(&request);
-    assert!(policy.changes_archive && policy.bound == Bound::Whole);
+    // A brief writes nothing (agent-context.md#deliveries).
+    assert!(!policy.changes_archive && policy.bound == Bound::Whole);
     let response = request
         .within(&ReadLimit::new(Duration::ZERO, Default::default()))
         .answer(&daemon.daemon);

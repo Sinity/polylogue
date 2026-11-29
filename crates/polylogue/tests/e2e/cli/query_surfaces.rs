@@ -230,7 +230,7 @@ fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
 }
 
 #[test]
-fn mcp_brief_names_a_delivery_only_when_the_brief_is_not_empty() {
+fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
     let dir = tempfile::tempdir().unwrap();
     let env = crate::Fixture::new(
         &dir.path().join("archive"),
@@ -279,7 +279,7 @@ fn mcp_brief_names_a_delivery_only_when_the_brief_is_not_empty() {
             assert_eq!(reports[0]["outcome"]["reply"]["kind"], "brief", "{value}");
             reports[0]["outcome"]["reply"]["reply"].clone()
         };
-        let mut expected = brief(direct);
+        let expected = brief(direct);
         assert_eq!(expected["delivery"], Value::Null);
         assert_eq!(expected["coverage"]["position"], json!(position));
         assert_eq!(expected["prepared"]["empty"], empty);
@@ -302,22 +302,18 @@ fn mcp_brief_names_a_delivery_only_when_the_brief_is_not_empty() {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         let mcp: command_surface::Answer<Value> =
             serde_json::from_value(reply["result"]["structuredContent"].clone()).unwrap();
-        if !empty {
-            expected["delivery"] = Value::String(format!("{request_id}-1"));
-        }
+        // A brief the caller asks for itself is no delivery, on MCP as on
+        // the socket (agent-context.md#deliveries).
+        assert_eq!(expected["delivery"], Value::Null, "{expected}");
         assert_eq!(brief(mcp), expected, "native {source} context");
-        if let Some(delivery) = expected["delivery"].as_str() {
-            // The next case should observe the same committed position on
-            // both surfaces, after this asynchronously accepted delivery.
-            wait_status(&env, |_| {
-                reads
-                    .reader()
-                    .unwrap()
-                    .delivery(delivery)
-                    .unwrap()
-                    .is_some()
-            });
-        }
+        assert!(
+            reads
+                .reader()
+                .unwrap()
+                .delivery(&format!("{request_id}-1"))
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
