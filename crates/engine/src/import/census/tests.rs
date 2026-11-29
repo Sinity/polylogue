@@ -73,15 +73,56 @@ fn a_census_counts_copies_across_cumulative_exports_and_a_long_session_in_its_ba
         polylogue_model::WallClock::fixed("2026-11-29T12:00:00Z".parse().unwrap()),
     )
     .unwrap();
-    let census = census(std::slice::from_ref(&home.home), &[first, second], &base, 2).unwrap();
+    let census = census(
+        std::slice::from_ref(&home.home),
+        &[first.clone(), second.clone()],
+        &base,
+        2,
+    )
+    .unwrap();
     assert!(census.refused.is_empty(), "{:?}", census.refused);
 
     let chatgpt = &census.origins["chatgpt"];
     assert_eq!(chatgpt.members, 2);
     assert_eq!(chatgpt.files, 0);
     assert_eq!(chatgpt.failed_inputs, 0);
-    assert_eq!(chatgpt.rows.messages, 2 + 2 + 3);
+    // The index holds each message once: the repeated conversation's two
+    // messages are copies, not rows.
+    assert_eq!(chatgpt.rows.messages, 2 + 3);
     assert_eq!(chatgpt.copies, 2);
+    // The same exports imported by the engine: the index's distinct
+    // messages, their sessions, and its message parses past one per message
+    // are the census's messages, sessions and copies.
+    let (mut engine, _lock) = home.engine(1 << 20);
+    let report = engine.import(&[first, second]).unwrap();
+    assert!(report.pass.errors.is_empty(), "{report:?}");
+    drop(engine);
+    let pool = polylogue_store::ReadPool::open(&polylogue_store::Archive::at(&home.root)).unwrap();
+    let reader = pool.reader().unwrap();
+    let held = reader
+        .query(
+            "SELECT count(*) AS messages, count(DISTINCT m.session_pk) AS sessions
+             FROM message m JOIN session s ON s.pk = m.session_pk WHERE s.origin = 'chatgpt'",
+            &[],
+        )
+        .unwrap();
+    let parses = reader
+        .query(
+            "SELECT count(*) AS parses FROM message_parse p
+             JOIN input_key k ON k.pk = p.input_pk WHERE k.origin = 'chatgpt'",
+            &[],
+        )
+        .unwrap();
+    let messages = held[0]["messages"].as_u64().unwrap();
+    assert_eq!(chatgpt.rows.messages, messages);
+    assert_eq!(
+        chatgpt.sessions.count,
+        held[0]["sessions"].as_u64().unwrap()
+    );
+    assert_eq!(
+        chatgpt.copies,
+        parses[0]["parses"].as_u64().unwrap() - messages
+    );
     assert_eq!(chatgpt.sessions.count, 2);
     assert_eq!(chatgpt.sessions.messages, 5);
     assert_eq!(chatgpt.sessions.max, 3);

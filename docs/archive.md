@@ -133,7 +133,7 @@ So a change to a schema file is one of three things: an addition appended to the
 cargo test -p polylogue-store --lib --features fixture -- --ignored --exact schema::tests::evolution::record_the_schema_snapshot
 ```
 
-A recorded snapshot is never edited. When an in-place step is retired from `steps.rs` (after every index that needed it has applied it), the snapshots whose index needed it are retired with it.
+Until the first release lands nothing has been stored at format 1, so a schema change is recorded by running the same command, which writes snapshot 1 again in place with every version left at 1; the landing commit sets `FIRST_RELEASE_LANDED` in `crates/store/src/schema/tests/evolution.rs` to `true`, and from then on snapshot 1 is frozen and the rule above applies. The failing test says which of the two applies. After the first release a recorded snapshot is never edited. When an in-place step is retired from `steps.rs` (after every index that needed it has applied it), the snapshots whose index needed it are retired with it.
 
 ## Parsing
 

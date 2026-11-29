@@ -1,5 +1,4 @@
 use super::*;
-use crate::fixture::Fixture;
 use polylogue_model::{Role, SessionId};
 use proptest::prelude::*;
 
@@ -32,8 +31,8 @@ row! {
 #[test]
 fn every_declared_statement_prepares_and_names_its_struct_fields() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let pool = fixture.reads().unwrap();
+    let (archive, _lock) = crate::Archive::open_or_create(&dir.path().join("archive")).unwrap();
+    let pool = crate::ReadPool::open(&archive).unwrap();
     let reader = pool.reader().unwrap();
     let mut check = Check {
         conn: reader.conn().unwrap(),
@@ -113,8 +112,8 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
 #[test]
 fn a_statement_whose_columns_differ_from_its_fields_is_reported() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let pool = fixture.reads().unwrap();
+    let (archive, _lock) = crate::Archive::open_or_create(&dir.path().join("archive")).unwrap();
+    let pool = crate::ReadPool::open(&archive).unwrap();
     let reader = pool.reader().unwrap();
     let mut check = Check {
         conn: reader.conn().unwrap(),
