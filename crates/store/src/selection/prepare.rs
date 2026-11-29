@@ -263,15 +263,15 @@ pub(crate) fn named_definitions(
         if let SavedQueryBody::Available { syntax, .. } = &definition.body {
             match polylogue_query::parse::with_catalog(syntax, &bindings.catalog()) {
                 Ok(saved) => {
-                    saved_result.extend(polylogue_query::plan::referenced_saved_results(&saved))
+                    saved_results.extend(polylogue_query::plan::referenced_saved_results(&saved))
                 }
                 // Text whose syntax needs a saved result's columns names them.
-                Err(_) => saved_result.extend(spelled_saved_results(syntax)),
+                Err(_) => saved_results.extend(spelled_saved_results(syntax)),
             }
         }
     }
     (bindings.saved_results, bindings.saved_result_names) =
-        named_saved_result_bindings(authored, saved_result.iter().map(String::as_str))?;
+        named_saved_result_bindings(authored, saved_results.iter().map(String::as_str))?;
     Ok(bindings)
 }
 
