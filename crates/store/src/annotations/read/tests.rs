@@ -128,7 +128,7 @@ fn withdrawal_names_its_family_and_keeps_facts_readable() {
         .conn()
         .unwrap()
         .query_row(
-            "SELECT ref FROM a.annotation_link WHERE annotation=?1 AND role='withdraws'",
+            "SELECT ref FROM authored.annotation_link WHERE annotation=?1 AND role='withdraws'",
             [&withdrawal.id],
             |row| row.get(0),
         )
@@ -455,7 +455,6 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
         },
         watch: None,
         repeat: false,
-        pending: false,
     });
     assert_eq!(
         reads.reader().unwrap().user_request("resolved").unwrap(),

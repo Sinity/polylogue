@@ -161,9 +161,6 @@ fn alternate_application_keeps_forks_and_restores_base() {
     withdraw("restore", &["annotation:withdraw@withdraw"], 21);
     assert_eq!(heads(&to, "first").unwrap().len(), 2);
     assert_eq!(sql_heads("first"), graph_heads("first"));
-    let scratch = archive();
-    copy(&to, &scratch).unwrap();
-    assert_eq!(rows::get(&scratch, "fork").unwrap().unwrap().commit_seq, 0);
 }
 #[test]
 fn alternate_source_binding_cannot_be_changed_by_a_revision() {
@@ -252,7 +249,11 @@ fn alternate_restoration_is_idempotent_and_refuses_changed_facts() {
     request.at = Timestamp::parse_rfc3339("2026-01-02T03:04:05.123456789Z").unwrap();
     write_request(&mut original, &request, 1);
     let effect = capture(&original, &request, 1).unwrap();
-    assert_eq!(effect.alternates[0].created_at, request.at);
+    // Stored at millisecond precision.
+    assert_eq!(
+        effect.alternates[0].created_at,
+        Timestamp::from_unix_ms(request.at.unix_ms()).unwrap()
+    );
     let restored = archive();
     apply(&restored, &effect, 10).unwrap();
     apply(&restored, &effect, 11).unwrap();
@@ -267,7 +268,7 @@ fn alternate_restoration_is_idempotent_and_refuses_changed_facts() {
     assert_eq!(stored.to_lang.as_deref(), Some("pl"));
     assert_eq!(stored.method.as_deref(), Some("translation"));
     assert_eq!(stored.machine, "machine");
-    assert_eq!(stored.created_at, request.at);
+    assert_eq!(stored.created_at, effect.alternates[0].created_at);
     assert_eq!(stored.commit_seq, 10);
     let mut expected = effect.alternates[0].clone();
     expected.commit_seq = 10;
@@ -288,7 +289,7 @@ fn alternate_restoration_is_idempotent_and_refuses_changed_facts() {
 }
 
 #[test]
-fn copied_alternate_keeps_authorship() {
+fn an_applied_alternate_keeps_authorship() {
     let mut origin = archive();
     let request = request("first", None, "Original");
     write_request(&mut origin, &request, 1);
@@ -298,13 +299,6 @@ fn copied_alternate_keeps_authorship() {
     let original = rows::get(&target, "first").unwrap().unwrap();
     assert_eq!(original.author, Author::Agent(None));
     assert_eq!(original.machine, "machine");
-    let copied = archive();
-    copy(&target, &copied).unwrap();
-    let copied = rows::get(&copied, "first").unwrap().unwrap();
-    assert_eq!(
-        (copied.author, copied.machine, copied.created_at),
-        (original.author, original.machine, original.created_at)
-    );
 }
 
 #[test]
@@ -322,7 +316,7 @@ fn alternate_early_stop_precedes_later_body_decode() {
     });
     write_request(&mut conn, &request, 10);
     conn.execute(
-        "UPDATE alternate_part SET body=?1 WHERE alternate='early-stop' AND position=1",
+        "UPDATE authored.alternate_part SET body=?1 WHERE alternate='early-stop' AND position=1",
         [vec![255u8]],
     )
     .unwrap();

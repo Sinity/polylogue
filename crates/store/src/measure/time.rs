@@ -165,10 +165,14 @@ pub(crate) enum TimeRow<'a> {
 /// Attribute the call as one interval even when its command contains several stages.
 pub(crate) fn tool_time_key(
     action: Option<&str>,
-    tool: &str,
+    tool: Option<&str>,
     command: Option<&str>,
     normalized: Option<&str>,
 ) -> String {
+    // A call with neither an action nor a tool name is of no known kind.
+    let named = action
+        .or(tool)
+        .unwrap_or(polylogue_model::ToolAction::Other.as_str());
     if action == Some("shell") {
         if let Some(command) = command
             && normalized != Some(command)
@@ -179,9 +183,9 @@ pub(crate) fn tool_time_key(
         {
             return command.to_owned();
         }
-        return normalized.unwrap_or(tool).to_owned();
+        return normalized.unwrap_or(named).to_owned();
     }
-    action.unwrap_or(tool).to_owned()
+    named.to_owned()
 }
 
 /// The session's own messages and their calls, in session order.
@@ -226,7 +230,7 @@ fn read_rows(conn: &Connection, pk: i64) -> Result<(Vec<Message>, Vec<Tool>)> {
                 .ok_or(rusqlite::Error::InvalidQuery)?,
             key: tool_time_key(
                 r.get::<_, Option<String>>(6)?.as_deref(),
-                &r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(0)?.as_deref(),
                 r.get::<_, Option<String>>(7)?.as_deref(),
                 r.get::<_, Option<String>>(8)?.as_deref(),
             ),

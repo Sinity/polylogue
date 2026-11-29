@@ -69,9 +69,7 @@ fn accepting_preparation_uses_original_rows() {
     let reader = pool.reader().unwrap();
     let original = reader.conn().unwrap();
 
-    let mut scratch = Connection::open_in_memory().unwrap();
-    let schema = crate::source::from_archive(&crate::schema::ARCHIVE).unwrap();
-    scratch.execute_batch(&schema.ddl).unwrap();
+    let mut scratch = crate::authored_records::test_db::archive();
     crate::annotations::apply(
         &scratch,
         &[definition(
@@ -250,13 +248,14 @@ fn hash_prefix_resolves() {
         );
         assert_eq!(by_prefix.question_id(), by_hash.question_id(), "{length}");
     }
-    // Shorter than 8 characters is not a hash, and no saved query has that name
-    // (docs/saved-queries.md: a unique prefix of at least eight hex characters).
+    // Shorter than 8 characters is not a hash (docs/saved-queries.md: a
+    // unique prefix of at least eight hex characters), so it is read as a
+    // saved name, and no saved query has that name.
     assert_eq!(
         prepare(&format!("query:{}", &full[..7]))
             .unwrap_err()
             .code(),
-        polylogue_model::Code::InvalidQuery
+        polylogue_model::Code::NotFound
     );
     // A prefix no saved question starts with is unavailable.
     let other = if full.starts_with('0') { "1" } else { "0" };
@@ -273,7 +272,7 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
     use polylogue_model::annotation::{AnnotationLink, LinkRole};
     let directory = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(directory.path()).unwrap();
-    let conn = crate::archive::open_archive_writer(&fixture.archive).unwrap();
+    let conn = crate::authored_records::test_db::writer(&fixture.archive.paths);
     let first =
         polylogue_query::plan::prepare("sessions where repo:first", &Bindings::default(), |_| {
             Ok(())

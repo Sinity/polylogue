@@ -232,7 +232,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
         .replay
         .context
         .read_positions
-        .insert("archive".into(), "999".into());
+        .insert("inputs".into(), "999".into());
     assert!(
         archive
             .writer

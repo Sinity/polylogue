@@ -12,8 +12,10 @@ CREATE TABLE meta (
 ) STRICT;
 
 -- One query object, content-addressed: its normal form and encoded definition.
--- Its first run is `SELECT id FROM query_run WHERE query = ? ORDER BY
--- commit_number, id LIMIT 1` (no stored column).
+-- Its first run is `SELECT id FROM query_run WHERE query = ? AND started_at
+-- IS NOT NULL ORDER BY started_at, id LIMIT 1` (no stored column): values
+-- each begin record carries, so every host picks the same run whatever order
+-- the records arrived in. `commit_number` orders only the local change feed.
 CREATE TABLE query (
   hash          TEXT PRIMARY KEY,            -- 64 hex digits
   normal_form   TEXT NOT NULL,               -- JSON
@@ -53,4 +55,4 @@ CREATE TABLE query_run (
   commit_number   INTEGER,                   -- of the begin record; NULL while only the outcome is stored
   CHECK (begin_record IS NOT NULL OR outcome_record IS NOT NULL)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX query_run_query ON query_run(query, commit_number, id);
+CREATE INDEX query_run_query ON query_run(query, started_at, id);

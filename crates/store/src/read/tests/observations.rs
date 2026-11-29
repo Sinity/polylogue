@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 fn history(count: i64) -> (tempfile::TempDir, Fixture) {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let archive = crate::archive::open_archive_writer(&fixture.archive).unwrap();
+    let archive =
+        crate::archive::open_archive_writer(&fixture.archive, crate::source::ArchiveSchema::Inputs)
+            .unwrap();
     let tx = archive.unchecked_transaction().unwrap();
     for input in ["source", "imported", "gone", "other"] {
         tx.execute("INSERT INTO input VALUES(?1,'codex')", [input])

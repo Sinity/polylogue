@@ -51,7 +51,7 @@ fn trace_shows_matching_stored_bytes_without_inventing_a_reading() {
                     chain,
                     0,
                     1,
-                    &archive.archive.blob_reader().unwrap()
+                    &archive.archive.blobs().unwrap()
                 )
                 .unwrap(),
             b"r"
@@ -94,13 +94,7 @@ fn trace_maps_a_record_across_every_stored_extent() {
     assert!(card.chain.iter().any(|step|matches!(step,ChainStep::ReaderVersion{parse_version,..} if parse_version=="synthetic=1")));
     assert_eq!(
         reader
-            .stored_range(
-                "input-trace",
-                1,
-                1,
-                3,
-                &archive.archive.blob_reader().unwrap()
-            )
+            .stored_range("input-trace", 1, 1, 3, &archive.archive.blobs().unwrap())
             .unwrap(),
         b"\nr"
     );

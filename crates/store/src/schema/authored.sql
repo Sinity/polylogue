@@ -55,18 +55,18 @@ CREATE TABLE annotation_link (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX annotation_link_ref ON annotation_link(ref, role, annotation);
 
--- One annotation revision's place in its family: whether it is current and
--- whether it is withdrawn. Derived from the `revises` and `withdraws` links
--- by the shared authored crate's rule, recomputed for the affected roots in
--- the transaction that writes the links. Kept here because the rule is Rust
--- code and about 40 read statements join it.
+-- One annotation revision's place in its family: `current`, `superseded`
+-- (a later revision that is not withdrawn revises it) or `withdrawn`.
+-- Derived from the `revises` and `withdraws` links by the shared authored
+-- crate's rule, recomputed for the affected roots in the transaction that
+-- writes the links. Kept here because the rule is Rust code and about 40
+-- read statements join it.
 CREATE TABLE annotation_current (
   id            TEXT PRIMARY KEY,
   root          TEXT NOT NULL,
-  current       INTEGER NOT NULL,
-  withdrawn     INTEGER NOT NULL
+  state         TEXT NOT NULL                -- current | superseded | withdrawn
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX annotation_current_root ON annotation_current(root, current, id);
+CREATE INDEX annotation_current_root ON annotation_current(root, state, id);
 
 -- One unique key an annotation revision holds, by the key's digest. Derived
 -- from the revision's content in the writing transaction; the write path
@@ -76,6 +76,7 @@ CREATE TABLE annotation_key (
   id            TEXT NOT NULL REFERENCES annotation(id),
   PRIMARY KEY (key_hash, id)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX annotation_key_id ON annotation_key(id);
 
 -- One input chain that carried an imported annotation, and who imported it.
 CREATE TABLE annotation_source (
@@ -122,17 +123,37 @@ CREATE TABLE alternate_part (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX alternate_part_source ON alternate_part(alternate, source, position);
 
--- One query result kept as it was, cited as result:<id>.
+-- One query result kept as it was, cited as result:<id>: what its rows are
+-- and how they read. Its rows are in saved_result_row. The reply text the
+-- result was saved from stays in the Save request (`request.request`).
 CREATE TABLE saved_result (
-  id            TEXT PRIMARY KEY,            -- UUIDv7
-  name          TEXT,
-  query         TEXT NOT NULL,
-  ran_at        INTEGER NOT NULL,
-  read_position TEXT NOT NULL,               -- INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES
-  rows_json     TEXT NOT NULL,
-  commit_number INTEGER NOT NULL
+  id                 TEXT PRIMARY KEY,       -- UUIDv7, the Save request's ID
+  name               TEXT,
+  query              TEXT NOT NULL,
+  ran_at             INTEGER NOT NULL,
+  read_position      TEXT NOT NULL,          -- INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES
+  unit               TEXT NOT NULL,
+  shape              TEXT,                   -- rows | groups | summary | matches; NULL: rows
+  columns_json       TEXT NOT NULL,          -- the columns of its rows, JSON
+  match_columns_json TEXT NOT NULL,          -- the columns of its match rows, JSON ('[]' for none)
+  output_json        TEXT NOT NULL,          -- the reply's output metadata, JSON
+  row_identity       INTEGER NOT NULL,       -- 1: each row carries its unit row's identity
+  coverage_json      TEXT NOT NULL,          -- what the reply said it was missing, JSON ('[]' when complete)
+  row_count          INTEGER NOT NULL,       -- rows, not match rows
+  commit_number      INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX saved_result_name ON saved_result(name, ran_at, id) WHERE name IS NOT NULL;
+
+-- One row of a saved result, or one of its match rows, by its place in the
+-- reply. A page of a saved result reads its rows by ordinal.
+CREATE TABLE saved_result_row (
+  result        TEXT NOT NULL REFERENCES saved_result(id),
+  part          TEXT NOT NULL,               -- rows | matches
+  ordinal       INTEGER NOT NULL,            -- 0, 1, ... in the reply's order
+  identity_json TEXT,                        -- the unit row's identity tuple, JSON; NULL without row identity
+  values_json   TEXT NOT NULL,               -- the row's values by column name, JSON
+  PRIMARY KEY (result, part, ordinal)
+) STRICT, WITHOUT ROWID;
 
 -- One text prepared for a model's context, with its exact bytes.
 CREATE TABLE delivery (
@@ -149,7 +170,7 @@ CREATE TABLE delivery (
   refs_json         TEXT NOT NULL,
   left_out_json     TEXT NOT NULL DEFAULT '[]',
   notice            BLOB,                    -- the notice evaluation that sent it, when a notice did
-  inputs_commit     INTEGER,                 -- inputs.db commit number its content was read at
+  read_position     TEXT,                    -- INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES its content was read at
   commit_number     INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX delivery_recipient ON delivery(recipient_id, at);
@@ -158,6 +179,8 @@ CREATE INDEX delivery_content ON delivery(content_hash);
 CREATE INDEX delivery_commit_number ON delivery(commit_number);
 
 -- One thing that happened to a delivery: delivered, failed, not_sent, used.
+-- A delivery's events are in (at, request) order, both carried in the
+-- request that recorded the event.
 CREATE TABLE delivery_event (
   delivery      TEXT NOT NULL REFERENCES delivery(id),
   outcome       TEXT NOT NULL,
@@ -165,10 +188,10 @@ CREATE TABLE delivery_event (
   detail        TEXT,
   request       TEXT NOT NULL,               -- the authored request that recorded it
   commit_number INTEGER NOT NULL,
-  PRIMARY KEY (delivery, outcome, at)
+  PRIMARY KEY (delivery, request)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX delivery_event_commit_number ON delivery_event(commit_number);
-CREATE UNIQUE INDEX delivery_event_request ON delivery_event(delivery, request);
+CREATE INDEX delivery_event_order ON delivery_event(delivery, at, request);
 
 -- One notice evaluator's saved state.
 CREATE TABLE notice_state (
@@ -177,18 +200,20 @@ CREATE TABLE notice_state (
   commit_number INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
--- One event a notice evaluator recorded against a delivery.
+-- One event a notice evaluator recorded against a delivery: the
+-- `request_position`-th event of request `request`. A delivery's events are
+-- in (at, request, request_position) order, all three carried in the
+-- request, so the order does not depend on which request arrived first.
 CREATE TABLE notice_event (
   request           TEXT NOT NULL,
   request_position  INTEGER NOT NULL,
   delivery          TEXT NOT NULL REFERENCES delivery(id),
-  position          INTEGER NOT NULL,
   at                INTEGER NOT NULL,
   body              BLOB NOT NULL,
   commit_number     INTEGER NOT NULL,
-  PRIMARY KEY (delivery, position),
-  UNIQUE (request, request_position)
+  PRIMARY KEY (request, request_position)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX notice_event_delivery ON notice_event(delivery, at, request, request_position);
 CREATE INDEX notice_event_commit_number ON notice_event(commit_number);
 
 -- One chat turn the operator asked the browser extension to draft or submit.
@@ -217,10 +242,11 @@ CREATE TABLE chat_action_attachment (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX chat_action_attachment_blob ON chat_action_attachment(blob);
 
--- One thing that happened to a chat action, in order.
+-- One thing that happened to a chat action, written by request `request`.
+-- An action's events are in (at, request) order, both carried in the
+-- request, so the order does not depend on which request arrived first.
 CREATE TABLE chat_action_event (
   action            TEXT NOT NULL REFERENCES chat_action(id),
-  position          INTEGER NOT NULL,
   at                INTEGER NOT NULL,
   kind              TEXT NOT NULL,
   phase             TEXT NOT NULL,
@@ -229,10 +255,10 @@ CREATE TABLE chat_action_event (
   receipt_json      TEXT,
   request           TEXT NOT NULL,
   commit_number     INTEGER NOT NULL,
-  PRIMARY KEY (action, position)
+  PRIMARY KEY (action, request)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX chat_action_event_commit_number ON chat_action_event(commit_number);
-CREATE UNIQUE INDEX chat_action_event_request ON chat_action_event(action, request);
+CREATE INDEX chat_action_event_order ON chat_action_event(action, at, request);
 
 -- One request to the browser extension to capture a web chat's older history.
 CREATE TABLE import_job (
@@ -245,10 +271,11 @@ CREATE TABLE import_job (
 ) STRICT;
 CREATE INDEX import_job_commit_number ON import_job(commit_number);
 
--- One thing that happened to an import job, in order, with running totals.
+-- One thing that happened to an import job, with running totals, written by
+-- request `request`. A job's events are in (at, request) order, both carried
+-- in the request.
 CREATE TABLE import_job_event (
   job               TEXT NOT NULL REFERENCES import_job(id),
-  position          INTEGER NOT NULL,
   at                INTEGER NOT NULL,
   kind              TEXT NOT NULL,
   by                TEXT,
@@ -260,7 +287,7 @@ CREATE TABLE import_job_event (
   detail            TEXT,
   request           TEXT NOT NULL,
   commit_number     INTEGER NOT NULL,
-  PRIMARY KEY (job, position)
+  PRIMARY KEY (job, request)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX import_job_event_commit_number ON import_job_event(commit_number);
-CREATE UNIQUE INDEX import_job_event_request ON import_job_event(job, request);
+CREATE INDEX import_job_event_order ON import_job_event(job, at, request);

@@ -10,7 +10,9 @@ use rusqlite::Connection;
 
 /// Each view: its name and its query. Times are Unix milliseconds, costs
 /// nano-USD; an unknown value is NULL, never 0. `{title}` stands for the
-/// session's displayed title ([`crate::session_sql::display_title`]).
+/// session's displayed title ([`crate::session_sql::display_title`]),
+/// `{conflict}` whether annotation `a` is in conflict
+/// ([`crate::annotations::sql::in_conflict`], the rule queries use).
 pub const VIEWS: &[(&str, &str)] = &[
     (
         "v1_sessions",
@@ -43,7 +45,7 @@ pub const VIEWS: &[(&str, &str)] = &[
         "v1_annotations",
         "SELECT a.id,a.root,a.kind,a.key,a.value,a.author,a.via,a.machine,a.created_at,a.valid_until, \
          (SELECT group_concat(ref,' ') FROM (SELECT ref FROM authored.annotation_link WHERE annotation=a.id AND role='about' ORDER BY ref)) AS about, \
-         rs.current,rs.withdrawn,(SELECT count(*) FROM authored.annotation_current c WHERE c.root=a.root AND c.current=1)>1 AS conflict \
+         rs.state='current' AS current,rs.state='withdrawn' AS withdrawn,{conflict} AS conflict \
          FROM authored.annotation a JOIN authored.annotation_current rs ON rs.id=a.id",
     ),
 ];
@@ -52,10 +54,16 @@ pub const VIEWS: &[(&str, &str)] = &[
 /// as `inputs`, `authored` and `queries`.
 pub fn create(conn: &Connection) -> rusqlite::Result<()> {
     for (name, query) in VIEWS {
-        let query = query.replace("{title}", &crate::session_sql::display_title("s"));
-        conn.execute_batch(&format!("CREATE TEMP VIEW {name} AS {query}"))?;
+        conn.execute_batch(&format!("CREATE TEMP VIEW {name} AS {}", filled(query)))?;
     }
     Ok(())
+}
+
+/// A view's query with its placeholders filled.
+pub(crate) fn filled(query: &str) -> String {
+    query
+        .replace("{title}", &crate::session_sql::display_title("s"))
+        .replace("{conflict}", &crate::annotations::sql::in_conflict("a"))
 }
 
 #[cfg(test)]

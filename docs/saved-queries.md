@@ -18,7 +18,7 @@ Composition edges are recorded at compile time in `query_edge(query, uses, kind)
 - **`query:<hash>`** is the BLAKE3 hash of the query's normal form and declared parameter types. The normal form resolves surface references to their stored forms and saved-query names to the hashes they resolved to, sorts operands where order carries no meaning, and removes spelling differences. Its explicit encoding is independent of the Rust AST's serialization layout. Equal normal forms and parameter declarations have equal hashes. The normal form and the hash function belong to the shared language, so Sinex hashes its queries the same way.
 - `query:<hash>` accepts the full 64-hex hash or a unique prefix of at least eight hex characters; replies print the shortest unique prefix, as footers do (`query:3f9a1c2e`).
 - Relative times stay as expressions in the normal form (`since:7d`, not an instant); each run records what they resolved to in its stored body.
-- `queries.query(hash, normal_form, definition)` holds each distinct query once; its first run is the run with the smallest commit number.
+- `queries.query(hash, normal_form, definition)` holds each distinct query once; its first run is the run with the least start time, then the least run ID.
 
 ## Runs
 
@@ -161,7 +161,7 @@ Rules:
 - Transforms over a saved result use its captured shape, columns and values, including a shaped result with no unit rows. Missing fields and source times or positions are not fetched from current rows. Captured row identity is used when present; otherwise each stored item has an identity from the result, part and stored ordinal, so equal values remain distinct when paged.
 - **Membership:** `in:result:<id>` restricts any query of the result's unit to its rows; a write over a reviewed population uses it, and a saved result as the selection needs no `--all`, because its rows are a set the user named.
 - **One saved result, many uses:** annotations, briefs, watch baselines, blind comparisons and written-out bundles cite the same `result:<id>`; nothing copies rows.
-- **Every row is stored,** in `kept_row(result, position, values_json, refs_json)`, so paging a large result reads by key. Saving a reply that cannot be read within one deadline stores it in steps, each its own read transaction, recording every position read.
+- **Every row is stored** as its own row of `authored.saved_result_row(result, part, ordinal, identity_json, values_json)` (`part` is `rows` or `matches`), beside one `saved_result` row with the unit, shape, columns, output metadata, coverage and row count, so a page of a large result reads its rows by ordinal. The reply text it was saved from stays in the Save request. Saving a reply that cannot be read within one deadline stores it in steps, each its own read transaction, recording every position read.
 - An annotation about `result:<id>` is about the saved result itself, not about its rows.
 - Saved results are user state, not annotations; in primary mode they travel as `polylogue.kept_result` records, and queries and runs as `polylogue.query` and `polylogue.query_run` records ([primary-mode.md](primary-mode.md)).
 
@@ -182,7 +182,7 @@ A **finding** is an annotation of kind `finding` that cites the `result:` or `qu
 
 ## Pre-registration
 
-A run or saved result is **pre-registered** when a query naming its `query:<hash>` was written before the hash's first run on this archive: a `claim` or `finding` whose `--check` names it ([annotations.md](annotations.md#checked-claims)), or a `saved_query` annotation brought in through `import` of annotation lines. `save` registers its query in the same act as its first run, so a save is not a pre-registration. Replies and saved results carry `pre_registered: true|false` with the registering annotation. Order is the archive's commit order, never a clock; in primary mode, Sinex's commit order.
+A run or saved result is **pre-registered** when a query naming its `query:<hash>` was written before the hash's first run on this archive: a `claim` or `finding` whose `--check` names it ([annotations.md](annotations.md#checked-claims)), or a `saved_query` annotation brought in through `import` of annotation lines. `save` registers its query in the same act as its first run, so a save is not a pre-registration. Replies and saved results carry `pre_registered: true|false` with the registering annotation. A hash's first run is its run with the least start time, then the least run ID, both carried in the run's record, so every host that holds the same records names the same first run; the archive's commit order orders only its change feed.
 
 ## Watches
 

@@ -311,3 +311,157 @@ fn captured_logical_declarations_must_agree_with_physical_columns_and_reference_
     kept.columns[0].name = "other".into();
     assert!(kept.validate_output_metadata().is_err());
 }
+
+/// A saved result's rows are stored one per row, so a late page reads by
+/// ordinal and costs what the first page costs.
+#[test]
+fn a_late_page_of_a_saved_result_costs_as_much_as_the_first() {
+    let (_dir, mut f) = fixture();
+    let rows: Vec<Value> = (0..3000)
+        .map(|n| json!({"id": format!("test:row-{n:05}")}))
+        .collect();
+    let body = json!({
+        "unit": "sessions",
+        "shape": "rows",
+        "columns": [{"name": "id", "kind": "text"}],
+        "rows": rows,
+    });
+    f.kept_result("large", "sessions | fields id", &body.to_string())
+        .unwrap();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let prepared = reader
+        .prepare_selection("result:large", &options())
+        .unwrap();
+    let every = all_rows(&reader, &prepared);
+    assert_eq!(every.len(), 3000);
+    assert_eq!(every[2001].values, json!({"id": "test:row-02001"}));
+    let steps = |from: crate::read::VisitFrom<&OrderPosition>| {
+        let counted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&counted);
+        reader
+            .conn()
+            .unwrap()
+            .progress_handler(
+                10,
+                Some(move || {
+                    counter.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        let mut first = None;
+        reader
+            .visit_selection::<SelectionError>(&prepared, from, None, |row| {
+                first = Some(row.values);
+                Ok(ControlFlow::Break(()))
+            })
+            .unwrap();
+        reader
+            .conn()
+            .unwrap()
+            .progress_handler(0, None::<fn() -> bool>)
+            .unwrap();
+        (first, counted.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    let (page_one, early) = steps(crate::read::VisitFrom::First);
+    let (late_page, late) = steps(crate::read::VisitFrom::After(&every[2000].position));
+    assert_eq!(page_one, Some(json!({"id": "test:row-00000"})));
+    assert_eq!(late_page, Some(json!({"id": "test:row-02001"})));
+    let program = prepared.program();
+    let page = program.statements.page(
+        &program.order,
+        program.params.len(),
+        Some(false),
+        false,
+        crate::query::compile::PageColumns::All,
+    );
+    let plan: Vec<String> = reader
+        .conn()
+        .unwrap()
+        .prepare(&format!("EXPLAIN QUERY PLAN {page}"))
+        .unwrap()
+        .query_map([], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        late <= early + early / 2 + 200,
+        "first page: {early} VM steps; page after row 2000: {late}\n{page}\n{plan:#?}"
+    );
+}
+
+/// The stored rows are the reply's rows in order, with each unit row's
+/// identity beside it, and the header counts them.
+#[test]
+fn a_saved_result_is_stored_as_a_header_and_one_row_per_reply_row() {
+    let (_dir, mut f) = fixture();
+    let body = json!({
+        "unit": "sessions",
+        "shape": "rows",
+        "columns": [{"name": "id", "kind": "text"}],
+        "rows": [{"id": "test:one"}, {"id": "test:two"}],
+        "identities": [["test:one"], ["test:two"]],
+        "matches": [{"id": "test:one"}],
+        "match_columns": [{"name": "id", "kind": "text"}],
+        "incomplete": [{"kind": "search_text"}],
+    });
+    f.kept_result("parts", "sessions | fields id", &body.to_string())
+        .unwrap();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    let header: (String, i64, i64, String) = conn
+        .query_row(
+            "SELECT unit, row_identity, row_count, coverage_json FROM authored.saved_result WHERE id='parts'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        header,
+        (
+            "sessions".into(),
+            1,
+            2,
+            r#"[{"kind":"search_text"}]"#.into()
+        )
+    );
+    let stored: Vec<(String, i64, Option<String>, String)> = conn
+        .prepare(
+            "SELECT part, ordinal, identity_json, values_json FROM authored.saved_result_row
+             WHERE result='parts' ORDER BY part DESC, ordinal",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        stored,
+        [
+            (
+                "rows".into(),
+                0,
+                Some(r#"["test:one"]"#.into()),
+                r#"{"id":"test:one"}"#.into()
+            ),
+            (
+                "rows".into(),
+                1,
+                Some(r#"["test:two"]"#.into()),
+                r#"{"id":"test:two"}"#.into()
+            ),
+            ("matches".into(), 0, None, r#"{"id":"test:one"}"#.into()),
+        ]
+    );
+    // A body whose identities do not match its rows is refused before anything is stored.
+    let mut uneven = body.clone();
+    uneven["identities"] = json!([["test:one"]]);
+    assert!(
+        f.kept_result("uneven", "sessions", &uneven.to_string())
+            .is_err()
+    );
+}

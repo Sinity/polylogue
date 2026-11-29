@@ -456,7 +456,7 @@ fn fact(header: &Header) -> AnnotationFact {
 
 fn stored(conn: &Connection) -> Vec<(String, String, bool, bool)> {
     conn.prepare(
-        "SELECT root,id,current,withdrawn FROM authored.annotation_current ORDER BY root,id",
+        "SELECT root,id,state='current',state='withdrawn' FROM authored.annotation_current ORDER BY root,id",
     )
     .unwrap()
     .query_map([], |row| {

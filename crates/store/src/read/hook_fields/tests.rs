@@ -137,7 +137,7 @@ fn unauthenticated_hook_field_stays_unknown() {
             .unwrap(),
         expected
     );
-    crate::archive::open_write(&w.archive.archive_db(), 1)
+    crate::archive::open_write(&w.archive.paths.inputs_db(), 1)
         .unwrap()
         .execute("DELETE FROM extent WHERE input='hook-input'", [])
         .unwrap();

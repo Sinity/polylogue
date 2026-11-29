@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 fn known_inputs_choose_the_latest_usable_observation() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let archive = Connection::open(fixture.archive.archive_db()).unwrap();
+    let archive = Connection::open(fixture.archive.paths.inputs_db()).unwrap();
     archive.execute_batch(
         "INSERT INTO input VALUES ('watched','codex-rollout'),('manual','codex-rollout'),('other','codex-rollout');
          INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES ('watched',1,'first',1,10,1),('watched',2,'appended',1,20,2),('manual',1,'imported',1,5,3),('manual',2,'appended',1,7,4),('other',1,'first',1,99,4);
@@ -72,7 +72,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
 fn lookup_work(history: usize, point: bool, unrelated: usize) -> usize {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let mut archive = Connection::open(fixture.archive.archive_db()).unwrap();
+    let mut archive = Connection::open(fixture.archive.paths.inputs_db()).unwrap();
     let tx = archive.transaction().unwrap();
     tx.execute("INSERT INTO input VALUES ('watched','codex-rollout')", [])
         .unwrap();
@@ -83,8 +83,8 @@ fn lookup_work(history: usize, point: bool, unrelated: usize) -> usize {
         )
         .unwrap();
         tx.execute(
-            "INSERT INTO observation(id,input,machine,path_bytes,kind,file_length,polylogue_version,seen_at)
-             VALUES (?1,'watched','m', CAST('/home/op/session.jsonl' AS BLOB),'appended',?2,'test',?2)",
+            "INSERT INTO observation(id,input,machine,path_bytes,kind,file_length,polylogue_version,seen_at,commit_number)
+             VALUES (?1,'watched','m', CAST('/home/op/session.jsonl' AS BLOB),'appended',?2,'test',?2,?2)",
             params![number.to_string(), number as i64],
         )
         .unwrap();

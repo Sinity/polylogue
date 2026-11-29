@@ -25,18 +25,18 @@ The archive is the directory `archive/` of the archive home. Each file has one w
 | `container` | one imported container file (ZIP, tar, tgz, tar.zst, zstd) recorded without its bytes: its BLAKE3 hash, format, length and member count |
 | `container_member` | one member of a container in the container's own order: its path, kind (file, directory or a nested container with its own `container` row), decoded and packed lengths, the container's own checksum and modification time for it, and the member's input |
 
-**`authored.db`**, everything people and agents wrote. One row is:
+**`authored.db`**, everything people and agents wrote. Every stored value is decided when its request is prepared and carried in the request's record, so a host that applies the same records in another order stores the same rows: the events of a delivery, chat action or import job are in order of their time, then the request that wrote them, and a file's commit numbers order only its change feed. One row is:
 
 | Table | One row is |
 |---|---|
 | `request` | one authored request, with its outcome and effect |
 | `annotation` | one annotation revision: a note, tag, setting, saved query name, rubric value or any other kind ([annotations](annotations.md)) |
 | `annotation_link` | one reference an annotation revision makes, in one role |
-| `annotation_current` | whether a revision is current or withdrawn, written with the links it follows from |
-| `annotation_key` | the key a revision holds, so the write path finds a key's current holders |
+| `annotation_current` | a revision's one state in its family (`current`, `superseded` or `withdrawn`), written with the links it follows from |
+| `annotation_key` | one key a revision holds, so the write path finds a key's current holders and a conflict check finds a revision's keys |
 | `annotation_source` | one input chain that carried an imported annotation, and who imported it |
 | `alternate`, `alternate_part` | one alternate revision of a text, and the text that stands for one part of its source ([alternates](annotations.md#alternates)) |
-| `saved_result` | one query result kept as it was, cited as `result:<id>` ([saved queries](saved-queries.md)) |
+| `saved_result`, `saved_result_row` | one query result kept as it was, cited as `result:<id>`, with how its rows read, and each of its rows and match rows by ordinal ([saved queries](saved-queries.md#saved-results)) |
 | `delivery`, `delivery_event` | one text prepared for a model's context, with its exact bytes, and each thing that happened to it ([agent context](agent-context.md#deliveries)) |
 | `notice_state`, `notice_event` | one notice evaluator's saved state, and each event it recorded against a delivery ([operations](operations.md#notices)) |
 | `chat_action`, `chat_action_attachment`, `chat_action_event` | one chat turn the operator asked the extension to draft or submit, its files, and what happened to it ([extension](extension.md)) |
@@ -46,7 +46,7 @@ The archive is the directory `archive/` of the archive home. Each file has one w
 
 | Table | One row is |
 |---|---|
-| `query` | one query object, by the hash of its normal form, with its definition; its first run is the run with the smallest commit number |
+| `query` | one query object, by the hash of its normal form, with its definition; its first run is the run with the least start time, then the least run ID |
 | `query_dependency` | one dependency of a query object on another query, a saved name or a result |
 | `query_run` | one query execution: its begin record and, once it ended, its outcome, in either order ([saved queries](saved-queries.md#query-objects)) |
 

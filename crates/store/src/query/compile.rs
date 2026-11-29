@@ -401,16 +401,15 @@ pub fn lower_bound(
             }),
     );
     join(&mut program.definitions, &mut used);
-    // An attached list and a column share the output row's names.
+    // An attached list and a column share the output row's names. Slots are
+    // physical SQL names (a filtered field can have one) and never reach
+    // the output row, so only the logical names count.
     if let Some(attached) = program.attach.iter().find(|attached| {
         program
             .columns
             .iter()
             .any(|column| column.name == attached.name)
-            || program
-                .column_slots
-                .values()
-                .any(|slot| *slot == attached.name)
+            || program.column_slots.contains_key(&attached.name)
     }) {
         return Err(QueryError::Invalid {
             message: format!(

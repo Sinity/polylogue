@@ -207,8 +207,9 @@ impl crate::Reader<'_> {
                     at: annotation.fact.created_at,
                 },
                 value: value.fields.value,
-                current: state.current,
-                withdrawn: state.withdrawn,
+                current: state.is_current(),
+                withdrawn: state.standing
+                    == crate::annotations::current_revisions::Standing::Withdrawn,
             });
         }
         self.check()?;

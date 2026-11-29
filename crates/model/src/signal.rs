@@ -75,10 +75,10 @@ impl Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EventRecord {
-    /// Original order within this delivery, retained through historical restore.
-    pub position: u64,
     pub request: String,
-    /// Order within the request that wrote it.
+    /// Order within the request that wrote it. A delivery's events are in
+    /// (`at`, `request`, `request_position`) order, which every host computes
+    /// the same from the records it holds.
     pub request_position: u64,
     pub at: Timestamp,
     pub event: Event,

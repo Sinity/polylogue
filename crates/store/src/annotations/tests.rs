@@ -90,12 +90,6 @@ fn saved_annotations_replay_facts_and_first_commit() {
         Err(StoreError::Conflict(_))
     ));
     assert_eq!(get(&conn, "first").unwrap().unwrap(), actual);
-    let overlay = archive();
-    copy(&conn, &overlay).unwrap();
-    copy(&conn, &overlay).unwrap();
-    let mut expected = actual;
-    expected.commit_seq = 0;
-    assert_eq!(get(&overlay, "first").unwrap(), Some(expected));
 }
 #[test]
 fn annotation_graph_shows_forks_in_every_import_order() {
@@ -205,7 +199,7 @@ fn withdrawals_cover_alternate_roots_and_restore_together() {
 
 fn states(conn: &Connection, root: &str) -> Vec<(String, bool, bool)> {
     conn.prepare(
-        "SELECT id,current,withdrawn FROM authored.annotation_current WHERE root=?1 ORDER BY id",
+        "SELECT id,state='current',state='withdrawn' FROM authored.annotation_current WHERE root=?1 ORDER BY id",
     )
     .unwrap()
     .query_map([root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -404,5 +398,154 @@ fn recorded_revisions_keep_their_base_kind_and_family() {
     assert_eq!(
         current_revisions::stored_heads(&conn, "base").unwrap(),
         vec![r("annotation:base@next")]
+    );
+}
+
+#[test]
+fn a_revision_has_one_stored_standing_and_an_unknown_one_is_refused() {
+    use current_revisions::Standing;
+    assert_eq!(Standing::of(true, false).unwrap(), Standing::Current);
+    assert_eq!(Standing::of(false, false).unwrap(), Standing::Superseded);
+    assert_eq!(Standing::of(false, true).unwrap(), Standing::Withdrawn);
+    assert!(Standing::of(true, true).is_err());
+    let conn = archive();
+    apply(
+        &conn,
+        &[
+            annotation("family", "first", AnnotationKind::Note, &[]),
+            annotation(
+                "family",
+                "second",
+                AnnotationKind::Note,
+                &[(LinkRole::Revises, "annotation:family@first")],
+            ),
+        ],
+        1,
+    )
+    .unwrap();
+    let stored: Vec<(String, String)> = conn
+        .prepare("SELECT id,state FROM authored.annotation_current ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        stored,
+        [
+            ("first".to_owned(), "superseded".to_owned()),
+            ("second".to_owned(), "current".to_owned())
+        ]
+    );
+    conn.execute(
+        "UPDATE authored.annotation_current SET state='retired' WHERE id='first'",
+        [],
+    )
+    .unwrap();
+    let read: rusqlite::Result<Standing> = conn.query_row(
+        "SELECT state FROM authored.annotation_current WHERE id='first'",
+        [],
+        |row| crate::row::Columns::name(row, 0),
+    );
+    assert!(
+        read.is_err(),
+        "an unknown standing is not read as any of the three"
+    );
+}
+
+/// The stable view's `conflict` column and the query predicate are one rule:
+/// two current revisions of one family, and two families holding one
+/// single-value key, are conflicts in both.
+#[test]
+fn the_annotation_view_and_queries_agree_on_conflicts() {
+    let conn = archive();
+    let title = |root: &str| {
+        annotation(
+            root,
+            root,
+            AnnotationKind::Title,
+            &[(LinkRole::About, "session:codex:titled")],
+        )
+    };
+    let facts = [
+        annotation("family", "first", AnnotationKind::Note, &[]),
+        annotation(
+            "family",
+            "left",
+            AnnotationKind::Note,
+            &[(LinkRole::Revises, "annotation:family@first")],
+        ),
+        annotation(
+            "family",
+            "right",
+            AnnotationKind::Note,
+            &[(LinkRole::Revises, "annotation:family@first")],
+        ),
+        annotation("alone", "alone", AnnotationKind::Note, &[]),
+        title("title-here"),
+        title("title-there"),
+    ];
+    // Each written where the other was not yet seen, then merged.
+    for (n, fact) in facts.iter().enumerate() {
+        apply(&conn, std::slice::from_ref(fact), n as i64 + 1).unwrap();
+    }
+    let (_, view) = crate::sql_views::VIEWS
+        .iter()
+        .find(|(name, _)| *name == "v1_annotations")
+        .unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TEMP VIEW v1_annotations AS {}",
+        crate::sql_views::filled(view)
+    ))
+    .unwrap();
+    let read = |sql: &str| -> Vec<(String, bool)> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let view = read("SELECT id, conflict FROM v1_annotations ORDER BY id");
+    let query = read(&format!(
+        "SELECT a.id, {} FROM authored.annotation a ORDER BY a.id",
+        sql::in_conflict("a")
+    ));
+    assert_eq!(view, query);
+    let conflicting: Vec<&str> = view
+        .iter()
+        .filter(|(_, conflict)| *conflict)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    // Every revision of a family with several current revisions is in
+    // conflict, the revision they both revise too.
+    assert_eq!(
+        conflicting,
+        ["first", "left", "right", "title-here", "title-there"]
+    );
+}
+
+#[test]
+fn a_conflict_check_finds_a_revisions_keys_through_an_index() {
+    let conn = archive();
+    let plan: Vec<String> = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN SELECT a.id FROM authored.annotation a WHERE {}",
+            sql::in_conflict("a")
+        ))
+        .unwrap()
+        .query_map([], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|line| line.contains("annotation_key_id")),
+        "{plan:#?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|line| line.starts_with("SCAN") && line.contains("annotation_key")),
+        "{plan:#?}"
     );
 }

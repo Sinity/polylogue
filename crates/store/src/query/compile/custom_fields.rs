@@ -1034,7 +1034,7 @@ fn since_seen(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Quer
         _ => unreachable!(),
     };
     Ok(format!(
-        "NOT EXISTS(SELECT 1 FROM authored.annotation mark JOIN authored.annotation_current ms ON ms.id=mark.id AND ms.current=1 AND ms.withdrawn=0 WHERE mark.kind='seen' AND mark.author={author} AND mark.key={target} AND {unchanged})"
+        "NOT EXISTS(SELECT 1 FROM authored.annotation mark JOIN authored.annotation_current ms ON ms.id=mark.id AND ms.state='current' WHERE mark.kind='seen' AND mark.author={author} AND mark.key={target} AND {unchanged})"
     ))
 }
 

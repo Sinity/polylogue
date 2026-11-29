@@ -132,7 +132,10 @@ fn checkpoint_and_receipts_are_stored_once_across_restart() {
     conflict.events.clear();
     assert!(prepare_pending(&conn, &request("next", conflict), &[]).is_err());
     let events = events(&conn, &id).unwrap();
-    assert_eq!(events[0].position, 1);
+    assert_eq!(
+        (events[0].request.as_str(), events[0].request_position),
+        ("next", 0)
+    );
     assert_eq!(
         events[0].event,
         Event::Outlet {
@@ -179,7 +182,6 @@ fn historical_snapshots_keep_receipts_but_run_no_effects() {
     assert_eq!(
         events(&target, &id).unwrap(),
         vec![EventRecord {
-            position: 1,
             request: "next".into(),
             request_position: 0,
             at: Timestamp::from_unix_ms(100).unwrap(),
@@ -201,7 +203,8 @@ fn historical_snapshots_keep_receipts_but_run_no_effects() {
         RunsHere::Historical
     );
     let mut corrupt = q.clone();
-    corrupt.effect.signal_events[0].position = 2;
+    let duplicate = corrupt.effect.signal_events[0].clone();
+    corrupt.effect.signal_events.push(duplicate);
     assert!(super::validate(&corrupt).is_err());
 }
 
@@ -228,7 +231,6 @@ fn imported_effect_with_receipts_beyond_the_request_is_refused() {
     let mut extra = q.clone();
     let mut second = extra.effect.signal_events[0].clone();
     second.request_position += 1;
-    second.position += 1;
     extra.effect.signal_events.push(second);
     assert!(super::validate(&extra).is_err());
 }

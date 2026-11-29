@@ -22,9 +22,9 @@ row! {
     }
     statements {
         const CURRENT_OF_NAME = "SELECT a.id FROM authored.annotation a JOIN authored.annotation_current r ON r.id=a.id
-            WHERE a.kind=?1 AND a.key=?2 AND r.current=1 AND r.withdrawn=0 ORDER BY a.id";
+            WHERE a.kind=?1 AND a.key=?2 AND r.state='current' ORDER BY a.id";
         const CURRENT_OF_ROOT = "SELECT a.id FROM authored.annotation a JOIN authored.annotation_current r ON r.id=a.id
-            WHERE a.kind='saved_query' AND a.root=?1 AND r.current=1 AND r.withdrawn=0 ORDER BY a.id";
+            WHERE a.kind='saved_query' AND a.root=?1 AND r.state='current' ORDER BY a.id";
         const HISTORY_OF_NAME = "SELECT id FROM authored.annotation WHERE kind='saved_query' AND root IN
             (SELECT root FROM authored.annotation WHERE kind='saved_query' AND key=?1) ORDER BY id";
     }
@@ -36,7 +36,7 @@ row! {
     }
     statements {
         const MATCHING_HASHES = "SELECT DISTINCT a.key FROM authored.annotation a JOIN authored.annotation_current r ON r.id=a.id
-            WHERE a.kind='saved_query' AND r.current=1 AND r.withdrawn=0
+            WHERE a.kind='saved_query' AND r.state='current'
             AND json_extract(a.value,'$.hash') IN (SELECT value FROM json_each(?1)) ORDER BY a.key";
     }
 }
@@ -48,7 +48,7 @@ row! {
         ran_at: i64,
     }
     statements {
-        const OF_NAME = "SELECT id,json_array_length(rows_json,'$.rows') AS rows,ran_at
+        const OF_NAME = "SELECT id,row_count AS rows,ran_at
             FROM authored.saved_result WHERE name=?1 ORDER BY ran_at DESC,id DESC";
     }
 }

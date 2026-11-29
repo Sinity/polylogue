@@ -106,8 +106,9 @@ fn span_and_parties_match_a_hand_computed_session() {
             serde_json::to_value(&span).unwrap()
         ),
         (
-            // A change to the stored span moves the fold's version with it.
-            7,
+            // A change to the stored span moves the fold's version with it
+            // (versions restarted at 1 with the stored layout).
+            1,
             serde_json::json!({
                 "first_at":0,"last_at":4500000,"time_source":"messages","wall_ms":4500000,"clustered_ms":3720000,"tool_sum_ms":3434000,"tool_union_ms":1704000,"tool_overlap_ms":1730000,
                 "tool_untimed":0,"tool_no_result":0,"tool_same_timestamp":0,"tool_reversed":0,"timed_messages":18,"untimed_messages":0,"unordered_gaps":0,"first_failure_at":2262000,"prompts_to_failure":1,"prompted":true,"ends_with":"model_text","ends_with_message":"m17","last_stop_reason":"end_turn"
@@ -424,7 +425,9 @@ fn stored_and_computed(conn: &rusqlite::Connection, session: &str) -> (Json, Jso
         )
         .unwrap();
     let parties: Vec<PartyTime> = conn
-        .prepare("SELECT party,key,ms FROM session_time WHERE session_pk=?1 ORDER BY party,key")
+        .prepare(
+            "SELECT party,key,ms FROM session_party_time WHERE session_pk=?1 ORDER BY party,key",
+        )
         .unwrap()
         .query_map([pk], |r| {
             Ok(PartyTime {
@@ -714,7 +717,7 @@ fn a_stored_prefix_changes_shape_only_with_a_new_rule_version() {
             serde_json::to_value(&prefix).unwrap()
         ),
         (
-            7,
+            1,
             json!({
                 "end":[[[49,111,114,100,101,114],"m"],3],"first":4,"last":5,"timed":6,"untimed":7,
                 "unordered_gaps":8,"previous":[9,"model"],"tools":10,"intervals":11,"tool_untimed":12,

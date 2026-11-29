@@ -92,7 +92,7 @@ pub fn display_title(s: &str) -> String {
     format!(
         "COALESCE((SELECT group_concat(tv.value, ' | ') FROM (SELECT DISTINCT json_extract(ta.value, '$') AS value FROM authored.annotation_link tl \
          JOIN authored.annotation ta ON ta.id = tl.annotation AND ta.kind = 'title' \
-         JOIN authored.annotation_current ts ON ts.id = ta.id AND ts.current = 1 AND ts.withdrawn = 0 \
+         JOIN authored.annotation_current ts ON ts.id = ta.id AND ts.state='current' \
          WHERE tl.ref = 'session:' || {s}.id AND tl.role = 'about' ORDER BY 1) tv), \
          {s}.title, {s}.prompt_title)"
     )
@@ -210,10 +210,10 @@ pub fn open_annotation(r: &str) -> String {
         "EXISTS(SELECT 1 FROM authored.annotation_link rl JOIN authored.annotation ra ON ra.id=rl.annotation JOIN authored.annotation_current rr ON rr.id=ra.id AND rr.state='current' WHERE {reply} AND ((rl.role='about' AND ra.kind='decision') OR (rl.role ='replies_to' AND EXISTS(SELECT 1 FROM authored.annotation_link jl JOIN authored.annotation ja ON ja.id=jl.annotation AND ja.kind='judgment' AND ja.author='operator' AND ja.key='accepted' JOIN authored.annotation_current jr ON jr.id=ja.id AND jr.state='current' WHERE jl.role='about' AND (jl.ref=pl_reference('annotation',ra.root) OR jl.ref=pl_reference('annotation',ra.root,ra.id))))))"
     );
     let blocked = format!(
-        "EXISTS(SELECT 1 FROM authored.annotation_link bl JOIN authored.annotation ba ON ba.id=bl.annotation JOIN authored.annotation_current br ON br.id=ba.id AND br.current=1 AND br.withdrawn=0 WHERE bl.role='blocks' AND {blocks} AND NOT EXISTS(SELECT 1 FROM authored.annotation_link repl JOIN authored.annotation_current repls ON repls.id=repl.annotation AND repls.current=1 AND repls.withdrawn=0 WHERE repl.role ='replies_to' AND {blocker_answered}))"
+        "EXISTS(SELECT 1 FROM authored.annotation_link bl JOIN authored.annotation ba ON ba.id=bl.annotation JOIN authored.annotation_current br ON br.id=ba.id AND br.state='current' WHERE bl.role='blocks' AND {blocks} AND NOT EXISTS(SELECT 1 FROM authored.annotation_link repl JOIN authored.annotation_current repls ON repls.id=repl.annotation AND repls.state='current' WHERE repl.role ='replies_to' AND {blocker_answered}))"
     );
     format!(
-        "(EXISTS(SELECT 1 FROM authored.annotation_current os WHERE os.id={r}.id AND os.current=1 AND os.withdrawn=0) AND (({r}.kind IN ('question','goal','problem') AND NOT {} AND NOT {closed}) OR {blocked}))",
+        "(EXISTS(SELECT 1 FROM authored.annotation_current os WHERE os.id={r}.id AND os.state='current') AND (({r}.kind IN ('question','goal','problem') AND NOT {} AND NOT {closed}) OR {blocked}))",
         answered(r)
     )
 }
@@ -226,7 +226,7 @@ pub fn ends_open(s: &str) -> String {
     );
     let replied = names_record("reply.ref", "pl_reference('annotation',a.root)");
     format!(
-        "(coalesce({last},0) OR json_extract({s}.live_facts,'$.todo') IS NOT NULL OR EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.annotation_current ar ON ar.id=a.id AND ar.current=1 AND ar.withdrawn=0 WHERE l.ref='session:'||{s}.id AND ((a.kind='outcome' AND (json_extract(a.value,'$')='{partial}' OR json_extract(a.value,'$.text')='{partial}')) OR (a.kind='handoff' AND NOT EXISTS(SELECT 1 FROM authored.annotation_link reply JOIN authored.annotation_current rr ON rr.id=reply.annotation AND rr.current=1 AND rr.withdrawn=0 WHERE reply.role ='replies_to' AND {replied})))))",
+        "(coalesce({last},0) OR json_extract({s}.live_facts,'$.todo') IS NOT NULL OR EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.annotation_current ar ON ar.id=a.id AND ar.state='current' WHERE l.ref='session:'||{s}.id AND ((a.kind='outcome' AND (json_extract(a.value,'$')='{partial}' OR json_extract(a.value,'$.text')='{partial}')) OR (a.kind='handoff' AND NOT EXISTS(SELECT 1 FROM authored.annotation_link reply JOIN authored.annotation_current rr ON rr.id=reply.annotation AND rr.state='current' WHERE reply.role ='replies_to' AND {replied})))))",
         partial = polylogue_model::annotation::values::Outcome::Partial.as_str(),
     )
 }
@@ -243,7 +243,7 @@ pub fn failure_streak(s: &str) -> String {
 }
 pub fn corrections(s: &str) -> String {
     format!(
-        "(SELECT count(DISTINCT a.id) FROM authored.annotation a JOIN authored.annotation_current ar ON ar.id=a.id AND ar.current=1 AND ar.withdrawn=0 WHERE a.kind='correction' AND a.author='operator' AND {})",
+        "(SELECT count(DISTINCT a.id) FROM authored.annotation a JOIN authored.annotation_current ar ON ar.id=a.id AND ar.state='current' WHERE a.kind='correction' AND a.author='operator' AND {})",
         about_session("a", s)
     )
 }
@@ -274,7 +274,7 @@ pub fn outlier(s: &str) -> String {
 }
 pub fn triage_score(s: &str) -> String {
     format!(
-        "CASE WHEN EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.annotation_current ar ON ar.id=a.id AND ar.current=1 AND ar.withdrawn=0 WHERE a.kind='tag' AND a.key='triaged' AND l.ref='session:'||{s}.id AND a.created_at>{s}.last_active_at) THEN 0 ELSE {}+({}>=3)+{}+({}>=3)+{} END",
+        "CASE WHEN EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.annotation_current ar ON ar.id=a.id AND ar.state='current' WHERE a.kind='tag' AND a.key='triaged' AND l.ref='session:'||{s}.id AND a.created_at>{s}.last_active_at) THEN 0 ELSE {}+({}>=3)+{}+({}>=3)+{} END",
         unrecovered_failures(s),
         failure_streak(s),
         outlier(s),

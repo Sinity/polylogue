@@ -269,9 +269,15 @@ impl Reader<'_> {
                  SELECT o.* FROM chosen CROSS JOIN inputs.observation o ON o.input = chosen.input
                  WHERE 1{observations}
              ),
-             latest AS (
-                 SELECT input, max(number) AS number, max(kind = 'imported') AS imported
+             -- One row per input each, so every chain row below joins them
+             -- by input without scanning the input's history again. A bare
+             -- column comes from the row holding the one max().
+             latest AS MATERIALIZED (
+                 SELECT input, chain AS current_chain, max(number) AS number
                  FROM revisions GROUP BY input
+             ),
+             imports AS MATERIALIZED (
+                 SELECT input, max(kind = 'imported') AS imported FROM revisions GROUP BY input
              ),
              -- Another chunk of the same read extends a revision in place
              -- without moving its commit: a chain is as long as the extents
@@ -286,22 +292,25 @@ impl Reader<'_> {
                  FROM ({latest}) c
                  LEFT JOIN extents x USING (input, chain)
              ),
-             first_paths AS (SELECT input, min(id) AS observation FROM observations GROUP BY input),
-             formats AS ({formats})
-             SELECT c.input, c.chain, c.length, l.chain = c.chain, s.imported,
-                 COALESCE(f.format, i.origin), COALESCE(f.path_bytes, o.path_bytes), w.observed_at,
+             first_paths AS MATERIALIZED (
+                 SELECT input, path_bytes, min(id) AS observation FROM observations GROUP BY input
+             ),
+             formats AS MATERIALIZED (
+                 SELECT input, format, path_bytes FROM ({formats}) WHERE choice = 1
+             )
+             SELECT c.input, c.chain, c.length, s.current_chain = c.chain, m.imported,
+                 COALESCE(f.format, i.origin), COALESCE(f.path_bytes, fp.path_bytes), w.observed_at,
                  {state}
              FROM chains c JOIN inputs.input i ON i.id = c.input
              JOIN latest s ON s.input = c.input
-             JOIN revisions l ON l.input = c.input AND l.number = s.number
+             JOIN imports m ON m.input = c.input
              LEFT JOIN catch_up_order w ON w.input = c.input
-             LEFT JOIN formats f ON f.input = c.input AND f.choice = 1
+             LEFT JOIN formats f ON f.input = c.input
              LEFT JOIN first_paths fp ON fp.input = c.input
-             LEFT JOIN observations o ON o.id = fp.observation
              LEFT JOIN input_key ir ON ir.id = c.input
              LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain
              WHERE c.length > 0
-             ORDER BY w.observed_at DESC, c.input DESC, l.chain = c.chain DESC, c.chain DESC"
+             ORDER BY w.observed_at DESC, c.input DESC, s.current_chain = c.chain DESC, c.chain DESC"
         );
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(&sql)?;

@@ -18,12 +18,10 @@ row! {
         source_end: u64,
         route: Route,
         shown: bool,
-        stored: u64,
     }
     statements {
         const OF_MESSAGE = "SELECT i.id AS input, s.chain, s.source_start, s.source_start + s.source_length AS source_end, s.route,
-            (s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown,
-            (SELECT max(r.length) FROM inputs.revision r WHERE r.input=i.id AND r.chain=s.chain) AS stored
+            (s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown
             FROM message m JOIN composed_message_parse s ON s.message_pk=m.pk JOIN input_key i ON i.pk=s.input_pk
             WHERE m.id=?1 ORDER BY 6 DESC, i.id, s.chain";
     }
@@ -165,10 +163,10 @@ impl Reader<'_> {
             source_end: end,
             route,
             shown,
-            stored,
         } in sources
         {
             let state = crate::parse_state::state_of_input(conn, &input, chain)?;
+            let stored = crate::source::chain_length(conn, &input, chain)?.unwrap_or(0);
             if end < start {
                 return Err(StoreError::stored_data(
                     "record source byte end precedes its start",

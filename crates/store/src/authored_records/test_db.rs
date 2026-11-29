@@ -30,6 +30,7 @@ pub(crate) fn attach(conn: &Connection, schema: &str, sql: &str) {
 pub(crate) fn archive() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
+    crate::sql_functions::register(&conn).unwrap();
     attach(&conn, "inputs", crate::schema::INPUTS.base);
     attach(&conn, "authored", crate::schema::AUTHORED.base);
     attach(&conn, "queries", crate::schema::QUERIES.base);
@@ -41,6 +42,7 @@ pub(crate) fn archive() -> Connection {
 pub(crate) fn archive_at(path: &std::path::Path) -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
+    crate::sql_functions::register(&conn).unwrap();
     attach(&conn, "inputs", crate::schema::INPUTS.base);
     let new = !path.exists();
     conn.execute("ATTACH DATABASE ?1 AS authored", [path.to_str().unwrap()])
@@ -59,6 +61,7 @@ pub(crate) fn archive_at(path: &std::path::Path) -> Connection {
 pub(crate) fn writer(paths: &crate::paths::HomePaths) -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
+    crate::sql_functions::register(&conn).unwrap();
     for (schema, path) in [
         ("inputs", paths.inputs_db()),
         ("authored", paths.authored_db()),

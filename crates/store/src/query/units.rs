@@ -1045,7 +1045,7 @@ static ALTERNATES: UnitSpec = UnitSpec {
 };
 static QUERIES: UnitSpec = UnitSpec {
     from: T(
-        "(SELECT q.hash,q.commit_number,a.key AS name,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.id) END AS revision,coalesce(CASE WHEN count(DISTINCT a.id)<=1 THEN min(json_extract(a.value,'$.text')) END,q.normal_form) AS text,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.created_at) END AS saved_at FROM queries.query q LEFT JOIN authored.annotation a ON a.kind='saved_query' AND json_extract(a.value,'$.hash')=q.hash AND EXISTS(SELECT 1 FROM authored.annotation_current rs WHERE rs.id=a.id AND rs.current=1 AND rs.withdrawn=0) GROUP BY q.hash,a.key) {r}",
+        "(SELECT q.hash,q.commit_number,a.key AS name,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.id) END AS revision,coalesce(CASE WHEN count(DISTINCT a.id)<=1 THEN min(json_extract(a.value,'$.text')) END,q.normal_form) AS text,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.created_at) END AS saved_at FROM queries.query q LEFT JOIN authored.annotation a ON a.kind='saved_query' AND json_extract(a.value,'$.hash')=q.hash AND EXISTS(SELECT 1 FROM authored.annotation_current rs WHERE rs.id=a.id AND rs.state='current') GROUP BY q.hash,a.key) {r}",
     ),
     key: "({r}.hash || ':' || coalesce({r}.name,''))",
     identity: &["{r}.hash", "coalesce({r}.name,'')"],
@@ -1065,7 +1065,7 @@ static QUERIES: UnitSpec = UnitSpec {
         (
             "watched",
             T(
-                "EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.current=1 AND ws.withdrawn=0 WHERE w.kind='signal' AND w.key={r}.name)",
+                "EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.state='current' WHERE w.kind='signal' AND w.key={r}.name)",
             ),
             Bool,
         ),
@@ -1119,11 +1119,7 @@ static RESULTS: UnitSpec = UnitSpec {
         ("name", T("{r}.name"), Text),
         ("query", T("{r}.query"), Text),
         ("ran_at", T("{r}.ran_at"), Time),
-        (
-            "rows",
-            T("coalesce(json_array_length({r}.rows_json,'$.rows'),0)"),
-            Number,
-        ),
+        ("rows", T("{r}.row_count"), Number),
     ],
     time: "{r}.ran_at",
     newest_first: true,
@@ -1142,7 +1138,7 @@ static RESULTS: UnitSpec = UnitSpec {
 /// over its events in order. A job always has its `started` event.
 pub(crate) fn import_job_part(a: &Aliases, now: i64, part: &str) -> String {
     let fold = a.expand(&format!(
-        "(SELECT pl_import_job('{part}',{now},{{r}}_ev.kind,{{r}}_ev.by,{{r}}_ev.at ORDER BY {{r}}_ev.position) \
+        "(SELECT pl_import_job('{part}',{now},{{r}}_ev.kind,{{r}}_ev.by,{{r}}_ev.at ORDER BY {{r}}_ev.at, {{r}}_ev.request) \
          FROM authored.import_job_event {{r}}_ev WHERE {{r}}_ev.job={{r}}.id)"
     ));
     if part == "state" {
@@ -1160,7 +1156,7 @@ pub(crate) fn import_job_holder(a: &Aliases, now: i64) -> String {
 /// Where a chat action stands at `now`, or its holder, by the model's rule.
 pub(crate) fn chat_action_part(a: &Aliases, now: i64, part: &str) -> String {
     let fold = a.expand(&format!(
-        "(SELECT pl_chat_action('{part}',{now},{{r}}.needs_approval,{{r}}_ev.kind,{{r}}_ev.phase,{{r}}_ev.by,{{r}}_ev.at ORDER BY {{r}}_ev.position) \
+        "(SELECT pl_chat_action('{part}',{now},{{r}}.needs_approval,{{r}}_ev.kind,{{r}}_ev.phase,{{r}}_ev.by,{{r}}_ev.at ORDER BY {{r}}_ev.at, {{r}}_ev.request) \
          FROM authored.chat_action_event {{r}}_ev WHERE {{r}}_ev.action={{r}}.id)"
     ));
     if part == "state" {
@@ -1177,11 +1173,11 @@ pub(crate) fn chat_action_state(a: &Aliases, now: i64) -> String {
 pub(crate) fn chat_action_holder(a: &Aliases, now: i64) -> String {
     chat_action_part(a, now, "claimed_by")
 }
-pub(crate) const IMPORT_JOB_POSITION: &str = "(SELECT {r}_ev.provider_position FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id AND {r}_ev.provider_position IS NOT NULL ORDER BY {r}_ev.position DESC LIMIT 1)";
+pub(crate) const IMPORT_JOB_POSITION: &str = "(SELECT {r}_ev.provider_position FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id AND {r}_ev.provider_position IS NOT NULL ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)";
 pub(crate) const IMPORT_JOB_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id),{r}.created_at)";
 pub(crate) const CHAT_ACTION_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id),{r}.created_at)";
-pub(crate) const CHAT_ACTION_PHASE: &str = "coalesce((SELECT {r}_ev.phase FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY {r}_ev.position DESC LIMIT 1),'queued')";
-pub(crate) const CHAT_ACTION_DETAIL: &str = "(SELECT {r}_ev.detail FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY {r}_ev.position DESC LIMIT 1)";
+pub(crate) const CHAT_ACTION_PHASE: &str = "coalesce((SELECT {r}_ev.phase FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1),'queued')";
+pub(crate) const CHAT_ACTION_DETAIL: &str = "(SELECT {r}_ev.detail FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)";
 pub(crate) const CHAT_ACTION_KIND: &str = "CASE WHEN {r}.stage_only THEN 'draft' ELSE 'submit' END";
 
 /// One of a job's counts as its latest event reports it.
@@ -1190,7 +1186,7 @@ macro_rules! import_job_count {
         concat!(
             "(SELECT {r}_ev.",
             $column,
-            " FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id ORDER BY {r}_ev.position DESC LIMIT 1)"
+            " FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)"
         )
     };
 }

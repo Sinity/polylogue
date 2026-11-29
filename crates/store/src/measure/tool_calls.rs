@@ -156,7 +156,7 @@ pub fn process(reader: &Reader<'_>, selection: &Selection, top: usize) -> Result
          ORDER BY m.session_pk, m.session_order, m.id, b.position"
     ))?;
     let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
-        <(String, String, String, String, Option<i64>)>::try_from(r)
+        <(String, String, Option<String>, String, Option<i64>)>::try_from(r)
     })?;
     let mut pairs: HashMap<(String, String), (u64, u64)> = HashMap::new();
     let mut triples: HashMap<String, u64> = HashMap::new();
@@ -168,7 +168,12 @@ pub fn process(reader: &Reader<'_>, selection: &Selection, top: usize) -> Result
         let (session, action, what, outcome, at) = row?;
         calls += 1;
         untimed += u64::from(at.is_none());
-        let name = format!("{action}:{what}");
+        // A call whose source names neither its command nor its tool is
+        // named by its action alone.
+        let name = match what {
+            Some(what) => format!("{action}:{what}"),
+            None => action,
+        };
         match &prev {
             Some((s, p, o)) if *s == session => {
                 let e = pairs.entry((p.clone(), name.clone())).or_default();

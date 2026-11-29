@@ -126,7 +126,7 @@ unsafe extern "C" fn shm_lock(
             let at_gap = hook.as_ref().is_some_and(|hook| {
                 let db = hook.database as *mut ffi::sqlite3;
                 ffi::sqlite3_txn_state(db, c"main".as_ptr()) == ffi::SQLITE_TXN_READ
-                    && ffi::sqlite3_txn_state(db, c"a".as_ptr()) == ffi::SQLITE_TXN_NONE
+                    && ffi::sqlite3_txn_state(db, c"inputs".as_ptr()) == ffi::SQLITE_TXN_NONE
             });
             if at_gap { hook.take() } else { None }
         };

@@ -218,13 +218,14 @@ fn pack(value: &impl serde::Serialize) -> Result<Vec<u8>> {
     Ok(crate::encoding::pack_bytes(&serde_json::to_vec(value)?)?)
 }
 
-/// The first run of a question: its earliest begin record by queries.db
-/// commit order (the run ID breaks a tie inside one commit). Clocks never
-/// order runs.
+/// The first run of a question: the least start time among its begin
+/// records, then the least run ID. Both are carried in each run's record, so
+/// every host picks the same run whatever order the records arrived in;
+/// queries.db's commit numbers order only the local change feed.
 pub(crate) fn first_run(conn: &Connection, question: &str) -> Result<Option<String>> {
     conn.scalar_optional(
-        "SELECT id FROM queries.query_run WHERE query=?1 AND commit_number IS NOT NULL
-         ORDER BY commit_number, id LIMIT 1",
+        "SELECT id FROM queries.query_run WHERE query=?1 AND started_at IS NOT NULL
+         ORDER BY started_at, id LIMIT 1",
         [question],
     )
 }

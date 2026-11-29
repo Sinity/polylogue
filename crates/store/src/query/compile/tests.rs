@@ -285,7 +285,7 @@ fn change_selections_are_output_arrays_not_scalar_operands() {
     ] {
         assert!(compile_err(text).contains("selection array"), "{text}");
     }
-    let generations = c("feed where after:generation:1:2 | limit 1").change_generations;
+    let generations = c("feed where after:generation:1:2:3:4 | limit 1").change_generations;
     assert!(!generations.is_empty());
     assert!(
         generations
@@ -307,8 +307,10 @@ fn not_built_what(text: &str) -> String {
 fn a_unit_without_a_producer_is_an_unknown_unit() {
     // docs/query.md marks these units not built; the catalog has only the
     // units the build produces, so each is the ordinary unknown-unit error.
+    // (A bare leading word before `|` is a search of sessions, so the unit
+    // is named with `where`.)
     for (text, unit) in [
-        ("pastes | group by hash | count", "pastes"),
+        ("pastes where hash:abc", "pastes"),
         ("attachments where supplied_by:model", "attachments"),
     ] {
         let error = compile(text, &opts(&[])).unwrap_err();
@@ -577,8 +579,8 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
             .iter()
             .any(|p| matches!(p,Param::Text(value) if value==id))
     );
-    assert!(statements(&program).contains("$.rows"));
-    assert!(!statements(&program).contains("$.matches"));
+    assert!(statements(&program).contains("j.part='rows'"));
+    assert!(!statements(&program).contains("j.part='matches'"));
     assert!(matches!(
         compile(&format!("{reference} title:other"), &options),
         Err(QueryError::Invalid { .. })

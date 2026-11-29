@@ -57,7 +57,7 @@ row! {
     }
     statements {
         const OF_JOB = "SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
-            FROM authored.import_job_event WHERE job = ?1 ORDER BY position";
+            FROM authored.import_job_event WHERE job = ?1 ORDER BY at, request";
     }
 }
 
@@ -283,10 +283,9 @@ pub(crate) fn insert_event(
     seq: i64,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO authored.import_job_event(job, position, at, kind, by, provider_position, listed, captured,
+        "INSERT INTO authored.import_job_event(job, at, kind, by, provider_position, listed, captured,
              unchanged, failed, detail, request, commit_number)
-         VALUES (?1, (SELECT COALESCE(max(position), 0) + 1 FROM authored.import_job_event WHERE job = ?1),
-                 ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             id,
             e.at,

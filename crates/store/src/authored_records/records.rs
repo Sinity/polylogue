@@ -29,10 +29,9 @@ row! {
         query: String,
         ran_at: i64,
         read_position: String,
-        rows_json: String,
     }
     statements {
-        const OF_ID = "SELECT name,query,ran_at,read_position,rows_json FROM authored.saved_result WHERE id=?1";
+        const OF_ID = "SELECT name,query,ran_at,read_position FROM authored.saved_result WHERE id=?1";
     }
 }
 
@@ -45,9 +44,9 @@ row! {
     }
     statements {
         const OF_DELIVERY = "SELECT outcome,at,detail,request FROM authored.delivery_event
-            WHERE delivery=?1 ORDER BY at,outcome";
+            WHERE delivery=?1 ORDER BY at,request";
         const OF_DELIVERY_AT = "SELECT outcome,at,detail,request FROM authored.delivery_event
-            WHERE delivery=?1 AND commit_number=?2 ORDER BY at,outcome";
+            WHERE delivery=?1 AND commit_number=?2 ORDER BY at,request";
     }
 }
 
@@ -62,34 +61,55 @@ row! {
         body: Vec<u8>,
         refs_json: String,
         left_out_json: String,
-        inputs_commit: Option<i64>,
+        read_position: Option<String>,
     }
     statements {
-        const OF_ID = "SELECT recipient_kind,recipient_id,sender,event,cwd,at,body,refs_json,left_out_json,inputs_commit
+        const OF_ID = "SELECT recipient_kind,recipient_id,sender,event,cwd,at,body,refs_json,left_out_json,read_position
             FROM authored.delivery WHERE id=?1";
     }
 }
 
 row! {
-    struct EventPositionRow {
-        position: i64,
+    /// The request that wrote an event in one commit.
+    struct EventRequestRow {
+        request: String,
     }
     statements {
-        const OF_CHAT_AT = "SELECT position FROM authored.chat_action_event
-            WHERE action=?1 AND commit_number=?2 ORDER BY position";
-        const OF_IMPORT_JOB_AT = "SELECT position FROM authored.import_job_event
-            WHERE job=?1 AND commit_number=?2 ORDER BY position";
+        const OF_CHAT_AT = "SELECT request FROM authored.chat_action_event
+            WHERE action=?1 AND commit_number=?2 ORDER BY at, request";
+        const OF_IMPORT_JOB_AT = "SELECT request FROM authored.import_job_event
+            WHERE job=?1 AND commit_number=?2 ORDER BY at, request";
     }
 }
 
-fn event_index(n: i64) -> Result<usize> {
-    usize::try_from(n.checked_sub(1).or_stored("event order is out of range")?)
-        .or_stored("event order starts at one")
+/// The events of `all` that the requests in `added` wrote, in their stored order.
+fn added<T: Clone>(
+    all: &[T],
+    added: Vec<EventRequestRow>,
+    request: impl Fn(&T) -> &str,
+    what: &str,
+) -> Result<Vec<T>> {
+    added
+        .into_iter()
+        .map(|row| {
+            all.iter()
+                .find(|event| request(event) == row.request)
+                .cloned()
+                .ok_or_else(|| {
+                    StoreError::stored_data(format!(
+                        "{what} event {} is not read back",
+                        row.request
+                    ))
+                })
+        })
+        .collect()
 }
 fn time(at: i64) -> Result<Timestamp> {
     Timestamp::from_unix_ms(at).or_stored("authored timestamp is out of range")
 }
-fn kept(conn: &Connection, id: &str) -> Result<KeptResult> {
+/// The saved result a Save request wrote, carrying the reply body the
+/// request holds: the stored rows are that body taken apart.
+fn kept(conn: &Connection, id: &str, rows_json: &str) -> Result<KeptResult> {
     let row = conn.one(&KeptResultRow::OF_ID, [id])?;
     Ok(KeptResult {
         id: id.into(),
@@ -97,7 +117,7 @@ fn kept(conn: &Connection, id: &str) -> Result<KeptResult> {
         query: row.query,
         ran_at: time(row.ran_at)?,
         read_position: row.read_position,
-        rows_json: row.rows_json,
+        rows_json: rows_json.to_owned(),
     })
 }
 fn delivery_events(
@@ -151,7 +171,16 @@ pub(super) fn delivery_from(conn: &Connection, id: &str) -> Result<DeliveryRecor
             text: crate::encoding::unpack_text(&row.body)?,
             refs: serde_json::from_str(&row.refs_json)?,
             left_out: serde_json::from_str(&row.left_out_json)?,
-            prepared_position: row.inputs_commit,
+            read_position: row
+                .read_position
+                .map(|text| {
+                    polylogue_model::ReadPosition::parse(&text).ok_or_else(|| {
+                        StoreError::stored_data(format!(
+                            "delivery {id} has an unreadable read position {text:?}"
+                        ))
+                    })
+                })
+                .transpose()?,
         },
         at: time(row.at)?,
         events: delivery_events_from(conn, id, None)?,
@@ -168,8 +197,10 @@ pub(crate) fn capture(
         let row = crate::annotations::get(conn, &id)?.ok_or_else(|| StoreError::NotFound(id))?;
         effect.annotations.push(row.fact);
     }
-    if let UserWrite::Save(_) = &request.write {
-        effect.saved_rows.push(kept(conn, &request.id)?);
+    if let UserWrite::Save(save) = &request.write {
+        effect
+            .saved_rows
+            .push(kept(conn, &request.id, &save.rows_json)?);
     }
     let mut delivery_ids: BTreeSet<String> = conn
         .all(&AuthoredIdRow::DELIVERIES_AT, [counter])?
@@ -191,17 +222,12 @@ pub(crate) fn capture(
     for AuthoredIdRow { id } in conn.all(&AuthoredIdRow::CHATS_AT, [counter])? {
         let action = crate::chat_actions::read(conn, &id)?
             .ok_or_else(|| StoreError::NotFound(id.clone()))?;
-        let positions = conn.all(&EventPositionRow::OF_CHAT_AT, params![id, counter])?;
-        let added_events = positions
-            .into_iter()
-            .map(|row| {
-                action
-                    .events
-                    .get(event_index(row.position)?)
-                    .cloned()
-                    .or_stored("chat event order has a gap")
-            })
-            .collect::<Result<_>>()?;
+        let added_events = added(
+            &action.events,
+            conn.all(&EventRequestRow::OF_CHAT_AT, params![id, counter])?,
+            |event| &event.request,
+            "chat action",
+        )?;
         effect.chats.push(ChatChange {
             action,
             added_events,
@@ -210,16 +236,12 @@ pub(crate) fn capture(
     for AuthoredIdRow { id } in conn.all(&AuthoredIdRow::IMPORT_JOBS_AT, [counter])? {
         let job =
             crate::import_jobs::read(conn, &id)?.ok_or_else(|| StoreError::NotFound(id.clone()))?;
-        let positions = conn.all(&EventPositionRow::OF_IMPORT_JOB_AT, params![id, counter])?;
-        let added_events = positions
-            .into_iter()
-            .map(|row| {
-                job.events
-                    .get(event_index(row.position)?)
-                    .cloned()
-                    .or_stored("import_job event order has a gap")
-            })
-            .collect::<Result<_>>()?;
+        let added_events = added(
+            &job.events,
+            conn.all(&EventRequestRow::OF_IMPORT_JOB_AT, params![id, counter])?,
+            |event| &event.request,
+            "import job",
+        )?;
         effect
             .import_jobs
             .push(ImportJobChange { job, added_events });
@@ -228,11 +250,51 @@ pub(crate) fn capture(
     Ok(effect)
 }
 
-/// Every stored kept result passes here, so each one can be decoded by every
-/// later preparation.
+/// Every saved result passes here: its reply body is taken apart by the one
+/// decoder into the header row and one row per reply row, so every later
+/// read pages it by ordinal.
 pub(crate) fn insert_kept(conn: &Connection, value: &KeptResult, counter: i64) -> Result<()> {
-    crate::selection::decode_kept_body(&value.id, &value.rows_json)?;
-    conn.execute("INSERT INTO authored.saved_result(id,name,query,ran_at,read_position,rows_json,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![value.id,value.name,value.query,value.ran_at.unix_ms(),value.read_position,value.rows_json,counter])?;
+    let decoded = crate::selection::decode_kept_body(&value.id, &value.rows_json)?;
+    let kept = &decoded.kept;
+    conn.execute(
+        "INSERT INTO authored.saved_result(id,name,query,ran_at,read_position,unit,shape,columns_json,
+             match_columns_json,output_json,row_identity,coverage_json,row_count,commit_number)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        params![
+            value.id,
+            value.name,
+            value.query,
+            value.ran_at.unix_ms(),
+            value.read_position,
+            kept.unit,
+            kept.shape
+                .map(|shape| serde_json::to_value(shape).map(|v| v.as_str().map(str::to_owned)))
+                .transpose()?
+                .flatten(),
+            serde_json::to_string(&kept.columns)?,
+            serde_json::to_string(&kept.match_columns)?,
+            serde_json::to_string(&kept.output_metadata)?,
+            kept.row_identity,
+            decoded.coverage,
+            crate::to_i64(decoded.rows.len(), "saved result row count is out of range")?,
+            counter
+        ],
+    )?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO authored.saved_result_row(result,part,ordinal,identity_json,values_json)
+         VALUES(?1,?2,?3,?4,?5)",
+    )?;
+    for (part, rows) in [("rows", &decoded.rows), ("matches", &decoded.matches)] {
+        for (ordinal, row) in rows.iter().enumerate() {
+            insert.execute(params![
+                value.id,
+                part,
+                crate::to_i64(ordinal, "saved result row ordinal is out of range")?,
+                row.identity,
+                row.values
+            ])?;
+        }
+    }
     Ok(())
 }
 pub(crate) fn insert_delivery(
@@ -257,7 +319,7 @@ pub(crate) fn insert_delivery(
         }
         return Ok(());
     }
-    conn.execute("INSERT INTO authored.delivery(id,recipient_kind,recipient_id,sender,event,cwd,at,content_hash,bytes,body,refs_json,left_out_json,commit_number,inputs_commit) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",params![value.id,d.recipient_kind,d.recipient_id,d.sender.as_str(),d.event.as_str(),d.cwd,value.at.unix_ms(),&blake3::hash(d.text.as_bytes()).as_bytes()[..],crate::to_i64(d.text.len(), "delivery size is out of range")?,crate::encoding::pack_text(&d.text)?,serde_json::to_string(&d.refs)?,serde_json::to_string(&d.left_out)?,counter,d.prepared_position])?;
+    conn.execute("INSERT INTO authored.delivery(id,recipient_kind,recipient_id,sender,event,cwd,at,content_hash,bytes,body,refs_json,left_out_json,commit_number,read_position) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",params![value.id,d.recipient_kind,d.recipient_id,d.sender.as_str(),d.event.as_str(),d.cwd,value.at.unix_ms(),&blake3::hash(d.text.as_bytes()).as_bytes()[..],crate::to_i64(d.text.len(), "delivery size is out of range")?,crate::encoding::pack_text(&d.text)?,serde_json::to_string(&d.refs)?,serde_json::to_string(&d.left_out)?,counter,d.read_position.as_ref().map(ToString::to_string)])?;
     if let Some(mut signal) = value.signal.clone() {
         if historical {
             signal.execution = RunsHere::Historical;
@@ -289,14 +351,14 @@ fn append_new<E: PartialEq>(
     Ok(())
 }
 
-/// One delivery event row; a repeat of (delivery, outcome, time) is kept once.
+/// One delivery event row, keyed by the request that recorded it.
 pub(crate) fn insert_delivery_event(
     conn: &Connection,
     delivery: &str,
     event: &DeliveryEvent,
     counter: i64,
 ) -> Result<()> {
-    conn.execute("INSERT OR IGNORE INTO authored.delivery_event(delivery,outcome,at,detail,request,commit_number) VALUES(?1,?2,?3,?4,?5,?6)",params![delivery,event.outcome.as_str(),event.at.unix_ms(),event.detail,event.request,counter])?;
+    conn.execute("INSERT INTO authored.delivery_event(delivery,outcome,at,detail,request,commit_number) VALUES(?1,?2,?3,?4,?5,?6)",params![delivery,event.outcome.as_str(),event.at.unix_ms(),event.detail,event.request,counter])?;
     Ok(())
 }
 fn append_delivery(
@@ -425,5 +487,5 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<KeptResultRow>();
     check.row::<DeliveryEventRow>();
     check.row::<DeliveryRow>();
-    check.row::<EventPositionRow>();
+    check.row::<EventRequestRow>();
 }

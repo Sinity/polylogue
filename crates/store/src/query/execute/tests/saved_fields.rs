@@ -1091,7 +1091,7 @@ fn since_seen_tracks_the_computed_author_and_new_source_or_authored_work() {
         .unwrap()
         .reader()
         .unwrap()
-        .change_position()
+        .read_position()
         .unwrap();
     archive
         .writer
@@ -1207,7 +1207,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
         .query_object(object.clone(), None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let position = pool.reader().unwrap().change_position().unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
     drop(pool);
     let expected = QueryRun {
         id: RunId::parse("018f0000-0000-7000-8000-000000000011").unwrap(),
@@ -1238,7 +1238,9 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
                         read_positions: BTreeMap::from([
                             ("index_instance".into(), position.index_instance.clone()),
                             ("index".into(), position.index.to_string()),
-                            ("archive".into(), position.archive.to_string()),
+                            ("inputs".into(), position.inputs.to_string()),
+                            ("authored".into(), position.authored.to_string()),
+                            ("queries".into(), position.queries.to_string()),
                         ]),
                         versions: BTreeMap::from([("compiler".into(), "shared-query-v1".into())]),
                     },
@@ -1431,24 +1433,38 @@ fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
         fixture.kept_result(id, query, bytes).unwrap();
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();
-        // The query surface exposes decoded rows, not the immutable stored body.
-        let stored: String = reader
-            .conn()
-            .unwrap()
-            .query_row(
-                "SELECT rows_json FROM authored.saved_result WHERE id=?1",
-                [id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            stored, bytes,
-            "original kept bytes and ID survive admission"
-        );
         use sha2::{Digest, Sha256};
         assert_eq!(
-            format!("{:x}", Sha256::digest(stored.as_bytes())),
+            format!("{:x}", Sha256::digest(bytes.as_bytes())),
             record["rows_sha256"].as_str().unwrap()
+        );
+        // Each row is stored as the exact text the original body held.
+        #[derive(serde::Deserialize)]
+        struct Rows<'a> {
+            #[serde(borrow)]
+            rows: Vec<&'a serde_json::value::RawValue>,
+        }
+        let original_rows: Vec<String> = serde_json::from_str::<Rows<'_>>(bytes)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row.get().to_owned())
+            .collect();
+        let stored: Vec<String> = reader
+            .conn()
+            .unwrap()
+            .prepare(
+                "SELECT values_json FROM authored.saved_result_row
+                 WHERE result=?1 AND part='rows' ORDER BY ordinal",
+            )
+            .unwrap()
+            .query_map([id], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            stored, original_rows,
+            "original row bytes survive admission"
         );
         let prepared = reader
             .prepare_query_selection(&format!("result:{id}"), &all_columns_options())
@@ -1733,7 +1749,7 @@ fn since_seen_returns_a_session_whose_live_or_derived_counter_passed_the_mark() 
         .unwrap()
         .reader()
         .unwrap()
-        .change_position()
+        .read_position()
         .unwrap();
     archive
         .writer

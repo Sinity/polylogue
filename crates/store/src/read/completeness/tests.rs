@@ -54,9 +54,9 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
     let contracts = [expected("claude-code", "synthetic=1")];
     let pool = ReadPool::open(&stored.archive).unwrap();
     let pinned = pool.reader().unwrap();
-    let before = pinned.change_position().unwrap();
+    let before = pinned.read_position().unwrap();
     assert!(
-        before.index > before.archive,
+        before.index > before.inputs,
         "derivation advances only the index domain"
     );
     // Before any census and with none stored, nothing is known missing.
@@ -96,7 +96,7 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
 
     // Replacing the reading writes no source bytes. A new reader must stop
     // using the census for the previous parser state once the parse commits.
-    let capture = fresh.change_position().unwrap().archive;
+    let capture = fresh.read_position().unwrap().inputs;
     drop(fresh);
     let mut replacement = step(
         "input-current",
@@ -113,7 +113,7 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
     stored.writer.send(replacement).unwrap();
     assert!(stored.writer.flush().unwrap().errors.is_empty());
     let fresh = pool.reader().unwrap();
-    assert_eq!(fresh.change_position().unwrap().archive, capture);
+    assert_eq!(fresh.read_position().unwrap().inputs, capture);
     assert!(file_items(&fresh.missing(&contracts).unwrap()).is_empty());
 }
 
@@ -122,7 +122,7 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
     let root = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(root.path()).unwrap();
     edit(
-        &fixture.archive.archive_db(),
+        &fixture.archive.paths.inputs_db(),
         "capture_commit",
         "INSERT INTO input VALUES('waiting','synthetic');
         INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES('waiting',1,'first',1,10,1);",
@@ -190,7 +190,7 @@ fn status_names_failed_and_refused_parses_and_not_lag() {
     let root = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(root.path()).unwrap();
     edit(
-        &fixture.archive.archive_db(),
+        &fixture.archive.paths.inputs_db(),
         "capture_commit",
         "INSERT INTO input VALUES('broken','synthetic'),('foreign','synthetic');
         INSERT INTO revision(input,number,kind,chain,length,commit_number)
@@ -230,7 +230,7 @@ fn bytes_only_declaration_needs_no_parser_or_parsed_coverage() {
     }];
     let pool = ReadPool::open(&stored.archive).unwrap();
     assert!(files(&pool.reader().unwrap(), &contracts).is_empty());
-    import(&stored, b"raw provider bytes", "unparsed-provider", None);
+    import(&stored, b"raw provider bytes", "unparsed-provider");
     // Bytes kept with no parser are counted and leave the index complete.
     let reader = pool.reader().unwrap();
     assert!(file_items(&reader.missing(&contracts).unwrap()).is_empty());
@@ -317,12 +317,7 @@ fn walked(reader: &Reader<'_>, contracts: &[ReadingContract]) -> Walked {
 type Walked = BTreeMap<(String, FileState), u64>;
 
 /// Stores bytes of an export member that the import reads as `format`.
-fn import(
-    stored: &WriterArchive,
-    body: &[u8],
-    format: &str,
-    container: Option<crate::InContainer>,
-) -> crate::staging::StoredInput {
+fn import(stored: &WriterArchive, body: &[u8], format: &str) -> crate::staging::StoredInput {
     let prepared = stored.archive.prepare_bytes(body).unwrap();
     let path = format!("/synthetic/{format}.json");
     let batch = crate::writer::Batch {
@@ -339,7 +334,7 @@ fn import(
             path_bytes: path.into_bytes(),
             facts: None,
             seen_at_ms: 1,
-            container,
+            container: None,
             database: None,
             import: Some(crate::ImportMember {
                 version: 1,
@@ -427,7 +422,7 @@ fn caught_up_equals_a_full_walk() {
     unparsed.parse.clear();
     let body = stored.archive.prepare_bytes(&b"rrr\n"[..]).unwrap();
     stored.writer.store_bytes(body, unparsed).unwrap();
-    let export = import(&stored, b"synthetic export member", "chatgpt-export", None);
+    let export = import(&stored, b"synthetic export member", "chatgpt-export");
     agree("raw-only store and import");
 
     // The appended chain re-parsed at a new parse version, then the import parsed.
@@ -504,59 +499,6 @@ fn a_second_read_at_one_position_does_not_judge_the_chains_again() {
 }
 
 #[test]
-fn a_new_sqlite_member_updates_its_original_and_keeps_the_pinned_read() {
-    let stored = WriterArchive::new();
-    let pool = ReadPool::open(&stored.archive).unwrap();
-    let contracts = [
-        expected("synthetic-db", "synthetic=1"),
-        ReadingContract::Kept {
-            origin: "export-file".into(),
-        },
-    ];
-    let original = import(&stored, b"synthetic database bytes", "synthetic-db", None);
-    let pinned = pool.reader().unwrap();
-    let before = pinned.missing(&contracts).unwrap();
-    assert_eq!(
-        file_items(&before),
-        [Missing::files(MissingKind::FilesNotRead, "synthetic-db", 1)]
-    );
-
-    import(
-        &stored,
-        b"synthetic row representation",
-        "synthetic-db",
-        Some(crate::InContainer {
-            input: original.input,
-            member_index: 0,
-            kind: "sqlite".into(),
-            path_bytes: b"rows.jsonl".to_vec(),
-        }),
-    );
-    let fresh = pool.reader().unwrap();
-    assert_eq!(
-        *fresh.chain_census_at_position(&contracts).unwrap(),
-        fresh.chain_census(&contracts).unwrap()
-    );
-    let current = fresh.missing(&contracts).unwrap();
-    assert_eq!(
-        fresh
-            .file_counts(&contracts)
-            .unwrap()
-            .total(FileState::Side),
-        1
-    );
-    assert_eq!(
-        file_items(&current),
-        [Missing::files(MissingKind::FilesNotRead, "synthetic-db", 1)]
-    );
-    drop(fresh);
-    assert_eq!(pinned.missing(&contracts).unwrap(), before);
-    drop(pinned);
-    let fresh = pool.reader().unwrap();
-    assert_eq!(fresh.missing_during_catch_up(&contracts).unwrap(), current);
-}
-
-#[test]
 fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
     let measure = |sessions: usize| {
         let mut stored = WriterArchive::new();
@@ -622,7 +564,7 @@ fn an_empty_chain_is_done_without_a_parse_state() {
     let root = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(root.path()).unwrap();
     edit(
-        &fixture.archive.archive_db(),
+        &fixture.archive.paths.inputs_db(),
         "capture_commit",
         "INSERT INTO input VALUES('empty','synthetic');
         INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES('empty',1,'first',1,0,1);",

@@ -135,8 +135,7 @@ fn a_read_waiting_for_the_write_lock_stops_at_its_deadline() {
     let directory = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(directory.path()).unwrap();
     let pool = fixture.reads().unwrap();
-    let connection = crate::archive::open_read(&fixture.archive.archive_db()).unwrap();
-    let _held = crate::write_lock::hold(&connection).unwrap();
+    let _held = crate::write_lock::hold(&fixture.archive.paths).unwrap();
     std::thread::scope(|scope| {
         scope
             .spawn(|| {

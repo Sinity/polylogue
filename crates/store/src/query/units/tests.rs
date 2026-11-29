@@ -107,3 +107,40 @@ fn published_unit_columns_are_the_columns_the_store_returns() {
         assert_eq!(published, returned, "{unit:?}");
     }
 }
+
+/// The query crate publishes each unit's identity as column names; the
+/// store's identity starts with the SQL of those same columns, in the same
+/// order. Terms after them are the store's own: they keep the order total
+/// among rows the published identity cannot tell apart and are never
+/// published. Only session links have any: two links with the same parent,
+/// child, kind and reason differ by their branch point and spawning call.
+#[test]
+fn the_published_identity_is_the_leading_part_of_the_stores() {
+    for unit in Unit::all() {
+        let published = polylogue_query::units::spec(unit).identity;
+        let store = crate::query::units::spec(unit);
+        assert!(
+            published.len() <= store.identity.len(),
+            "{unit:?}: published {published:?}, stored {:?}",
+            store.identity
+        );
+        for (position, name) in published.iter().enumerate() {
+            // A published term need not be a column (a tool call's `idx`).
+            let Some(column) = store.columns.iter().find(|(column, _, _)| column == name) else {
+                continue;
+            };
+            if let Expr::Template(template) = column.1 {
+                assert_eq!(
+                    template, store.identity[position],
+                    "{unit:?}: identity term {position} ({name})"
+                );
+            }
+        }
+        let own: &[&str] = if unit == Unit::SessionLinks {
+            &["{r}.branch_point", "{r}.spawning_call"]
+        } else {
+            &[]
+        };
+        assert_eq!(&store.identity[published.len()..], own, "{unit:?}");
+    }
+}

@@ -1,9 +1,9 @@
 //! The stored current-revision index. `annotation_current` holds, for every annotation
-//! revision, whether it is current and whether it is withdrawn, by the shared
-//! descendant rule. Writes recompute exactly the roots they can affect in the
+//! revision, its one [`Standing`] by the shared descendant rule. Writes recompute exactly the roots they can affect in the
 //! writing transaction, so the index always equals the rule over the links;
 //! reads only look it up.
 use super::{StoredLinks, currency_error, exact};
+use crate::row::Columns as _;
 use crate::{Reader, Result};
 use authored::Currency;
 use polylogue_model::{Reference, RevisionReference, Timestamp};
@@ -26,12 +26,45 @@ impl FamilyState {
     }
 }
 
+polylogue_model::stored_names! {
+    /// A revision's place in its family, as `annotation_current.state` stores it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Standing {
+        /// Not withdrawn, and no later revision that is not withdrawn revises it.
+        Current => "current",
+        /// A later revision that is not withdrawn revises it.
+        Superseded => "superseded",
+        /// A withdrawal that is not itself withdrawn names it or its root.
+        Withdrawn => "withdrawn",
+    }
+}
+
+impl Standing {
+    /// The standing of the shared rule's verdict, which never calls a
+    /// withdrawn revision current.
+    pub(crate) fn of(current: bool, withdrawn: bool) -> Result<Self> {
+        match (current, withdrawn) {
+            (true, false) => Ok(Self::Current),
+            (false, false) => Ok(Self::Superseded),
+            (false, true) => Ok(Self::Withdrawn),
+            (true, true) => Err(crate::StoreError::internal(
+                "the currency rule called a withdrawn revision current",
+            )),
+        }
+    }
+}
+
 /// One revision's state in its family.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevisionState {
     pub reference: Reference,
-    pub current: bool,
-    pub withdrawn: bool,
+    pub standing: Standing,
+}
+
+impl RevisionState {
+    pub fn is_current(&self) -> bool {
+        self.standing == Standing::Current
+    }
 }
 
 /// Recomputes `annotation_current` for `roots` from the stored links. The caller
@@ -56,12 +89,11 @@ pub(crate) fn recompute(conn: &Connection, roots: BTreeSet<String>) -> Result<()
     for state in states {
         for revision in &state.revisions {
             conn.execute(
-                "INSERT INTO authored.annotation_current(id,root,current,withdrawn) VALUES(?1,?2,?3,?4)",
+                "INSERT INTO authored.annotation_current(id,root,state) VALUES(?1,?2,?3)",
                 params![
                     revision.revision.rev,
                     state.root,
-                    revision.current,
-                    revision.withdrawn
+                    Standing::of(revision.current, revision.withdrawn)?.as_str()
                 ],
             )?;
         }
@@ -71,7 +103,7 @@ pub(crate) fn recompute(conn: &Connection, roots: BTreeSet<String>) -> Result<()
 
 pub(crate) fn stored_heads(conn: &Connection, root: &str) -> Result<Vec<Reference>> {
     let mut statement = conn.prepare_cached(
-        "SELECT id FROM authored.annotation_current WHERE root=?1 AND current=1 ORDER BY id",
+        "SELECT id FROM authored.annotation_current WHERE root=?1 AND state='current' ORDER BY id",
     )?;
     Ok(statement
         .query_map([root], |row| Ok(exact(root, &row.get::<_, String>(0)?)))?
@@ -162,13 +194,12 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let state = conn
             .query_row(
-                "SELECT r.current,r.withdrawn FROM authored.annotation_current r WHERE r.id=?1 AND r.root=?2",
+                "SELECT r.state FROM authored.annotation_current r WHERE r.id=?1 AND r.root=?2",
                 params![id, revision.root],
                 |row| {
                     Ok(RevisionState {
                         reference: Reference::Annotation(revision.clone()),
-                        current: row.get(0)?,
-                        withdrawn: row.get(1)?,
+                        standing: row.name(0)?,
                     })
                 },
             )

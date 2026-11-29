@@ -10,7 +10,7 @@ fn marks(conn: &Connection, author: &str, targets: &[String]) -> Result<Vec<Seen
     }
     let mut statement = conn.prepare_cached("SELECT a.key,a.value FROM authored.annotation a JOIN authored.annotation_current r ON r.id=a.id
          WHERE a.kind='seen' AND a.key IN (SELECT value FROM json_each(?1)) AND a.author=?2
-           AND r.current=1 AND r.withdrawn=0 ORDER BY a.key,a.id")?;
+           AND r.state='current' ORDER BY a.key,a.id")?;
     let mut rows = statement.query(params![serde_json::to_string(targets)?, author])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {

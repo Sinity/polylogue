@@ -108,7 +108,7 @@ pub(crate) fn read(conn: &Connection, id: &str) -> Result<Option<ChatAction>> {
         .collect::<Result<_>>()?;
     let events = conn
         .prepare_cached("SELECT at, kind, phase, detail, by, receipt_json, request FROM authored.chat_action_event
-             WHERE action = ?1 ORDER BY position")?
+             WHERE action = ?1 ORDER BY at, request")?
         .query_map([id], |r| <(i64, String, String, Option<String>, Option<String>, Option<String>, String)>::try_from(r))?
         .map(|row| {
             let (at, kind, phase, detail, by, receipt, request) = row?;
@@ -387,9 +387,8 @@ pub(crate) fn insert_event(
     counter: i64,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO authored.chat_action_event(action, position, at, kind, phase, detail, by, receipt_json, request, commit_number)
-         VALUES (?1, (SELECT COALESCE(max(position), 0) + 1 FROM authored.chat_action_event WHERE action = ?1),
-                 ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO authored.chat_action_event(action, at, kind, phase, detail, by, receipt_json, request, commit_number)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             action,
             event.at,

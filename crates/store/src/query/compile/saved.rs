@@ -89,7 +89,7 @@ impl Compiler<'_> {
         };
         let id_param = self.text_param(id);
         let mut select = vec![
-            "j.key AS _pk".into(),
+            "j.ordinal AS _pk".into(),
             format!("json_array({id_param}, '{part}') AS _kept_source"),
         ];
         let mut slots = std::collections::BTreeMap::new();
@@ -100,12 +100,12 @@ impl Compiler<'_> {
                 serde_json::to_string(&column.name).expect("column name is JSON text")
             ));
             let value = if matches!(column.kind, ColKind::Ids | ColKind::Json) {
-                format!("j.value -> {path}")
+                format!("j.values_json -> {path}")
             } else if column.kind == ColKind::Money {
                 // Kept as exact dollars; read back as nano-USD from its text.
-                format!("pl_kept_money(j.value -> {path})")
+                format!("pl_kept_money(j.values_json -> {path})")
             } else {
-                format!("json_extract(j.value, {path})")
+                format!("json_extract(j.values_json, {path})")
             };
             let slot = format!("_kept_value{index}");
             select.push(format!("{value} AS {}", column_sql(&slot)));
@@ -121,7 +121,9 @@ impl Compiler<'_> {
             let count = units::spec(unit).identity.len();
             for index in 0..count {
                 let slot = format!("_kept_identity{index}");
-                select.push(format!("pl_kept_identity(k.rows_json -> ('$.identities[' || j.key || ']'), {index}, {count}) AS {slot}"));
+                select.push(format!(
+                    "pl_kept_identity(j.identity_json, {index}, {count}) AS {slot}"
+                ));
                 identity.push(slot);
             }
             RowKind::UnitRows {
@@ -140,7 +142,7 @@ impl Compiler<'_> {
             shape,
             statements: Statements::Derived(DerivedRows {
                 rows: format!(
-                    "SELECT {} FROM authored.saved_result k, json_each(k.rows_json, '$.{part}') j WHERE k.id={id_param} ORDER BY j.key",
+                    "SELECT {} FROM authored.saved_result_row j WHERE j.result={id_param} AND j.part='{part}' ORDER BY j.ordinal",
                     select.join(", ")
                 ),
                 count: None,
@@ -163,7 +165,7 @@ impl Compiler<'_> {
             why: vec![],
             why_defaults: vec![],
             why_of: format!(
-                "SELECT count(*) FROM authored.saved_result k, json_each(k.rows_json, '$.{part}') j WHERE k.id={id_param}"
+                "SELECT count(*) FROM authored.saved_result_row j WHERE j.result={id_param} AND j.part='{part}'"
             ),
             page_size: opts.page_size.unwrap_or(default_page_size(unit, shape)),
             near: None,

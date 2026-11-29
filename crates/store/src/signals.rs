@@ -31,7 +31,7 @@ pub(crate) fn metadata(conn: &Connection, id: &str) -> Result<Option<Metadata>> 
 }
 pub(crate) fn events(conn: &Connection, id: &str) -> Result<Vec<EventRecord>> {
     let mut query =
-        conn.prepare("SELECT body FROM authored.notice_event WHERE delivery=?1 ORDER BY position")?;
+        conn.prepare("SELECT body FROM authored.notice_event WHERE delivery=?1 ORDER BY at, request, request_position")?;
     let rows = query.query_map([id], |r| r.get::<_, Vec<u8>>(0))?;
     rows.map(|body| crate::encoding::unpack_json(&body?))
         .collect()
@@ -117,13 +117,6 @@ pub(crate) fn write(
                 "host signal decision changed occurrence identity",
             ));
         }
-        let last: i64 = conn.scalar(
-            "SELECT COALESCE(MAX(position),0) FROM authored.notice_event WHERE delivery=?1",
-            [id],
-        )?;
-        let position = crate::to_u64(last, "stored signal position is negative")?
-            .checked_add(1)
-            .or_internal("signal receipt position overflow")?;
         insert_event(
             conn,
             &EventRecord {
@@ -132,7 +125,6 @@ pub(crate) fn write(
                     request_position,
                     "signal event request position overflow",
                 )?,
-                position,
                 at: request.at,
                 event: event.clone(),
             },
@@ -155,15 +147,15 @@ fn request_position(value: &EventRecord) -> Result<i64> {
         "signal event request position exceeds SQLite range",
     )
 }
-fn position(value: &EventRecord) -> Result<i64> {
-    crate::to_i64(value.position, "signal event position exceeds SQLite range")
-}
 fn insert_event(conn: &Connection, value: &EventRecord, counter: i64) -> Result<()> {
-    if value.position == 0 || value.request.is_empty() {
+    if value.request.is_empty() {
         return Err(StoreError::internal("signal event identity is empty"));
     }
     let id = value.event.delivery_id();
-    let old:Option<Vec<u8>>=conn.scalar_optional("SELECT body FROM authored.notice_event WHERE (request=?1 AND request_position=?2) OR (delivery=?3 AND position=?4)",params![value.request,request_position(value)?,id,position(value)?])?;
+    let old: Option<Vec<u8>> = conn.scalar_optional(
+        "SELECT body FROM authored.notice_event WHERE request=?1 AND request_position=?2",
+        params![value.request, request_position(value)?],
+    )?;
     if let Some(old) = old {
         let old: EventRecord = crate::encoding::unpack_json(&old)?;
         return if old == *value {
@@ -172,7 +164,7 @@ fn insert_event(conn: &Connection, value: &EventRecord, counter: i64) -> Result<
             Err(StoreError::internal("a signal event identity was reused"))
         };
     }
-    conn.execute("INSERT INTO authored.notice_event(request,request_position,delivery,position,at,body,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![value.request,request_position(value)?,id,position(value)?,value.at.unix_ms(),crate::authored_records::pack(value)?,counter])?;
+    conn.execute("INSERT INTO authored.notice_event(request,request_position,delivery,at,body,commit_number) VALUES(?1,?2,?3,?4,?5,?6)",params![value.request,request_position(value)?,id,value.at.unix_ms(),crate::authored_records::pack(value)?,counter])?;
     Ok(())
 }
 pub(crate) fn capture(
@@ -213,7 +205,6 @@ pub(crate) fn apply(
 pub(crate) fn validate(prepared: &polylogue_model::authored::PreparedRequest) -> Result<()> {
     let effect = &prepared.effect;
     let mut identities = BTreeSet::new();
-    let mut positions = std::collections::BTreeMap::<&str, Vec<u64>>::new();
     for change in &effect.deliveries {
         if let Some(metadata) = &change.delivery.signal {
             check_pending_identity(metadata)?;
@@ -224,9 +215,7 @@ pub(crate) fn validate(prepared: &polylogue_model::authored::PreparedRequest) ->
     }
     for event in &effect.signal_events {
         let id = event.event.delivery_id();
-        if event.position == 0
-            || event.request.is_empty()
-            || !identities.insert((&event.request, event.request_position))
+        if event.request.is_empty() || !identities.insert((&event.request, event.request_position))
         {
             return Err(StoreError::internal(
                 "signal event identity is empty or duplicated",
@@ -242,15 +231,6 @@ pub(crate) fn validate(prepared: &polylogue_model::authored::PreparedRequest) ->
             && delivery.fired.trigger != metadata.delivery.fired.trigger
         {
             return Err(StoreError::internal("signal decision changes occurrence"));
-        }
-        positions.entry(id).or_default().push(event.position);
-    }
-    for positions in positions.values_mut() {
-        positions.sort_unstable();
-        if positions.iter().copied().ne(1..=positions.len() as u64) {
-            return Err(StoreError::internal(
-                "signal event history has a gap or duplicate",
-            ));
         }
     }
     match &prepared.request.write {

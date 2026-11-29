@@ -30,8 +30,6 @@ pub(crate) mod settings;
 mod write;
 pub(crate) use write::{WriteContext, revise_preparing, write_parts_preparing, write_preparing};
 
-#[cfg(test)]
-pub(crate) const SCHEMA: &str = include_str!("schema/annotations.sql");
 row! {
     struct AnnotationRow {
         id: String,

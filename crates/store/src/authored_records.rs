@@ -8,12 +8,14 @@ mod records;
 #[cfg(test)]
 pub(crate) mod test_db;
 #[cfg(test)]
+mod tests;
+#[cfg(test)]
 pub(crate) use records::declared_rows;
 pub(crate) use records::{
     capture, delivery_events_from, insert_delivery, insert_delivery_event, insert_kept,
 };
 
-use crate::{OptionExt as _, ResultExt as _};
+use crate::OptionExt as _;
 use crate::{Result, StoreError};
 use polylogue_model::authored::PreparedRequest;
 use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
@@ -101,8 +103,9 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
                 "recorded Save must carry one kept effect",
             ));
         };
-        crate::selection::decode_kept_body(&kept.id, &save.rows_json)?;
-        let rows: serde_json::Value = serde_json::from_str(&save.rows_json)?;
+        let rows = crate::selection::decode_kept_body(&kept.id, &save.rows_json)?
+            .rows
+            .len() as u64;
         if parts.request != prepared.request.id
             || parts.repeat
             || parts.saved_rows.result
@@ -112,7 +115,7 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
                 })
                 .to_string()
             || parts.saved_rows.at != kept.ran_at
-            || Some(parts.saved_rows.rows) != rows["rows"].as_array().map(|rows| rows.len() as u64)
+            || parts.saved_rows.rows != rows
             || (save.watch.is_some() && parts.watch.is_none())
             || (parts.watch.is_some() && save.name.is_none())
             || prepared.outcome.id != prepared.request.id

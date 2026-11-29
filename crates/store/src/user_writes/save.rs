@@ -106,11 +106,8 @@ pub(super) fn apply(
     {
         return Err(Reason::WatchDuration { text: hold.clone() }.into());
     }
-    crate::selection::decode_kept_body(&request.id, &save.rows_json)?;
-    let body: serde_json::Value = serde_json::from_str(&save.rows_json)?;
-    let rows = body["rows"]
-        .as_array()
-        .ok_or(Reason::KeptRowsMissing {})?
+    let rows = crate::selection::decode_kept_body(&request.id, &save.rows_json)?
+        .rows
         .len() as u64;
     let mut statements = Vec::new();
     let mut saved_part = None;

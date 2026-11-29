@@ -777,9 +777,8 @@ impl Reader<'_> {
         Ok(crate::query::lower(plan, &options)?)
     }
 }
-/// The kept results with these ids, through the one kept-column decoder that
-/// pinned readers and the writer share; an id with no stored result is
-/// absent from the map.
+/// The saved results with these ids, read from their stored columns; an id
+/// with no stored result is absent from the map.
 pub(crate) fn kept_results_named<'a>(
     conn: &rusqlite::Connection,
     ids: impl IntoIterator<Item = &'a str>,
@@ -789,26 +788,46 @@ pub(crate) fn kept_results_named<'a>(
         return Ok(BTreeMap::new());
     }
     let mut statement = conn.prepare_cached(
-        "SELECT id,rows_json FROM authored.saved_result WHERE id IN (SELECT value FROM json_each(?1))",
+        "SELECT id,unit,shape,columns_json,match_columns_json,output_json,row_identity
+         FROM authored.saved_result WHERE id IN (SELECT value FROM json_each(?1))",
     )?;
     let mut rows = statement.query([serde_json::to_string(&ids)?])?;
     let mut values = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let body: String = row.get(1)?;
-        // A body that does not decode is refused at write; read back, the
-        // reader reports it as stored data.
-        let kept = decode_kept_body(&id, &body).map_err(|error| match error {
-            StoreError::Refused(reason) => StoreError::stored_data(reason),
-            error => error,
-        })?;
+        // A column that does not decode was refused at write; read back,
+        // the reader reports it as stored data.
+        let damaged = |field: &str, error: &dyn std::fmt::Display| {
+            StoreError::stored_data(format!("saved result {id}: {field}: {error}"))
+        };
+        let shape: Option<String> = row.get(2)?;
+        let shape = shape
+            .map(|shape| serde_json::from_value(serde_json::Value::String(shape)))
+            .transpose()
+            .map_err(|error| damaged("shape", &error))?;
+        let json = |column: usize, field: &str| -> crate::Result<String> {
+            Ok(row
+                .get::<_, String>(column)
+                .map_err(|error| damaged(field, &error))?)
+        };
+        let kept = polylogue_query::Kept {
+            unit: row.get(1)?,
+            shape,
+            columns: serde_json::from_str(&json(3, "columns_json")?)
+                .map_err(|error| damaged("columns_json", &error))?,
+            match_columns: serde_json::from_str(&json(4, "match_columns_json")?)
+                .map_err(|error| damaged("match_columns_json", &error))?,
+            output_metadata: serde_json::from_str(&json(5, "output_json")?)
+                .map_err(|error| damaged("output_json", &error))?,
+            row_identity: row.get(6)?,
+        };
         values.insert(id, kept);
     }
     Ok(values)
 }
 
-/// The parts of a kept body that preparation reads; its rows are skipped
-/// without being decoded.
+/// The parts of a reply body a saved result stores; each row is kept as the
+/// exact JSON text the reply held.
 #[derive(serde::Deserialize)]
 struct KeptBody<'a> {
     #[serde(borrow)]
@@ -819,16 +838,41 @@ struct KeptBody<'a> {
     match_columns: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow)]
     shape: Option<&'a serde_json::value::RawValue>,
-    #[serde(borrow)]
+    #[serde(borrow, default)]
+    rows: Option<Vec<&'a serde_json::value::RawValue>>,
+    #[serde(borrow, default)]
+    matches: Option<Vec<&'a serde_json::value::RawValue>>,
+    #[serde(borrow, default)]
     identities: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow)]
     output_metadata: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    incomplete: Option<&'a serde_json::value::RawValue>,
 }
 
-/// The one decoder of a kept result's stored body (`rows_json`), shared by
-/// the writers, which refuse a body it cannot read, and every later
-/// preparation, which reads the body back.
-pub(crate) fn decode_kept_body(id: &str, body: &str) -> crate::Result<polylogue_query::Kept> {
+/// One stored row of a saved result: its unit row's identity, when the
+/// result keeps one, and its values, both as JSON text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SavedRow {
+    pub(crate) identity: Option<String>,
+    pub(crate) values: String,
+}
+
+/// A reply body taken apart into what `saved_result` and
+/// `saved_result_row` store.
+#[derive(Debug)]
+pub(crate) struct SavedParts {
+    pub(crate) kept: polylogue_query::Kept,
+    pub(crate) rows: Vec<SavedRow>,
+    pub(crate) matches: Vec<SavedRow>,
+    /// What the reply said it was missing, JSON (`[]` when complete).
+    pub(crate) coverage: String,
+}
+
+/// The one decoder of a saved result's reply body (`Save.rows_json`), shared
+/// by the writers, which refuse a body it cannot read and store the parts it
+/// returns, and by every check of a recorded Save.
+pub(crate) fn decode_kept_body(id: &str, body: &str) -> crate::Result<SavedParts> {
     let damaged = |field: &str, message: &dyn std::fmt::Display| {
         StoreError::from(polylogue_model::Reason::BadKeptResult {
             id: id.to_owned(),
@@ -862,20 +906,60 @@ pub(crate) fn decode_kept_body(id: &str, body: &str) -> crate::Result<polylogue_
         .unwrap_or_default();
     let shape: Option<polylogue_query::Shape> =
         part(parts.shape).map_err(|error| damaged("shape", &error))?;
-    let row_identity = matches!(shape, Some(polylogue_query::Shape::Rows))
-        && parts
-            .identities
-            .is_some_and(|identities| identities.get().starts_with('['));
+    let rows = parts
+        .rows
+        .ok_or(polylogue_model::Reason::KeptRowsMissing {})?;
+    let identities: Option<Vec<&serde_json::value::RawValue>> = match parts.identities {
+        Some(identities) if identities.get().starts_with('[') => Some(
+            serde_json::from_str(identities.get())
+                .map_err(|error| damaged("identities", &error))?,
+        ),
+        _ => None,
+    };
+    let row_identity = matches!(shape, Some(polylogue_query::Shape::Rows)) && identities.is_some();
+    let identities = identities.filter(|_| row_identity);
+    if let Some(identities) = &identities
+        && identities.len() != rows.len()
+    {
+        return Err(damaged(
+            "identities",
+            &format_args!("{} identities for {} rows", identities.len(), rows.len()),
+        ));
+    }
     let output_metadata = part(parts.output_metadata)
         .map_err(|error| damaged("output_metadata", &error))?
         .unwrap_or_default();
-    Ok(polylogue_query::Kept {
-        output_metadata,
-        shape,
-        row_identity,
-        unit,
-        columns,
-        match_columns,
+    let coverage = parts
+        .incomplete
+        .map_or_else(|| "[]".to_owned(), |value| value.get().to_owned());
+    let stored = |row: &serde_json::value::RawValue,
+                  identity: Option<&serde_json::value::RawValue>| {
+        SavedRow {
+            identity: identity.map(|identity| identity.get().to_owned()),
+            values: row.get().to_owned(),
+        }
+    };
+    Ok(SavedParts {
+        rows: rows
+            .iter()
+            .enumerate()
+            .map(|(n, row)| stored(row, identities.as_ref().map(|all| all[n])))
+            .collect(),
+        matches: parts
+            .matches
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| stored(row, None))
+            .collect(),
+        coverage,
+        kept: polylogue_query::Kept {
+            output_metadata,
+            shape,
+            row_identity,
+            unit,
+            columns,
+            match_columns,
+        },
     })
 }
 struct VisitGuard<'a> {
