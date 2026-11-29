@@ -1027,10 +1027,10 @@ fn occurrences_are_stored_once_and_read_back_whole() {
     }
 }
 
-/// A live append writes shape and type rows only for the paths its records
-/// held; the parse's other paths keep their rows untouched.
+/// A live append writes its chain's packed shapes once, whatever paths its
+/// records held, and the parse's other paths keep their counts.
 #[test]
-fn live_append_writes_only_observed_paths() {
+fn live_append_writes_one_packed_row() {
     let mut conn = database();
     store(
         &mut conn,
@@ -1048,13 +1048,9 @@ fn live_append_writes_only_observed_paths() {
         ),
     );
     conn.execute_batch(
-        "CREATE TEMP TABLE written(path TEXT NOT NULL);
-         CREATE TEMP TRIGGER shape_insert AFTER INSERT ON main.field_shape BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER shape_update AFTER UPDATE ON main.field_shape BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER shape_delete AFTER DELETE ON main.field_shape BEGIN INSERT INTO written VALUES (old.path); END;
-         CREATE TEMP TRIGGER type_insert AFTER INSERT ON main.field_shape_type BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER type_update AFTER UPDATE ON main.field_shape_type BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER type_delete AFTER DELETE ON main.field_shape_type BEGIN INSERT INTO written VALUES (old.path); END;",
+        "CREATE TEMP TABLE written(input_pk INTEGER NOT NULL);
+         CREATE TEMP TRIGGER shapes_written AFTER UPDATE OF shapes ON main.field_shape_parse
+         BEGIN INSERT INTO written VALUES (new.input_pk); END;",
     )
     .unwrap();
     store(
@@ -1067,17 +1063,10 @@ fn live_append_writes_only_observed_paths() {
             vec![root(), shape("/a", "string", &["string"])],
         ),
     );
-    let written: std::collections::BTreeSet<String> = conn
-        .prepare("SELECT path FROM written")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
+    let written: i64 = conn
+        .query_row("SELECT count(*) FROM written", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(
-        written,
-        std::collections::BTreeSet::from(["".to_owned(), "/a".to_owned()])
-    );
+    assert_eq!(written, 1);
     let report = read(&conn, Scope::current(None)).unwrap();
     assert_eq!(at(&report, "/a").types["string"].count, 2);
     assert_eq!(at(&report, "/b").types["number"].count, 1);
