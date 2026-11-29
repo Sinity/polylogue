@@ -1,0 +1,17 @@
+{
+  "sessions": [
+    {
+      "id": "hermes:s0@profile-sample",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "hermes:s0@profile-sample:platform:sample1",
+          "role": "user",
+          "at": null,
+          "parent": null,
+          "text": "open the sample file"
+        }
+      ]
+    }
+  ]
+}

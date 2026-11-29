@@ -34,6 +34,39 @@ fn empty_prompts_are_never_paired() {
     assert!(paired(&turns(&[""]), &turns(&[""])).is_empty());
 }
 
+#[test]
+fn hermes_leaves_repeated_or_different_messages_unpaired() {
+    fn readings(messages: &[(&str, &[(&'static str, i64)])]) -> Vec<Reading> {
+        messages
+            .iter()
+            .enumerate()
+            .map(|(i, (role, pieces))| Reading {
+                pk: i as i64,
+                id: i.to_string(),
+                text: Some(TextMessage {
+                    role: role.to_string(),
+                    pieces: pieces.to_vec(),
+                }),
+            })
+            .collect()
+    }
+    let db = readings(&[
+        ("user", &[("text", 1)]),
+        ("user", &[("text", 8)]),
+        ("user", &[("text", 8)]),
+        ("assistant", &[("thinking", 2), ("text", 3)]),
+        ("assistant", &[("text", 4)]),
+    ]);
+    let snapshot = readings(&[
+        ("user", &[("text", 1)]),
+        ("user", &[("text", 8)]),
+        ("assistant", &[("text", 3), ("thinking", 2)]),
+        ("assistant", &[("text", 4)]),
+        ("user", &[("text", 9)]),
+    ]);
+    assert_eq!(hermes_pairs(&snapshot, &db), [(0, 0), (3, 4)]);
+}
+
 /// SQLite page reads, rather than preparation callbacks or elapsed time.
 #[allow(unsafe_code)]
 fn page_reads(conn: &Connection) -> i32 {
