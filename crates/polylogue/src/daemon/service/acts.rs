@@ -242,8 +242,8 @@ pub(crate) fn role(d: &Daemon, invocation: &Invocation, name: &str) -> Result<Ro
     Ok(Role {
         name: name.to_owned(),
         annotation: annotation.fact.id.clone(),
-        instructions: role.fields.instructions.clone(),
-        harness: role.fields.harness.as_str().to_owned(),
+        instructions: role.instructions.clone(),
+        harness: role.harness.as_str().to_owned(),
     })
 }
 

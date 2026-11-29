@@ -472,7 +472,7 @@ fn structured_annotations_remain_readable_with_unavailable_text_and_not_applicab
         };
         let record = reader.annotation(&pinned).unwrap().unwrap();
         assert!(
-            matches!(record.fact.validate().unwrap(),values::Value::Setting(value) if value.fields.value==polylogue_model::settings::Value::Boolean(true))
+            matches!(record.fact.validate().unwrap(),values::Value::Setting(value) if value.value==polylogue_model::settings::Value::Boolean(true))
         );
         let reference = Reference::Annotation(pinned);
         assert!(matches!(

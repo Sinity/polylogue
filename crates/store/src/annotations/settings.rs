@@ -48,9 +48,9 @@ fn candidates(
                     "a setting annotation has another value shape",
                 ));
             };
-            if value.fields.machine.as_deref() == target {
+            if value.machine.as_deref() == target {
                 matched = true;
-                candidates.push((reference.clone(), row.fact, value.fields.value));
+                candidates.push((reference.clone(), row.fact, value.value));
             }
         }
         if matched && heads.len() > 1 {
@@ -191,7 +191,7 @@ impl crate::Reader<'_> {
             };
             // A record's machine says who wrote it; the value's machine is
             // the host the setting applies to, including remote writes.
-            if value.fields.machine != target {
+            if value.machine != target {
                 continue;
             }
             let revision = RevisionReference::exact(annotation.fact.root.clone(), id.clone());
@@ -206,7 +206,7 @@ impl crate::Reader<'_> {
                     via: annotation.fact.via,
                     at: annotation.fact.created_at,
                 },
-                value: value.fields.value,
+                value: value.value,
                 current: state.is_current(),
                 withdrawn: state.standing
                     == crate::annotations::current_revisions::Standing::Withdrawn,

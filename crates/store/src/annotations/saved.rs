@@ -111,7 +111,7 @@ pub(crate) fn saved_definition(
         name,
         CurrentSavedDefinition {
             reference: RevisionReference::exact(fact.root.clone(), fact.id.clone()),
-            value: value.fields,
+            value: *value,
             conflicts: conflicts.to_vec(),
         },
     )))

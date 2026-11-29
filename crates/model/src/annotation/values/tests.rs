@@ -10,11 +10,11 @@ fn saved_denominator_is_a_query_hash_not_a_name() {
             Some(&value)
         )
         .unwrap(),
-        Value::SavedQuery(Box::new(Structured::plain(SavedQuery {
+        Value::SavedQuery(Box::new(SavedQuery {
             text: "sessions".into(),
             hash: BlobHash([2; 32]),
             denominator: Some(format!("query:{}", BlobHash([3; 32]))),
-        })))
+        }))
     );
     value["denominator"] = "query:population".into();
     assert_eq!(
@@ -592,11 +592,11 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
         to: vec![],
         enabled: true,
     };
-    let page_value = Value::Page(Box::new(Structured::plain(Page {
+    let page_value = Value::Page(Box::new(Page {
         title: "Project".into(),
         layout: Layout::Linear,
         template: None,
-    })));
+    }));
     let reference = |text| Reference::parse(text).unwrap();
     for kind in K::ALL {
         let (_, key, value) = cases
@@ -604,10 +604,10 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             .find(|(candidate, _, _)| candidate == kind)
             .unwrap_or_else(|| panic!("missing value for {kind:?}"));
         let expected = match kind {
-            K::Tag => Value::Tag(Box::new(Structured::plain(Tag {
+            K::Tag => Value::Tag(Box::new(Tag {
                 value: Some(serde_json::json!("indexed")),
                 confidence: Some(Probability(number("0.8"))),
-            }))),
+            })),
             K::Highlight | K::Member | K::Withdrawal => Value::Absent,
             K::Hidden => Value::Text("duplicate".into()),
             K::Note
@@ -623,24 +623,24 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             }
             K::Decision => Value::Decision(Box::new(DecisionValue::Text("authored text".into()))),
             K::Outcome => Value::Outcome(Outcome::Partial),
-            K::Forecast => Value::Forecast(Box::new(Structured::plain(Forecast {
+            K::Forecast => Value::Forecast(Box::new(Forecast {
                 probability: Probability(number("0.5")),
                 horizon: Timestamp::parse_rfc3339("2026-11-01T12:00:00Z").unwrap(),
                 resolves_by: "the published result".into(),
-            }))),
-            K::Judgment => Value::Judgment(Box::new(Structured::plain(Judgment {
+            })),
+            K::Judgment => Value::Judgment(Box::new(Judgment {
                 reason: Some("supported".into()),
                 blind: Some(Blind {
                     order: 3,
                     hidden: vec!["author".into(), "model".into()],
                     seed: Some("sample-a".into()),
                 }),
-            }))),
-            K::Comparison => Value::Comparison(Box::new(Structured::plain(Comparison {
+            })),
+            K::Comparison => Value::Comparison(Box::new(Comparison {
                 verdict: Verdict::Tie,
                 rubric: None,
-            }))),
-            K::Rubric => Value::Rubric(Box::new(Structured::plain(Rubric {
+            })),
+            K::Rubric => Value::Rubric(Box::new(Rubric {
                 instructions: "Assess clarity".into(),
                 unit_query: "messages".into(),
                 fields: vec![Field {
@@ -655,18 +655,18 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                 abstain: true,
                 confidence: false,
                 rationale: None,
-            }))),
-            K::Pass => Value::Pass(Box::new(Structured::plain(Pass {
+            })),
+            K::Pass => Value::Pass(Box::new(Pass {
                 rubric: Some(reference("annotation:rubric@revision")),
                 population: Some(reference("result:population")),
                 counts: BTreeMap::from([("covered".into(), 2)]),
-            }))),
-            K::RubricValue => Value::RubricValue(Box::new(Structured::plain(RubricValue {
+            })),
+            K::RubricValue => Value::RubricValue(Box::new(RubricValue {
                 value: Json::Bool(true),
                 confidence: None,
                 rationale: None,
-            }))),
-            K::Method => Value::Method(Box::new(Structured::plain(Method {
+            })),
+            K::Method => Value::Method(Box::new(Method {
                 inputs: vec!["archive".into()],
                 conditions: vec![Condition {
                     name: "ready".into(),
@@ -678,15 +678,15 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                 steps: vec!["inspect".into()],
                 expected: "evidence".into(),
                 stop: vec!["source unavailable".into()],
-            }))),
-            K::SavedQuery => Value::SavedQuery(Box::new(Structured::plain(SavedQuery {
+            })),
+            K::SavedQuery => Value::SavedQuery(Box::new(SavedQuery {
                 text: "messages".into(),
                 hash: BlobHash([2; 32]),
                 denominator: None,
-            }))),
-            K::Signal => Value::Signal(Box::new(Structured::plain(rule.clone()))),
+            })),
+            K::Signal => Value::Signal(Box::new(rule.clone())),
             K::Page => page_value.clone(),
-            K::Slot => Value::Slot(Box::new(Structured::plain(Slot {
+            K::Slot => Value::Slot(Box::new(Slot {
                 section: "Evidence".into(),
                 position: number("0.5"),
                 mode: SlotMode::Follow,
@@ -697,29 +697,29 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                 y: None,
                 w: None,
                 h: None,
-            }))),
-            K::Role => Value::Role(Box::new(Structured::plain(Role {
+            })),
+            K::Role => Value::Role(Box::new(Role {
                 instructions: "Review the evidence".into(),
                 harness: Origin::new("codex").unwrap(),
-            }))),
-            K::Message => Value::Message(Box::new(Structured::plain(SentMessage {
+            })),
+            K::Message => Value::Message(Box::new(SentMessage {
                 text: "Please review".into(),
                 subject: Some(reference("annotation:claim@revision")),
                 reply_to: Some(ReplyTo {
                     page: reference("page:project"),
                     section: "Discussion".into(),
                 }),
-            }))),
-            K::Setting => Value::Setting(Box::new(Structured::plain(Setting {
+            })),
+            K::Setting => Value::Setting(Box::new(Setting {
                 machine: None,
                 value: crate::settings::Value::Boolean(true),
-            }))),
-            K::Seen => Value::Seen(Box::new(Structured::plain(Seen {
+            })),
+            K::Seen => Value::Seen(Box::new(Seen {
                 position: SeenPosition {
                     item: Some("message:codex:item".into()),
                     at: "generation:2:3:4:5".into(),
                 },
-            }))),
+            })),
         };
         assert_eq!(
             decode(*kind, *key, value.as_ref()),
@@ -735,14 +735,14 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
         assert!(decode(*kind, *key, Some(&with_author)).is_err(), "{kind:?}");
         let without_value = match kind {
             K::Highlight | K::Member | K::Hidden | K::Withdrawal => Ok(Value::Absent),
-            K::Tag => Ok(Value::Tag(Box::new(Structured::plain(Tag {
+            K::Tag => Ok(Value::Tag(Box::new(Tag {
                 value: None,
                 confidence: None,
-            })))),
-            K::Judgment => Ok(Value::Judgment(Box::new(Structured::plain(Judgment {
+            }))),
+            K::Judgment => Ok(Value::Judgment(Box::new(Judgment {
                 reason: None,
                 blind: None,
-            })))),
+            }))),
             _ => Err(ShapeError {
                 kind: kind.as_str().into(),
                 message: "value is required".into(),
@@ -763,10 +763,10 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
     );
     assert_eq!(
         decode(K::Judgment, Some("accepted"), None),
-        Ok(Value::Judgment(Box::new(Structured::plain(Judgment {
+        Ok(Value::Judgment(Box::new(Judgment {
             reason: None,
             blind: None
-        }))))
+        })))
     );
     let mut page = serde_json::json!({"title":"Project","layout":"linear"});
     assert_eq!(
@@ -783,7 +783,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
     let signal = serde_json::json!({"name":"changed","query":"saved:recent"});
     assert_eq!(
         decode(K::Signal, Some("changed"), Some(&signal)),
-        Ok(Value::Signal(Box::new(Structured::plain(rule))))
+        Ok(Value::Signal(Box::new(rule)))
     );
     assert_eq!(
         decode(K::Signal, Some("different"), Some(&signal))
@@ -813,11 +813,11 @@ fn checked_claims_and_experiment_assignments_keep_their_declared_shapes() {
         implies: "the source is absent".into(),
     };
     let claim_value = |check, outcomes| {
-        Value::Claim(Box::new(ClaimValue::Detail(Structured::plain(Claim {
+        Value::Claim(Box::new(ClaimValue::Detail(Claim {
             text: "There is evidence".into(),
             check,
             outcomes,
-        }))))
+        })))
     };
     let mut claim = serde_json::json!({"text":"There is evidence","check":{"query":"messages","expect":"count >= 2"},"outcomes":[{"observation":"no rows","implies":"the source is absent"}]});
     assert_eq!(
@@ -905,12 +905,12 @@ fn checked_claims_and_experiment_assignments_keep_their_declared_shapes() {
     assert_eq!(
         decode(K::Decision, None, Some(&assignment)),
         Ok(Value::Decision(Box::new(DecisionValue::Assignment(
-            Structured::plain(Assignment {
+            Assignment {
                 units: Reference::parse("result:population").unwrap(),
                 arms: vec!["baseline".into(), "changed".into()],
                 method: "seeded:sample-a".into(),
                 assignment: BTreeMap::from([("message:codex:m".into(), "baseline".into())]),
-            })
+            }
         ))))
     );
     let mut invalid = assignment;
@@ -943,22 +943,22 @@ fn seen_values_require_a_reference_and_a_valid_read_position() {
     let valid = serde_json::json!({"position":{"item":item,"at":position}});
     assert_eq!(
         decode(AnnotationKind::Seen, Some(target), Some(&valid)),
-        Ok(Value::Seen(Box::new(Structured::plain(Seen {
+        Ok(Value::Seen(Box::new(Seen {
             position: SeenPosition {
                 item: Some(item.into()),
                 at: position.into()
             },
-        }))))
+        })))
     );
     let without_item = serde_json::json!({"position":{"item":null,"at":position}});
     assert_eq!(
         decode(AnnotationKind::Seen, Some(target), Some(&without_item)),
-        Ok(Value::Seen(Box::new(Structured::plain(Seen {
+        Ok(Value::Seen(Box::new(Seen {
             position: SeenPosition {
                 item: None,
                 at: position.into()
             },
-        }))))
+        })))
     );
     let bad_position = "seen position needs INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES";
     for (invalid, expected) in [

@@ -394,12 +394,11 @@ impl AnnotationFact {
         if let values::Value::Setting(setting) = &value {
             let key = self.key.as_deref().expect("setting key checked by policy");
             setting
-                .fields
                 .value
                 .validate_for(key, crate::settings::SettingMode::Standalone)?;
             // A stored host target is already resolved; the writing
             // machine never stands in for it.
-            crate::settings::target_machine(key, setting.fields.machine.as_deref(), "")?;
+            crate::settings::target_machine(key, setting.machine.as_deref(), "")?;
         }
         Ok(value)
     }

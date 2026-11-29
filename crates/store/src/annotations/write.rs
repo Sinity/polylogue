@@ -64,8 +64,8 @@ fn validate_value(
         problem: error.to_string(),
     })?;
     if let values::Value::Setting(setting) = &mut value {
-        setting.fields = setting
-            .fields
+        **setting = setting
+            .as_ref()
             .clone()
             .resolve(
                 statement.key.as_deref().expect("setting key checked"),
@@ -77,7 +77,7 @@ fn validate_value(
     }
     if let values::Value::SavedQuery(value) = &value {
         saved(SavedInput::Stored {
-            value: &value.fields,
+            value: &value,
             changed: live_value,
         })?;
     }
@@ -111,24 +111,23 @@ fn validate_value(
             part: part.into(),
         };
         if key == "abstain" {
-            if !rubric.fields.abstain || !annotation.fields.value.is_string() {
+            if !rubric.abstain || !annotation.value.is_string() {
                 return Err(refused("an abstention without an allowed text reason").into());
             }
         } else {
             let field = rubric
                 .fields
-                .fields
                 .iter()
                 .find(|field| field.name == key)
                 .ok_or_else(|| refused("this field"))?;
-            if !field.allows(&annotation.fields.value) {
+            if !field.allows(&annotation.value) {
                 return Err(refused("this value").into());
             }
         }
-        if annotation.fields.confidence.is_some() && !rubric.fields.confidence {
+        if annotation.confidence.is_some() && !rubric.confidence {
             return Err(refused("a confidence").into());
         }
-        if annotation.fields.rationale.is_some() && rubric.fields.rationale == Some(false) {
+        if annotation.rationale.is_some() && rubric.rationale == Some(false) {
             return Err(refused("a rationale").into());
         }
         let mut pass_found = false;
@@ -148,7 +147,7 @@ fn validate_value(
                     "a pass annotation holds another value kind",
                 ));
             };
-            if pass.fields.rubric.as_ref() != Some(&reference) {
+            if pass.rubric.as_ref() != Some(&reference) {
                 return Err(Reason::PassForAnotherRubric {}.into());
             }
             pass_found = true;

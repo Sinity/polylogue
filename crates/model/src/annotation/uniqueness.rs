@@ -58,8 +58,7 @@ pub fn unique<'a>(
                 let values::Value::Tag(tag) = value else {
                     return Err(Error::Shape);
                 };
-                tag.fields
-                    .value
+                tag.value
                     .as_ref()
                     .map_or(Part::Absent, |value| Part::One(values::canonical(value)))
             }
@@ -77,15 +76,11 @@ pub fn unique<'a>(
                 };
                 let name = key.expect("a setting's key is checked by its kind");
                 if crate::settings::declaration(name)?.scope == crate::settings::Scope::Host
-                    && setting.fields.machine.is_none()
+                    && setting.machine.is_none()
                 {
                     return Err(Error::SettingTarget);
                 }
-                setting
-                    .fields
-                    .machine
-                    .clone()
-                    .map_or(Part::Absent, Part::One)
+                setting.machine.clone().map_or(Part::Absent, Part::One)
             }
             other => return Err(Error::Component(other)),
         });

@@ -16,12 +16,12 @@ fn marks(conn: &Connection, author: &str, targets: &[String]) -> Result<Vec<Seen
     while let Some(row) = rows.next()? {
         let target: String = row.get(0)?;
         let raw: String = row.get(1)?;
-        let value: values::Structured<values::Seen> = serde_json::from_str(&raw)?;
-        let at = ReadPosition::parse(&value.fields.position.at)
+        let value: values::Seen = serde_json::from_str(&raw)?;
+        let at = ReadPosition::parse(&value.position.at)
             .ok_or_else(|| StoreError::stored(1, "invalid seen change position"))?;
         result.push(SeenMark {
             target,
-            item: value.fields.position.item,
+            item: value.position.item,
             at,
         });
     }

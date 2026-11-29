@@ -34,13 +34,10 @@ fn definition(
     else {
         return Err("signal annotation has another value shape".into());
     };
-    value
-        .fields
-        .validate(configuration)
-        .map_err(|e| e.to_string())?;
+    value.validate(configuration).map_err(|e| e.to_string())?;
     Ok(Definition {
         family: annotation.fact.root.clone(),
-        rule: value.fields,
+        rule: *value,
     })
 }
 
