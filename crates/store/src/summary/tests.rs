@@ -1125,3 +1125,55 @@ fn a_run_from_the_first_row_keeps_states_flat_in_the_rows() {
     assert!(late <= early + 64, "a state of {early} bytes became {late}");
     assert_eq!(run.output.links.unwrap().commits().len(), 100);
 }
+
+/// A long session keeps few saved fold states, and no large end state: a
+/// state can grow with the session (here the time of 2,800 distinct shell
+/// pipelines), so states are kept at every 512th row only near the end and
+/// at doubling distances before it, and an end state over 64 KB is left for
+/// the next run to recompute from the last kept one.
+#[test]
+fn a_long_session_keeps_few_fold_states_and_no_large_end_state() {
+    let mut w = WriterArchive::new();
+    let mut messages = Vec::new();
+    for n in 0..2_800u32 {
+        messages.extend(bash(
+            "long",
+            n,
+            1_000 + i64::from(n) * 20,
+            &format!("cat file{n} | wc -l"),
+            true,
+            "1",
+        ));
+    }
+    w.write("long", messages);
+    let states: Vec<(u64, u64)> = w
+        .rows("SELECT rows, length(state) AS bytes FROM summary_resume ORDER BY rows")
+        .iter()
+        .map(|row| {
+            (
+                row["rows"].as_u64().unwrap(),
+                row["bytes"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let rows = 5_600;
+    let every = super::fold::EVERY;
+    // The end state is larger than the limit and was not kept.
+    let largest = states.iter().map(|&(_, bytes)| bytes).max().unwrap();
+    assert!(
+        largest > 64 << 10,
+        "the fixture's states are large: {largest}"
+    );
+    let last = states.last().unwrap().0;
+    assert!(last < rows && last % every == 0, "{states:?}");
+    // Every 512th state within the last 4,096 rows, powers of two before.
+    for &(kept, _) in &states {
+        assert_eq!(kept % every, 0, "{states:?}");
+        let multiple = kept / every;
+        assert!(
+            kept + 4_096 >= last || multiple.is_power_of_two(),
+            "{states:?}"
+        );
+    }
+    assert!(states.len() <= 12, "{states:?}");
+}

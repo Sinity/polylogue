@@ -34,6 +34,20 @@ pub(crate) const EVERY: u64 = 512;
 /// call) starts from one of them.
 const LATEST_KEPT: i64 = 4;
 
+/// Rows at the end of a session within which every [`EVERY`]th state is
+/// kept. Before them a session keeps only the states at [`EVERY`] times a
+/// power of two, so its states number about log2(rows / EVERY) plus eight
+/// and do not grow with it: a state can itself grow with the session (the
+/// span fold's time per tool key), and keeping one at every 512th row of a
+/// 39,185-message session stored 95 MB (applied/write-path.md). A change
+/// before the window, which is rare, reads at most half the rows before it.
+const DENSE_ROWS: i64 = 4_096;
+
+/// A run's end state larger than this is not kept: the next run resumes
+/// from the last [`EVERY`]th state and reads at most [`EVERY`] rows again,
+/// instead of every append to a long session writing a state of a megabyte.
+const END_STATE_LIMIT: usize = 64 << 10;
+
 /// A row's place in its session's order, as stored bytes: the row's
 /// `session_order`, 0 for a message or 1 for an event, and its ID. No
 /// order is a prefix of another, so nothing separates them. The empty key comes before every row and `FF` after every row.
@@ -440,11 +454,14 @@ impl Run<'_> {
         if let Some(last) = last
             && kept.last().is_none_or(|k| k.after != last)
         {
-            kept.push(Kept {
-                after: last,
-                rows,
-                state: rest(&mut states)?,
-            });
+            let state = rest(&mut states)?;
+            if state.len() <= END_STATE_LIMIT {
+                kept.push(Kept {
+                    after: last,
+                    rows,
+                    state,
+                });
+            }
         }
         each_fold!(states, state, F::end(state, &cx, &mut output)?);
         Ok(Ok(Folded {
@@ -464,8 +481,9 @@ fn rest(states: &mut States) -> Result<Vec<u8>> {
 }
 
 /// Stores a run's states: those after its start are replaced by the ones
-/// it kept; of the rest, the latest few and those at every [`EVERY`]th
-/// row stay.
+/// it kept; of the rest, the latest few, those at every [`EVERY`]th row
+/// within the last [`DENSE_ROWS`], and those at [`EVERY`] times a power of
+/// two before them stay.
 pub(crate) fn keep(tx: &Connection, session_pk: i64, after: &Key, kept: &[Kept]) -> Result<()> {
     tx.prepare_cached("DELETE FROM summary_resume WHERE session_pk = ?1 AND after > ?2")?
         .execute(params![session_pk, after.0])?;
@@ -481,11 +499,14 @@ pub(crate) fn keep(tx: &Connection, session_pk: i64, after: &Key, kept: &[Kept])
         ])?;
     }
     tx.prepare_cached(
-        "DELETE FROM summary_resume WHERE session_pk = ?1 AND rows % ?2 <> 0
+        "DELETE FROM summary_resume WHERE session_pk = ?1
            AND after NOT IN (SELECT after FROM summary_resume WHERE session_pk = ?1
-                             ORDER BY after DESC LIMIT ?3)",
+                             ORDER BY after DESC LIMIT ?3)
+           AND (rows % ?2 <> 0
+                OR (rows < (SELECT max(rows) FROM summary_resume WHERE session_pk = ?1) - ?4
+                    AND ((rows / ?2) & ((rows / ?2) - 1)) <> 0))",
     )?
-    .execute(params![session_pk, EVERY as i64, LATEST_KEPT])?;
+    .execute(params![session_pk, EVERY as i64, LATEST_KEPT, DENSE_ROWS])?;
     Ok(())
 }
 
