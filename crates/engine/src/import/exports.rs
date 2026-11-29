@@ -232,6 +232,10 @@ pub(crate) fn deliver_export(
     blobs: &Arc<polylogue_store::blobs::Blobs>,
     writer: &polylogue_store::WriterSender,
 ) -> Result<ExportRead, EngineError> {
+    let stage = polylogue_store::activity::StageHandle::start("parsing an export")
+        .unit(polylogue_store::activity::Unit::Bytes);
+    stage.subject(plan.path.display().to_string());
+    stage.total(plan.size);
     let mut pending = ExportBatch::default();
     let mut read = parse_export(plan, parser, blobs, |mut item| {
         for blob in std::mem::take(&mut item.output.blobs) {
@@ -244,6 +248,7 @@ pub(crate) fn deliver_export(
         }
         let done = item.done;
         pending.bytes += item.source_bytes();
+        stage.add(item.source_bytes());
         let (mut parse, cursor) = item.into_parse(plan, blobs)?;
         parse.prepare();
         pending.steps.push(parse);

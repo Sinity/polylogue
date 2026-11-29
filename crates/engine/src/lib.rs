@@ -742,6 +742,8 @@ pub struct Engine {
     watched_loaded: bool,
     /// Where the catch-up sweep of pending stored chains stands.
     catch_up: catch_up::CatchUp,
+    /// The parse workers, kept between runs ([`pool::Workers`]).
+    parse_workers: Option<pool::Workers>,
     captures: Databases,
     /// Rollout captures waiting for a parse worker, the live ones first
     /// ([`compressed::RolloutCapture`]).
@@ -809,6 +811,7 @@ impl Engine {
             reparsing: HashMap::new(),
             watched_loaded: false,
             catch_up: Default::default(),
+            parse_workers: None,
             captures: Databases::default(),
             rollout_captures: Default::default(),
             source_retries: Default::default(),

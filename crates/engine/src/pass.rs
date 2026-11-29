@@ -15,6 +15,8 @@ struct PassProgress {
     phase: &'static str,
     began: Instant,
     doing: Doing,
+    /// The running stage's record in `status.work`.
+    stage: activity::StageHandle,
     phases: Vec<(&'static str, Duration)>,
 }
 
@@ -25,6 +27,7 @@ impl PassProgress {
             phase,
             began: Instant::now(),
             doing: activity::doing(phase),
+            stage: activity::StageHandle::start(phase),
             phases: Vec::new(),
         }
     }
@@ -34,6 +37,7 @@ impl PassProgress {
             self.record(Instant::now());
             self.phase = phase;
             self.doing = activity::doing(phase);
+            self.stage = activity::StageHandle::start(phase);
         }
     }
 
@@ -807,6 +811,11 @@ impl Engine {
             progress.enter("parsing stored files");
             self.catch_up(&mut pass)?
         };
+        // Queued table-group recomputes come after live and stored input.
+        let live_waiting = live_waiting || {
+            progress.enter("recomputing index tables");
+            self.recompute_groups(&mut pass)?
+        };
         if self.yielding() || live_waiting {
             pass.capture_pending = true;
             return Ok((pass, seen));
@@ -1293,6 +1302,36 @@ impl Engine {
             read_to: parse_pos,
             source_read: None,
         }))
+    }
+
+    /// Runs steps of the index's queued table-group recomputes until none
+    /// is left, a request comes or a watched source changes; true when it
+    /// stopped for a changed source. Each step is newest first and commits
+    /// on its own, so a stop loses at most one step.
+    fn recompute_groups(&mut self, pass: &mut Pass) -> Result<bool, EngineError> {
+        const STEP_ROWS: usize = 2_000;
+        let mut stage: Option<polylogue_store::activity::StageHandle> = None;
+        loop {
+            if self.archive.stop().is_cancelled() || self.poll_request() {
+                pass.capture_pending = true;
+                return Ok(false);
+            }
+            let Some(step) = self.writer.recompute_step(STEP_ROWS)? else {
+                return Ok(false);
+            };
+            let stage = stage.get_or_insert_with(|| {
+                polylogue_store::activity::StageHandle::start(format!("recomputing {}", step.group))
+                    .newest_first()
+            });
+            stage.set_done(step.done);
+            if let Some(total) = step.total {
+                stage.total(total);
+            }
+            if self.source_changes_waiting() {
+                pass.capture_pending = true;
+                return Ok(true);
+            }
+        }
     }
 
     /// Reconcile notifications or a missed-event backstop between stored pages.
@@ -1820,23 +1859,10 @@ impl Engine {
             return Err(EngineError::internal("a replacement needs a stored chain"));
         }
         let mut active_chains = HashMap::<u64, PathBuf>::new();
+        let workers = self.parse_workers()?;
         let result = (|| {
-            let (done_tx, done_rx) = channel();
-            let pool = Pool::start(
-                self.config.workers,
-                self.config.bytes_in_flight,
-                self.writer.sender(),
-                Arc::clone(&self.blobs),
-                self.archive.clone(),
-                done_tx,
-                pool::ChainSettings {
-                    read_memory: self.config.reader_memory_per_connection()?,
-                    yielding: self.requests.as_ref().map_or_else(
-                        || Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                        |requests| Arc::clone(&requests.yielding),
-                    ),
-                },
-            );
+            let pool = &workers.pool;
+            let done_rx = &workers.done;
             // Plans wait here and enter the pool a few at a time, so live inputs
             // that arrive meanwhile can go ahead of what is still waiting.
             let mut waiting: std::collections::VecDeque<Plan> = plans.into();
@@ -2271,7 +2297,6 @@ impl Engine {
                     waiting.push_front(plan);
                 }
             }
-            drop(pool);
             pass.record_writes(self.flush_writes()?);
             for (mut plan, failure) in refused {
                 self.record_failure(&mut plan, failure, pass);
@@ -2279,10 +2304,49 @@ impl Engine {
             }
             Ok(())
         })();
+        // Workers kept after a run that drained them; a run that failed with
+        // tasks still out drops its workers, which finish them unread.
+        if result.is_ok() {
+            self.parse_workers = Some(workers);
+        }
         for path in active_chains.into_values() {
             self.finish_chain_path(&path);
         }
         result
+    }
+
+    /// The engine's parse workers, started at first use and kept between
+    /// runs. A loop answering requests shares their yield flag with them,
+    /// so workers started before it are started again.
+    fn parse_workers(&mut self) -> Result<pool::Workers, EngineError> {
+        let yielding = self.requests.as_ref().map(|requests| &requests.yielding);
+        if let Some(workers) = self.parse_workers.take()
+            && yielding.is_none_or(|flag| Arc::ptr_eq(flag, &workers.yielding))
+        {
+            return Ok(workers);
+        }
+        let yielding = yielding.map_or_else(
+            || Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::clone,
+        );
+        let (done_tx, done) = channel();
+        let pool = Pool::start(
+            self.config.workers,
+            self.config.bytes_in_flight,
+            self.writer.sender(),
+            Arc::clone(&self.blobs),
+            self.archive.clone(),
+            done_tx,
+            pool::ChainSettings {
+                read_memory: self.config.reader_memory_per_connection()?,
+                yielding: Arc::clone(&yielding),
+            },
+        );
+        Ok(pool::Workers {
+            pool,
+            done,
+            yielding,
+        })
     }
 
     fn cancel_pool(

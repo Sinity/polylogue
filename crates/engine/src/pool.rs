@@ -226,6 +226,15 @@ pub(crate) struct Shared {
     stop: polylogue_store::cancellation::Cancellation,
 }
 
+/// The engine's parse workers and the channel their results arrive on,
+/// kept for the engine's lifetime.
+pub(crate) struct Workers {
+    pub pool: Pool,
+    pub done: Receiver<Finished>,
+    /// The flag a request sets to make the workers yield.
+    pub yielding: Arc<std::sync::atomic::AtomicBool>,
+}
+
 pub struct Pool {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,

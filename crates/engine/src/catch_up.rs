@@ -92,6 +92,9 @@ impl Engine {
                 failed: false,
             });
         }
+        let stage = polylogue_store::activity::StageHandle::start("parsing stored files")
+            .unit(polylogue_store::activity::Unit::Files)
+            .newest_first();
         loop {
             if self.archive.stop().is_cancelled() || self.poll_request() {
                 return Ok(false);
@@ -104,7 +107,16 @@ impl Engine {
                 PAGE_INPUTS,
             )?;
             let errors_before = pass.errors.len();
+            let reached = page
+                .chains
+                .last()
+                .and_then(|chain| chain.observed_at)
+                .and_then(polylogue_model::Timestamp::from_unix_ms);
+            stage.add(page.chains.len() as u64);
             self.reparse_chains(page.chains, pass)?;
+            if let Some(reached) = reached {
+                stage.reached(reached);
+            }
             let failed = pass.errors[errors_before..]
                 .iter()
                 .any(|failure| failure.cause != polylogue_model::Cause::Content);
