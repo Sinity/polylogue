@@ -474,19 +474,9 @@ fn search_completion_leaves_later_rows_to_upkeep() {
         .unwrap()
         .unwrap();
     let reader = pool.reader().unwrap();
-    let matches = |reader: &crate::Reader<'_>, word| {
-        let terms = crate::search::matching_texts(crate::search::SnippetIndex::Prose, "?1");
-        reader
-            .conn()
-            .unwrap()
-            .query_row(&format!("SELECT count(*) FROM ({terms})"), [word], |row| {
-                row.get::<_, u64>(0)
-            })
-            .unwrap()
-    };
-    assert_eq!(matches(&reader, "walrus"), 1);
-    assert_eq!(matches(&reader, "recent"), 1);
-    assert_eq!(matches(&reader, "porpoise"), 0);
+    assert_eq!(search_matches(&reader, "walrus"), 1);
+    assert_eq!(search_matches(&reader, "recent"), 1);
+    assert_eq!(search_matches(&reader, "porpoise"), 0);
     assert!(reader.status(&[]).unwrap().search_pending > 0);
     assert!(commits.try_recv().is_ok_and(|change| change.content));
     drop(reader);
@@ -497,9 +487,21 @@ fn search_completion_leaves_later_rows_to_upkeep() {
 
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let reader = pool.reader().unwrap();
-    assert_eq!(matches(&reader, "porpoise"), 1);
+    assert_eq!(search_matches(&reader, "porpoise"), 1);
     assert_eq!(reader.status(&[]).unwrap().search_pending, 0);
     fault::clear();
+}
+
+#[cfg(feature = "faults")]
+fn search_matches(reader: &crate::Reader<'_>, word: &str) -> u64 {
+    let terms = crate::search::matching_texts(crate::search::SnippetIndex::Prose, "?1");
+    reader
+        .conn()
+        .unwrap()
+        .query_row(&format!("SELECT count(*) FROM ({terms})"), [word], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap()
 }
 
 #[cfg(feature = "faults")]
@@ -569,4 +571,59 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
         pool.reader().unwrap().status(&[]).unwrap().search_pending,
         0
     );
+}
+
+/// A later commit may remove text after a completion request prepared it.
+/// The earlier request can finish without restoring the superseded match or
+/// waiting for unrelated text that arrived in the later transaction.
+#[cfg(feature = "faults")]
+#[test]
+fn search_completion_does_not_resurrect_a_superseded_entry() {
+    use crate::fault::{self, Action};
+
+    let w = test_archive();
+    fault::clear();
+    let _release = ReleaseSearch;
+    fault::arm("search.read_queue", "background", Action::Fail, 0, 30);
+    w.store_reading(
+        doc_batch("changing", document("changing", "walrus", 1), true),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.writer.flush_rows().unwrap();
+
+    let (reply, finished) = sync_channel(1);
+    fault::arm("search.before_apply", "finish", Action::Hold, 0, 1);
+    w.writer.sender().0.send(Msg::FinishSearch(reply)).unwrap();
+    assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
+
+    let mut newer = doc_batch("changing", document("changing", "porpoise", 2), true);
+    newer.change = Change::Appended { from: 100 };
+    newer.parse[0].reset = false;
+    newer.parse[0].start = 100;
+    newer.parse[0].parsed_upto = 200;
+    newer.length = 200;
+    newer.parse[0].output.documents[0].offset = 120;
+    newer.parse[0].output.documents[0].end = 130;
+    w.store_reading(newer, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.flush_rows().unwrap();
+
+    fault::release();
+    finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(search_matches(&reader, "walrus"), 0);
+    assert_eq!(search_matches(&reader, "porpoise"), 0);
+    assert!(reader.status(&[]).unwrap().search_pending > 0);
+    drop(reader);
+
+    w.writer.finish_search().unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(search_matches(&reader, "walrus"), 0);
+    assert_eq!(search_matches(&reader, "porpoise"), 1);
+    assert_eq!(reader.status(&[]).unwrap().search_pending, 0);
+    fault::clear();
 }

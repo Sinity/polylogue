@@ -219,7 +219,7 @@ impl Worker {
             after,
             through,
         )?;
-        let Some((len, last)) = entries.progress() else {
+        let Some(last) = entries.last_key() else {
             if !self.queue.published.is_generation(generation) {
                 return Err(StoreError::ScopeChanged);
             }
@@ -227,11 +227,10 @@ impl Worker {
         };
         crate::fault::check("search.before_apply", kind)?;
         self.stop.check()?;
-        let applied = self
-            .queue
+        self.queue
             .ask(|reply| Msg::SearchWrite(generation.clone(), Box::new(entries), reply))?;
-        // If a row changed after this read, revisit just this range. Rows
-        // that were settled are gone; the changed row still needs applying.
-        Ok(Some(if applied == len { last } else { after }))
+        // A later commit that overtook this read leaves its queue entry
+        // for ordinary upkeep. It cannot keep the older request here.
+        Ok(Some(last))
     }
 }

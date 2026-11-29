@@ -94,11 +94,11 @@ impl SearchEntries {
         self.entries.is_empty()
     }
 
-    /// Advance a bounded scan once every entry in the batch has been applied.
-    pub(crate) fn progress(&self) -> Option<(u64, SearchKey)> {
+    /// The last key read by this batch.
+    pub(crate) fn last_key(&self) -> Option<SearchKey> {
         self.entries
             .last()
-            .map(|last| (self.entries.len() as u64, (last.text_id, last.fts_table)))
+            .map(|last| (last.text_id, last.fts_table))
     }
 }
 
