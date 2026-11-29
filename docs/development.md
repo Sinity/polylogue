@@ -69,7 +69,7 @@ A version change can schedule work across the entire archive even for a
 small append. For installation, service configuration and real-client
 acceptance, deploy the selected package and repeat the relevant client probe.
 
-Use `--watch` to rebuild on source changes and restart on success. A failed build leaves the previous daemon serving. Each checkout builds and serves one development daemon at a time from its own sources. Use `--binary PATH` instead of `--watch` to serve a prebuilt binary. Stopping the command stops the daemon, including on Ctrl-C or SIGTERM.
+Use `--watch` to subscribe to source changes before the first build and restart after a successful rebuild. The watcher skips the scratch root and build outputs. A failed build leaves the previous daemon serving. Each checkout builds and serves one development daemon at a time from its own sources. Use `--binary PATH` instead of `--watch` to serve a prebuilt binary. Stopping the command stops the daemon, including on Ctrl-C or SIGTERM.
 
 ## Measuring
 
