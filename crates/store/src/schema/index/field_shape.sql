@@ -10,6 +10,11 @@ CREATE TABLE field_shape_parse (
   origin            TEXT NOT NULL,
   active            INTEGER NOT NULL CHECK (active IN (0, 1)),
   state             TEXT NOT NULL CHECK (json_valid(state)),
+  -- Every path of every record kind the parse saw, packed in one JSON array
+  -- (wire_shapes.rs `PackedShape`): one row per chain and parser version,
+  -- written once per parse step, instead of a row per path and per type.
+  -- Read through the views `field_shape` and `field_shape_type` below.
+  shapes            TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(shapes)),
   PRIMARY KEY (input_pk, chain, parser_version)
 ) STRICT, WITHOUT ROWID;
 CREATE UNIQUE INDEX field_shape_parse_current ON field_shape_parse(input_pk, chain) WHERE active = 1;
@@ -40,43 +45,20 @@ CREATE TABLE field_shape_declaration (
 ) STRICT, WITHOUT ROWID;
 
 -- One path of one record kind in a chain's parse, with its counts and the
--- occurrences where it was first and last seen.
-CREATE TABLE field_shape (
-  input_pk          INTEGER NOT NULL,
-  chain             INTEGER NOT NULL,
-  parser_version    TEXT NOT NULL,
-  record_kind       TEXT NOT NULL,
-  path              TEXT NOT NULL,
-  table_key         TEXT NOT NULL CHECK (json_valid(table_key)),
-  unknown_kinds     INTEGER NOT NULL CHECK (unknown_kinds >= 0),
-  unknown_tables    INTEGER NOT NULL CHECK (unknown_tables >= 0),
-  unused            INTEGER NOT NULL CHECK (unused >= 0),
-  first_position    INTEGER NOT NULL,
-  last_position     INTEGER NOT NULL,
-  PRIMARY KEY (input_pk, chain, parser_version, record_kind, path, table_key),
-  FOREIGN KEY (input_pk, chain, parser_version, first_position)
-    REFERENCES field_shape_occurrence(input_pk, chain, parser_version, position),
-  FOREIGN KEY (input_pk, chain, parser_version, last_position)
-    REFERENCES field_shape_occurrence(input_pk, chain, parser_version, position)
-) STRICT, WITHOUT ROWID;
+-- occurrences (positions in field_shape_occurrence) where it was first and
+-- last seen.
+CREATE VIEW field_shape AS
+SELECT r.input_pk, r.chain, r.parser_version,
+       s.value ->> '$.k' AS record_kind, s.value ->> '$.p' AS path, s.value ->> '$.t' AS table_key,
+       s.value ->> '$.uk' AS unknown_kinds, s.value ->> '$.ut' AS unknown_tables,
+       s.value ->> '$.u' AS unused,
+       s.value ->> '$.f' AS first_position, s.value ->> '$.l' AS last_position
+FROM field_shape_parse r, json_each(r.shapes) s;
 
 -- How often one path held one JSON type in a chain's parse.
-CREATE TABLE field_shape_type (
-  input_pk          INTEGER NOT NULL,
-  chain             INTEGER NOT NULL,
-  parser_version    TEXT NOT NULL,
-  record_kind       TEXT NOT NULL,
-  path              TEXT NOT NULL,
-  table_key         TEXT NOT NULL,
-  json_type         TEXT NOT NULL,
-  count             INTEGER NOT NULL CHECK (count >= 0),
-  first_position    INTEGER NOT NULL,
-  last_position     INTEGER NOT NULL,
-  PRIMARY KEY (input_pk, chain, parser_version, record_kind, path, table_key, json_type),
-  FOREIGN KEY (input_pk, chain, parser_version, record_kind, path, table_key)
-    REFERENCES field_shape(input_pk, chain, parser_version, record_kind, path, table_key),
-  FOREIGN KEY (input_pk, chain, parser_version, first_position)
-    REFERENCES field_shape_occurrence(input_pk, chain, parser_version, position),
-  FOREIGN KEY (input_pk, chain, parser_version, last_position)
-    REFERENCES field_shape_occurrence(input_pk, chain, parser_version, position)
-) STRICT, WITHOUT ROWID;
+CREATE VIEW field_shape_type AS
+SELECT r.input_pk, r.chain, r.parser_version,
+       s.value ->> '$.k' AS record_kind, s.value ->> '$.p' AS path, s.value ->> '$.t' AS table_key,
+       t.key AS json_type, t.value ->> '$[0]' AS count,
+       t.value ->> '$[1]' AS first_position, t.value ->> '$[2]' AS last_position
+FROM field_shape_parse r, json_each(r.shapes) s, json_each(s.value, '$.ty') t;

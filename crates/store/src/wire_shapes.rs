@@ -497,111 +497,192 @@ fn apply_inner(
     )?
     .execute(params![source.input_pk, source.chain])?;
     tx.prepare_cached("INSERT INTO field_shape_parse(input_pk,chain,parser_version,origin,active,state) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(input_pk,chain,parser_version) DO UPDATE SET origin=excluded.origin,active=1,state=excluded.state")?.execute(params![source.input_pk,source.chain,step.parse_version,source.format,serde_json::to_string(&reading)?])?;
+    if !reset && step.counts.wire_shapes.is_empty() {
+        return Ok(());
+    }
     let reading_key = params![source.input_pk, source.chain, step.parse_version];
+    let stored: String = tx
+        .prepare_cached(
+            "SELECT shapes FROM field_shape_parse WHERE input_pk=?1 AND chain=?2 AND parser_version=?3",
+        )?
+        .query_row(reading_key, |row| row.get(0))?;
+    let mut shapes: BTreeMap<(String, String, String), PackedShape> =
+        serde_json::from_str::<Vec<PackedShape>>(&stored)?
+            .into_iter()
+            .map(|shape| ((shape.k.clone(), shape.p.clone(), shape.t.clone()), shape))
+            .collect();
     if reset {
         // A reset replaces the counts; where each path was first and last
         // seen stays.
-        tx.prepare_cached("UPDATE field_shape SET unknown_kinds=0,unknown_tables=0,unused=0 WHERE input_pk=?1 AND chain=?2 AND parser_version=?3")?
-            .execute(reading_key)?;
-        tx.prepare_cached(
-            "UPDATE field_shape_type SET count=0 WHERE input_pk=?1 AND chain=?2 AND parser_version=?3",
-        )?
-        .execute(reading_key)?;
-    }
-    if step.counts.wire_shapes.is_empty() {
-        return Ok(());
-    }
-    let number = occurrence_number(tx, source, &step.parse_version, &occurrence)?;
-    for observation in step.counts.wire_shapes.values() {
-        validate(observation)?;
-        let table_key = serde_json::to_string(&observation.table)?;
-        declare(
-            tx,
-            source.format,
-            &step.parse_version,
-            observation,
-            &table_key,
-        )?;
-        tx.prepare_cached("INSERT INTO field_shape(input_pk,chain,parser_version,record_kind,path,table_key,unknown_kinds,unknown_tables,unused,first_position,last_position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10) ON CONFLICT(input_pk,chain,parser_version,record_kind,path,table_key) DO UPDATE SET unknown_kinds=unknown_kinds+excluded.unknown_kinds,unknown_tables=unknown_tables+excluded.unknown_tables,unused=unused+excluded.unused,last_position=excluded.last_position")?
-            .execute(params![
-                source.input_pk,
-                source.chain,
-                step.parse_version,
-                observation.record_kind,
-                observation.path,
-                table_key,
-                stored_count(observation.unknown_kind_count)?,
-                stored_count(observation.unknown_table_count)?,
-                stored_count(observation.unused_count)?,
-                number,
-            ])?;
-        for (json_type, &count) in &observation.types {
-            if count == 0 {
-                continue;
+        for shape in shapes.values_mut() {
+            shape.uk = 0;
+            shape.ut = 0;
+            shape.u = 0;
+            for counted in shape.ty.values_mut() {
+                counted.0 = 0;
             }
-            tx.prepare_cached("INSERT INTO field_shape_type(input_pk,chain,parser_version,record_kind,path,table_key,json_type,count,first_position,last_position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9) ON CONFLICT(input_pk,chain,parser_version,record_kind,path,table_key,json_type) DO UPDATE SET count=count+excluded.count,last_position=excluded.last_position")?
-                .execute(params![
-                    source.input_pk,
-                    source.chain,
-                    step.parse_version,
-                    observation.record_kind,
-                    observation.path,
-                    table_key,
-                    json_type,
-                    stored_count(count)?,
-                    number,
-                ])?;
         }
     }
+    if !step.counts.wire_shapes.is_empty() {
+        let number = occurrence_number(tx, source, &step.parse_version, &occurrence)?;
+        let mut declared = Vec::with_capacity(step.counts.wire_shapes.len());
+        for observation in step.counts.wire_shapes.values() {
+            validate(observation)?;
+            let table_key = serde_json::to_string(&observation.table)?;
+            let shape = shapes
+                .entry((
+                    observation.record_kind.clone(),
+                    observation.path.clone(),
+                    table_key.clone(),
+                ))
+                .or_insert_with(|| PackedShape {
+                    k: observation.record_kind.clone(),
+                    p: observation.path.clone(),
+                    t: table_key.clone(),
+                    f: number,
+                    ..PackedShape::default()
+                });
+            shape.uk = shape
+                .uk
+                .checked_add(stored_count(observation.unknown_kind_count)?)
+                .ok_or_else(overflow)?;
+            shape.ut = shape
+                .ut
+                .checked_add(stored_count(observation.unknown_table_count)?)
+                .ok_or_else(overflow)?;
+            shape.u = shape
+                .u
+                .checked_add(stored_count(observation.unused_count)?)
+                .ok_or_else(overflow)?;
+            shape.l = number;
+            for (json_type, &count) in &observation.types {
+                if count == 0 {
+                    continue;
+                }
+                let counted = shape
+                    .ty
+                    .entry(json_type.clone())
+                    .or_insert((0, number, number));
+                counted.0 = counted
+                    .0
+                    .checked_add(stored_count(count)?)
+                    .ok_or_else(overflow)?;
+                counted.2 = number;
+            }
+            declared.push((observation, table_key));
+        }
+        declare(tx, source.format, &step.parse_version, &declared)?;
+    }
+    let packed: Vec<&PackedShape> = shapes.values().collect();
+    tx.prepare_cached(
+        "UPDATE field_shape_parse SET shapes=?4 WHERE input_pk=?1 AND chain=?2 AND parser_version=?3",
+    )?
+    .execute(params![
+        source.input_pk,
+        source.chain,
+        step.parse_version,
+        serde_json::to_string(&packed)?
+    ])?;
     Ok(())
 }
 
-/// Records what a parse version declares about a path, once per format;
-/// the same version declaring otherwise is refused.
+/// One path of one record kind in a chain's parse as `field_shape_parse.shapes`
+/// packs it (read through the views `field_shape` and `field_shape_type`):
+/// record kind, path and table key; unknown kinds, unknown tables and unused
+/// counts; the positions of the occurrences it was first and last seen at;
+/// and per JSON type its count and first and last positions.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct PackedShape {
+    k: String,
+    p: String,
+    t: String,
+    uk: i64,
+    ut: i64,
+    u: i64,
+    f: i64,
+    l: i64,
+    ty: BTreeMap<String, (i64, i64, i64)>,
+}
+
+fn overflow() -> StoreError {
+    StoreError::internal("a field-shape count leaves SQLite's integer range")
+}
+
+/// Records what a parse version declares about each observed path, once per
+/// format; the same version declaring otherwise is refused. One read of the
+/// version's declarations and one insert of the new ones per step.
 fn declare(
     tx: &Connection,
     format: &str,
     version: &str,
-    observation: &WireShape,
-    table_key: &str,
+    observed: &[(&WireShape, String)],
 ) -> Result<()> {
-    let expected = serde_json::to_string(&observation.expected)?;
-    let known_kinds = serde_json::to_string(&observation.known_kinds)?;
-    let stored: Option<(String, bool, String)> = tx
-        .prepare_cached("SELECT expected,dynamic_map,known_kinds FROM field_shape_declaration WHERE origin=?1 AND parser_version=?2 AND record_kind=?3 AND path=?4 AND table_key=?5")?
-        .query_row(
-            params![format, version, observation.record_kind, observation.path, table_key],
-            |row| <(_, _, _)>::try_from(row),
-        )
-        .optional()?;
-    match stored {
-        Some((stored_expected, stored_dynamic_map, stored_known_kinds))
-            if stored_expected == expected
-                && stored_dynamic_map == observation.dynamic_map
-                && stored_known_kinds == known_kinds =>
-        {
-            Ok(())
-        }
-        Some(_) => Err(StoreError::internal(format!(
-            "wire declarations changed without a parse version change: {format} {version} \
-             declares {} {} {table_key} otherwise",
-            observation.record_kind, observation.path
-        ))),
-        None => {
-            tx.prepare_cached("INSERT INTO field_shape_declaration(origin,parser_version,record_kind,path,table_key,expected,dynamic_map,known_kinds) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?
-                .execute(params![
-                    format,
-                    version,
-                    observation.record_kind,
-                    observation.path,
-                    table_key,
-                    expected,
-                    observation.dynamic_map,
-                    known_kinds,
-                ])?;
-            Ok(())
+    let mut stored = BTreeMap::<(String, String, String), (String, bool, String)>::new();
+    {
+        let mut statement = tx.prepare_cached(
+            "SELECT record_kind,path,table_key,expected,dynamic_map,known_kinds
+             FROM field_shape_declaration WHERE origin=?1 AND parser_version=?2",
+        )?;
+        let mut rows = statement.query(params![format, version])?;
+        while let Some(row) = rows.next()? {
+            stored.insert(
+                (row.get(0)?, row.get(1)?, row.get(2)?),
+                (row.get(3)?, row.get(4)?, row.get(5)?),
+            );
         }
     }
+    let mut new = Vec::new();
+    for (observation, table_key) in observed {
+        let expected = serde_json::to_string(&observation.expected)?;
+        let known_kinds = serde_json::to_string(&observation.known_kinds)?;
+        let key = (
+            observation.record_kind.clone(),
+            observation.path.clone(),
+            table_key.clone(),
+        );
+        match stored.get(&key) {
+            Some((stored_expected, stored_dynamic_map, stored_known_kinds))
+                if *stored_expected == expected
+                    && *stored_dynamic_map == observation.dynamic_map
+                    && *stored_known_kinds == known_kinds => {}
+            Some(_) => {
+                return Err(StoreError::internal(format!(
+                    "wire declarations changed without a parse version change: {format} {version} \
+                     declares {} {} {table_key} otherwise",
+                    observation.record_kind, observation.path
+                )));
+            }
+            None => {
+                stored.insert(
+                    key,
+                    (
+                        expected.clone(),
+                        observation.dynamic_map,
+                        known_kinds.clone(),
+                    ),
+                );
+                new.push(vec![
+                    rusqlite::types::Value::Text(format.to_owned()),
+                    rusqlite::types::Value::Text(version.to_owned()),
+                    rusqlite::types::Value::Text(observation.record_kind.clone()),
+                    rusqlite::types::Value::Text(observation.path.clone()),
+                    rusqlite::types::Value::Text(table_key.clone()),
+                    rusqlite::types::Value::Text(expected),
+                    rusqlite::types::Value::Integer(i64::from(observation.dynamic_map)),
+                    rusqlite::types::Value::Text(known_kinds),
+                ]);
+            }
+        }
+    }
+    for chunk in new.chunks(100) {
+        let sql = format!(
+            "INSERT INTO field_shape_declaration(origin,parser_version,record_kind,path,table_key,expected,dynamic_map,known_kinds) VALUES {}",
+            vec!["(?,?,?,?,?,?,?,?)"; chunk.len()].join(",")
+        );
+        tx.prepare_cached(&sql)?
+            .execute(rusqlite::params_from_iter(chunk.iter().flatten()))?;
+    }
+    Ok(())
 }
 
 /// A count as SQLite stores it; sums that leave the range are refused there.
