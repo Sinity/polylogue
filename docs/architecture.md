@@ -359,7 +359,9 @@ store's module documentation, not of this page.
   upkeep and in a build. What follows from the shown rows (search
   membership, the trigram index on tool calls) is kept by the index schema
   as they change ([search](search.md#index-maintenance)); derived values are
-  computed by their own steps.
+  computed by their own steps. A displayed slot that keeps its text membership
+  and call identity retains its row when the message is composed again.
+  Tool search entries change when the command or path changes.
 - **Session-grain values have one mechanism.** A value of one session that
   is not a column of one of its rows (its counts, spans, values, live
   facts, active path, links, the place of each transcript entry among the

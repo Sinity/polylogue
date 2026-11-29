@@ -1242,3 +1242,188 @@ fn no_unreferenced_versions_after_each_operation() {
         assert_eq!(unreferenced(&w), none);
     }
 }
+
+#[test]
+fn replacement_keeps_unchanged_calls_and_updates_their_search_and_pairing() {
+    let w = test_archive();
+    let call = |id: &str, command: &str| Block::ToolCall {
+        written_text: None,
+        run_by_script: false,
+        call_id: Some(id.into()),
+        tool: Some("Bash".into()),
+        action: polylogue_model::ToolAction::Shell,
+        input: serde_json::Value::Null,
+        command: Some(command.into()),
+        path: None,
+    };
+    let result = |id, outcome| {
+        let mut m = text_message(id, "blocks", Role::User, "", None);
+        m.blocks = vec![Block::ToolResult {
+            reported_duration_ms: None,
+            call_id: Some("shared".into()),
+            outcome,
+            output: Some(format!("{id} compiler output")),
+            data: None,
+            attachments: vec![],
+        }];
+        m
+    };
+    let mut message = text_message("calls", "blocks", Role::Assistant, "original prose", None);
+    message.blocks.extend([
+        call("shared", "cargo check"),
+        call("shared", "cargo check"),
+        Block::Text {
+            text: "removed prose".into(),
+        },
+    ]);
+    write(
+        &w,
+        [batch(
+            "commands",
+            Route::Live,
+            0,
+            vec![row(1, message.clone())],
+            &["blocks"],
+        )],
+    );
+    // A later call keeps both row-ID spaces above the edited message.
+    let mut anchor = text_message("anchor", "blocks", Role::Assistant, "", None);
+    anchor.blocks = vec![call("anchor", "git status")];
+    write(
+        &w,
+        [batch(
+            "results",
+            Route::Live,
+            0,
+            vec![
+                row(4, result("first-output", ToolOutcome::Ok)),
+                row(
+                    8,
+                    result(
+                        "later-output",
+                        ToolOutcome::Error {
+                            reason: Some(ErrorReason::ExitCode(2)),
+                        },
+                    ),
+                ),
+                row(12, anchor.clone()),
+            ],
+            &["blocks"],
+        )],
+    );
+    let read_calls = |archive: &Archive| {
+        let pool = ReadPool::open(archive).unwrap();
+        pool.reader()
+            .unwrap()
+            .query(
+                "SELECT b.pk AS block, t.pk AS call, t.command, t.result_message_id AS result,
+                        t.outcome FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
+                 JOIN message m ON m.pk=b.message_pk WHERE m.id='claude-code:calls'
+                 ORDER BY b.position",
+                &[],
+            )
+            .unwrap()
+    };
+    let trigram_rows = || {
+        let pool = ReadPool::open(&w.archive).unwrap();
+        pool.reader()
+            .unwrap()
+            .query(
+                "SELECT id,hex(block) AS bytes FROM tool_call_trigram_data ORDER BY id",
+                &[],
+            )
+            .unwrap()
+    };
+    let search = |text: &str| {
+        let pool = ReadPool::open(&w.archive).unwrap();
+        pool.reader()
+            .unwrap()
+            .query(
+                "SELECT count(*) AS n FROM tool_call_trigram WHERE tool_call_trigram MATCH ?1",
+                &[crate::read::SqlValue::Text(text.into())],
+            )
+            .unwrap()[0]["n"]
+            .as_u64()
+            .unwrap()
+    };
+    let replace = |input, rows| {
+        let mut next = batch(input, Route::Live, 0, rows, &["blocks"]);
+        next.change = Change::Reparse { chain: 1 };
+        write(&w, [next]);
+    };
+
+    let first = read_calls(&w.archive);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0]["result"], "claude-code:first-output");
+    assert_eq!(first[1]["result"], "claude-code:first-output");
+    assert_eq!(search("check"), 2);
+    let before_edit = trigram_rows();
+
+    message.blocks[0] = Block::Text {
+        text: "edited prose".into(),
+    };
+    message.blocks.pop();
+    replace("commands", vec![row(1, message.clone())]);
+    assert_eq!(read_calls(&w.archive), first);
+    assert_eq!(search("check"), 2);
+    assert_eq!(trigram_rows(), before_edit);
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let messages = reader.messages(&sid("blocks"), false).unwrap();
+    let edited = messages
+        .iter()
+        .find(|m| m.id.native().as_str() == "calls")
+        .unwrap();
+    assert_eq!(edited.blocks.len(), 3);
+    assert_eq!(edited.blocks[0].text(), Some("edited prose"));
+    drop(reader);
+
+    message.blocks[1] = call("shared", "cargo build");
+    replace("commands", vec![row(1, message)]);
+    let edited_calls = read_calls(&w.archive);
+    assert_eq!(edited_calls[0]["block"], first[0]["block"]);
+    assert_eq!(edited_calls[0]["call"], first[0]["call"]);
+    assert_eq!(edited_calls[0]["command"], "cargo build");
+    assert_eq!(edited_calls[1], first[1]);
+    assert_eq!(search("check"), 1);
+    assert_eq!(search("build"), 1);
+
+    replace(
+        "results",
+        vec![
+            row(
+                4,
+                result(
+                    "later-output",
+                    ToolOutcome::Error {
+                        reason: Some(ErrorReason::ExitCode(2)),
+                    },
+                ),
+            ),
+            row(8, result("first-output", ToolOutcome::Ok)),
+            row(12, anchor),
+        ],
+    );
+    let moved = read_calls(&w.archive);
+    assert_eq!(moved.len(), 2);
+    for (after, before) in moved.iter().zip(&edited_calls) {
+        assert_eq!(after["block"], before["block"]);
+        assert_eq!(after["call"], before["call"]);
+        assert_eq!(after["result"], "claude-code:later-output");
+        assert_eq!(after["outcome"], "error");
+    }
+    drop(pool);
+    let TestArchive {
+        mut writer,
+        _lock,
+        archive,
+        _dir,
+    } = w;
+    let root = archive.root.clone();
+    writer.stop();
+    drop(writer);
+    drop(archive);
+    drop(_lock);
+    let (reopened, _lock) = Archive::open_or_create(&root).unwrap();
+    assert_eq!(read_calls(&reopened), moved);
+}

@@ -230,6 +230,16 @@ struct Stream {
     shared_events: Arc<std::collections::HashSet<String>>,
 }
 
+/// The previous block in one displayed slot.
+struct StoredBlock {
+    pk: i64,
+    session: i64,
+    kind: String,
+    text: Option<i64>,
+    call: Option<String>,
+    piece: crate::content::Piece,
+}
+
 /// A tool call row waiting for its pairing.
 struct Call {
     session_pk: i64,
@@ -951,6 +961,7 @@ impl<'c> Work<'_, 'c> {
             Some((pk, _)) => Some(self.stored_message_columns(pk)?),
             None => None,
         };
+        let mut results_moved = false;
         let pk = match (stored, &stored_row) {
             (Some((pk, before_session)), Some(before)) => {
                 let content_same = before[..CONTENT_COLUMNS] == row[..CONTENT_COLUMNS]
@@ -965,7 +976,7 @@ impl<'c> Work<'_, 'c> {
                         self.events_after(shown, false)?;
                         // The first suffix column is session_order. A moved
                         // result can change which block answers a call.
-                        if before[CONTENT_COLUMNS] != row[CONTENT_COLUMNS] {
+                        if before[MESSAGE_ORDER] != row[MESSAGE_ORDER] {
                             let calls: Vec<String> = self
                                 .tx()
                                 .prepare_cached(
@@ -985,12 +996,15 @@ impl<'c> Work<'_, 'c> {
                     self.context.changes.session(session_pk);
                     return Ok(Some(session));
                 }
+                results_moved = before[MESSAGE_ORDER] != row[MESSAGE_ORDER]
+                    || before[MESSAGE_AT] != row[MESSAGE_AT];
                 self.context.changes.message(self.tx(), pk)?;
-                self.clear_blocks(pk)?;
                 self.update_message(pk, &row)?;
-                self.tx()
-                    .prepare_cached("DELETE FROM message_route WHERE message_pk=?1")?
-                    .execute([pk])?;
+                if stored_routes != new_routes {
+                    self.tx()
+                        .prepare_cached("DELETE FROM message_route WHERE message_pk=?1")?
+                        .execute([pk])?;
+                }
                 if before_session != session_pk {
                     self.context.changes.session(before_session);
                 }
@@ -1013,13 +1027,22 @@ impl<'c> Work<'_, 'c> {
             }
         };
         self.context.changes.session(session_pk);
-        self.insert_blocks(pk, session_pk, &order, &value)?;
-        for (group, input, chain) in &routes {
-            self.tx()
-                .prepare_cached(
-                    "INSERT INTO message_route(message_pk,field_group,input_pk,chain) VALUES (?1,?2,?3,?4)",
-                )?
-                .execute(params![pk, group.as_str(), input, chain])?;
+        self.write_blocks(
+            pk,
+            session_pk,
+            &order,
+            &value,
+            stored.is_some(),
+            results_moved,
+        )?;
+        if stored_routes != new_routes {
+            for (group, input, chain) in &routes {
+                self.tx()
+                    .prepare_cached(
+                        "INSERT INTO message_route(message_pk,field_group,input_pk,chain) VALUES (?1,?2,?3,?4)",
+                    )?
+                    .execute(params![pk, group.as_str(), input, chain])?;
+            }
         }
         if let Some(stream) = &mut self.stream {
             stream.seqs.insert(shown.to_owned(), r.seq);
@@ -1203,12 +1226,16 @@ impl<'c> Work<'_, 'c> {
         Ok(())
     }
 
-    fn insert_blocks(
+    /// Updates the displayed slots. Keeping the same kind, text and call
+    /// identity preserves search membership and the physical tool-call row.
+    fn write_blocks(
         &mut self,
         message_pk: i64,
         session_pk: i64,
         order: &[u8],
         value: &ReadingValue,
+        existing: bool,
+        results_moved: bool,
     ) -> Result<()> {
         let m = &value.message;
         if value.pieces.len() != m.blocks.len() || value.texts.len() != m.blocks.len() {
@@ -1219,12 +1246,35 @@ impl<'c> Work<'_, 'c> {
         value.selection.validate(m.blocks.len())?;
         let origin = m.session.origin().as_str().to_owned();
         let at = m.at.map(Timestamp::unix_ms);
-        let mut insert = self.tx().prepare_cached(
-            "INSERT INTO block(message_pk, session_pk, position, kind, text_id, content_group,
-                 content_start, content_length, data_length, call_id, blob_hash, media_type,
-                 file_name, size, url, direction, encrypted, other_type, source_position)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-        )?;
+        let mut stored = if existing {
+            self.tx()
+                .prepare_cached(
+                    "SELECT position,pk,session_pk,kind,text_id,call_id,
+                            content_group,content_start,content_length,data_length
+                     FROM block WHERE message_pk=?1",
+                )?
+                .query_map([message_pk], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        StoredBlock {
+                            pk: row.get(1)?,
+                            session: row.get(2)?,
+                            kind: row.get(3)?,
+                            text: row.get(4)?,
+                            call: row.get(5)?,
+                            piece: crate::content::Piece::of(row, 6)?,
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?
+        } else {
+            BTreeMap::new()
+        };
+        let mut old_content = crate::content::Reader::default();
+        let mut insert = self.tx().prepare_cached(INSERT_BLOCK)?;
+        let mut repoint = existing
+            .then(|| self.tx().prepare_cached(&REPOINT_BLOCK))
+            .transpose()?;
         for (idx, (block, piece)) in m.blocks.iter().zip(&value.pieces).enumerate() {
             let text_id = match (&value.texts[idx], &value.text_ids) {
                 (None, _) => None,
@@ -1248,7 +1298,27 @@ impl<'c> Work<'_, 'c> {
                 Block::Other { type_name, .. } => Some(type_name.as_str()),
                 _ => None,
             };
-            insert.execute(params![
+            let before = match stored.remove(&(idx as i64)) {
+                Some(old)
+                    if old.kind == kind
+                        && old.text == text_id
+                        && old.session == session_pk
+                        && old.call == call_id =>
+                {
+                    Some(old)
+                }
+                Some(old) => {
+                    self.remove_block(old)?;
+                    None
+                }
+                None => None,
+            };
+            let statement = if before.is_some() {
+                repoint.as_mut().expect("a stored block can be repointed")
+            } else {
+                &mut insert
+            };
+            statement.execute(params![
                 message_pk,
                 session_pk,
                 idx as i64,
@@ -1271,7 +1341,9 @@ impl<'c> Work<'_, 'c> {
                 other_type,
                 value.selection.block_ordinals[idx].to_string(),
             ])?;
-            let block_pk = self.tx().last_insert_rowid();
+            let block_pk = before
+                .as_ref()
+                .map_or_else(|| self.tx().last_insert_rowid(), |old| old.pk);
             if let Some(stream) = &mut self.stream {
                 // A session from a stream pairs its calls from its own
                 // blocks once all are written.
@@ -1293,7 +1365,22 @@ impl<'c> Work<'_, 'c> {
                     }
                 }
             } else if let Some(call_id) = &call_id {
-                self.calls.insert((session_pk, call_id.clone()));
+                // Outcome and order, rather than result prose or storage
+                // coordinates, decide whether a retained result changes a call.
+                let changed = match &before {
+                    None => true,
+                    Some(old) if kind == "tool_result" => {
+                        results_moved
+                            || (old.piece != *piece && {
+                                let old: Block = old_content.json(self.tx(), old.piece.body())?;
+                                ResultOutcome::of(&old) != ResultOutcome::of(block)
+                            })
+                    }
+                    Some(_) => false,
+                };
+                if changed {
+                    self.calls.insert((session_pk, call_id.clone()));
+                }
             }
             if let Block::ToolCall {
                 tool,
@@ -1326,10 +1413,53 @@ impl<'c> Work<'_, 'c> {
                 };
                 match &mut self.stream {
                     Some(stream) => stream.calls.push(call),
+                    None if before.is_some() => self.update_call(&call)?,
                     None => self.insert_call(&call, &Pairing::unpaired())?,
                 }
             }
         }
+        for block in stored.into_values() {
+            self.remove_block(block)?;
+        }
+        Ok(())
+    }
+
+    fn remove_block(&mut self, block: StoredBlock) -> Result<()> {
+        if let Some(call) = block.call {
+            self.calls.insert((block.session, call));
+        }
+        if block.kind == "tool_call" {
+            self.tx()
+                .prepare_cached("DELETE FROM tool_call WHERE call_block_pk=?1")?
+                .execute([block.pk])?;
+        }
+        self.tx()
+            .prepare_cached("DELETE FROM block WHERE pk=?1")?
+            .execute([block.pk])?;
+        Ok(())
+    }
+
+    /// Updates the call's own fields, leaving its independently paired
+    /// result in place. The trigram trigger only replaces changed text.
+    fn update_call(&self, call: &Call) -> Result<()> {
+        self.tx()
+            .prepare_cached(
+                "UPDATE tool_call SET at=?2,tool=?3,action=?4,command=?5,path=?6,
+                      run_by_script=?7,command_norm=?8
+                 WHERE call_block_pk=?1
+                   AND (at,tool,action,command,path,run_by_script,command_norm)
+                       IS NOT (?2,?3,?4,?5,?6,?7,?8)",
+            )?
+            .execute(params![
+                call.block_pk,
+                call.at,
+                call.tool,
+                call.action,
+                call.command,
+                call.path,
+                call.run_by_script,
+                call.command_norm,
+            ])?;
         Ok(())
     }
 
@@ -2221,7 +2351,7 @@ impl Pairing {
 }
 
 /// What a tool result block states of its call's outcome.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct ResultOutcome {
     outcome: &'static str,
     reason: Option<String>,
@@ -2303,6 +2433,8 @@ const MESSAGE_COLUMNS: &[&str] = &[
     "in_progress",
 ];
 const CONTENT_COLUMNS: usize = 27;
+const MESSAGE_ORDER: usize = CONTENT_COLUMNS;
+const MESSAGE_AT: usize = 7;
 
 /// A block layout worth storing: `None` for a message holding every block.
 fn layout_column(selection: &polylogue_model::bundle::ShownBlocks) -> Result<Option<Vec<u8>>> {
@@ -2385,6 +2517,27 @@ fn message_columns(m: &Message, main: MainReading<'_>) -> Result<Vec<Value>> {
         Value::Integer(i64::from(main.in_progress)),
     ])
 }
+
+const INSERT_BLOCK: &str = "INSERT INTO block(message_pk, session_pk, position, kind, text_id, content_group,
+                 content_start, content_length, data_length, call_id, blob_hash, media_type,
+                 file_name, size, url, direction, encrypted, other_type, source_position)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)";
+
+static REPOINT_BLOCK: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{INSERT_BLOCK} ON CONFLICT(message_pk, position) DO UPDATE SET
+                 content_group=excluded.content_group, content_start=excluded.content_start,
+                 content_length=excluded.content_length, data_length=excluded.data_length,
+                 blob_hash=excluded.blob_hash, media_type=excluded.media_type,
+                 file_name=excluded.file_name, size=excluded.size, url=excluded.url,
+                 direction=excluded.direction, encrypted=excluded.encrypted,
+                 other_type=excluded.other_type, source_position=excluded.source_position
+             WHERE (block.content_group,block.content_start,block.content_length,block.data_length,
+                    block.source_position) IS NOT
+                   (excluded.content_group,excluded.content_start,excluded.content_length,excluded.data_length,
+                    excluded.source_position)"
+    )
+});
 
 static INSERT_MESSAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
