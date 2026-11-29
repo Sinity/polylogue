@@ -146,7 +146,7 @@ fn next_cursor(page: &Value) -> Result<Option<String>, String> {
         return Ok(None);
     }
     footer
-        .pointer("/next/cursor")
+        .pointer("/next/arguments/steps/0/cursor")
         .and_then(Value::as_str)
         .map(|cursor| Some(cursor.to_owned()))
         .ok_or_else(|| format!("read continuation has no cursor: {footer}"))
@@ -187,6 +187,7 @@ pub(super) fn run(
     named: &[String],
     binary: Option<PathBuf>,
 ) -> Result<(), String> {
+    let _lock = lock(&drawn.root)?;
     let archive = drawn.dir().join("out").join("archive");
     if !archive.join("index.db").exists() {
         return Err(format!(

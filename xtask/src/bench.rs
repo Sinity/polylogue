@@ -16,6 +16,7 @@
 //! the interactive reads over synthetic inputs.
 mod reads;
 mod tails;
+mod workload;
 
 use devkit::bench::{self, Arm, Candidate, Figure, Limit, Manifest, Process, Repetition};
 use devkit::history::Store;
@@ -181,14 +182,23 @@ pub enum BenchCommand {
         #[arg(long)]
         binary: Option<PathBuf>,
     },
-    /// Cold/warm CLI and bounded session-page measurements of the real binary on synthetic inputs.
+    /// Cold and warm client reads through the daemon on synthetic or retained real inputs.
     Reads {
         /// Warm repetitions after each operation's first request.
-        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
-        repetitions: u32,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        repetitions: Option<u32>,
         /// Traverse every page rather than bounded first/middle/tail windows.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "manifest")]
         full_walk: bool,
+        /// Private manifest with sealed archives and expected content.
+        #[arg(long, requires_all = ["builds", "browser"])]
+        manifest: Option<PathBuf>,
+        /// Installed base and candidate executable (LABEL=PATH), in run order.
+        #[arg(long = "build", requires = "manifest")]
+        builds: Vec<String>,
+        /// Chrome or Chromium executable for the web client.
+        #[arg(long, requires = "manifest")]
+        browser: Option<PathBuf>,
     },
     /// Recorded results (devkit's shared commands).
     #[command(flatten)]
@@ -244,7 +254,21 @@ pub fn execute(options: Bench) -> ExitCode {
         BenchCommand::Reads {
             repetitions,
             full_walk,
-        } => return reads::execute(&root, repetitions, full_walk),
+            manifest,
+            builds,
+            browser,
+        } => {
+            if let (Some(manifest), Some(browser)) = (manifest, browser) {
+                return workload::execute(
+                    &root,
+                    &manifest,
+                    &builds,
+                    &browser,
+                    repetitions.unwrap_or(20),
+                );
+            }
+            return reads::execute(&root, repetitions.unwrap_or(3), full_walk);
+        }
         BenchCommand::Shared(b) => return devkit::cli::bench("polylogue", b),
     };
     match result {
