@@ -20,8 +20,8 @@ env:
   NEXTEST_FINAL_STATUS_LEVEL: slow
   NEXTEST_FAILURE_OUTPUT: immediate-final
   # A pull request's checkout is its merge commit; the first parent is the
-  # base branch's tip, which selects the tests the change can affect. Pushes
-  # and exact-revision dispatches run every test.
+  # base branch's tip, which selects the tests the change can affect. On
+  # other events any test job that runs checks the full suite.
   BASE: ${{ github.event_name == 'pull_request' && '--base HEAD^1' || '' }}
 
 concurrency:
@@ -32,6 +32,32 @@ concurrency:
 
 # Each job runs one xtask command that `cargo xtask check` also runs locally.
 jobs:
+  staging:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: find
+        name: Find a successful check of this exact tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree=$(git rev-parse "$GITHUB_SHA^{tree}")
+          if run=$(timeout 20s python3 .github/scripts/staged_check.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$tree") && [ -n "$run" ]; then
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+          else
+            echo "No matching staged check found; running full verification."
+          fi
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -67,6 +93,8 @@ jobs:
           key: check-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
 
   test:
+    needs: staging
+    if: ${{ !cancelled() && (needs.staging.result != 'success' || needs.staging.outputs.run == '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -92,6 +120,8 @@ jobs:
           if-no-files-found: ignore
 
   nix:
+    needs: staging
+    if: ${{ !cancelled() && (needs.staging.result != 'success' || needs.staging.outputs.run == '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -105,6 +135,8 @@ jobs:
       - run: cargo xtask nix $BASE
 
   browser:
+    needs: staging
+    if: ${{ !cancelled() && (needs.staging.result != 'success' || needs.staging.outputs.run == '') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -122,6 +154,8 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == land-queue-* ]]; then
             test "$actual" = "$GITHUB_SHA"
           fi
+      - name: Check staged-run selection
+        run: python3 -B .github/scripts/test_staged_check.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -133,10 +167,10 @@ jobs:
           npm --prefix extension ci
           npm --prefix extension run check
 
-  # The one required status: every job above must have succeeded, so a
-  # failed, cancelled or skipped job fails it.
+  # The one required status. A master build can reuse verification only
+  # when it has a successful staged check of the same tree.
   check:
-    needs: [lint, test, nix, browser]
+    needs: [staging, lint, test, nix, browser]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
@@ -149,9 +183,19 @@ jobs:
         run: |
           base=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
           echo "::notice title=tested base::$base"
-      - name: Require every job
+      - name: Require verification and lint
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          STAGED_RUN: ${{ needs.staging.result == 'success' && needs.staging.outputs.run || '' }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          NIX: ${{ needs.nix.result }}
+          BROWSER: ${{ needs.browser.result }}
         run: |
-          echo "job results: $RESULTS"
-          for result in $RESULTS; do test "$result" = success; done
+          echo "lint: $LINT; test: $TEST; nix: $NIX; browser: $BROWSER"
+          test "$LINT" = success
+          expected=success
+          if [ -n "$STAGED_RUN" ]; then
+            expected=skipped
+            echo "Tests, Nix, and browser already passed on this tree: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$STAGED_RUN" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          test "$TEST" = "$expected" && test "$NIX" = "$expected" && test "$BROWSER" = "$expected"

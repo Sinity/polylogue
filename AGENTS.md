@@ -117,8 +117,7 @@ local overrides and build graphs. Enter with `nix develop`. While writing,
 type-check with `cargo check --locked -p <package> --tests` (the `compile`
 operation) and run only the tests being written or changed, scoped to their
 package and target, with `cargo xtask test -p <package> --lib -E
-'test(<name>)'` (the `focused` operation). The hosted check selects affected tests for
-pull requests and runs the suite on master. A test run builds only the
+'test(<name>)'` (the `focused` operation). A test run builds only the
 selected packages' test targets, with the units the full test build uses;
 Cargo target flags such as `--lib` or `--bin NAME` bound it further. After
 changing a dependency or its features, run `cargo hakari generate`.
@@ -172,8 +171,9 @@ commit. Locally, run only the tests the change writes or changes: the
 development host's build queue is shared, while the hosted check runs
 the selected tests in four parallel shards. A pull request is
 verified by GitHub Actions, which runs the parts of `cargo xtask check` as
-parallel jobs for its head (affected tests only); every test runs again on
-master after the merge. Run a full local `cargo xtask check` only to
+parallel jobs for its head (affected tests only). The landing queue checks the
+full combined tree. A master push without a matching successful staged check
+runs every test. Run a full local `cargo xtask check` only to
 reproduce a failure the hosted check reported. Before treating a failure as yours,
 compare with the same test on current master (`gh run list -b master`).
 
