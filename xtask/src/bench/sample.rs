@@ -13,11 +13,15 @@
 //! - **tail**: groups of 64 MiB and over, as large a share of the size as
 //!   such groups have in the population: round by round each origin's next
 //!   largest group that fits an eighth of the size, at most three per
-//!   origin. The largest inputs are where memory, the longest single job and
-//!   head-of-line waiting show; the stratified share alone never takes them.
-//! - **export**: per provider, its exports oldest first while they fit in
-//!   15% of the size, so overlapping snapshots of one provider appear
-//!   together.
+//!   origin, and at most a quarter of the size. Where an index counted
+//!   messages, the longest sessions come first and the body's strata are
+//!   origin, session-length band and year. The largest and longest inputs
+//!   are where memory, the longest single job and head-of-line waiting
+//!   show; the stratified share alone never takes them.
+//! - **export**: per provider, its exports and import items oldest first
+//!   while they fit in 15% of the size, and all of them in 30%, providers
+//!   with the smallest items first; overlapping snapshots of one provider
+//!   appear together and a folder of many small inputs gets in.
 //! - **traced**: groups holding a file named in an append trace (`--trace`),
 //!   so `bench appends` can replay it.
 use super::inventory::{self, Group, Row};
@@ -37,6 +41,11 @@ const TAIL_DIVISOR: u64 = 8;
 const TAIL_PER_ORIGIN: usize = 3;
 /// Each provider's exports take at most this share of the sample's size.
 const EXPORT_SHARE: f64 = 0.15;
+/// All exports and import items together take at most this share.
+const EXPORTS_MAX: f64 = 0.30;
+/// The tail takes at most this share, whatever share large or long groups
+/// have in the population.
+const TAIL_MAX: f64 = 0.25;
 const BANDS: usize = 10;
 
 /// `1G`, `5G`, `20G`, `500M` (decimal units) as bytes.
@@ -162,8 +171,9 @@ pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> 
     // that fits an eighth of the size, at most three per origin.
     let watched: u64 = groups.iter().map(|g| g.bytes).sum();
     let large_bytes: u64 = large.values().flatten().map(|g| g.bytes).sum();
-    let mut budget =
-        (u128::from(target) * u128::from(large_bytes) / u128::from(watched.max(1))) as u64;
+    let mut budget = ((u128::from(target) * u128::from(large_bytes) / u128::from(watched.max(1)))
+        as u64)
+        .min((target as f64 * TAIL_MAX) as u64);
     let mut queues: Vec<Vec<&Group>> = large
         .into_values()
         .map(|mut members| {
@@ -204,15 +214,30 @@ pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> 
         .map(|g| (g.key.clone(), g.bytes))
         .collect();
     let mut exports: Vec<&Row> = rows.iter().filter(|r| r.export).collect();
+    // Providers whose smallest item is smallest come first, so a provider
+    // of many small items (a day of hook files) is not crowded out; inside
+    // a provider, oldest first.
+    let mut smallest: BTreeMap<&Option<String>, u64> = BTreeMap::new();
+    for export in &exports {
+        let entry = smallest.entry(&export.provider).or_insert(u64::MAX);
+        *entry = (*entry).min(export.bytes);
+    }
     exports.sort_by(|a, b| {
-        (&a.provider, a.modified_unix, &a.rel).cmp(&(&b.provider, b.modified_unix, &b.rel))
+        (smallest[&a.provider], &a.provider, a.modified_unix, &a.rel).cmp(&(
+            smallest[&b.provider],
+            &b.provider,
+            b.modified_unix,
+            &b.rel,
+        ))
     });
     let budget = (target as f64 * EXPORT_SHARE) as u64;
+    let mut all_left = (target as f64 * EXPORTS_MAX) as u64;
     let mut spent: BTreeMap<&Option<String>, u64> = BTreeMap::new();
     for export in exports {
         let spent = spent.entry(&export.provider).or_default();
-        if *spent + export.bytes <= budget {
+        if *spent + export.bytes <= budget && export.bytes <= all_left {
             *spent += export.bytes;
+            all_left -= export.bytes;
             used += export.bytes;
             chosen.push((Part::Export, export.rel.clone()));
         }
