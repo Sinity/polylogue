@@ -26,6 +26,14 @@ pub const MEMORY_ENCODINGS: u64 = 256 << 20;
 
 /// Bytes of encodings held in memory now.
 static HELD_IN_MEMORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bytes of encodings held in staged files now.
+static HELD_STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The encoded bytes prepared and not yet released in this process, in
+/// memory and in staged files together: what scratch holds now.
+pub fn held_bytes() -> u64 {
+    HELD_IN_MEMORY.load(Ordering::Relaxed) + HELD_STAGED.load(Ordering::Relaxed)
+}
 
 /// One private encoding and the descriptor produced by its encoder. It holds
 /// no file descriptor: an in-memory encoding is copied into an anonymous
@@ -46,8 +54,13 @@ struct StagedEncoding {
 
 impl Drop for StagedEncoding {
     fn drop(&mut self) {
-        if let Held::Memory(bytes) = &self.held {
-            HELD_IN_MEMORY.fetch_sub(bytes.len() as u64, Ordering::Relaxed);
+        match &self.held {
+            Held::Memory(bytes) => {
+                HELD_IN_MEMORY.fetch_sub(bytes.len() as u64, Ordering::Relaxed);
+            }
+            Held::Staged(_, length) => {
+                HELD_STAGED.fetch_sub(*length, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -55,7 +68,8 @@ impl Drop for StagedEncoding {
 /// Where an encoding waits for its append.
 enum Held {
     Memory(Arc<[u8]>),
-    Staged(tempfile::TempPath),
+    /// A staged file and its length.
+    Staged(tempfile::TempPath, u64),
 }
 
 impl Held {
@@ -69,7 +83,7 @@ impl Held {
                 file.rewind()?;
                 Ok(file)
             }
-            Self::Staged(path) => std::fs::File::open(path),
+            Self::Staged(path, _) => std::fs::File::open(path),
         }
     }
 }
@@ -245,7 +259,8 @@ impl crate::Archive {
         } else {
             let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
             std::io::copy(&mut memory, staged.as_file_mut())?;
-            Held::Staged(staged.into_temp_path())
+            HELD_STAGED.fetch_add(descriptor.stored_len, Ordering::Relaxed);
+            Held::Staged(staged.into_temp_path(), descriptor.stored_len)
         };
         Ok((
             PreparedBytes {

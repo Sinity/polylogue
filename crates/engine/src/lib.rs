@@ -653,6 +653,11 @@ pub struct ImportReport {
     /// the accepted inputs as seen by a serving reader at or beyond this cut.
     #[serde(default)]
     pub position: polylogue_store::archive::writer::Position,
+    /// The most encoded bytes held in scratch at once while members were
+    /// handed on (`polylogue_store::staging::held_bytes`, sampled as each
+    /// member arrives and before each group is stored).
+    #[serde(skip)]
+    pub scratch_peak: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
