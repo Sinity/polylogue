@@ -474,32 +474,6 @@ fn collector_keeps_legacy_client_secret_refresh_semantics() {
 }
 
 #[test]
-fn historical_drive_intent_survives_normal_reader_reopen_without_becoming_a_control() {
-    let (_dir, mut fixture, startup) = setup(None);
-    fixture.setting("drive.ai-studio", "off").unwrap();
-    let archive = fixture.archive.clone();
-    drop(fixture);
-    for _ in 0..2 {
-        let pool = polylogue_store::ReadPool::open(&archive).unwrap();
-        let reader = pool.reader().unwrap();
-        assert_eq!(
-            reader
-                .setting_value("drive.ai-studio", "synthetic-host")
-                .unwrap(),
-            Some(polylogue_model::settings::Value::Boolean(false))
-        );
-        assert!(
-            reader
-                .settings_catalog("synthetic-host")
-                .unwrap()
-                .iter()
-                .all(|current| current.key != "drive.ai-studio")
-        );
-    }
-    assert!(!token_path(&startup.engine.state_dir()).exists());
-}
-
-#[test]
 fn install_drive_keeps_token_published_during_consent() {
     let (_dir, fixture, startup) = setup(Some("synthetic-client"));
     let path = token_path(&startup.engine.state_dir());

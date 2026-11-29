@@ -412,10 +412,7 @@ pub(crate) fn settings(
                 .filter(|spec| !spec.key.ends_with('*'))
                 .map(|spec| spec.key.to_string())
                 .chain(authored_keys.iter().cloned())
-                .filter(|key| {
-                    key.starts_with(prefix)
-                        && polylogue_model::settings::historical_hint(key).is_none()
-                })
+                .filter(|key| key.starts_with(prefix))
                 .collect();
             keys.sort();
             keys.dedup();

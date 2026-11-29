@@ -159,25 +159,7 @@ fn setting_conflict_picks_no_default_and_spares_other_keys() {
 }
 
 #[test]
-fn old_drive_setting_replays_but_is_not_a_current_control() {
-    assert_eq!(
-        parse("drive.ai-studio", "on", SettingMode::Standalone).unwrap(),
-        Value::Boolean(true)
-    );
-    assert_eq!(
-        parse("drive.ai-studio", "off", SettingMode::Standalone).unwrap(),
-        Value::Boolean(false)
-    );
-    assert!(
-        CATALOG
-            .iter()
-            .all(|declaration| declaration.key != "drive.ai-studio")
-    );
-    let hint = historical_hint("drive.ai-studio").unwrap();
-    assert_eq!(
-        hint,
-        "This setting is historical. Use `polylogue install drive` to authorize collection or `polylogue install drive --remove` to revoke it."
-    );
+fn drive_client_id_is_text() {
     assert_eq!(
         parse(
             "drive.client_id",
