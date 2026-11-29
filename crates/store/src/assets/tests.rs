@@ -128,7 +128,9 @@ fn member_scan_fixture() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "ATTACH DATABASE ':memory:' AS inputs;
-         CREATE TABLE inputs.observation(id TEXT PRIMARY KEY,input TEXT NOT NULL,details_json TEXT,commit_number INTEGER NOT NULL);",
+         CREATE TABLE inputs.observation(id TEXT PRIMARY KEY,input TEXT NOT NULL,details_json TEXT,commit_number INTEGER NOT NULL);
+         CREATE TABLE inputs.input(id TEXT PRIMARY KEY,origin TEXT NOT NULL);
+         INSERT INTO inputs.input VALUES ('archive','chatgpt'),('asset','export-file'),('other','export-file'),('unrelated','chatgpt');",
     )
     .unwrap();
     for (seq, (id, input, namespace, member)) in [
