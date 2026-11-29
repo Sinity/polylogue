@@ -261,7 +261,11 @@ impl Judged<'_> {
     pub fn summarized(&self) -> bool {
         self.parsed()
             && !missing_any(self.status, &["session_details"])
-            && self.status["store"]["summaries_due"] == 0
+            // `summaries_due`, renamed `summaries_pending` in the rename
+            // tables; either name is read.
+            && [&self.status["store"]["summaries_due"], &self.status["store"]["summaries_pending"]]
+                .iter()
+                .all(|count| count.as_u64().is_none_or(|n| n == 0))
     }
 
     /// Everything read, searchable and summarized, with nothing else
@@ -383,6 +387,73 @@ pub fn milestones(observations: &[Observation], imports_done: Option<f64>) -> Mi
         first(&mut found.converged, judged.converged() && next_converged);
     }
     found
+}
+
+/// How status's time-left estimate (`time_left.left_seconds`, soonest and
+/// latest) compared with the time actually left until convergence: at 10%,
+/// 50% and 90% of the run, the estimate shown by the last poll at or before
+/// that point, whether the actual time left fell inside it, and the actual
+/// over the estimate's midpoint; the share of polls that gave no number,
+/// and when the first number came. For the kind counted in messages, its
+/// pending messages against the messages the daemon wrote from that poll to
+/// convergence (`since_start.messages_written`).
+pub fn time_left_check(observations: &[Observation], converged: Option<f64>) -> Value {
+    let Some(end) = converged else {
+        return Value::Null;
+    };
+    let polls: Vec<(&Observation, &Value)> = observations
+        .iter()
+        .filter(|o| o.seconds <= end)
+        .filter_map(|o| Some((o, o.status.as_ref()?.get("time_left")?)))
+        .collect();
+    let range = |left: &Value| -> Option<(f64, f64)> {
+        let pair = left["left_seconds"].as_array()?;
+        Some((pair.first()?.as_f64()?, pair.get(1)?.as_f64()?))
+    };
+    let written = |o: &Observation| {
+        o.status
+            .as_ref()
+            .and_then(|s| s["since_start"]["messages_written"].as_f64())
+    };
+    let written_at_end = observations
+        .iter()
+        .filter(|o| o.seconds >= end)
+        .find_map(written);
+    let mut at = serde_json::Map::new();
+    for (name, fraction) in [("10", 0.1), ("50", 0.5), ("90", 0.9)] {
+        let point = end * fraction;
+        let Some((poll, left)) = polls
+            .iter()
+            .rev()
+            .find(|(o, l)| o.seconds <= point && range(l).is_some())
+        else {
+            continue;
+        };
+        let (soonest, latest) = range(left).expect("found with a range");
+        let actual = end - poll.seconds;
+        let messages = left["kinds"].as_array().and_then(|kinds| {
+            kinds.iter().find(|k| k["unit"] == "messages").map(|k| {
+                json!({"pending": k["pending"], "estimated": k["estimated"],
+                       "written_until_converged": written_at_end.zip(written(poll)).map(|(e, p)| e - p)})
+            })
+        });
+        at.insert(
+            name.into(),
+            json!({
+                "poll_seconds": poll.seconds, "soonest": soonest, "latest": latest,
+                "actual_left": actual, "inside": soonest <= actual && actual <= latest,
+                "actual_over_midpoint": actual / ((soonest + latest) / 2.0).max(1e-9),
+                "messages": messages,
+            }),
+        );
+    }
+    let without = polls.iter().filter(|(_, l)| range(l).is_none()).count();
+    json!({
+        "at": at,
+        "polls": polls.len(),
+        "share_without_a_number": without as f64 / polls.len().max(1) as f64,
+        "first_number_seconds": polls.iter().find(|(_, l)| range(l).is_some()).map(|(o, _)| o.seconds),
+    })
 }
 
 /// A run directory with its copy of the sample and its daemon's
@@ -626,24 +697,28 @@ pub fn dir_size(dir: &Path) -> u64 {
 /// restarting), until it returns or the run stops.
 fn import_all(
     client: Client,
-    exports: Vec<(String, PathBuf)>,
+    exports: Vec<(String, PathBuf, Option<String>)>,
     started: Instant,
     stop: Arc<AtomicBool>,
     log: Arc<Mutex<Vec<Value>>>,
     done: Arc<Mutex<Option<f64>>>,
 ) {
-    for (rel, path) in exports {
+    for (rel, path, origin) in exports {
         let offered = started.elapsed().as_secs_f64();
         // Offered again only when no reply came (the daemon restarting);
         // a reply of any outcome ends the export's turn.
         let mut attempts = Vec::new();
         let reply = loop {
-            let reply = client.request(&[
+            let mut args = vec![
                 OsString::from("import"),
                 path.clone().into_os_string(),
                 "--deadline".into(),
                 "none".into(),
-            ]);
+            ];
+            if let Some(origin) = &origin {
+                args.extend(["--origin".into(), origin.into()]);
+            }
+            let reply = client.request(&args);
             attempts.push(json!({"exit_code": reply.code, "seconds": reply.seconds,
                                  "answered": reply.value.is_some(), "stderr": reply.error}));
             if reply.value.is_some() || stop.load(Ordering::Relaxed) || attempts.len() >= 30 {
@@ -847,7 +922,13 @@ pub fn run(
     let importer = (!exports.is_empty()).then(|| {
         let exports = exports
             .iter()
-            .map(|rel| (rel.clone(), run.dir.join(rel)))
+            .map(|rel| {
+                (
+                    rel.clone(),
+                    run.dir.join(rel),
+                    sample.export_origins.get(rel).cloned(),
+                )
+            })
             .collect();
         let (client, stop, imports, done) = (
             run.client.clone(),
@@ -1038,6 +1119,13 @@ pub fn run(
         );
     }
     let reads = read_figures(&mut figures, &reads.lock().expect("read timings"));
+    let time_left = time_left_check(&observations, found.converged);
+    for (point, check) in time_left["at"].as_object().into_iter().flatten() {
+        figures.time(
+            format!("time_left.at_{point}.actual_over_midpoint"),
+            check["actual_over_midpoint"].as_f64(),
+        );
+    }
     figures.time("wall_seconds", Some(found.converged.unwrap_or(end_seconds)));
     let results = Results {
         workload,
@@ -1063,6 +1151,7 @@ pub fn run(
             "final_status": last_status,
             "opening_steps": daemon::opening_stages(&daemon::log_after(&run.log, 0)),
             "log_after_stop": daemon::log_after(&run.log, log_mark).lines().collect::<Vec<_>>(),
+            "time_left": time_left,
             "host_load": load.to_json(),
             "beside": {
                 "others": others,
