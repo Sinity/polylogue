@@ -416,39 +416,94 @@ fn a_later_record_of_the_same_chain_can_supply_a_newer_document_time() {
     );
 }
 
-/// Search text the writer settles while it prepares a derive is a commit
-/// its readers are told of, as the search thread's batches are, so the
-/// status snapshot is read again after it and stops saying search text is
-/// pending (docs/operations.md, status). The search thread is held before
-/// it reads the queue, so the derive's preparation is what settles it.
+/// The search worker can hold a prepared batch while ordinary summaries
+/// and more parsed rows commit. An explicit finish takes the already
+/// committed range, publishes its change, and leaves later text to upkeep.
 #[cfg(feature = "faults")]
 #[test]
-fn search_text_settled_for_a_derive_is_announced_as_a_commit() {
+fn search_completion_leaves_later_rows_to_upkeep() {
     use crate::fault::{self, Action};
+
     let w = test_archive();
+    struct ReleaseSearch;
+    impl Drop for ReleaseSearch {
+        fn drop(&mut self) {
+            fault::release();
+        }
+    }
     fault::clear();
-    fault::arm("search.read_queue", "", Action::Hold, 0, 1);
+    let _release = ReleaseSearch;
+    fault::arm("search.before_apply", "background", Action::Hold, 0, 1);
+    let write = |name, text| {
+        w.store_reading(
+            doc_batch(name, document(name, text, 1), true),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    };
+    write("project:a:doc:first", "walrus tusk");
+    assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
+
     w.store_reading(
-        doc_batch(
-            "settled",
-            document("project:a:doc:settled", "walrus tusk", 1),
-            true,
+        batch(
+            "recent",
+            Route::Live,
+            0,
+            vec![row(
+                0,
+                text_message("m", "recent", Role::User, "recent title", None),
+            )],
+            &["recent"],
         ),
         Some(&SOURCE_RECORD),
     )
     .unwrap();
-    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    fault::wait_held();
+    assert_eq!(w.writer.derive_summaries().unwrap(), 1);
     let pool = ReadPool::open(&w.archive).unwrap();
-    assert!(pool.reader().unwrap().status(&[]).unwrap().search_pending > 0);
+    let reader = pool.reader().unwrap();
+    assert_eq!(reader.status(&[]).unwrap().sessions, 1);
+    assert!(reader.status(&[]).unwrap().search_pending > 0);
+    drop(reader);
+
+    let (reply, finished) = sync_channel(1);
+    w.writer.sender().0.send(Msg::FinishSearch(reply)).unwrap();
+    // This follows the writer taking the boundary while search remains held.
+    w.writer.flush_rows().unwrap();
+    assert!(matches!(finished.try_recv(), Err(TryRecvError::Empty)));
+    write("project:a:doc:later", "porpoise fin");
     let commits = w.writer.completion_commits();
-    w.writer.derive().unwrap();
-    let pending = pool.reader().unwrap().status(&[]).unwrap().search_pending;
-    let announced = commits.try_recv();
+    fault::arm("search.read_queue", "background", Action::Fail, 0, 30);
     fault::release();
-    assert_eq!(pending, 0);
-    assert!(
-        announced.is_ok_and(|changed| changed.content),
-        "the commit that settled the search text was not announced"
-    );
+    finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    let reader = pool.reader().unwrap();
+    let matches = |reader: &crate::Reader<'_>, word| {
+        let terms = crate::search::matching_texts(crate::search::SnippetIndex::Prose, "?1");
+        reader
+            .conn()
+            .unwrap()
+            .query_row(&format!("SELECT count(*) FROM ({terms})"), [word], |row| {
+                row.get::<_, u64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(matches(&reader, "walrus"), 1);
+    assert_eq!(matches(&reader, "recent"), 1);
+    assert_eq!(matches(&reader, "porpoise"), 0);
+    assert!(reader.status(&[]).unwrap().search_pending > 0);
+    assert!(commits.try_recv().is_ok_and(|change| change.content));
+    drop(reader);
+
+    fault::arm("search.read_queue", "finish", Action::Fail, 0, 1);
+    assert!(w.writer.finish_search().is_err());
+    assert!(pool.reader().unwrap().status(&[]).unwrap().search_pending > 0);
+
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let reader = pool.reader().unwrap();
+    assert_eq!(matches(&reader, "porpoise"), 1);
+    assert_eq!(reader.status(&[]).unwrap().search_pending, 0);
+    fault::clear();
 }

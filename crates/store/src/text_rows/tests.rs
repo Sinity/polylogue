@@ -423,7 +423,7 @@ fn computed_entries_apply_only_to_the_queue_and_text_they_were_read_from() {
     let walrus = text(&conn, "walrus", 1, true);
     let narwhal = text(&conn, "narwhal", 2, true);
     // The writer indexed the queue itself after the search thread read it.
-    let stale = pending_entries(&conn, SEARCH_BYTES).unwrap();
+    let stale = pending_entries(&conn, SEARCH_BYTES, FIRST_SEARCH_KEY, LAST_SEARCH_KEY).unwrap();
     assert_eq!(index_pending(&conn).unwrap(), 2);
     assert_eq!(apply_entries(&conn, &stale).unwrap(), 0);
     assert_eq!(entries(&conn, "text_fts"), 1);
@@ -431,7 +431,7 @@ fn computed_entries_apply_only_to_the_queue_and_text_they_were_read_from() {
 
     // A text removed and its key given to other content after the read.
     let orca = text(&conn, "orca", 1, true);
-    let stale = pending_entries(&conn, SEARCH_BYTES).unwrap();
+    let stale = pending_entries(&conn, SEARCH_BYTES, FIRST_SEARCH_KEY, LAST_SEARCH_KEY).unwrap();
     remove(&conn, orca).unwrap();
     insert_alone(
         &conn,

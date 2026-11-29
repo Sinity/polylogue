@@ -445,6 +445,10 @@ impl Engine {
             paths.extend(seen);
             total.add(next);
         }
+        if !total.capture_pending {
+            progress.enter("finishing search");
+            self.writer.finish_search()?;
+        }
         progress.finish(&mut total);
         let planned = std::mem::take(&mut self.planned);
         self.failure_log.pass_ended(
@@ -1804,7 +1808,7 @@ impl Engine {
             self.reparse_chains(behind, &mut pass, false)?;
             last = Some(end);
         }
-        pass.sessions_derived += self.derive()?;
+        pass.sessions_derived += self.writer.derive()?;
         pass.seconds = started.elapsed().as_secs_f64();
         Ok(pass)
     }
@@ -3289,6 +3293,17 @@ impl Engine {
                 discover |= watch_requested_discovery;
                 more |= watch_requested_discovery || !changed.is_empty();
                 if !more {
+                    let _doing = activity::doing("finishing search");
+                    match self.writer.finish_search() {
+                        Ok(()) => {}
+                        Err(_) if self.archive.stop().is_cancelled() => {
+                            return Ok(self.stopped(summary));
+                        }
+                        Err(error) => summary
+                            .work
+                            .errors
+                            .push(polylogue_model::Failure::new("finishing search", &error)),
+                    }
                     return Ok(self.stopped(summary));
                 }
                 continue;

@@ -823,7 +823,7 @@ impl Engine {
 
     /// Derives changed sessions.
     fn derive(&self) -> Result<u64, EngineError> {
-        match self.writer.derive() {
+        match self.writer.derive_summaries() {
             Err(polylogue_store::StoreError::WriterGone) if self.archive.stop().is_cancelled() => {
                 Err(EngineError::Stopped)
             }
