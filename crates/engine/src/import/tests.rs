@@ -461,7 +461,7 @@ pub(crate) fn engine(
         live_every: std::time::Duration::from_secs(2),
         reads_sources: true,
     };
-    let mut engine = Engine::new(config, archive).unwrap();
+    let engine = Engine::new(config, archive).unwrap();
     (engine, lock)
 }
 

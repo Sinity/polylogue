@@ -701,7 +701,7 @@ fn unchanged(file: &std::fs::File, before: FileFacts, length: u64) -> std::io::R
 }
 
 /// A completed import: its bytes hashed and compressed into a private file.
-struct Captured {
+pub(crate) struct Captured {
     prepared: polylogue_store::staging::PreparedBytes,
     member: Option<polylogue_store::ImportMember>,
     container: Option<polylogue_store::InContainer>,
