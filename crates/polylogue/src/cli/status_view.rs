@@ -895,7 +895,7 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                             .entry(entry.reason.as_deref().unwrap_or("ignored"))
                             .or_default() += entry.files;
                     }
-                    Classification::Unrecognized => {}
+                    Classification::Declined | Classification::Unrecognized => {}
                 }
             }
             let shown = clean(&root.path);
@@ -929,6 +929,12 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
             if root.ignored > 0 {
                 parts.push(format!("{} ignored", count_words(root.ignored)));
             }
+            if root.declined > 0 {
+                parts.push(view.warning_text(&format!(
+                    "{} declined by their origin",
+                    count_words(root.declined)
+                )));
+            }
             if unrecognized > 0 {
                 parts.push(
                     view.warning_text(&format!("{} unrecognized", count_words(unrecognized))),
@@ -943,6 +949,30 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                     .map(|(reason, files)| format!("{} {}", count_words(*files), clean(reason)))
                     .collect();
                 lines.push(view.dim(&format!("  ignored: {}", each.join(", "))));
+            }
+            // Each declined location and unrecognized pattern, largest
+            // first, so a changed layout or file name is visible.
+            for (class, label) in [
+                (Classification::Declined, "declined"),
+                (Classification::Unrecognized, "unrecognized"),
+            ] {
+                let mut rows: Vec<_> = root.entries.iter().filter(|e| e.class == class).collect();
+                rows.sort_by(|a, b| b.files.cmp(&a.files).then(a.pattern.cmp(&b.pattern)));
+                let each: Vec<String> = rows
+                    .iter()
+                    .map(|entry| match (class, &entry.reason) {
+                        (Classification::Declined, Some(reason)) => format!(
+                            "{} {} ({})",
+                            count_words(entry.files),
+                            clean(&entry.pattern),
+                            clean(reason)
+                        ),
+                        _ => format!("{} {}", count_words(entry.files), clean(&entry.pattern)),
+                    })
+                    .collect();
+                if !each.is_empty() {
+                    lines.push(view.dim(&format!("  {label}: {}", each.join(", "))));
+                }
             }
         }
     }

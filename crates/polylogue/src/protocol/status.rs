@@ -394,6 +394,8 @@ pub struct Root {
     pub error: Option<String>,
     pub collected: u64,
     pub ignored: u64,
+    /// Matched by a location but not claimed by its origin; not stored.
+    pub declined: u64,
     pub unrecognized: u64,
     pub unreadable: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -462,6 +464,7 @@ impl Store {
                                     status: root.status,
                                     collected: count(Classification::Collected),
                                     ignored: count(Classification::Ignored),
+                                    declined: count(Classification::Declined),
                                     unrecognized: count(Classification::Unrecognized),
                                     unreadable: root.unavailable_paths.len(),
                                     entries: if details { root.entries } else { Vec::new() },

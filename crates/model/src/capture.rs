@@ -37,6 +37,9 @@ pub enum Accessibility {
 pub enum Classification {
     Collected,
     Ignored,
+    /// Matched by a location, but its origin does not claim it (its first
+    /// bytes are not the origin's, or could not be read); not stored.
+    Declined,
     Unrecognized,
 }
 
@@ -73,10 +76,12 @@ impl Coverage {
                 if !entries.insert((entry.class, &entry.pattern, &entry.reason)) {
                     return Err("coverage entries must be unique within a root");
                 }
-                if entry.class == Classification::Ignored
-                    && entry.reason.as_deref().is_none_or(str::is_empty)
+                if matches!(
+                    entry.class,
+                    Classification::Ignored | Classification::Declined
+                ) && entry.reason.as_deref().is_none_or(str::is_empty)
                 {
-                    return Err("ignored coverage needs a reason");
+                    return Err("ignored or declined coverage needs a reason");
                 }
             }
         }

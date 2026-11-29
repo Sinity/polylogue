@@ -295,3 +295,70 @@ fn declared_opens(source: &str) -> Vec<&str> {
     }
     opens
 }
+
+/// A Codex rollout states its own ID in its first record; the file name
+/// alone, or a first record without the ID, does not make it one.
+#[test]
+fn a_codex_rollout_states_its_id_wherever_it_lies() {
+    let codex = by_name("codex").unwrap();
+    let name = "rollout-2026-11-21T10-34-04-019a0000-0000-7000-8000-0000000000aa.jsonl";
+    let header = concat!(
+        r#"{"type":"session_meta","payload":{"id":"019a0000-0000-7000-8000-0000000000aa"}}"#,
+        "\n"
+    );
+    for (path, body, expected) in [
+        (format!("/home/op/saved/2026/11/21/{name}"), header, true),
+        (name.to_owned(), header, true),
+        (name.to_owned(), "{\"type\":\"note\"}\n", false),
+        (name.to_owned(), "not json\n", false),
+        ("/home/op/saved/notes.jsonl".to_owned(), header, false),
+    ] {
+        assert_eq!(
+            codex
+                .states_its_id(Path::new(&path), &mut body.as_bytes())
+                .unwrap(),
+            expected,
+            "{path}: {body}"
+        );
+    }
+    let claude = by_name("claude-code").unwrap();
+    assert!(
+        !claude
+            .states_its_id(Path::new(name), &mut header.as_bytes())
+            .unwrap()
+    );
+}
+
+/// An origin claims a file at its location by its first bytes, except a
+/// row dump or a file named by its recorded ID, which the location claims;
+/// unreadable first bytes are an error, not a refusal.
+#[test]
+fn an_origin_claims_a_located_file_by_its_first_bytes() {
+    let dir = std::env::temp_dir().join(format!("polylogue-claims-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let claude = by_name("claude-code").unwrap();
+    let codex = by_name("codex").unwrap();
+    let transcript = write(
+        "5f0c1d2e-0000-4000-8000-00000000000a.jsonl",
+        "{\"type\":\"user\"}\n",
+    );
+    let broken = write("5f0c1d2e-0000-4000-8000-00000000000b.jsonl", "not json\n");
+    let rollout = write(
+        "rollout-2026-11-21T10-34-04-019a0000-0000-7000-8000-0000000000aa.jsonl",
+        "not json\n",
+    );
+    assert!(claude.claims(&transcript).unwrap());
+    assert!(!claude.claims(&broken).unwrap());
+    assert!(codex.claims(&rollout).unwrap());
+    assert!(
+        claude
+            .claims(&dir.join("5f0c1d2e-0000-4000-8000-00000000000c.jsonl"))
+            .is_err()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

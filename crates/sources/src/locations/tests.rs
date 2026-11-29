@@ -469,3 +469,23 @@ fn kinds_have_distinct_stored_names() {
         assert_eq!(SideKind::from_name(kind.as_str()), Some(kind));
     }
 }
+
+#[test]
+fn unrecognized_files_are_counted_by_top_directory_and_extension() {
+    for (relative, pattern) in [
+        ("notes.txt", "*.txt"),
+        ("LICENSE", "*"),
+        (".env.local", "*.local"),
+        (".hidden", "*"),
+        ("plugins/market/a/index.js", "plugins/**/*.js"),
+        ("cache/blob", "cache/**/*"),
+        ("unknown-7/file.dat", "*/**/*.dat"),
+        ("2026/11/x.json", "*/**/*.json"),
+    ] {
+        assert_eq!(
+            unrecognized_pattern(Path::new(relative)),
+            pattern,
+            "{relative}"
+        );
+    }
+}

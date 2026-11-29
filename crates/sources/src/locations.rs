@@ -172,6 +172,33 @@ pub fn side_file(origin: &str, path: &str) -> Option<SideFile> {
     (crate::origin::by_name(origin)?.side_file?)(Path::new(path))
 }
 
+/// The pattern a file no location or ignored entry names is counted under,
+/// from its path relative to the walked root: its top directory and its
+/// extension (`plugins/**/*.js`, `*.txt`, `cache/**/*`), so a changed
+/// location or file name shows as its own row. A top directory with a digit
+/// in its name (a date, an ID) is `*`, which keeps the rows few.
+pub fn unrecognized_pattern(relative: &Path) -> String {
+    let names: Vec<_> = relative
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy()),
+            _ => None,
+        })
+        .collect();
+    let file = match names.last().and_then(|name| {
+        name.rsplit_once('.')
+            .map(|(stem, ext)| (stem.is_empty(), ext.to_owned()))
+    }) {
+        Some((false, extension)) => format!("*.{extension}"),
+        _ => "*".to_owned(),
+    };
+    match names.as_slice() {
+        [] | [_] => file,
+        [top, ..] if top.chars().any(|c| c.is_ascii_digit()) => format!("*/**/{file}"),
+        [top, ..] => format!("{top}/**/{file}"),
+    }
+}
+
 /// A file found at one of [`TOOLS`]' locations, from its full path. The
 /// home is where the path's start ends in the tool's default home (or one
 /// of its profiles); a home moved by its variable is found as the start

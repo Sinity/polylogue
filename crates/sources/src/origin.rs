@@ -115,6 +115,12 @@ pub enum Alone {
     /// When its path keeps one of the origin's locations and `recognize`
     /// accepts it: a tool's file outside the tool's root.
     Layout,
+    /// As `Layout`, and also wherever it lies when its file name is one the
+    /// provider names by the ID its first record states and that record
+    /// states one ([`OriginSpec::states_its_id`]): a copied folder of a
+    /// tool's files under any name. Import only; named among the structures
+    /// a refusal lists as tried.
+    LayoutOrRecordedId(&'static str),
     /// Only with `--origin NAME`: the shape has no reliable structure.
     Named,
 }
@@ -558,6 +564,37 @@ impl OriginSpec {
             || (self.support == Support::NoParser && !self.capture.is_row_dump())
     }
 
+    /// Whether this origin claims a file found at one of its locations: a
+    /// row dump, or a file its provider names by the ID it records, by the
+    /// location alone (capture names or refuses it); any other file when
+    /// `recognize` accepts its first bytes. An error when they cannot be
+    /// read. Discovery and capture both decide with it.
+    pub fn claims(&self, path: &Path) -> std::io::Result<bool> {
+        if self.is_row_dump(path)
+            || matches!(self.input_identity, InputIdentity::ProviderId(id) if (id.named)(path))
+        {
+            return Ok(true);
+        }
+        let head = crate::document::read_head(&mut std::fs::File::open(path)?)?;
+        Ok((self.recognize)(path, &crate::document::Head::new(&head)))
+    }
+
+    /// Whether the file at `path` is one this origin's provider names by
+    /// the ID its first record states, and that record states one. A file
+    /// name alone never decides it.
+    pub fn states_its_id(
+        &self,
+        path: &Path,
+        reader: &mut dyn std::io::BufRead,
+    ) -> std::io::Result<bool> {
+        match self.input_identity {
+            InputIdentity::ProviderId(id) if (id.named)(path) => {
+                Ok(matches!((id.read)(reader)?, RecordedId::Named(_)))
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub fn is_row_dump(&self, path: &Path) -> bool {
         match self.capture {
             Capture::RowDump { is_input } => is_input(path),
@@ -688,6 +725,11 @@ pub static ORIGINS: &[OriginSpec] = &[
         ..LIVE
     },
     OriginSpec {
+        import: Import {
+            alone: Alone::LayoutOrRecordedId("Codex rollout"),
+            member: None,
+            holds_package: always,
+        },
         local_references: Some(crate::codex::LOCAL_REFERENCES),
         name: "codex",
         modules: modules!(crate::codex, crate::hook_spool, crate::inline_bytes),
