@@ -19,6 +19,7 @@ fn stage_seconds_keeps_its_names_and_order() {
         names,
         [
             "read",
+            "blob_catalog",
             "database",
             "store",
             "parse",

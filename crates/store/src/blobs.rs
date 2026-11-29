@@ -21,16 +21,6 @@ mod segments;
 pub use segments::Blobs;
 pub(crate) use segments::{insert_extent, load_extent, record_committed_end};
 
-/// The read operations used by stored chains.
-pub trait PlainBlobs {
-    fn open_plain(&self, hash: &hashed_blobs::Hash, size: u64) -> Result<BlobReader>;
-}
-impl PlainBlobs for Blobs {
-    fn open_plain(&self, hash: &hashed_blobs::Hash, size: u64) -> Result<BlobReader> {
-        self.read_plain(hash, size, || Ok(()))
-    }
-}
-
 /// zstd level for stored bytes: about 300 MB/s per core.
 pub const LEVEL: i32 = 3;
 

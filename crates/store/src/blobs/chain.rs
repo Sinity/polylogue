@@ -1,9 +1,10 @@
 //! A stored chain: one chain's bytes, read through its extent list as it was
 //! when the chain was loaded.
-use super::{BlobHash, Result};
+use super::{BlobHash, Blobs, Result};
 use crate::StoreError;
 use crate::{OptionExt as _, ResultExt as _};
 use rusqlite::Connection;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -43,20 +44,26 @@ impl ChainSource {
 impl StoredChain {
     /// The chain's first `length` bytes, read from `source` as it is now.
     pub fn load(source: &ChainSource, input: &str, chain: i64, length: u64) -> Result<Self> {
-        Self::load_range(source, input, chain, 0, length)
+        let conn =
+            crate::timing::time(crate::timing::Stage::BlobCatalog, || extents::open(source))?;
+        Self::load_on(&conn, source.table_prefix, source, input, chain, 0..length)
     }
 
-    pub(crate) fn load_range(
+    /// Checks the mapping on the caller's snapshot when it already has one.
+    pub(crate) fn load_on(
+        conn: &Connection,
+        prefix: &str,
         source: &ChainSource,
         input: &str,
         chain: i64,
-        start: u64,
-        length: u64,
+        range: Range<u64>,
     ) -> Result<Self> {
+        let Range { start, end: length } = range;
         if start > length || length > i64::MAX as u64 {
             return Err(StoreError::stored_data("invalid stored range"));
         }
-        let (extents, single) = ExtentList::capture(source, input, chain, start, length)?;
+        let (extents, single) =
+            ExtentList::capture(conn, prefix, source, input, chain, start..length)?;
         Ok(Self {
             length,
             extents: Some(Arc::new(extents)),
@@ -64,7 +71,7 @@ impl StoredChain {
         })
     }
 
-    pub fn reader<S: super::PlainBlobs>(&self, store: Arc<S>) -> ChainReader<S> {
+    pub fn reader(&self, store: Arc<Blobs>) -> ChainReader {
         ChainReader::new(self.clone(), store)
     }
 

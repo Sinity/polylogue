@@ -8,10 +8,7 @@ use polylogue_sources::{
     schema::{Framing, Observer, Schema, Selection},
 };
 use polylogue_store::{
-    ReadPool, StoreError,
-    blobs::{ChainReader, PlainBlobs},
-    read::limit::ReadLimit,
-    schema_inputs::InputRevision,
+    ReadPool, StoreError, blobs::ChainReader, read::limit::ReadLimit, schema_inputs::InputRevision,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -180,12 +177,12 @@ fn check() -> Result<(), StoreError> {
     ReadLimit::current().map_or(Ok(()), |limit| limit.check())
 }
 
-struct IdleRead<'a, B> {
-    source: ChainReader<B>,
+struct IdleRead<'a> {
+    source: ChainReader,
     gate: &'a IdleGate,
     read: &'a std::cell::Cell<u64>,
 }
-impl<B: PlainBlobs> Read for IdleRead<'_, B> {
+impl Read for IdleRead<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let source = &self.source;
         self.gate
