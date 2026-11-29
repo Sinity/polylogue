@@ -21,7 +21,7 @@ WITH readings AS (
  WHERE (?1 IS NULL OR i.origin=?1) AND (?2 IS NULL OR p.parser_version=?2)
    AND NOT EXISTS(SELECT 1 FROM field_shape_parse r WHERE r.input_pk=p.input_pk AND r.chain=p.chain AND r.active=1)
 ), latest AS (
- SELECT origin,parser_version,MAX(json_extract(state,'$.last.write_counter')) AS occurrence
+ SELECT origin,parser_version,MAX(json_extract(state,'$.last.commit_number')) AS occurrence
  FROM readings GROUP BY origin,parser_version
 )
 "#;
@@ -98,11 +98,11 @@ SELECT r.origin,s.parser_version,s.record_kind,s.path,json_extract(s.table_key,'
  pl_wire_last(CASE WHEN EXISTS(SELECT 1 FROM field_shape_type t WHERE t.input_pk=s.input_pk AND t.chain=s.chain
      AND t.parser_version=s.parser_version AND t.record_kind=s.record_kind AND t.path=s.path
      AND t.table_key=s.table_key AND t.count>0)
-   THEN CASE WHEN json_extract(first_occurrence.occurrence,'$.write_counter')<=json_extract(r.state,'$.completed.write_counter')
+   THEN CASE WHEN json_extract(first_occurrence.occurrence,'$.commit_number')<=json_extract(r.state,'$.completed.commit_number')
      THEN json_extract(r.state,'$.completed') END
-   ELSE CASE WHEN json_extract(last_occurrence.occurrence,'$.write_counter')<=json_extract(r.state,'$.completed_before_reset.write_counter')
+   ELSE CASE WHEN json_extract(last_occurrence.occurrence,'$.commit_number')<=json_extract(r.state,'$.completed_before_reset.commit_number')
      THEN json_extract(r.state,'$.completed_before_reset') END END),
- MAX(CASE WHEN json_extract(r.state,'$.last.write_counter')=l.occurrence AND EXISTS(
+ MAX(CASE WHEN json_extract(r.state,'$.last.commit_number')=l.occurrence AND EXISTS(
    SELECT 1 FROM field_shape_type t WHERE t.input_pk=s.input_pk AND t.chain=s.chain AND t.parser_version=s.parser_version
      AND t.record_kind=s.record_kind AND t.path=s.path AND t.table_key=s.table_key AND t.count>0)
    THEN 1 ELSE 0 END),SUM(s.unused)
