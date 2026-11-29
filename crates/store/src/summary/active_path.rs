@@ -50,7 +50,7 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>
         .prepare_cached(
             "WITH RECURSIVE
            observations AS (
-             SELECT m.id, e.kind, e.at, e.id AS event_id, r.id AS input_id,
+             SELECT m.id, e.kind, e.at, e.id AS event_id, r.id AS input_id, r.origin,
                     row_number() OVER (
                       PARTITION BY r.id ORDER BY
                         e.source_chain DESC, e.position DESC, e.id
@@ -61,8 +61,8 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>
                AND e.kind IN ('active_leaf','active_path_empty','active_path_unknown')
                AND ((e.kind = 'active_leaf' AND m.pk IS NOT NULL)
                  OR (e.kind IN ('active_path_empty','active_path_unknown') AND m.pk IS NULL))),
-           marker(id, kind) AS (
-             SELECT id, kind FROM observations WHERE newest = 1
+           marker(id, kind, origin) AS (
+             SELECT id, kind, origin FROM observations WHERE newest = 1
              ORDER BY at DESC, event_id, input_id LIMIT 1),
            path(id) AS (
              SELECT id FROM marker WHERE kind = 'active_leaf' AND id IS NOT NULL
@@ -71,8 +71,12 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>
              WHERE m.parent_id IS NOT NULL),
            marked(pk, was, v) AS (
              SELECT pk, on_active_path,
-                    CASE WHEN EXISTS (SELECT 1 FROM marker WHERE kind <> 'active_path_unknown')
-                         THEN (id IN (SELECT id FROM path)) END
+                    CASE WHEN EXISTS (SELECT 1 FROM marker WHERE kind <> 'active_path_unknown') THEN
+                      CASE WHEN id IN (SELECT id FROM path) THEN 1
+                           WHEN (SELECT origin FROM marker) = 'hermes'
+                             AND (SELECT origin FROM input_ref WHERE pk=message.input_pk) = 'hermes-snapshot'
+                           THEN NULL ELSE 0 END
+                    END
              FROM message WHERE session_pk = ?1)
          SELECT pk, v FROM marked WHERE was IS NOT v",
         )?

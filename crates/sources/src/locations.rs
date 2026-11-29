@@ -212,7 +212,7 @@ pub static TOOLS: &[Tool] = &[
         name: "hermes",
         profiles: Some("profiles"),
         user_projects: false,
-        parsed_by: Some("hermes"),
+        parsed_by: None,
         compressed: None,
         root: HERMES_ROOT,
         locations: &[

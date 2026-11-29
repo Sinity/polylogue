@@ -218,15 +218,15 @@ fn sample_candidates_equal_engine_discovery() {
             .iter()
             .any(|input| input.path.ends_with("chatgpt-export.zip"))
     );
-    for (layout, database) in [
-        (".hermes/state.db", true),
-        (".hermes/sessions/session_s1.json", false),
+    for (layout, origin, database) in [
+        (".hermes/state.db", "hermes", true),
+        (".hermes/sessions/session_s1.json", "hermes-snapshot", false),
     ] {
         let input = listed
             .iter()
             .find(|input| input.layout == Path::new(layout))
             .unwrap();
-        assert_eq!(input.origin, "hermes");
+        assert_eq!(input.origin, origin, "{layout}");
         assert_eq!(input.database, database, "{layout}");
     }
     let sample = directory.path().join("sample");

@@ -79,6 +79,10 @@
     "parse=3,lines=1,records=1,fields=3,document=1,time=2,command=2,content_ids=1,chain_names=1,export=2,origin=1,crate::hermes::VERSION=5,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::hermes::identity::VERSION=1,polylogue_sources::hermes::message::VERSION=1,polylogue_sources::hermes::observer::VERSION=1,polylogue_sources::hermes::outcome::VERSION=1,polylogue_sources::hermes::trajectory::VERSION=1,polylogue_sources::hermes::verification::VERSION=1,polylogue_sources::hermes::trajectory::step::VERSION=1",
     "7b6c40723ad956c9a495b4d80ab64635380654b922fa917304a4579ea379e250"
   ],
+  "hermes-snapshot": [
+    "parse=3,lines=1,records=1,fields=3,document=1,time=2,command=2,content_ids=1,chain_names=1,export=2,origin=1,crate::hermes::snapshot::VERSION=1,crate::hermes::VERSION=5,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::hermes::identity::VERSION=1,polylogue_sources::hermes::message::VERSION=1,polylogue_sources::hermes::observer::VERSION=1,polylogue_sources::hermes::outcome::VERSION=1,polylogue_sources::hermes::trajectory::VERSION=1,polylogue_sources::hermes::verification::VERSION=1,polylogue_sources::hermes::trajectory::step::VERSION=1",
+    "34cba255ad0277390f9fc65cef8127536ce1eb98a1c6c7ce3306bfb380be871e"
+  ],
   "hook-spool": [
     "parse=3,lines=1,records=1,fields=3,document=1,time=2,command=2,content_ids=1,chain_names=1,export=2,origin=1,crate::hook_spool::VERSION=6,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
     "f4115e2f3cda1a916bd063fc32fdf5c58478d709469274c6b4c787ef82cd9196"
