@@ -22,6 +22,8 @@ pub struct WriterArchive {
     pub links: Vec<polylogue_model::Link>,
     /// Repository lookups sent with the next write.
     pub repo_lookups: Vec<polylogue_model::RepoLookup>,
+    /// The last request time [`WriterArchive::user`] gave, in ms.
+    requests: std::cell::Cell<i64>,
     /// The next write's parse stops short of its input's stored end, as a
     /// chain still being parsed does: its session waits for its summary.
     pub mid_parse: bool,
@@ -216,6 +218,7 @@ impl WriterArchive {
             links: vec![],
             mid_parse: false,
             repo_lookups: vec![],
+            requests: std::cell::Cell::new(0),
         }
     }
 
@@ -478,33 +481,88 @@ impl WriterArchive {
         );
     }
 
+    /// The operator's write `write`, through the authored writer, at the
+    /// next of this archive's request times (1, 2, ... ms); the outcome's
+    /// ID (the request's, for annotations).
+    pub fn user(&self, write: polylogue_model::user::UserWrite) -> crate::Result<String> {
+        let at = self.requests.get() + 1;
+        self.requests.set(at);
+        self.user_at(write, Timestamp::from_unix_ms(at).expect("a request time"))
+    }
+
+    /// [`WriterArchive::user`] at a chosen request time.
+    pub fn user_at(
+        &self,
+        write: polylogue_model::user::UserWrite,
+        at: Timestamp,
+    ) -> crate::Result<String> {
+        let mut request =
+            crate::fixture::authored::operator_request(crate::user_writes::new_request_id(), write);
+        request.at = at;
+        Ok(self.writer.archive().user(request)?.id)
+    }
+
     /// An annotation of `kind` about `target`, written as the operator's
     /// request through the authored writer; its ID.
     pub fn note(&self, kind: &str, key: Option<&str>, value: Option<&str>, target: &str) -> String {
         use polylogue_model::annotation::{
             AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink,
         };
-        let request = crate::fixture::authored::operator_request(
-            crate::user_writes::new_request_id(),
-            polylogue_model::user::UserWrite::Assert {
-                annotations: vec![NewAnnotation {
-                    kind: AnnotationKind::from_name(kind).expect("an annotation kind"),
-                    key: key.map(str::to_owned),
-                    value: value.map(|value| Json::String(value.into())),
-                    valid_until: None,
-                    links: vec![NewAnnotationLink {
-                        role: LinkRole::About,
-                        reference: polylogue_model::Reference::parse(target)
-                            .expect("an annotation target"),
-                    }],
+        self.user(polylogue_model::user::UserWrite::Assert {
+            annotations: vec![NewAnnotation {
+                kind: AnnotationKind::from_name(kind).expect("an annotation kind"),
+                key: key.map(str::to_owned),
+                value: value.map(|value| Json::String(value.into())),
+                valid_until: None,
+                links: vec![NewAnnotationLink {
+                    role: LinkRole::About,
+                    reference: polylogue_model::Reference::parse(target)
+                        .expect("an annotation target"),
                 }],
-            },
-        );
+            }],
+        })
+        .expect("write the annotation")
+    }
+
+    /// An annotation of `kind` about `target` as another archive wrote it,
+    /// brought in through the restore path, which decides nothing again
+    /// (two first titles written apart stay two heads); its ID.
+    pub fn restore_note(
+        &self,
+        kind: &str,
+        key: Option<&str>,
+        value: Option<&str>,
+        target: &str,
+    ) -> String {
+        use polylogue_model::annotation::{
+            AnnotationFact, AnnotationKind, AnnotationLink, LinkRole,
+        };
+        let at = self.requests.get() + 1;
+        self.requests.set(at);
+        let id = crate::user_writes::new_request_id();
+        let fact = AnnotationFact {
+            id: id.clone(),
+            root: id.clone(),
+            kind: AnnotationKind::from_name(kind).expect("an annotation kind"),
+            key: key.map(str::to_owned),
+            value: value.map(|value| Json::String(value.into())),
+            author: polylogue_model::Author::Operator,
+            via: polylogue_model::authorship::Channel::Cli,
+            machine: "another-machine".into(),
+            created_at: Some(Timestamp::from_unix_ms(at).expect("a request time")),
+            valid_until: None,
+            links: vec![AnnotationLink {
+                role: LinkRole::About,
+                reference: polylogue_model::Reference::parse(target).expect("an annotation target"),
+                seen_hash: None,
+                quote: None,
+            }],
+        };
         self.writer
             .archive()
-            .user(request)
-            .expect("write the annotation")
-            .id
+            .restore_annotation(fact, None)
+            .expect("restore the annotation");
+        id
     }
 
     /// The stored key of the session `id` (a full session ID).

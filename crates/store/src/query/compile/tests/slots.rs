@@ -2,11 +2,12 @@
 //! other was not yet seen, then merged) are a conflict on every reader, and
 //! one write or revision naming every head resolves them.
 use super::*;
-use crate::fixture::{Fixture, SessionFacts};
+use crate::fixture::writer::{WriterArchive, message_in};
 use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
 use polylogue_model::user::UserWrite;
+use polylogue_model::{Block, Role, Session, SessionId, SessionKind};
 
-fn count(fixture: &Fixture, text: &str) -> usize {
+fn count(fixture: &WriterArchive, text: &str) -> usize {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     reader
@@ -17,22 +18,26 @@ fn count(fixture: &Fixture, text: &str) -> usize {
 
 #[test]
 fn two_titles_written_apart_show_conflict_until_one_write_names_every_head() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "claude-code:titled",
-            kind: "main",
-            started: Some(1000),
-            ..Default::default()
-        })
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    fixture.write_session(
+        Session::new(
+            SessionId::parse("claude-code:titled").unwrap(),
+            SessionKind::Main,
+        ),
+        vec![message_in(
+            "claude-code:titled",
+            "claude-code:titled-prompt",
+            Role::User,
+            1000,
+            vec![Block::Text {
+                text: "a prompt".into(),
+            }],
+        )],
+    );
     // Two first titles for the same session, as two archives would each have
     // written them, both through the apply path.
     for title in ["From the laptop", "From the desktop"] {
-        fixture
-            .note("title", None, Some(title), "session:claude-code:titled")
-            .unwrap();
+        fixture.restore_note("title", None, Some(title), "session:claude-code:titled");
     }
     assert_eq!(
         count(&fixture, "annotations where kind:title conflict:true"),
