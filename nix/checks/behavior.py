@@ -1,5 +1,4 @@
 """Real package transports in a guest OS, with private XDG and archive paths."""
-import base64
 import json
 import os
 from pathlib import Path
@@ -57,29 +56,23 @@ with tempfile.TemporaryDirectory(prefix="polylogue-package-") as raw:
             reply = json.loads(mcp.stdout.splitlines()[0])
             assert reply["id"] == 1 and reply["result"]["serverInfo"]["name"] == "polylogue", reply
 
-            frames = [
-                {"type": "request", "version": 1, "method": "GET", "path": "/v1/status", "headers": {}},
-                {"type": "body_end"},
-                *[{"type": "response_next"} for _ in range(4)],
-            ]
-            wire = b""
-            for frame in frames:
-                encoded = json.dumps(frame).encode()
-                wire += struct.pack("=I", len(encoded)) + encoded
+            request = {"version": 2, "type": "call", "operation": "internal conversations",
+                       "arguments": {"provider": "chatgpt", "ids": ["not-captured"]},
+                       "request_id": "package-smoke"}
+            encoded = json.dumps(request).encode()
+            wire = struct.pack("=I", len(encoded)) + encoded
             host = subprocess.run(command + ["chrome-extension://abcdefghijklmnopabcdefghijklmnop/"],
                                   env=env, input=wire, check=True, capture_output=True, timeout=30)
-            replies = []
-            data = host.stdout
-            while data:
-                assert len(data) >= 4
-                size = struct.unpack("=I", data[:4])[0]
-                assert len(data) >= size + 4
-                replies.append(json.loads(data[4:4 + size]))
-                data = data[4 + size:]
-            assert replies[0]["type"] == "response" and replies[0]["status"] == 200, replies
-            assert replies[-1]["type"] == "response_end", replies
-            body = b"".join(base64.b64decode(frame["data"]) for frame in replies if frame["type"] == "response_body")
-            assert json.loads(body)["daemon"] == "running", replies
+            assert len(host.stdout) >= 4, host.stderr
+            size = struct.unpack("=I", host.stdout[:4])[0]
+            assert len(host.stdout) == size + 4, host.stdout
+            reply = json.loads(host.stdout[4:])
+            assert reply["version"] == 2 and reply["type"] == "answer", reply
+            answer = reply["answer"]
+            assert answer["outcome"] == "ok", answer
+            assert answer["value"] == {"provider": "chatgpt", "conversations": [{
+                "id": "not-captured", "session": "chatgpt:not-captured", "messages": None,
+                "downloading": None, "last_captured_at": None}]}, answer
         finally:
             daemon.terminate()
             try:
