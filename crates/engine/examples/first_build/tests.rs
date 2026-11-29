@@ -132,10 +132,10 @@ fn completed_build_measurement_pays_its_wal_and_refuses_a_live_reader() {
 
 /// The benchmark's sample is drawn from `--list-inputs`. Over a tree with a
 /// compressed Codex rollout, a hook spool file, a Claude Code session with
-/// its subagent and tool result in a relocated config directory, and an
-/// export ZIP, the list is exactly what discovery finds; laid out by its
-/// default layouts, the same files are found again in a home with no root
-/// variables, which is how a measured build reads the sample.
+/// its subagent and tool result in a relocated config directory, and a
+/// Hermes database and transcript, the list is exactly what discovery finds.
+/// Copying those paths into their default locations gives the same list in
+/// the sample home, which is how a measured build reads it.
 #[test]
 fn sample_candidates_equal_engine_discovery() {
     let directory = tempfile::tempdir().unwrap();
@@ -164,12 +164,17 @@ fn sample_candidates_equal_engine_discovery() {
             home.join(".local/state/polylogue/hooks/events.jsonl"),
             "{}\n",
         ),
+        (home.join(".hermes/sessions/session_s1.json"), "{}\n"),
         (home.join("Downloads/chatgpt-export.zip"), "PK\u{3}\u{4}"),
     ];
     for (path, text) in &files {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
+    rusqlite::Connection::open(home.join(".hermes/state.db"))
+        .unwrap()
+        .execute("CREATE TABLE sessions(id TEXT PRIMARY KEY)", [])
+        .unwrap();
     let allowance = ProcessAllowance {
         cores: Some(1),
         memory_bytes: None,
@@ -213,6 +218,17 @@ fn sample_candidates_equal_engine_discovery() {
             .iter()
             .any(|input| input.path.ends_with("chatgpt-export.zip"))
     );
+    for (layout, database) in [
+        (".hermes/state.db", true),
+        (".hermes/sessions/session_s1.json", false),
+    ] {
+        let input = listed
+            .iter()
+            .find(|input| input.layout == Path::new(layout))
+            .unwrap();
+        assert_eq!(input.origin, "hermes");
+        assert_eq!(input.database, database, "{layout}");
+    }
     let sample = directory.path().join("sample");
     for input in &listed {
         let to = sample.join(&input.layout);

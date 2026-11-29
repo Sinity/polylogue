@@ -968,7 +968,7 @@ fn inputs(config: &Config) -> Vec<Input> {
                 .unwrap_or_else(|| panic!("{} is under no root", found.path.display())),
             bytes: fs::metadata(&found.path).map_or(0, |m| m.len()),
             origin: found.origin.name,
-            database: found.origin.capture.is_row_dump(),
+            database: found.origin.is_row_dump(&found.path),
             path: found.path,
         })
         .collect()
