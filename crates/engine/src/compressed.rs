@@ -162,7 +162,7 @@ pub(crate) struct RolloutCapture {
     /// The input named by the rollout or, when it names none, by its location.
     pub(crate) input: String,
     pub(crate) priority: pool::Priority,
-    found_origin: &'static OriginSpec,
+    pub(crate) found_origin: &'static OriginSpec,
     pub(crate) facts: FileFacts,
     context: crate::capture_read::SourceReadContext,
     observation: Observation,
@@ -170,6 +170,8 @@ pub(crate) struct RolloutCapture {
     /// the build's workers, as it does for every other found file
     /// ([`Plan::storing_only`]).
     pub(crate) storing_only: bool,
+    /// Its place in the turn's reading order ([`Plan::turn`]).
+    pub(crate) turn: Option<usize>,
 }
 
 /// What a worker's rollout capture did, for the feeder to record.
@@ -592,6 +594,7 @@ impl Engine {
             context,
             observation: self.observation(path, Some(facts)),
             storing_only: false,
+            turn: None,
         })))
     }
 
