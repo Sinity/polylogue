@@ -144,6 +144,18 @@ fn parser<'a>(versions: &'a [(String, String)], origin: &str) -> Option<&'a str>
         .map(|(_, version)| version.as_str())
 }
 
+/// Each chain of the revisions `revisions` (a table or subquery) with its
+/// length: that of its latest revision among them, the rule of
+/// [`crate::source::chain_length`] over a set of revisions (a sweep's are
+/// bounded by its inputs commit). SQLite reads a bare column from the row
+/// that holds `max(number)`.
+fn latest_lengths(revisions: &str) -> String {
+    format!(
+        "SELECT input, chain, length FROM
+         (SELECT input, chain, length, max(number) FROM {revisions} GROUP BY input, chain)"
+    )
+}
+
 fn import_formats(observations: &str) -> String {
     use crate::source::{IMPORT_FORMAT, IMPORT_FORMAT_ORDER, STATES_IMPORT_FORMAT};
     format!(
@@ -154,39 +166,6 @@ fn import_formats(observations: &str) -> String {
 }
 
 impl Reader<'_> {
-    /// Bytes the newest readable chains hold and their committed parser positions.
-    pub fn newest_parse_bytes(&self, versions: &[(String, String)]) -> Result<(u64, u64)> {
-        let token = self.scope_token();
-        let database = crate::source::database_original("c.input");
-        let format = crate::source::parse_format("i.id", "i.origin");
-        let progress = self.conn()?.query_row(
-            &format!(
-                "WITH latest AS (
-                 SELECT input,max(number) AS number FROM inputs.revision GROUP BY input
-             ), newest AS (
-                 SELECT r.input,r.chain,
-                     (SELECT max(s.length) FROM inputs.revision s
-                      WHERE s.input=r.input AND s.chain=r.chain) AS length
-                 FROM latest l JOIN inputs.revision r ON r.input=l.input AND r.number=l.number
-             ), formats AS (
-                 SELECT i.id,{format} AS format FROM inputs.input i
-             )
-             SELECT coalesce(sum(c.length),0),coalesce(sum(
-                 CASE WHEN p.parser_version=json_extract(e.value,'$[1]')
-                      THEN min(c.length,p.parsed_length) ELSE 0 END),0)
-             FROM newest c JOIN formats f ON f.id=c.input
-             JOIN json_each(?1) e ON json_extract(e.value,'$[0]')=f.format
-             LEFT JOIN input_key i ON i.id=c.input
-             LEFT JOIN parse_state p ON p.input_pk=i.pk AND p.chain=c.chain
-             WHERE NOT {database}"
-            ),
-            [serde_json::to_string(versions)?],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        token.check()?;
-        Ok(progress)
-    }
-
     /// The next `inputs` inputs in catch-up order after `after` (newest
     /// activity first, then input, both descending), with every chain of
     /// theirs that is pending under the parser `versions`: an input's
@@ -277,14 +256,8 @@ impl Reader<'_> {
             bound("e.commit_number"),
             bound("o.commit_number"),
         );
-        let database = match through {
-            Some(_) => crate::source::database_original_from(
-                "c.input",
-                "(SELECT * FROM inputs.observation WHERE commit_number <= ?2)",
-            ),
-            None => crate::source::database_original("c.input"),
-        };
         let formats = import_formats("observations");
+        let latest = latest_lengths("revisions");
         let state = crate::parse_state::PLANNED_COLUMNS;
         let sql = format!(
             "WITH chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
@@ -310,7 +283,7 @@ impl Reader<'_> {
              ),
              chains AS (
                  SELECT c.input, c.chain, min(c.length, coalesce(x.length, c.length)) AS length
-                 FROM (SELECT input, chain, max(length) AS length FROM revisions GROUP BY input, chain) c
+                 FROM ({latest}) c
                  LEFT JOIN extents x USING (input, chain)
              ),
              first_paths AS (SELECT input, min(id) AS observation FROM observations GROUP BY input),
@@ -327,7 +300,7 @@ impl Reader<'_> {
              LEFT JOIN observations o ON o.id = fp.observation
              LEFT JOIN input_key ir ON ir.id = c.input
              LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain
-             WHERE c.length > 0 AND NOT {database}
+             WHERE c.length > 0
              ORDER BY w.observed_at DESC, c.input DESC, l.chain = c.chain DESC, c.chain DESC"
         );
         let conn = self.conn()?;
@@ -380,15 +353,9 @@ impl Reader<'_> {
         if after == through {
             return Ok(Vec::new());
         }
-        let database_rows = crate::source::database_rows("member");
         self.conn()?.values(
-            &format!(
-                "SELECT r.input FROM inputs.revision r WHERE r.commit_number > ?1 AND r.commit_number <= ?2
-                 UNION SELECT o.input FROM inputs.observation o WHERE o.commit_number > ?1 AND o.commit_number <= ?2
-                 UNION SELECT member.container_input FROM inputs.observation o
-                     CROSS JOIN inputs.container_member member ON member.observation=o.id
-                     WHERE o.commit_number > ?1 AND o.commit_number <= ?2 AND {database_rows}"
-            ),
+            "SELECT r.input FROM inputs.revision r WHERE r.commit_number > ?1 AND r.commit_number <= ?2
+             UNION SELECT o.input FROM inputs.observation o WHERE o.commit_number > ?1 AND o.commit_number <= ?2",
             params![after, through],
         )
     }
@@ -404,37 +371,33 @@ impl Reader<'_> {
         let (sources, lengths) = if inputs.is_some() {
             // Use point lookups before aggregation. A one-input change does
             // not materialize the archive's other revisions or observations.
-            let database = crate::source::database_original("i.id");
             let format = crate::source::parse_format("i.id", "i.origin");
             (
                 format!(
                     "chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
                          formats AS MATERIALIZED (
-                             SELECT i.id AS input, CASE WHEN {database} THEN 'export-file'
-                                                      ELSE {format} END AS format
+                             SELECT i.id AS input, {format} AS format
                              FROM chosen CROSS JOIN inputs.input i ON i.id=chosen.input
                          )"
                 ),
-                "SELECT r.input, r.chain, max(r.length) AS length
-                 FROM chosen CROSS JOIN inputs.revision r ON r.input=chosen.input
-                 GROUP BY r.input,r.chain",
+                latest_lengths(
+                    "(SELECT r.* FROM chosen CROSS JOIN inputs.revision r ON r.input=chosen.input)",
+                ),
             )
         } else {
             // A cold read resolves format precedence once for the whole
             // archive, avoiding repeated searches of each observation history.
             let formats = import_formats("inputs.observation");
-            let database = crate::source::database_links_from("inputs.observation");
             (
-                format!("database_inputs(input) AS MATERIALIZED (SELECT DISTINCT container_input FROM ({database})),
-                         imported AS MATERIALIZED ({formats}),
+                format!(
+                    "imported AS MATERIALIZED ({formats}),
                          formats AS (
-                             SELECT i.id AS input, CASE WHEN db.input IS NOT NULL THEN 'export-file'
-                                                       ELSE coalesce(f.format,i.origin) END AS format
+                             SELECT i.id AS input, coalesce(f.format,i.origin) AS format
                              FROM inputs.input i
-                             LEFT JOIN database_inputs db ON db.input=i.id
                              LEFT JOIN imported f ON f.input=i.id AND f.choice=1
-                         )"),
-                "SELECT input,chain,max(length) AS length FROM inputs.revision GROUP BY input,chain",
+                         )"
+                ),
+                latest_lengths("inputs.revision"),
             )
         };
         let sql = format!(

@@ -26,14 +26,7 @@ pub(crate) fn confirmed_source(
             },
         )
         .transpose()?;
-    let mut confirmed =
+    let confirmed =
         by_path_bytes.map(|(input, observation)| ConfirmedSource { input, observation });
-    if let Some(confirmed) = &mut confirmed {
-        confirmed.observation.container = conn.query_row(
-                "SELECT container_input,position,kind,path_bytes FROM inputs.container_member WHERE observation=?1",
-                [&confirmed.observation.id],
-                |row| Ok(crate::InContainer { input:row.get(0)?,member_index:u64::try_from(row.get::<_,i64>(1)?).map_err(|error| rusqlite::Error::FromSqlConversionFailure(1,rusqlite::types::Type::Integer,Box::new(error)))?,kind:row.get(2)?,path_bytes:row.get(3)? }),
-            ).optional()?;
-    }
     Ok((SourceStatus::Ready, confirmed))
 }

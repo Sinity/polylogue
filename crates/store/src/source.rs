@@ -135,36 +135,6 @@ pub fn pin(conn: &Connection) -> Result<crate::archive::Position> {
     Ok(position)
 }
 
-/// The link made by the native SQLite decoder after storing its row stream.
-/// A generic container, an import format hint or a failed decode does not make
-/// the original a kept database.
-pub(crate) fn database_rows(link: &str) -> String {
-    format!(
-        "{link}.kind = 'sqlite' AND {link}.position = 0
-            AND {link}.path_bytes = CAST('rows.jsonl' AS BLOB)"
-    )
-}
-
-/// Committed imported row streams and the originals they represent. The
-/// caller can restrict the original by `container_input` on its existing index.
-pub(crate) fn database_links_from(observations: &str) -> String {
-    let rows = database_rows("member");
-    format!(
-        "SELECT member.container_input FROM inputs.container_member member
-         JOIN {observations} child ON child.id = member.observation
-         WHERE {rows} AND child.kind = 'imported' AND child.input <> member.container_input"
-    )
-}
-
-pub(crate) fn database_original(input: &str) -> String {
-    database_original_from(input, "inputs.observation")
-}
-
-pub(crate) fn database_original_from(input: &str, observations: &str) -> String {
-    let links = database_links_from(observations);
-    format!("EXISTS({links} AND member.container_input = {input})")
-}
-
 /// The format an import read its input as, on an observation aliased `o`.
 pub(crate) const IMPORT_FORMAT: &str = "json_extract(o.details_json, '$.import_format')";
 
@@ -220,6 +190,31 @@ fn commit_position(conn: &Connection) -> Result<Option<u64>> {
     }
     let empty: bool = conn.scalar("SELECT NOT EXISTS(SELECT 1 FROM inputs.input)", [])?;
     Ok(empty.then_some(0))
+}
+
+/// A chain's length: that of its latest revision. A chain's revisions never
+/// get shorter (the capture writer refuses a step that would make one
+/// shorter), so this is also its longest. Every reader takes a chain's
+/// length from here or from [`chain_length_sql`].
+pub(crate) fn chain_length(conn: &Connection, input: &str, chain: i64) -> Result<Option<u64>> {
+    let length: Option<i64> = conn.scalar_optional(
+        &format!("SELECT {}", chain_length_sql("?1", "?2")),
+        rusqlite::params![input, chain],
+    )?;
+    length
+        .map(|length| {
+            u64::try_from(length).map_err(|_| StoreError::stored(0, "negative revision length"))
+        })
+        .transpose()
+}
+
+/// The SQL expression of [`chain_length`] for the chain `chain` of input
+/// `input` (SQL expressions); NULL for a chain with no revision.
+pub(crate) fn chain_length_sql(input: &str, chain: &str) -> String {
+    format!(
+        "(SELECT length FROM inputs.revision WHERE input = {input} AND chain = {chain}
+          ORDER BY number DESC LIMIT 1)"
+    )
 }
 
 /// The inputs commit by which every stored extent covering the requested

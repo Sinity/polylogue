@@ -119,16 +119,6 @@ impl Inner {
                 outcome: stored,
             });
         }
-        // A member read from a container needs its container stored, earlier
-        // in this group or before.
-        let staged: BTreeSet<&str> = batches.iter().map(|b| b.input.id.as_str()).collect();
-        for batch in &batches {
-            if let Some(zip) = crate::container_members::container_of(batch)
-                && !staged.contains(zip.input.as_str())
-            {
-                crate::container_members::require_original(&self.conn, &zip.input)?;
-            }
-        }
         let committing = std::time::Instant::now();
         let tx = self.begin()?;
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
@@ -310,7 +300,7 @@ pub(crate) fn write_bytes(
     if matches!(b.change, Change::Reparse { .. }) {
         return Ok((Some(stored_reading_chain(tx, b)?), None));
     }
-    let (chain, mut rows) = input_rows(tx, b, seq)?;
+    let (chain, mut rows) = input_rows(tx, b, seq, agreement)?;
     if rows
         .revision
         .as_ref()
@@ -358,7 +348,12 @@ pub(crate) fn stored_reading_chain(conn: &Connection, batch: &Batch) -> Result<i
 /// What one step of an input adds to the archive, from the input's latest
 /// revision and the step's change.
 /// Returns it with the revision chain the step's records are in.
-fn input_rows(tx: &Connection, b: &Batch, seq: i64) -> Result<(Option<i64>, InputRows)> {
+fn input_rows(
+    tx: &Connection,
+    b: &Batch,
+    seq: i64,
+    agreement: Option<super::agreement::Agreement>,
+) -> Result<(Option<i64>, InputRows)> {
     let latest = tx
         .maybe(&LatestRevision::OF_INPUT, [&b.input.id])?
         .map(
@@ -374,7 +369,7 @@ fn input_rows(tx: &Connection, b: &Batch, seq: i64) -> Result<(Option<i64>, Inpu
             },
         )
         .transpose()?;
-    input_rows_at(tx, b, seq, latest, &std::collections::BTreeSet::new())
+    input_rows_at(tx, b, seq, latest, agreement)
 }
 
 fn input_rows_at(
@@ -382,7 +377,7 @@ fn input_rows_at(
     b: &Batch,
     seq: i64,
     latest: Option<(i64, i64, i64, Produced)>,
-    staged: &std::collections::BTreeSet<String>,
+    agreement: Option<super::agreement::Agreement>,
 ) -> Result<(Option<i64>, InputRows)> {
     let next = latest.as_ref().map_or(1, |l| l.0 + 1);
     let mut rows = InputRows {
@@ -426,7 +421,7 @@ fn input_rows_at(
             revision: number,
             length,
         };
-        rows.observation = observation(tx, b, seen, seq, staged)?;
+        rows.observation = observation(tx, b, seen, seq)?;
         return Ok((Some(chain), rows));
     }
     if let Change::Shorter { chain } = b.change {
@@ -449,7 +444,7 @@ fn input_rows_at(
                 "a file seen holding a prefix names a chain no longer than it".into(),
             ));
         }
-        rows.observation = observation(tx, b, Seen::Prefix { chain, length }, seq, staged)?;
+        rows.observation = observation(tx, b, Seen::Prefix { chain, length }, seq)?;
         return Ok((Some(chain), rows));
     }
     let revision = |number, produced, chain| Revision {
@@ -473,7 +468,7 @@ fn input_rows_at(
     // never land on a stored extent. `None` when they are stored already.
     let (number, chain, offset) = match (&b.change, b.continues, latest) {
         (Change::Disappeared, _, latest) => {
-            rows.observation = observation(tx, b, Seen::Deleted, seq, staged)?;
+            rows.observation = observation(tx, b, Seen::Deleted, seq)?;
             return Ok((latest.map(|l| l.1), rows));
         }
         (_, true, Some((number, chain, length, produced))) => {
@@ -519,6 +514,16 @@ fn input_rows_at(
             }
             rows.revision = Some(revision(next, Produced::Appended, chain));
             (next, chain, offset)
+        }
+        // A rewrite whose bytes are exactly an earlier chain's continues that
+        // chain: a revision of it with no new extent, instead of a second
+        // chain of the same bytes.
+        (Change::Rewritten, false, Some(_))
+            if !b.input.route.is_imported()
+                && let Some(earlier) = same_as_earlier_chain(tx, b, agreement)? =>
+        {
+            rows.revision = Some(revision(next, Produced::Rewritten, earlier));
+            (next, earlier, None)
         }
         (change, _, _) => {
             let produced = match (change, b.input.route.is_imported()) {
@@ -581,10 +586,36 @@ fn input_rows_at(
                         })
             });
         if !unmoved {
-            rows.observation = observation(tx, b, seen, seq, staged)?;
+            rows.observation = observation(tx, b, seen, seq)?;
         }
     }
     Ok((Some(chain), rows))
+}
+
+/// The earlier chain of the step's input whose bytes are exactly the step's:
+/// its agreement with the new bytes reaches their end and its latest
+/// revision is as long as they are.
+fn same_as_earlier_chain(
+    tx: &Connection,
+    b: &Batch,
+    agreement: Option<super::agreement::Agreement>,
+) -> Result<Option<i64>> {
+    let Some(super::agreement::Agreement {
+        begins_like: Some(chain),
+        agrees_to,
+    }) = agreement
+    else {
+        return Ok(None);
+    };
+    if agrees_to < b.length {
+        return Ok(None);
+    }
+    let length: Option<i64> = tx.scalar_optional(
+        "SELECT length FROM inputs.revision WHERE input = ?1 AND chain = ?2
+         ORDER BY number DESC LIMIT 1",
+        params![b.input.id, chain],
+    )?;
+    Ok((length == Some(b.length as i64)).then_some(chain))
 }
 
 /// A chain only grows: a step that continues or appends to it reaches at
@@ -691,26 +722,22 @@ fn last_location(tx: &Connection, input: &str) -> Result<Option<LastLocation>> {
 }
 
 /// The observation a step records, checked against what the archive
-/// already holds for the input. `staged` holds the inputs staged earlier in
-/// this capture group, which are not in the archive yet.
+/// already holds for the input.
 pub(crate) fn observation(
     tx: &Connection,
     b: &Batch,
     seen: Seen,
     seq: i64,
-    staged: &std::collections::BTreeSet<String>,
 ) -> Result<Option<ObservationRow>> {
     let Some(o) = &b.observation else {
         return Ok(None);
     };
     check_import_format(tx, &b.input.id, o.import.as_ref())?;
-    let container = match o.container.as_ref() {
-        Some(container) if staged.contains(&container.input) => Some(
-            crate::container_members::check_shape(&b.input.id, container)?,
-        ),
-        Some(container) => Some(crate::container_members::check(tx, &b.input.id, container)?),
-        None => None,
-    };
+    let container = o
+        .container
+        .as_ref()
+        .map(crate::container_members::check_shape)
+        .transpose()?;
     let f = o.facts;
     Ok(Some(ObservationRow {
         id: observation_id(tx, seq, &b.input.id)?,

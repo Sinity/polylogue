@@ -122,12 +122,15 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
 }
 
 // These fixtures exercise source metadata discovery, not byte commits or availability.
-fn member_scan_fixture(prefix: &str) -> Connection {
+// An import's members are its observations; a container is no input, so no
+// member is left out as a container's original.
+fn member_scan_fixture() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(&format!(
-        "CREATE TABLE {prefix}observation(id TEXT PRIMARY KEY,input TEXT NOT NULL,details_json TEXT,commit_number INTEGER NOT NULL);
-         CREATE TABLE {prefix}observation_container(observation_id TEXT,container_input TEXT);"
-    )).unwrap();
+    conn.execute_batch(
+        "ATTACH DATABASE ':memory:' AS inputs;
+         CREATE TABLE inputs.observation(id TEXT PRIMARY KEY,input TEXT NOT NULL,details_json TEXT,commit_number INTEGER NOT NULL);",
+    )
+    .unwrap();
     for (seq, (id, input, namespace, member)) in [
         ("root-a", "archive", "scope-a", "original.zip"),
         ("member-a", "asset", "scope-a", "assets/a.bin"),
@@ -141,18 +144,13 @@ fn member_scan_fixture(prefix: &str) -> Connection {
             "version":1,"import_id":namespace,"member":member
         }});
         conn.execute(
-            &format!("INSERT INTO {prefix}observation VALUES (?1,?2,?3,?4)"),
+            "INSERT INTO inputs.observation VALUES (?1,?2,?3,?4)",
             params![id, input, details.to_string(), seq as i64 + 1],
         )
         .unwrap();
     }
     conn.execute(
-        &format!("INSERT INTO {prefix}observation_container VALUES ('member-a','archive')"),
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        &format!("INSERT INTO {prefix}observation VALUES ('no-import','unrelated',NULL,5)"),
+        "INSERT INTO inputs.observation VALUES ('no-import','unrelated',NULL,5)",
         [],
     )
     .unwrap();
@@ -161,84 +159,93 @@ fn member_scan_fixture(prefix: &str) -> Connection {
 
 #[test]
 fn member_discovery_replays_selected_inputs_without_borrowing_another_import_namespace() {
-    for (prefix, source) in [("", Source::Standalone), ("source_", Source::Cache)] {
-        let conn = member_scan_fixture(prefix);
-        let mut all = Vec::new();
-        let through = visit_import_members(&conn, source, 0, None, None, |source| {
-            all.push((
-                source.observation,
-                source.input,
-                source.membership.import_id,
-            ));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(through, Some(5));
-        assert_eq!(
-            all,
-            vec![
-                (
-                    "member-a".to_owned(),
-                    "asset".to_owned(),
-                    "scope-a".to_owned()
-                ),
-                (
-                    "root-b".to_owned(),
-                    "archive".to_owned(),
-                    "scope-b".to_owned()
-                ),
-                (
-                    "member-b".to_owned(),
-                    "other".to_owned(),
-                    "scope-b".to_owned()
-                ),
-            ]
-        );
-        assert_eq!(
-            visit_import_members(&conn, source, 5, None, None, |_| panic!(
-                "nothing is newer than the scan cursor"
-            ))
-            .unwrap(),
-            None
-        );
-        let mut replayed = Vec::new();
-        visit_import_members(&conn, source, 0, Some("archive"), None, |source| {
-            replayed.push((source.observation, source.membership.import_id));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(replayed, vec![("root-b".to_owned(), "scope-b".to_owned())]);
-        let mut replayed = Vec::new();
-        visit_import_members(&conn, source, 0, Some("asset"), None, |source| {
-            replayed.push(source.observation);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(replayed, vec!["member-a"]);
-    }
+    let conn = member_scan_fixture();
+    let mut all = Vec::new();
+    let through = visit_import_members(&conn, 0, None, None, |source| {
+        all.push((
+            source.observation,
+            source.input,
+            source.membership.import_id,
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(through, Some(5));
+    assert_eq!(
+        all,
+        vec![
+            (
+                "root-a".to_owned(),
+                "archive".to_owned(),
+                "scope-a".to_owned()
+            ),
+            (
+                "member-a".to_owned(),
+                "asset".to_owned(),
+                "scope-a".to_owned()
+            ),
+            (
+                "root-b".to_owned(),
+                "archive".to_owned(),
+                "scope-b".to_owned()
+            ),
+            (
+                "member-b".to_owned(),
+                "other".to_owned(),
+                "scope-b".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        visit_import_members(&conn, 5, None, None, |_| panic!(
+            "nothing is newer than the scan cursor"
+        ))
+        .unwrap(),
+        None
+    );
+    let mut replayed = Vec::new();
+    visit_import_members(&conn, 0, Some("archive"), None, |source| {
+        replayed.push((source.observation, source.membership.import_id));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        replayed,
+        vec![
+            ("root-a".to_owned(), "scope-a".to_owned()),
+            ("root-b".to_owned(), "scope-b".to_owned())
+        ]
+    );
+    let mut replayed = Vec::new();
+    visit_import_members(&conn, 0, Some("asset"), None, |source| {
+        replayed.push(source.observation);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(replayed, vec!["member-a"]);
 }
 
 #[test]
 fn member_discovery_filters_before_decoding_and_propagates_visitor_refusal() {
-    let conn = member_scan_fixture("source_");
+    let conn = member_scan_fixture();
     conn.execute(
-        "UPDATE source_observation SET details_json=?1 WHERE id='member-b'",
+        "UPDATE inputs.observation SET details_json=?1 WHERE id='member-b'",
         [r#"{"import":{"version":99,"import_id":"scope-b","member":"assets/b.bin"}}"#],
     )
     .unwrap();
     let mut selected = Vec::new();
-    visit_import_members(&conn, Source::Cache, 0, Some("asset"), None, |source| {
+    visit_import_members(&conn, 0, Some("asset"), None, |source| {
         selected.push(source.observation);
         Ok(())
     })
     .unwrap();
     assert_eq!(selected, vec!["member-a"]);
     assert!(matches!(
-        visit_import_members(&conn, Source::Cache, 0, Some("other"), None, |_| Ok(())),
+        visit_import_members(&conn, 0, Some("other"), None, |_| Ok(())),
         Err(StoreError::Internal(_))
     ));
     let mut visited = Vec::new();
-    let error = visit_import_members(&conn, Source::Cache, 0, None, None, |source| {
+    let error = visit_import_members(&conn, 0, None, None, |source| {
         visited.push(source.observation);
         Err(StoreError::Conflict("synthetic visitor refusal".into()))
     });

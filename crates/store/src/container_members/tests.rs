@@ -8,7 +8,24 @@ use std::sync::Arc;
 const ORIGINAL: &[u8] = b"synthetic container byte representation";
 const MEMBER: &[u8] = b"synthetic independently stored member";
 
-// Store checks how ZIPs and members are stored and linked; ZIP decoding is tested in Engine.
+// Store checks how members are stored and linked to their container, which
+// is recorded and not stored; ZIP decoding is tested in Engine.
+fn in_zip(container: &[u8], position: u64, name: &str) -> InContainer {
+    InContainer {
+        container: BlobHash::of(container),
+        format: "zip".into(),
+        container_length: container.len() as u64,
+        member_count: 2,
+        position,
+        kind: "file".into(),
+        path_bytes: name.as_bytes().to_vec(),
+        stored_length: None,
+        checksum: Some("crc32:00000000".into()),
+        modified_at: Some(1),
+        within: None,
+    }
+}
+
 fn stage(
     archive: &Archive,
     body: &[u8],
@@ -56,41 +73,27 @@ fn stage(
 }
 
 fn linked(archive: &Archive, import_id: &str, duplicates: bool) -> Vec<PreparedBatch> {
-    let root = BlobHash::of(ORIGINAL).to_string();
-    let mut group = vec![
-        stage(archive, ORIGINAL, import_id, "original.zip", None),
-        stage(
-            archive,
-            MEMBER,
-            import_id,
-            "first.dat",
-            Some(InContainer {
-                input: root.clone(),
-                member_index: 0,
-                kind: "zip".into(),
-                path_bytes: b"member".to_vec(),
-            }),
-        ),
-    ];
+    let mut group = vec![stage(
+        archive,
+        MEMBER,
+        import_id,
+        "first.dat",
+        Some(in_zip(ORIGINAL, 0, "first.dat")),
+    )];
     if duplicates {
         group.push(stage(
             archive,
             MEMBER,
             import_id,
             "second.dat",
-            Some(InContainer {
-                input: root,
-                member_index: 1,
-                kind: "zip".into(),
-                path_bytes: b"member".to_vec(),
-            }),
+            Some(in_zip(ORIGINAL, 1, "second.dat")),
         ));
     }
     group
 }
 
 #[test]
-fn linked_duplicate_bytes_keep_every_observation_and_member_index() {
+fn linked_duplicate_bytes_keep_every_observation_and_member_position() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
@@ -100,7 +103,7 @@ fn linked_duplicate_bytes_keep_every_observation_and_member_index() {
             .unwrap();
         assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
     }
-    let db = crate::archive::open_read(&archive.archive_db()).unwrap();
+    let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
     let count = |table: &str| {
         db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
             r.get::<_, i64>(0)
@@ -114,16 +117,22 @@ fn linked_duplicate_bytes_keep_every_observation_and_member_index() {
             count("extent"),
             count("blob")
         ),
-        (2, 2, 2, 2)
+        (1, 1, 1, 1)
     );
+    // Each import observes both members; the container and its two members
+    // are recorded once.
     assert_eq!(
-        (count("observation"), count("observation_container")),
-        (6, 4)
+        (
+            count("observation"),
+            count("container"),
+            count("container_member")
+        ),
+        (4, 1, 2)
     );
     assert_eq!(
         db.query_row(
-            "SELECT count(DISTINCT member_position) FROM observation_container",
-            [],
+            "SELECT count(*) FROM container_member WHERE input = ?1",
+            [BlobHash::of(MEMBER).to_string()],
             |r| r.get::<_, i64>(0)
         )
         .unwrap(),
@@ -139,35 +148,23 @@ fn a_container_in_one_import_can_be_a_real_member_in_another() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
-    let inner = BlobHash::of(ORIGINAL).to_string();
     let outer = b"synthetic outer container representation";
-    let outer_id = BlobHash::of(outer).to_string();
+    // The inner container is an attachment member of the outer one, and in
+    // another import a container read directly: its own member is stored.
     let group = vec![
-        stage(&archive, outer, "outer", "outer.zip", None),
-        stage(&archive, ORIGINAL, "inner", "inner.zip", None),
         stage(
             &archive,
             ORIGINAL,
             "outer",
             "file-Native.dat",
-            Some(InContainer {
-                input: outer_id,
-                member_index: 0,
-                kind: "zip".into(),
-                path_bytes: b"member".to_vec(),
-            }),
+            Some(in_zip(outer, 0, "file-Native.dat")),
         ),
         stage(
             &archive,
             MEMBER,
             "inner",
             "first.dat",
-            Some(InContainer {
-                input: inner,
-                member_index: 0,
-                kind: "zip".into(),
-                path_bytes: b"member".to_vec(),
-            }),
+            Some(in_zip(ORIGINAL, 0, "first.dat")),
         ),
     ];
     let results = writer.store_group(group).unwrap();
@@ -199,7 +196,7 @@ fn historical_observation_requires_the_stored_revision_point_and_has_no_new_byte
     observed.batch.new_blob = None;
     observed.files.clear();
     let result = writer.store_group(vec![observed]).unwrap();
-    assert!(result[0].as_ref().unwrap().already_stored);
+    assert!(result[0].as_ref().unwrap().stored.already_stored);
     let mut wrong = stage(&archive, ORIGINAL, "three", "wrong", None);
     wrong.batch.change = Change::Observed {
         revision: 1,
@@ -212,7 +209,7 @@ fn historical_observation_requires_the_stored_revision_point_and_has_no_new_byte
         &result[0],
         Err(crate::StoreError::Invalid(message)) if message == "observed revision point is not stored"
     ));
-    let db = crate::archive::open_read(&archive.archive_db()).unwrap();
+    let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
     // One stored input: observing it again adds no extent and no blob.
     for table in ["extent", "blob"] {
         assert_eq!(

@@ -76,8 +76,10 @@ pub struct ObservationRow {
     pub polylogue_version: String,
     pub seen_at: i64,
     pub details_json: Option<String>,
-    /// The exact container membership established by this observation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The container the member was read from, written with the
+    /// observation and not part of what is read back.
+    #[serde(skip)]
+    #[schemars(skip)]
     pub container: Option<crate::InContainer>,
 }
 
@@ -94,7 +96,8 @@ polylogue_model::stored_names! {
 }
 
 impl Produced {
-    /// Whether a revision of this kind starts its own chain.
+    /// Whether a revision of this kind may start its own chain. A rewrite
+    /// back to the bytes of an earlier chain continues that chain instead.
     pub fn starts_chain(self) -> bool {
         !matches!(self, Self::Appended)
     }
@@ -344,19 +347,54 @@ impl InputRows {
                 chain,
                 o.path_bytes,
             ])?;
-            if let Some(c) = &o.container {
+            // The member's container and every container it is nested in,
+            // each recorded once: a repeated import adds no row.
+            let mut member = Some((
+                o.container.as_ref(),
+                Some(self.input.as_str()),
+                None,
+                length,
+            ));
+            while let Some((Some(c), input, nested, member_length)) = member {
                 tx.prepare_cached(
-                    "INSERT OR IGNORE INTO inputs.container_member(observation, container_input,
-                         position, kind, path_bytes)
+                    "INSERT OR IGNORE INTO inputs.container(hash, format, length, member_count,
+                         commit_number)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?
                 .execute(params![
-                    o.id,
-                    c.input,
-                    c.member_index as i64,
-                    c.kind,
-                    c.path_bytes
+                    c.container.0.as_slice(),
+                    c.format,
+                    c.container_length as i64,
+                    c.member_count as i64,
+                    seq,
                 ])?;
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO inputs.container_member(container, position, path_bytes,
+                         kind, length, stored_length, checksum, modified_at, input, nested,
+                         commit_number)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )?
+                .execute(params![
+                    c.container.0.as_slice(),
+                    c.position as i64,
+                    c.path_bytes,
+                    c.kind,
+                    member_length,
+                    c.stored_length.map(|length| length as i64),
+                    c.checksum,
+                    c.modified_at,
+                    input,
+                    nested,
+                    seq,
+                ])?;
+                member = c.within.as_deref().map(|within| {
+                    (
+                        Some(within),
+                        None,
+                        Some(c.container.0.to_vec()),
+                        Some(c.container_length as i64),
+                    )
+                });
             }
         }
         Ok(())

@@ -93,19 +93,6 @@ row! {
 }
 
 row! {
-    struct ImportContainer {
-        container_input: String,
-        import_id: String,
-    }
-    statements {
-        const BETWEEN = "SELECT DISTINCT c.container_input,json_extract(o.details_json,'$.import.import_id') AS import_id
-            FROM inputs.observation o JOIN inputs.container_member c ON c.observation=o.id
-            WHERE o.commit_number>?1 AND o.commit_number<=?2 AND (?3 IS NULL OR c.container_input=?3)
-              AND json_type(o.details_json,'$.import.import_id')='text'";
-    }
-}
-
-row! {
     struct ImportObservation {
         id: String,
         input: String,
@@ -363,18 +350,7 @@ fn visit_import_members(
             [],
         )?,
     };
-    // A ZIP is the source of its members, not one of the attachments among them.
-    let mut originals =
-        std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
-    let containers = &ImportContainer::BETWEEN;
     let observations = &ImportObservation::BETWEEN;
-    let _ = conn.each(containers, params![after, through, input], |row| {
-        originals
-            .entry(row.container_input)
-            .or_default()
-            .insert(row.import_id);
-        Ok(ControlFlow::Continue(()))
-    })?;
     let _ = conn.each(observations, params![after, through, input], |row| {
         let ImportObservation {
             id: observation,
@@ -384,12 +360,6 @@ fn visit_import_members(
         let details: serde_json::Value = serde_json::from_str(&details)?;
         if let Some(member) = details.get("import") {
             let membership: ImportMember = serde_json::from_value(member.clone())?;
-            if originals
-                .get(&input)
-                .is_some_and(|imports| imports.contains(&membership.import_id))
-            {
-                return Ok(ControlFlow::Continue(()));
-            }
             if !membership.is_valid() {
                 return Err(StoreError::internal(
                     "unsupported or invalid import membership",
@@ -651,7 +621,6 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<AssetSidecar>();
     check.row::<ImportMembersExist>();
     check.row::<ImportChange>();
-    check.row::<ImportContainer>();
     check.row::<ImportObservation>();
     check.row::<StoredMember>();
 }
