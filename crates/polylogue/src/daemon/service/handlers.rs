@@ -859,5 +859,175 @@ impl Operation for SelectionNote {
     }
 }
 
+/// The table groups `dev recompute` refills: those with a recompute step
+/// (layout/GROUPS.md). `base` and `parse` are refilled by starting the index
+/// empty and by `dev reparse`.
+const RECOMPUTED: &[&str] = &["session", "summary", "live", "capture_facts", "search"];
+
+/// `dev recompute GROUP`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecomputeArguments {
+    /// The table group: session, summary, live, capture_facts or search
+    #[schemars(extend("argument_form" = "positional"))]
+    pub group: String,
+}
+
+/// `dev reparse ORIGIN`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReparseArguments {
+    /// The origin whose stored inputs are parsed again
+    #[schemars(extend("argument_form" = "positional"))]
+    pub origin: String,
+}
+
+/// How work asked for again ended: its stage, what it did and how long it took.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct AgainReply {
+    pub stage: String,
+    /// `finished`, or `stopped` when the daemon stopped or the deadline came.
+    pub outcome: String,
+    /// Steps of the recompute's rows, or chains parsed again.
+    pub done: u64,
+    pub seconds: f64,
+}
+
+/// Runs `work` as the stage `name` (shown by `status`, recorded when it
+/// ends) and answers how it ended.
+fn again_stage(
+    name: String,
+    reason: &str,
+    work: impl FnOnce(&polylogue_store::activity::StageHandle) -> Result<u64, Failure>,
+) -> Result<Answer<AgainReply>, Failure> {
+    let started = std::time::Instant::now();
+    let stage = polylogue_store::activity::StageHandle::start(name.clone());
+    stage.reason(reason);
+    let result = work(&stage);
+    stage.finish();
+    let seconds = started.elapsed().as_secs_f64();
+    let (outcome, done) = match result {
+        Ok(done) => ("finished", done),
+        Err(failure)
+            if matches!(
+                failure.code(),
+                "shutting_down" | "deadline_exceeded" | "cancelled"
+            ) =>
+        {
+            ("stopped", 0)
+        }
+        Err(failure) => return Err(failure),
+    };
+    Ok(Answer::ok(AgainReply {
+        stage: name,
+        outcome: outcome.into(),
+        done,
+        seconds,
+    }))
+}
+
+/// A table group recomputed now, as when its rule moves.
+pub(crate) struct Recompute;
+impl Operation for Recompute {
+    type Arguments = RecomputeArguments;
+    type Reply = AgainReply;
+    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
+        Ok(Policy {
+            bound: Bound::CallerOnly,
+            lane: Lane::Background,
+            ..Policy::write(ToolAccess::Write)
+        })
+    }
+    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<AgainReply>, Failure> {
+        const STEP_ROWS: usize = 2_000;
+        let group = arguments.group;
+        if !RECOMPUTED.contains(&group.as_str()) {
+            return Err(Failure::refusal(polylogue_model::Reason::UnknownChoice {
+                field: "GROUP".into(),
+                value: group,
+                known: RECOMPUTED.iter().copied().collect(),
+            }));
+        }
+        let writes = &call.daemon.writes;
+        writes.again(polylogue_store::writer::Again::Group(group.clone()))?;
+        again_stage(
+            format!("recomputing the {group} tables"),
+            "requested by `dev recompute`",
+            |stage| {
+                // The loop may take steps of the same queue; the group is done
+                // when the queue moves past it or empties.
+                let (mut seen, mut done) = (false, 0);
+                loop {
+                    super::accepting(call.daemon)?;
+                    call.limit.check()?;
+                    match writes.recompute_step(STEP_ROWS)? {
+                        Some(step) if step.group == group => {
+                            seen = true;
+                            done = step.done;
+                            stage.set_done(done);
+                        }
+                        Some(_) if !seen => {}
+                        _ => return Ok(done),
+                    }
+                }
+            },
+        )
+    }
+}
+
+/// Every stored input of an origin parsed again, newest first.
+pub(crate) struct Reparse;
+impl Operation for Reparse {
+    type Arguments = ReparseArguments;
+    type Reply = AgainReply;
+    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
+        Ok(Policy {
+            bound: Bound::CallerOnly,
+            lane: Lane::Background,
+            ..Policy::write(ToolAccess::Write)
+        })
+    }
+    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<AgainReply>, Failure> {
+        use polylogue_sources::origin::{ORIGINS, Support};
+        use polylogue_store::writer::Again;
+        let origin = arguments.origin;
+        let parsed = || {
+            ORIGINS
+                .iter()
+                .filter(|spec| spec.support == Support::Parsed)
+        };
+        if !parsed().any(|spec| spec.name == origin) {
+            return Err(Failure::refusal(polylogue_model::Reason::UnknownChoice {
+                field: "ORIGIN".into(),
+                value: origin,
+                known: parsed().map(|spec| spec.name).collect(),
+            }));
+        }
+        let d = call.daemon;
+        // Subscribed before the chains go pending, so no commit is missed.
+        let commits = super::wait::Commits::every(d);
+        let total = d.writes.again(Again::Origin(origin.clone()))?;
+        if let Ok(loop_tx) = d.loop_tx.lock() {
+            let _ = loop_tx.send(polylogue_engine::LoopMsg::Changed);
+        }
+        again_stage(
+            format!("parsing {origin} again"),
+            "requested by `dev reparse`",
+            |stage| {
+                stage.total(total);
+                loop {
+                    commits.check(d)?;
+                    let waiting = d.writes.again(Again::OriginWaiting(origin.clone()))?;
+                    stage.set_done(total - waiting.min(total));
+                    if waiting == 0 {
+                        return Ok(total);
+                    }
+                    commits.next(None, "reparse wait");
+                }
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests;

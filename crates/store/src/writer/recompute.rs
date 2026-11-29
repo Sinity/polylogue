@@ -41,7 +41,54 @@ pub(crate) fn queue_recompute(conn: &Connection, group: &str) -> Result<()> {
     Ok(())
 }
 
+/// Work the operator asks for again (`polylogue dev recompute`, `dev reparse`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Again {
+    /// Queue a recompute of this table group, as the open path does when its
+    /// rule moves; answered with 0. Its steps run as [`Writer::recompute_step`].
+    Group(String),
+    /// Make every chain of this origin pending: catch-up parses them again,
+    /// newest first. Answered with how many chains.
+    Origin(String),
+    /// How many chains of this origin still wait for that parse.
+    OriginWaiting(String),
+}
+
+/// The chains made pending by [`Again::Origin`]: no parser version is empty.
+const AGAIN: &str = "";
+
 impl Inner {
+    pub(super) fn again(&mut self, again: &Again) -> Result<u64> {
+        let of_origin = "input_pk IN (SELECT pk FROM input_key WHERE origin = ?1)";
+        if let Again::OriginWaiting(origin) = again {
+            return Ok(self.index.query_row(
+                &format!(
+                    "SELECT count(*) FROM parse_state WHERE parser_version = ?2 AND {of_origin}"
+                ),
+                params![origin, AGAIN],
+                |row| row.get::<_, i64>(0),
+            )? as u64);
+        }
+        let tx = self
+            .index
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = match again {
+            Again::Group(group) => {
+                queue_recompute(&tx, group)?;
+                0
+            }
+            Again::Origin(origin) => tx.execute(
+                &format!("UPDATE parse_state SET parser_version = ?2 WHERE {of_origin}"),
+                params![origin, AGAIN],
+            )? as u64,
+            Again::OriginWaiting(_) => unreachable!("answered above"),
+        };
+        tx.commit()?;
+        self.commits
+            .committed(crate::completion::Committed::CONTENT);
+        Ok(count)
+    }
+
     /// One step of the group at the head of `recompute_queue`; `None` when
     /// the queue is empty.
     pub(super) fn recompute_step(&mut self, budget: usize) -> Result<Option<RecomputeProgress>> {

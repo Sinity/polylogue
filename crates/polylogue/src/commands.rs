@@ -480,6 +480,22 @@ pub static COMMANDS: &[Command] = &[
         ..CLI
     },
     Command {
+        name: "dev recompute",
+        examples: &["polylogue dev recompute summary --json"],
+        help: "Recompute one index table group (session, summary, live, capture_facts, search) as a stage status shows, and reply with how it ended and how long it took",
+        run: Run::Daemon(daemon::<H::Recompute>()),
+        writes: true,
+        ..CLI
+    },
+    Command {
+        name: "dev reparse",
+        examples: &["polylogue dev reparse codex --json"],
+        help: "Parse every stored input of one origin again, newest first, as a stage status shows, and reply when done with how long it took",
+        run: Run::Daemon(daemon::<H::Reparse>()),
+        writes: true,
+        ..CLI
+    },
+    Command {
         name: "demo",
         examples: &["polylogue demo /home/op/morrow-demo"],
         help: "Prepare a separate Morrow archive and walk through search, tool outcomes, parents, costs and notes",
