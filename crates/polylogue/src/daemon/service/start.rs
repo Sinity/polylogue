@@ -269,7 +269,7 @@ pub fn start(
     progress: &Progress,
 ) -> std::io::Result<Runtime> {
     let mut steps = progress.steps(Phase::Opening);
-    steps.next("opening the archive");
+    steps.next("checking archive startup settings");
     let root = deployment.archive.as_path();
     if let Some(stopped) = crate::daemon::storage_stop::this_boot(&deployment.paths, root) {
         return Err(std::io::Error::other(stopped));
@@ -288,7 +288,9 @@ pub fn start(
     }
     let (archive, lock, mode, engine) = match mode {
         ArchiveMode::Standalone => {
-            let (archive, lock) = Archive::open_for_serving(root).map_err(std::io::Error::other)?;
+            let (archive, lock) =
+                Archive::open_for_serving_with_progress(root, |what| steps.next(what))
+                    .map_err(std::io::Error::other)?;
             let archive = archive.with_memory_budget(settings.memory_budget);
             steps.next("starting the writer");
             let engine = Engine::new(config, archive.clone()).map_err(|e| to_io(&e))?;
@@ -299,6 +301,7 @@ pub fn start(
             path,
             error,
         } => {
+            steps.next("opening the archive with writes blocked");
             let (archive, lock) = Archive::open_blocked(root).map_err(std::io::Error::other)?;
             let archive = archive.with_memory_budget(settings.memory_budget);
             let state = ModeState::Blocked {
