@@ -579,6 +579,13 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
 #[cfg(feature = "faults")]
 #[test]
 fn search_completion_does_not_resurrect_a_superseded_entry() {
+    for pause in ["search.read_queue", "search.before_apply"] {
+        superseded_search_entry(pause);
+    }
+}
+
+#[cfg(feature = "faults")]
+fn superseded_search_entry(pause: &str) {
     use crate::fault::{self, Action};
 
     let w = test_archive();
@@ -593,7 +600,7 @@ fn search_completion_does_not_resurrect_a_superseded_entry() {
     w.writer.flush_rows().unwrap();
 
     let (reply, finished) = sync_channel(1);
-    fault::arm("search.before_apply", "finish", Action::Hold, 0, 1);
+    fault::arm(pause, "finish", Action::Hold, 0, 1);
     w.writer.sender().0.send(Msg::FinishSearch(reply)).unwrap();
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
 
