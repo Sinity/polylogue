@@ -39,8 +39,8 @@ pub struct Binder<'a> {
     /// The columns asked for (`--fields`), which every selection of the
     /// query shows.
     pub fields: &'a [String],
-    /// Saved results by ID: the unit a saved result's rows are.
-    pub saved_results: &'a std::collections::BTreeMap<String, crate::SavedResultSource>,
+    /// Kept results by ID: the unit a kept source's rows are.
+    pub kept: &'a std::collections::BTreeMap<String, crate::SavedResultSource>,
     /// The shared binder's typing of the query whose text this binds,
     /// which types the queries nested in it.
     pub typing: Option<&'a crate::bound::QueryTyping<'a>>,
