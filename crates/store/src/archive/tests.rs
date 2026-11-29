@@ -527,6 +527,91 @@ fn runtime_connections_leave_committed_wal_for_reopen_while_setup_finishes_it() 
     }
 }
 
+#[test]
+fn serving_archive_setup_keeps_committed_wal_until_normal_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    let path = root.join("archive.db");
+    let log = root.join("archive.db-wal");
+    let key = "fixture_wal_commit";
+    let read = |path: &Path| crate::meta_get(&open_read(path).unwrap(), key).unwrap();
+    let checkpointed = fs::read({
+        let (archive, _lock) = Archive::open_or_create(&root).unwrap();
+        archive.archive_db()
+    })
+    .unwrap();
+    {
+        let (archive, _lock) = Archive::open_for_serving(&root).unwrap();
+        let mut writer = open_archive_writer(&archive).unwrap();
+        let tx = writer.transaction().unwrap();
+        crate::meta_set(&tx, key, "committed").unwrap();
+        crate::write_lock::commit(tx).unwrap();
+    }
+    let pending = fs::read(&log).unwrap();
+    assert!(!pending.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), checkpointed);
+
+    for _ in 0..2 {
+        let (archive, _lock) = Archive::open_for_serving(&root).unwrap();
+        assert_eq!(read(&archive.archive_db()).as_deref(), Some("committed"));
+        assert!(
+            fs::read(&log).unwrap() == pending,
+            "setup leaves the existing WAL"
+        );
+        assert_eq!(fs::read(&path).unwrap(), checkpointed);
+    }
+
+    // A stopped file copy keeps the database and its log together.
+    let copy = dir.path().join("copy");
+    fs::create_dir(&copy).unwrap();
+    let copied = copy.join("archive.db");
+    fs::copy(&path, &copied).unwrap();
+    fs::copy(&log, copy.join("archive.db-wal")).unwrap();
+    assert_eq!(read(&copied).as_deref(), Some("committed"));
+
+    let (archive, lock) = Archive::open_for_serving(&root).unwrap();
+    let mut writer = open_archive_writer(&archive).unwrap();
+    assert!(restart_full_log(&writer, "main", &path, 0, std::time::Duration::ZERO).unwrap());
+    assert_eq!(fs::metadata(&log).unwrap().len(), 0);
+    assert_eq!(read(&path).as_deref(), Some("committed"));
+
+    let tx = writer.transaction().unwrap();
+    crate::meta_set(&tx, key, "later commit").unwrap();
+    crate::write_lock::commit(tx).unwrap();
+    drop(writer);
+    drop(lock);
+    assert!(fs::metadata(&log).unwrap().len() > 0);
+    drop(Archive::open_or_create(&root).unwrap());
+    match fs::metadata(&log) {
+        Ok(metadata) => assert_eq!(metadata.len(), 0),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
+    assert_eq!(read(&path).as_deref(), Some("later commit"));
+}
+
+#[test]
+fn a_fresh_serving_archive_reopens_with_its_schema_in_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    let archive_id = || {
+        let reader = open_read(&root.join("archive.db")).unwrap();
+        schema::check_archive(&reader).unwrap();
+        crate::meta_get(&reader, "archive_id").unwrap().unwrap()
+    };
+    let first = {
+        let (archive, _lock) = Archive::open_for_serving(&root).unwrap();
+        assert!(archive.index_files().unwrap().serves());
+        archive_id()
+    };
+    let wal = fs::read(root.join("archive.db-wal")).unwrap();
+    assert!(!wal.is_empty());
+    {
+        let (_archive, _lock) = Archive::open_for_serving(&root).unwrap();
+        assert_eq!(archive_id(), first);
+        assert!(fs::read(root.join("archive.db-wal")).unwrap() == wal);
+    }
+}
+
 /// A real unclosed transaction leaves a hot journal. Native recovery may
 /// restore the owned private index, while application readers stay read-only.
 #[test]

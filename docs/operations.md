@@ -18,7 +18,9 @@ Polylogue runs as one resident daemon per archive, `polylogue daemon [--until-id
 5. opens the segment log at its last recorded blob, or stops when the segment holds more than an unfinished put past it ([restoring `archive.db` alone](#restoring-archivedb-alone));
 6. binds the socket, serves requests, then starts its work.
 
-No step rewrites `archive.db`, the segment log or the embeddings store to get past a format difference; the only change at open is adding new tables to the embeddings store.
+Format checks leave the stored archive and embeddings intact. Startup can add schema objects, including the archive register's replay-order projection and new embeddings tables.
+
+The daemon synchronizes new register schema commits during setup. Existing committed write-ahead log frames stay readable when setup closes its connection, and the running writer checkpoints them during ordinary work.
 
 **Readiness.** With `Type=notify` the daemon signals readiness once the socket responds to a liveness request, before catching up. The connection's thread responds without a reader or any cache, so a vector load or a full reader pool never delays readiness or the watchdog. Catching up is shown as work in `status`, never as unavailability.
 
