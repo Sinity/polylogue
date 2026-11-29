@@ -1,8 +1,12 @@
-//! The search thread: shortly after rows commit, it reads the full-text
-//! entries the writer queued in `search_pending` on its own read
-//! connection, folds their text there, and sends each batch to the writer,
-//! which only applies it ([`crate::text_rows::apply_entries`]). The writer
-//! is the one connection that writes the index.
+//! The search threads (layout/WRITE-PATH.md step 3): one per full-text file
+//! ([`crate::search::files::FILES`]). Shortly after rows commit, each reads
+//! the queued changes to its file's entries (`search_pending`) on its own
+//! read connection of the index, folds their text, and writes them into its
+//! file on a connection of its own, so full-text writes leave the writer
+//! thread and the files are written in parallel. It then asks the writer to
+//! settle the queue rows its entries answer
+//! ([`crate::text_rows::settle_entries`]): the writer is the one connection
+//! that writes the index.
 
 use super::*;
 use crate::text_rows::{FIRST_SEARCH_KEY, LAST_SEARCH_KEY, SearchKey};
@@ -10,17 +14,48 @@ use std::sync::mpsc::{Sender, channel};
 
 pub(super) type SearchReply = SyncSender<Result<()>>;
 
+/// A wait for the queue up to `through` to be settled in every file: the
+/// last file thread to finish answers.
 struct Fence {
     through: SearchKey,
+    shared: Arc<FenceReply>,
+}
+
+struct FenceReply {
+    /// File threads still walking, and the first failure.
+    left: Mutex<(usize, Option<StoreError>)>,
     reply: SearchReply,
 }
 
-/// The search thread's handle. Dropping it stops the thread.
-pub(super) struct Search {
+impl FenceReply {
+    fn done(&self, result: Result<()>) {
+        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        left.0 -= 1;
+        if let Err(error) = result
+            && left.1.is_none()
+        {
+            left.1 = Some(error);
+        }
+        if left.0 == 0 {
+            let _ = self.reply.send(match left.1.take() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            });
+        }
+    }
+}
+
+/// One file thread's handle.
+struct FileThread {
     wake: Option<SyncSender<()>>,
     fences: Sender<Fence>,
-    stop: crate::cancellation::Cancellation,
     handle: Option<JoinHandle<()>>,
+}
+
+/// The search threads' handle. Dropping it stops them.
+pub(super) struct Search {
+    files: Vec<FileThread>,
+    stop: crate::cancellation::Cancellation,
 }
 
 impl Search {
@@ -30,68 +65,97 @@ impl Search {
         stop: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
-        let (wake, rx) = sync_channel::<()>(1);
-        let (fences, requests) = channel();
-        let worker = Worker {
-            index_db,
-            queue,
-            stop: stop.clone(),
-            cache_mib,
-            opened: None,
-        };
-        let handle =
-            polylogue_model::spawn_named("polylogue-search", move || worker.run(rx, requests))?;
-        Ok(Self {
-            wake: Some(wake),
-            fences,
-            stop,
-            handle: Some(handle),
-        })
+        let mut files = Vec::with_capacity(crate::search::files::FILES);
+        for file in 0..crate::search::files::FILES {
+            let (wake, rx) = sync_channel::<()>(1);
+            let (fences, requests) = channel();
+            let worker = Worker {
+                file,
+                index_db: index_db.clone(),
+                queue: queue.clone(),
+                stop: stop.clone(),
+                cache_mib,
+                opened: None,
+            };
+            let handle =
+                polylogue_model::spawn_named(&format!("polylogue-search-{file}"), move || {
+                    worker.run(rx, requests)
+                })?;
+            files.push(FileThread {
+                wake: Some(wake),
+                fences,
+                handle: Some(handle),
+            });
+        }
+        Ok(Self { files, stop })
     }
 
     pub(super) fn wake(&self) {
-        if let Some(w) = &self.wake {
-            let _ = w.try_send(());
+        for file in &self.files {
+            if let Some(w) = &file.wake {
+                let _ = w.try_send(());
+            }
         }
     }
 
+    /// Answers `reply` once every file thread has settled the queue up to
+    /// `through`.
     pub(super) fn finish_through(&self, through: SearchKey, reply: SearchReply) {
-        if let Err(refused) = self.fences.send(Fence { through, reply }) {
-            let _ = refused.0.reply.send(Err(StoreError::WriterGone));
+        let shared = Arc::new(FenceReply {
+            left: Mutex::new((self.files.len(), None)),
+            reply,
+        });
+        for file in &self.files {
+            let fence = Fence {
+                through,
+                shared: Arc::clone(&shared),
+            };
+            if let Err(refused) = file.fences.send(fence) {
+                refused.0.shared.done(Err(StoreError::WriterGone));
+            }
         }
         self.wake();
     }
 
-    /// Ends the thread. The writer has stopped taking messages, so a batch
-    /// the thread sends is refused rather than waiting.
+    /// Ends the threads. The writer has stopped taking messages, so a batch
+    /// a thread sends is refused rather than waiting.
     pub(super) fn stop(&mut self) {
         self.stop.cancel();
-        self.wake.take();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        for file in &mut self.files {
+            file.wake.take();
+        }
+        for file in &mut self.files {
+            if let Some(h) = file.handle.take() {
+                let _ = h.join();
+            }
         }
     }
 }
 
 impl Drop for Search {
     fn drop(&mut self) {
-        // A writer unwinding from a panic may still hold a batch the thread
+        // A writer unwinding from a panic may still hold a batch a thread
         // waits on; it ends on its own once the queue is gone.
         if std::thread::panicking() {
-            self.wake.take();
+            for file in &mut self.files {
+                file.wake.take();
+            }
             return;
         }
         self.stop();
     }
 }
 
-/// The worker reads the index the writer writes, on its own connection.
+/// A file thread reads the index the writer writes on one connection and
+/// writes its full-text file on another.
 struct Worker {
+    file: usize,
     index_db: std::path::PathBuf,
     queue: WriterQueue,
     stop: crate::cancellation::Cancellation,
     cache_mib: i64,
-    opened: Option<Connection>,
+    /// The index read connection and the file's write connection.
+    opened: Option<(Connection, Connection)>,
 }
 
 impl Worker {
@@ -120,7 +184,7 @@ impl Worker {
                     Err(error) => {
                         more = false;
                         if !matches!(error, StoreError::WriterGone | StoreError::ScopeChanged) {
-                            crate::log!(warning, "search thread: {error}");
+                            crate::log!(warning, "search thread {}: {error}", self.file);
                         }
                     }
                 }
@@ -134,7 +198,7 @@ impl Worker {
                             error,
                         ))),
                     };
-                    let _ = fence.reply.send(result);
+                    fence.shared.done(result);
                 }
                 more = true;
             }
@@ -145,11 +209,16 @@ impl Worker {
         if self.opened.is_some() {
             return Ok(());
         }
-        let conn = self.queue.location.open_index_connection(&self.index_db)?;
-        conn.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
+        let index = self.queue.location.open_index_connection(&self.index_db)?;
+        index.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
         let stop = self.stop.clone();
-        crate::cancellation::interrupt_on(&conn, move || stop.check())?;
-        self.opened = Some(conn);
+        crate::cancellation::interrupt_on(&index, move || stop.check())?;
+        let path = crate::search::files::paths(&index)?
+            .and_then(|paths| paths.into_iter().nth(self.file))
+            .ok_or_else(|| StoreError::internal("the index names no full-text file on disk"))?;
+        let file = crate::archive::open_write(&path, self.cache_mib)?;
+        file.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+        self.opened = Some((index, file));
         Ok(())
     }
 
@@ -165,7 +234,7 @@ impl Worker {
 
     fn batch(&self, after: SearchKey, through: SearchKey) -> Result<Option<SearchKey>> {
         self.stop.check()?;
-        let conn = self.opened.as_ref().expect("search index was opened");
+        let (index, file) = self.opened.as_ref().expect("search index was opened");
         let kind = if through == LAST_SEARCH_KEY {
             "background"
         } else {
@@ -173,20 +242,22 @@ impl Worker {
         };
         crate::fault::check("search.read_queue", kind)?;
         let entries = crate::text_rows::pending_entries(
-            conn,
+            index,
             crate::text_rows::SEARCH_BYTES,
             after,
             through,
+            Some(self.file),
         )?;
         let Some(last) = entries.last_key() else {
             return Ok(None);
         };
         crate::fault::check("search.before_apply", kind)?;
         self.stop.check()?;
+        let written = crate::text_rows::write_file_entries(file, entries)?;
         self.queue
-            .ask(|reply| Msg::SearchWrite(Box::new(entries), reply))?;
-        // A later commit that overtook this read leaves its queue entry
-        // for ordinary upkeep. It cannot keep the older request here.
+            .ask(|reply| Msg::SearchSettle(Box::new(written), reply))?;
+        // A later commit that overtook this read leaves its queue row for
+        // ordinary upkeep. It cannot keep the older request here.
         Ok(Some(last))
     }
 }

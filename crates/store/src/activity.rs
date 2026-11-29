@@ -165,6 +165,10 @@ struct Record {
 
 struct State {
     worker: Option<follow::Worker>,
+    /// Statements this thread finished on a writer connection, and their
+    /// virtual machine steps: the index writer's record of its transactions
+    /// reads them before and after each one ([`writer_statements`]).
+    writer_statements: WriterStatements,
     doing: Vec<Entry>,
     next_entry: u64,
     last_progress: Instant,
@@ -247,6 +251,7 @@ fn register() -> Arc<Record> {
         name,
         state: Mutex::new(State {
             worker: None,
+            writer_statements: WriterStatements::default(),
             doing: Vec::new(),
             next_entry: 0,
             last_progress: Instant::now(),
@@ -416,6 +421,21 @@ fn single_spaced(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// How many statements the running thread has finished on writer
+/// connections, and their virtual machine steps, since it started.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriterStatements {
+    pub statements: u64,
+    pub vm_steps: u64,
+}
+
+/// The running thread's [`WriterStatements`] so far.
+pub(crate) fn writer_statements() -> WriterStatements {
+    RECORD
+        .try_with(|record| record.state.locked().writer_statements)
+        .unwrap_or_default()
+}
+
 /// Traces the statements `conn` runs into the running thread's record.
 pub(crate) fn trace_statements(conn: &rusqlite::Connection, connection: Connection) {
     let hook: fn(TraceEvent<'_>) = match connection {
@@ -481,6 +501,14 @@ fn trace_statement<const CONNECTION: usize>(
                             .position(|running| running.key == key)?;
                         let running = state.statements.swap_remove(at);
                         state.spare.push(running.sql);
+                        if CONNECTION == 0 {
+                            // PROFILE sees the run's final VM steps.
+                            let steps = StatementCounters::read(&statement)
+                                .since(running.counters_at_start)
+                                .vm_steps;
+                            state.writer_statements.statements += 1;
+                            state.writer_statements.vm_steps += u64::from(steps);
+                        }
                         Some(running.counters_at_start)
                     })
                     .ok()

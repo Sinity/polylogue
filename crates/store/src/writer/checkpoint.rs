@@ -1,0 +1,146 @@
+//! The index's checkpoint thread (layout/WRITE-PATH.md 2.5): it copies the
+//! index's write-ahead log, and each full-text file's, into the database
+//! files on a connection of its own, so the writer never stops for a
+//! checkpoint. A passive checkpoint runs whenever a log exceeds its window
+//! ([`window`]); the writer still starts its logs over when it is idle
+//! ([`super::Inner::restart_full_logs`]).
+
+use crate::Result;
+use rusqlite::{Connection, OpenFlags};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// The smallest log a checkpoint waits for. A random page that many
+/// transactions write is copied into the index once per checkpoint, so a
+/// large window copies each such page fewer times; 512 MiB is the design's
+/// floor, reached early in a catch-up.
+const LOG_FLOOR: u64 = 512 << 20;
+
+/// Above the floor, the window is this share of the database file: it grows
+/// with the index (about 2.4 GiB at 38 GB) so the checkpoint keeps
+/// coalescing random pages as they spread over more of the file.
+const LOG_SHARE: u64 = 16;
+
+/// How long a checkpoint waits for the database lock a reader or the writer
+/// holds before trying again at the next wake.
+const BUSY_WAIT: Duration = Duration::from_millis(100);
+
+/// The log size above which a database file of `database` bytes is
+/// checkpointed.
+pub(super) fn window(database: u64) -> u64 {
+    LOG_FLOOR.max(database / LOG_SHARE)
+}
+
+/// The checkpoint thread's handle. Dropping it ends the thread after the
+/// checkpoint in progress.
+pub(super) struct Checkpointer {
+    wake: Option<SyncSender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Checkpointer {
+    /// Starts the thread for the index at `index_db`.
+    pub(super) fn start(index_db: PathBuf) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            &index_db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_WAIT)?;
+        crate::search::files::attach(&conn)?;
+        let mut logs = vec![("main".to_owned(), index_db.clone())];
+        if let Some(files) = crate::search::files::paths(&conn)? {
+            logs.extend(
+                files
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, path)| (crate::search::files::schema(n), path)),
+            );
+        }
+        // One wake waits while a checkpoint runs; more coalesce into it.
+        let (wake, woken) = sync_channel(1);
+        let handle = polylogue_model::spawn_named("polylogue-checkpoint", move || {
+            run(&conn, &logs, &woken)
+        })?;
+        Ok(Self {
+            wake: Some(wake),
+            handle: Some(handle),
+        })
+    }
+
+    /// Asks the thread to look at the logs' sizes: the writer committed.
+    pub(super) fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            match wake.try_send(()) {
+                Ok(()) | Err(TrySendError::Full(())) | Err(TrySendError::Disconnected(())) => {}
+            }
+        }
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.wake.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Checkpointer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run(conn: &Connection, logs: &[(String, PathBuf)], woken: &Receiver<()>) {
+    let _worker = crate::timing::worker();
+    // Each log's frames and frames copied at its last checkpoint: SQLite
+    // reports the log's totals, which a later checkpoint of the same log
+    // reports again.
+    let mut seen = vec![(0_i64, 0_i64); logs.len()];
+    while woken.recv().is_ok() {
+        for ((schema, path), seen) in logs.iter().zip(&mut seen) {
+            if let Err(error) = checkpoint_if_full(conn, schema, path, seen) {
+                // A failed checkpoint loses nothing: the log stays and the
+                // next one copies it.
+                crate::log!(warning, "index checkpoint of {}: {error}", path.display());
+            }
+        }
+    }
+}
+
+/// Copies `schema`'s log into its database file when the log exceeds its
+/// window; records the pages copied since `seen` (the log's frames and
+/// frames copied at its last checkpoint).
+fn checkpoint_if_full(
+    conn: &Connection,
+    schema: &str,
+    path: &Path,
+    seen: &mut (i64, i64),
+) -> Result<()> {
+    let size = |path: &Path| match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    };
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    if size(Path::new(&log))? <= window(size(path)?) {
+        return Ok(());
+    }
+    let _doing = crate::activity::doing("checkpointing the index log");
+    let started = Instant::now();
+    let (_busy, frames, copied): (i64, i64, i64) = conn.query_row(
+        &format!("PRAGMA {schema}.wal_checkpoint(PASSIVE)"),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    // A log that started over since the last checkpoint counts from zero.
+    let before = if frames >= seen.0 { seen.1 } else { 0 };
+    *seen = (frames, copied);
+    super::record::checkpointed(
+        u64::try_from(copied - before).unwrap_or(0),
+        started.elapsed(),
+    );
+    Ok(())
+}

@@ -2,9 +2,11 @@
 //! by its hash, or inserted under the next key AUTOINCREMENT gives, so a key a
 //! removed text had is never given to another text while an entry may still
 //! name it. Which search indexes a text belongs to follows the blocks that
-//! hold it, through the index schema's triggers (`schema/search_triggers.sql`);
-//! the search thread computes the queued changes to entries after the writer
-//! commits, and the writer applies them to the full-text files.
+//! hold it, through the index schema's triggers (`schema/index/search.sql`);
+//! after the writer commits, one search thread per full-text file computes
+//! the queued changes to its file's entries and writes them there on its own
+//! connection, and the writer settles the queue rows they answer
+//! ([`settle_entries`]).
 
 use crate::{Result, StoreError};
 mod groups;
@@ -109,18 +111,20 @@ row! {
     statements {
         const NEXT = "SELECT text_id, fts_table FROM search_pending
             WHERE (text_id, fts_table) > (?1, ?2) AND (text_id, fts_table) <= (?3, ?4)
+              AND (?6 IS NULL OR ((text_id % ?7) + ?7) % ?7 = ?6)
             ORDER BY text_id, fts_table LIMIT ?5";
     }
 }
 
-/// Reads the next queued changes to search entries and the folded text of
-/// those that enter, up to `byte_limit` of text, in one read transaction.
-/// Writes nothing.
+/// Reads the next queued changes to search entries (of full-text file
+/// `file` only, when given) and the folded text of those that enter, up to
+/// `byte_limit` of text, in one read transaction. Writes nothing.
 pub(crate) fn pending_entries(
     conn: &Connection,
     byte_limit: usize,
     after: SearchKey,
     through: SearchKey,
+    file: Option<usize>,
 ) -> Result<SearchEntries> {
     let tx = conn.unchecked_transaction()?;
     // Read the ordered queue first; a join can instead scan all historical
@@ -129,7 +133,15 @@ pub(crate) fn pending_entries(
     // multiply text held.
     let pending = tx.all(
         &PendingEntry::NEXT,
-        params![after.0, after.1, through.0, through.1, SEARCH_ROWS],
+        params![
+            after.0,
+            after.1,
+            through.0,
+            through.1,
+            SEARCH_ROWS,
+            file.map(|file| file as i64),
+            crate::search::files::FILES as i64
+        ],
     )?;
     let mut entries = Vec::new();
     let mut bytes = 0;
@@ -159,58 +171,122 @@ pub(crate) fn pending_entries(
     Ok(SearchEntries { entries })
 }
 
-/// Applies computed changes to search entries, with the number of queue rows
-/// settled. A change whose queue row is gone, or whose text has changed
-/// since it was read, was overtaken by a write after the read and is left
-/// for the next read. The full-text files commit first and the queue rows
-/// leave after, so a crash between the two leaves the rows, and applying
-/// them again writes the same entries.
-///
-/// A build's writer has no full-text files attached
-/// ([`crate::search::files`]); its queue waits for the installed index.
+/// Whether a computed change still answers its queue row: the row is there
+/// and the text's membership and content are what the change was computed
+/// from. A change overtaken by a later write is left for the next read.
+fn current(conn: &Connection, text_id: i64, fts_table: i64, hash: Option<&[u8]>) -> Result<bool> {
+    let current = match hash {
+        Some(hash) => conn.value(
+            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND fts_table = ?2)
+             AND EXISTS(SELECT 1 FROM text WHERE id = ?1 AND indexed & ?2 <> 0 AND hash = ?3)",
+            params![text_id, fts_table, hash],
+        )?,
+        None => conn.value(
+            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND fts_table = ?2)
+             AND NOT EXISTS(SELECT 1 FROM text WHERE id = ?1 AND indexed & ?2 <> 0)",
+            params![text_id, fts_table],
+        )?,
+    };
+    Ok(current == Some(true))
+}
+
+/// The entries a search thread wrote into its full-text file, for the index
+/// writer to settle ([`settle_entries`]): each text, index and the content
+/// hash its entry was written from (`None` for a removed entry).
+#[derive(Debug, Default)]
+pub(crate) struct WrittenEntries {
+    entries: Vec<(i64, i64, Option<Vec<u8>>)>,
+}
+
+impl WrittenEntries {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Writes computed changes into the full-text file `conn` has open as
+/// `main`, in one transaction of that file; the index is not written. The
+/// changes were read from one snapshot of the index and may be overtaken
+/// meanwhile: the writer settles only those still current, and the rest are
+/// read and written again. Writing an entry twice leaves one.
+pub(crate) fn write_file_entries(
+    conn: &Connection,
+    computed: SearchEntries,
+) -> Result<WrittenEntries> {
+    if computed.is_empty() {
+        return Ok(WrittenEntries::default());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let mut written = Vec::with_capacity(computed.entries.len());
+    for entry in computed.entries {
+        write_entry(
+            &tx,
+            "main",
+            crate::search::table_of_bit(entry.fts_table),
+            entry.text_id,
+            entry.text.as_ref().map(|text| text.folded.as_str()),
+        )?;
+        written.push((
+            entry.text_id,
+            entry.fts_table,
+            entry.text.map(|text| text.hash),
+        ));
+    }
+    tx.commit()?;
+    Ok(WrittenEntries { entries: written })
+}
+
+/// Removes the queue rows the written entries answer, those still current
+/// ([`current`]), in one index transaction; returns how many. The full-text
+/// file committed first, so a crash between the two leaves the rows, and
+/// writing them again writes the same entries.
+pub(crate) fn settle_entries(conn: &Connection, written: &WrittenEntries) -> Result<u64> {
+    if written.is_empty() {
+        return Ok(0);
+    }
+    crate::fault::check("search.before_queue", conn.path().unwrap_or_default())?;
+    // Immediate: a deferred reader cannot wait to upgrade its writer lock.
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let mut settled = 0;
+    for (text_id, fts_table, hash) in &written.entries {
+        if current(&tx, *text_id, *fts_table, hash.as_deref())? {
+            tx.prepare_cached("DELETE FROM search_pending WHERE text_id = ?1 AND fts_table = ?2")?
+                .execute(params![text_id, fts_table])?;
+            settled += 1;
+        }
+    }
+    if settled > 0 {
+        crate::archive::bump_counter(&tx)?;
+    }
+    tx.commit()?;
+    Ok(settled)
+}
+
+/// Applies computed changes on one connection with the full-text files
+/// attached, as a fixture without a running writer does: the current ones
+/// are written into their files, then their queue rows leave. Returns how
+/// many.
+#[cfg(any(test, feature = "fixture"))]
 pub(crate) fn apply_entries(conn: &Connection, computed: &SearchEntries) -> Result<u64> {
     if computed.is_empty() || !crate::search::files::attached(conn)? {
         return Ok(0);
     }
-    // Immediate: a deferred reader cannot wait to upgrade its writer lock.
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut applied = Vec::new();
     for entry in &computed.entries {
-        let current = match &entry.text {
-            Some(text) => tx.value(
-                "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND fts_table = ?2)
-                 AND EXISTS(SELECT 1 FROM text WHERE id = ?1 AND indexed & ?2 <> 0 AND hash = ?3)",
-                params![entry.text_id, entry.fts_table, text.hash],
-            )?,
-            None => tx.value(
-                "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND fts_table = ?2)
-                 AND NOT EXISTS(SELECT 1 FROM text WHERE id = ?1 AND indexed & ?2 <> 0)",
-                params![entry.text_id, entry.fts_table],
-            )?,
-        };
-        if current == Some(true) {
+        let hash = entry.text.as_ref().map(|text| text.hash.as_slice());
+        if current(&tx, entry.text_id, entry.fts_table, hash)? {
             set_entry(
                 &tx,
                 entry.text_id,
                 entry.fts_table,
                 entry.text.as_ref().map(|text| text.folded.as_str()),
             )?;
-            applied.push((entry.text_id, entry.fts_table));
+            applied.push((entry.text_id, entry.fts_table, hash.map(<[u8]>::to_vec)));
         }
     }
     tx.commit()?;
-    if applied.is_empty() {
-        return Ok(0);
-    }
-    crate::fault::check("search.before_queue", conn.path().unwrap_or_default())?;
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    for (text_id, fts_table) in &applied {
-        tx.prepare_cached("DELETE FROM search_pending WHERE text_id = ?1 AND fts_table = ?2")?
-            .execute(params![text_id, fts_table])?;
-    }
-    crate::archive::bump_counter(&tx)?;
-    tx.commit()?;
-    Ok(applied.len() as u64)
+    settle_entries(conn, &WrittenEntries { entries: applied })
 }
 
 /// Drains a fixture's committed search work without a running writer.
@@ -228,7 +304,7 @@ pub(crate) fn index_pending(conn: &Connection) -> Result<u64> {
 
 #[cfg(any(test, feature = "fixture"))]
 fn pending_batch(conn: &Connection, byte_limit: usize) -> Result<u64> {
-    let entries = pending_entries(conn, byte_limit, FIRST_SEARCH_KEY, LAST_SEARCH_KEY)?;
+    let entries = pending_entries(conn, byte_limit, FIRST_SEARCH_KEY, LAST_SEARCH_KEY, None)?;
     apply_entries(conn, &entries)
 }
 
@@ -246,6 +322,7 @@ fn folded_text(text: String) -> (String, usize) {
 /// Makes text `id`'s entry in the index `bit` names hold `folded`, or
 /// removes it, in the file that holds the text's entries. Writing the same
 /// entry twice leaves one.
+#[cfg(any(test, feature = "fixture"))]
 fn set_entry(conn: &Connection, id: i64, bit: i64, folded: Option<&str>) -> Result<()> {
     let file = crate::search::files::schema(crate::search::files::file_of(id));
     let table = crate::search::table_of_bit(bit);

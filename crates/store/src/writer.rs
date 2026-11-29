@@ -41,6 +41,7 @@ mod attachments;
 mod batch;
 mod capture;
 pub(crate) mod chain;
+mod checkpoint;
 mod compose;
 mod derive_thread;
 pub(crate) mod fragment;
@@ -49,12 +50,14 @@ pub(crate) mod identity;
 pub(crate) use readings::{read_message, shown_message};
 pub(crate) mod readings;
 mod recompute;
+mod record;
 pub(crate) mod rows;
 mod search;
 pub(crate) mod shown;
 pub use chain::Replacement;
-pub use recompute::RecomputeProgress;
 pub(crate) use recompute::queue_recompute;
+pub use recompute::{Again, RecomputeProgress};
+pub use record::{WriterRecord, record};
 
 use crate::archive::writer::Position;
 use crate::archive::writer::captured::stored_reading_chain;
@@ -105,13 +108,16 @@ enum Msg {
     StageRuns(Vec<crate::activity::StageRun>),
     /// One step of a queued group recompute (layout/GROUPS.md).
     Recompute(usize, SyncSender<Result<Option<RecomputeProgress>>>),
+    /// Work asked for again by the operator: a group recompute queued, an
+    /// origin's chains made pending, or how many of those still wait.
+    Again(Again, SyncSender<Result<u64>>),
     /// One wave of derived values from the summary worker, answered with
     /// which sessions it applied.
     DeriveWrite(Box<crate::summary::Write>, SyncSender<Result<Vec<bool>>>),
-    /// One batch of full-text entries from the search thread, answered with
-    /// the number written.
-    SearchWrite(
-        Box<crate::text_rows::SearchEntries>,
+    /// Full-text entries a search thread wrote into its file, whose queue
+    /// rows the writer settles; answered with the number settled.
+    SearchSettle(
+        Box<crate::text_rows::WrittenEntries>,
         SyncSender<Result<u64>>,
     ),
 }
@@ -230,6 +236,9 @@ pub(crate) const WRITER_THREAD: &str = "polylogue-writer";
 fn open_index_writer(archive: &Archive) -> Result<Connection> {
     let cache_mib = archive.memory_budget().writer_cache_mib();
     let index = open_runtime_writer(&archive.paths.index_db(), cache_mib)?;
+    // The checkpoint thread copies the log ([`checkpoint`]); a commit never
+    // stops for it.
+    index.pragma_update(None, "wal_autocheckpoint", 0)?;
     attach_archive(&index, archive)?;
     Ok(index)
 }
@@ -324,6 +333,7 @@ impl Writer {
                 archive.memory_budget().search_cache_mib(),
             )?,
             location: archive.clone(),
+            checkpoint: checkpoint::Checkpointer::start(archive.paths.index_db())?,
         };
 
         // Sessions left marked by an earlier run are summarized without a
@@ -553,6 +563,11 @@ impl WriterSender {
         self.0.ask(|reply| Msg::Recompute(budget_rows, reply))
     }
 
+    /// Queues work again ([`Again`]); answered with the count it names.
+    pub fn again(&self, again: Again) -> Result<u64> {
+        self.0.ask(|reply| Msg::Again(again, reply))
+    }
+
     /// Installs export associations derived from committed source observations.
     pub fn import_assets(&self, staged: crate::export_items::ExportItems) -> Result<()> {
         self.0.ask(|reply| Msg::Assets(Box::new(staged), reply))
@@ -610,6 +625,8 @@ struct Inner {
     /// Runs derive passes, sending their values here to be applied.
     derive: derive_thread::DeriveThread,
     location: Archive,
+    /// Copies the index's logs into its files beside the writer.
+    checkpoint: checkpoint::Checkpointer,
 }
 
 impl Inner {
@@ -621,6 +638,7 @@ impl Inner {
         let mut censuses = Vec::new();
         let mut stage_runs = Vec::new();
         let mut recomputes = Vec::new();
+        let mut agains = Vec::new();
         let mut derive_writes = Vec::new();
         let mut search_writes = Vec::new();
         let mut search_fences = Vec::new();
@@ -664,7 +682,7 @@ impl Inner {
                     Ok(first) => first,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         idle_truncated = true;
-                        self.restart_full_logs(0);
+                        self.restart_logs();
                         continue;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -742,11 +760,15 @@ impl Inner {
                     recomputes.push((budget, reply));
                     false
                 }
+                Msg::Again(again, reply) => {
+                    agains.push((again, reply));
+                    false
+                }
                 Msg::DeriveWrite(write, reply) => {
                     derive_writes.push((write, reply));
                     false
                 }
-                Msg::SearchWrite(entries, reply) => {
+                Msg::SearchSettle(entries, reply) => {
                     search_writes.push((entries, reply));
                     false
                 }
@@ -776,8 +798,8 @@ impl Inner {
                 let _ = reply.send(result);
             }
             for (entries, reply) in search_writes.drain(..) {
-                let _doing = crate::activity::doing("writing search entries");
-                let result = crate::text_rows::apply_entries(&self.index, &entries);
+                let _doing = crate::activity::doing("settling search entries");
+                let result = crate::text_rows::settle_entries(&self.index, &entries);
                 // Settled search text is a commit its readers see: status
                 // stops saying search text is pending.
                 if matches!(result, Ok(applied) if applied > 0) {
@@ -791,6 +813,9 @@ impl Inner {
                 let _ = reply.send(crate::timing::time(crate::timing::Stage::Rows, || {
                     self.replace_chain(input, chain, length, reading)
                 }));
+            }
+            for (again, reply) in agains.drain(..) {
+                let _ = reply.send(self.again(&again));
             }
             for (budget, reply) in recomputes.drain(..) {
                 let _doing = crate::activity::doing("recomputing an index group");
@@ -869,7 +894,7 @@ impl Inner {
                 }
                 let _ = reply.send(Ok(report));
             }
-            self.restart_full_logs(crate::archive::WAL_AUTOCHECKPOINT);
+            self.checkpoint.wake();
 
             if stopping {
                 break;
@@ -881,10 +906,15 @@ impl Inner {
         }
         self.derive.stop();
         self.search.stop();
+        self.checkpoint.stop();
         let closed = self.follow_archive();
         self.published.close();
         if let Err(error) = closed {
             crate::log!(error, "writer: following the archive: {error}");
+        }
+        let work = record();
+        if work.transactions > 0 {
+            crate::log!(info, "writer: {}", work.line());
         }
     }
 
@@ -970,11 +1000,12 @@ impl Inner {
         }
     }
 
-    /// Between transactions, starts over a write-ahead log grown past `limit`
-    /// pages ([`crate::archive::restart_full_log`]); idle, any log that is
-    /// not empty (`limit` 0). A log still in use by a reader is tried again
-    /// after the next transaction.
-    fn restart_full_logs(&mut self, limit: i64) {
+    /// When the writer is idle, starts over every write-ahead log that is
+    /// not empty ([`crate::archive::restart_full_log`]); the checkpoint
+    /// thread copies them while it works. A log still in use by a reader is
+    /// tried again at the next idle turn.
+    fn restart_logs(&mut self) {
+        let limit = 0;
         if self.stop.is_cancelled() {
             return;
         }
@@ -1332,17 +1363,22 @@ impl Inner {
             .index
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::fault::check("write.replay_rows", "")?;
+        let mut meter = record::TransactionMeter::start(&tx);
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
         let changes = crate::change_summary::ChangeSummary::start(&tx)?;
         let mut touched = readings::Touched::default();
         write(&tx, archive, &changes, &mut touched)?;
+        let stated = touched.messages.len() as u64;
+        meter.parse_rows_written();
         let messages = rows::finish(&tx, touched, &changes, counter)?;
+        meter.composed();
         crate::fault::check("write.index_commit", "")?;
         if let Some(input) = reparsed {
             crate::fault::check("reparse.commit", input)?;
         }
         crate::timing::time(crate::timing::Stage::Commit, || tx.commit())?;
+        meter.committed(&self.index, stated, messages);
         if let Some(scope) = scope {
             self.census
                 .parsing_committed(scope, previous, counter, inputs.iter().copied());
