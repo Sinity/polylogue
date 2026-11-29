@@ -1245,12 +1245,11 @@ impl Engine {
         if change == Change::Unchanged && st.facts != Some(now) {
             st.facts = Some(now);
         }
-        // How far the chain an append continues is parsed, from its stored
-        // parse state.
-        let state = match (parsed, st.chain, &change) {
-            (true, Some(chain), Change::Appended { .. }) => {
-                self.reads.reader()?.chain_state(&st.input_id, chain)?
-            }
+        // How far the input's stored chain is parsed, from its stored parse
+        // state: where an append goes on, and whether stored bytes were
+        // ever parsed.
+        let state = match (parsed, st.chain) {
+            (true, Some(chain)) => self.reads.reader()?.chain_state(&st.input_id, chain)?,
             _ => polylogue_model::chain::ChainState::Unparsed,
         };
         let never_parsed = parsed && state == polylogue_model::chain::ChainState::Unparsed;

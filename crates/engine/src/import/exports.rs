@@ -142,9 +142,9 @@ pub(crate) fn run_export(
     settings: &pool::ChainSettings,
 ) -> Result<ExportRead, EngineError> {
     let reads = polylogue_store::ReadPool::with_budget(archive, 1, settings.read_memory)?;
-    let mut bytes_stored = 0;
+    let (mut bytes_read, mut bytes_stored) = (0, 0);
     if matches!(plan.source, pool::Bytes::File) {
-        bytes_stored = store_export(plan, archive, writer, &reads)?;
+        (bytes_read, bytes_stored) = store_export(plan, archive, writer, &reads)?;
     } else if let pool::Bytes::Unloaded { chain, length, .. } = plan.source {
         plan.source = pool::Bytes::Stored(Arc::new(reads.reader()?.stored_chain(
             &plan.input.id,
@@ -165,6 +165,7 @@ pub(crate) fn run_export(
         writer,
         &settings.yielding,
     )?;
+    read.bytes_read += bytes_read;
     read.bytes_stored = bytes_stored;
     if read.complete {
         plan.parse_pos = plan.size;
@@ -182,7 +183,7 @@ fn store_export(
     archive: &polylogue_store::Archive,
     writer: &polylogue_store::WriterSender,
     reads: &polylogue_store::ReadPool,
-) -> Result<u64, EngineError> {
+) -> Result<(u64, u64), EngineError> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = match &plan.frozen_file {
         Some(snapshot) => snapshot.open()?,
@@ -202,6 +203,7 @@ fn store_export(
         )
         .into());
     }
+    let read = prepared.len();
     let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
     batch.capture_read = plan.source_read.take().map(|context| {
         context.finish(
@@ -226,7 +228,7 @@ fn store_export(
     plan.stored_upto = plan.size;
     plan.storing_started = true;
     plan.parse_pos = 0;
-    Ok(stored.bytes_written)
+    Ok((read, stored.bytes_written))
 }
 
 /// Parses a stored export and delivers its items batch by batch. Items join

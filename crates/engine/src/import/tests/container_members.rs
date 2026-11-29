@@ -210,9 +210,11 @@ fn identical_and_changed_containers_keep_imports_while_sharing_member_bytes() {
     std::fs::write(&other, changed).unwrap();
     assert!(e.import(&[other]).unwrap().pass.errors.is_empty());
     // Three members stored once; the two containers recorded, not stored.
+    // The changed container at the same path holds the same member bytes,
+    // so it is the same import there and adds no observation.
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 3);
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 3);
-    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 9);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 6);
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.container"), 2);
     assert_eq!(
         w.count("SELECT count(*) AS n FROM inputs.container_member"),
@@ -220,6 +222,6 @@ fn identical_and_changed_containers_keep_imports_while_sharing_member_bytes() {
     );
     assert_eq!(
         w.count("SELECT count(DISTINCT json_extract(details_json,'$.import.import_id')) AS n FROM inputs.observation"),
-        3
+        2
     );
 }
