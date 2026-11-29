@@ -1216,11 +1216,6 @@ impl Engine {
             if let Some(progress) = progress
                 && matches
             {
-                if st.chain != Some(progress.chain) {
-                    // Another path can have read a later chain of this input.
-                    (st.parsed_upto, st.parsed, st.waiting) =
-                        crate::plan::cursor(&progress.state, progress.stored);
-                }
                 st.stored = progress.stored;
                 st.chain = Some(progress.chain);
                 if progress.stored == now.size {
@@ -1242,7 +1237,15 @@ impl Engine {
         if change == Change::Unchanged && st.facts != Some(now) {
             st.facts = Some(now);
         }
-        let never_parsed = parsed && !st.parsed;
+        // How far the chain an append continues is parsed, from its stored
+        // parse state.
+        let state = match (parsed, st.chain, &change) {
+            (true, Some(chain), Change::Appended { .. }) => {
+                self.reads.reader()?.chain_state(&st.input_id, chain)?
+            }
+            _ => polylogue_model::chain::ChainState::Unparsed,
+        };
+        let never_parsed = parsed && state == polylogue_model::chain::ChainState::Unparsed;
         let (stored_upto, parse_pos, parser_state, priority) = match &change {
             Change::First | Change::Rewritten => (0, 0, None, Priority::Bulk),
             Change::Appended { .. } => (
@@ -1252,7 +1255,7 @@ impl Engine {
                 } else if never_parsed {
                     0
                 } else {
-                    st.parsed_upto
+                    state.parsed_to()
                 },
                 None,
                 Priority::Live,
@@ -1495,11 +1498,10 @@ impl Engine {
         let Some(st) = self.inputs.get(path) else {
             return Ok(None);
         };
-        let behind = st.needs_reading();
         let Some(chain) = st.chain else {
             return Ok(None);
         };
-        if !has_reading(st.origin) || st.stored == 0 || !behind || st.unread.is_some() {
+        if !has_reading(st.origin) || st.stored == 0 || st.unread.is_some() {
             return Ok(None);
         }
         let (input_id, origin, facts) = (st.input_id.clone(), st.origin, st.facts);
@@ -1513,18 +1515,12 @@ impl Engine {
             })?;
         let imported = latest.imported || origin.route.is_imported();
         // Parse on from the stored state where it can go on from there.
-        let from = match polylogue_model::chain::due(
-            &latest.state,
-            &polylogue_model::chain::ChainFacts {
-                stored,
-                repeated_by: None,
-                own_from: 0,
-                parser: Some(origin.parse_version()),
-                finished: imported,
-            },
-        ) {
+        let from = match crate::plan::chain_due(origin, stored, &latest) {
             polylogue_model::chain::Due::Extend { from } => from,
-            _ => 0,
+            polylogue_model::chain::Due::Whole => 0,
+            polylogue_model::chain::Due::No | polylogue_model::chain::Due::Remove => {
+                return Ok(None);
+            }
         };
         let plan = self.reparse_plan(
             path.to_path_buf(),
@@ -1797,10 +1793,7 @@ impl Engine {
                 && plan.parse_pos == 0
                 && plan.stored_upto > 0
                 && !matches!(plan.change, Change::First | Change::Rewritten)
-                && self
-                    .inputs
-                    .get(&plan.path)
-                    .is_some_and(|st| st.parsed_upto > 0);
+                && self.watched_parsed_to(&plan.path)? > 0;
             if store_first {
                 let later = later_paths(&plan, &plans);
                 self.execute_pool(
@@ -2431,7 +2424,38 @@ impl Engine {
         }
     }
 
-    /// Finished inputs keep their cursors; an append restores the committed checkpoint.
+    /// How far the stored chain of the watched input at `path` is parsed,
+    /// from its committed parse state; 0 when it has none.
+    fn watched_parsed_to(&self, path: &Path) -> Result<u64, EngineError> {
+        let Some((input, chain)) = self
+            .inputs
+            .get(path)
+            .and_then(|st| st.chain.map(|chain| (st.input_id.clone(), chain)))
+        else {
+            return Ok(0);
+        };
+        Ok(self.reads.reader()?.chain_state(&input, chain)?.parsed_to())
+    }
+
+    /// Whether the stored chain of the watched input at `path` is pending a
+    /// parse, from its committed parse state.
+    pub(crate) fn watched_pending(&self, path: &Path) -> Result<bool, EngineError> {
+        let Some(st) = self.inputs.get(path) else {
+            return Ok(false);
+        };
+        if !has_reading(st.origin) || st.stored == 0 {
+            return Ok(false);
+        }
+        let Some(latest) = self.reads.reader()?.latest_chain(&st.input_id)? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            crate::plan::chain_due(st.origin, st.stored, &latest),
+            polylogue_model::chain::Due::Extend { .. } | polylogue_model::chain::Due::Whole
+        ))
+    }
+
+    /// Records what a finished plan stored for its watched input.
     pub(crate) fn finish_plan(&mut self, plan: Plan, pass: &mut Pass) {
         // A parse that failed before the plan stored the rest of the file
         // fails at the length the plan left stored: reading those bytes
@@ -2459,8 +2483,6 @@ impl Engine {
             }
             if new_chain {
                 st.stored = plan.stored_upto;
-                st.parsed_upto = 0;
-                st.parsed = false;
                 st.chain = plan.parser_chain;
             } else {
                 st.stored = plan.stored_upto.max(st.stored);
@@ -2468,33 +2490,16 @@ impl Engine {
                     st.chain = Some(chain);
                 }
             }
-            if plan.failure_recorded {
-                // The parse state holds the failure at the stored length, so
-                // the chain waits for changed bytes or a new reading like a
-                // chain that waits for a record to finish.
-                st.unread = None;
-                st.facts = plan.facts;
-                st.parsed = true;
-                st.parsed_upto = plan.parse_pos;
-                st.waiting = true;
-                return;
-            }
-            if plan.failed {
+            if plan.failed && !plan.failure_recorded {
                 // Tried again when the bytes change; the facts stay old, so
                 // a change is still seen as one.
-                st.waiting = false;
                 st.unread = plan.facts;
                 return;
             }
+            // A failure the parse state records waits, like a record still
+            // being written, for changed bytes or a new parser version.
             st.unread = None;
             st.facts = plan.facts;
-            st.parsed_upto = if has_reading(plan.origin) {
-                plan.parse_pos.min(plan.size)
-            } else {
-                0
-            };
-            st.parsed = has_reading(plan.origin) && (!plan.storing_only || st.parsed);
-            st.waiting = plan.waiting;
         }
     }
 

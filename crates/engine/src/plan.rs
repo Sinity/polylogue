@@ -3,33 +3,20 @@
 
 use crate::pool::{self, Done, Job, Priority};
 use polylogue_model::Json;
-use polylogue_model::chain::ChainState;
 use polylogue_sources::OriginSpec;
 use polylogue_store::{Batch, Change, FileFacts, InputKey, LatestChain, Observation};
 use std::path::{Path, PathBuf};
 
-/// The cursor the loop keeps for a chain of `stored` bytes in `state`:
-/// where its parse ends, whether it has one, and whether it waits at the
-/// stored length (a record still being written, or a failure).
-pub(crate) fn cursor(state: &ChainState, stored: u64) -> (u64, bool, bool) {
-    let parsed = *state != ChainState::Unparsed;
-    let waiting = parsed && state.seen_to() == stored && state.parsed_to() < stored;
-    (state.parsed_to(), parsed, waiting)
-}
-
-/// File facts and cursors between passes. Active plans restore parser state
-/// from the committed checkpoint when they start.
+/// What the loop knows of a watched path between passes: its input, the
+/// file facts and the stored chain and length the capture writer
+/// acknowledged, and the facts a read failed at. How far the chain is
+/// parsed is its stored parse state, read from the index when a plan needs
+/// it.
 pub(crate) struct InputState {
     pub(crate) input_id: String,
     pub(crate) origin: &'static OriginSpec,
     pub(crate) facts: Option<FileFacts>,
     pub(crate) stored: u64,
-    pub(crate) parsed_upto: u64,
-    /// Whether the current chain was parsed at all.
-    pub(crate) parsed: bool,
-    /// Current progress waits at this length: an incomplete record at source
-    /// EOF, or a recorded stop. The stored-chain planner selects stop retries.
-    pub(crate) waiting: bool,
     /// The revision chain whose bytes are stored, from confirmed metadata
     /// or a writer acknowledgment. Unknown until one supplies it.
     pub(crate) chain: Option<i64>,
@@ -47,22 +34,18 @@ impl InputState {
             origin,
             facts: None,
             stored: 0,
-            parsed_upto: 0,
-            parsed: false,
-            waiting: false,
             chain: None,
             unread: None,
         }
     }
 
-    /// Copy the cursor fields of a chain's stored state.
+    /// Take a chain's stored length.
     pub(crate) fn take_progress(&mut self, progress: &LatestChain) {
         self.chain = Some(progress.chain);
         self.stored = progress.stored;
-        (self.parsed_upto, self.parsed, self.waiting) = cursor(&progress.state, progress.stored);
     }
 
-    /// Adopt committed logical progress.
+    /// Adopt what the archive confirms of the input.
     pub(crate) fn adopt_confirmed(
         &mut self,
         input_id: &str,
@@ -72,15 +55,11 @@ impl InputState {
     ) {
         let chain = progress.map(|p| p.chain);
         let stored = progress.map_or(0, |p| p.stored);
-        let (parsed_upto, parsed, waiting) =
-            progress.map_or((0, false, false), |p| cursor(&p.state, p.stored));
-        let same_input = self.input_id == input_id && self.origin.name == origin.name;
-        let same_cursor = same_input
+        let same = self.input_id == input_id
+            && self.origin.name == origin.name
             && self.chain == chain
-            && self.parsed_upto == parsed_upto
-            && self.parsed == parsed
-            && self.waiting == waiting;
-        if self.facts != facts || !same_cursor {
+            && self.stored == stored;
+        if self.facts != facts || !same {
             self.unread = None;
         }
         self.input_id = input_id.into();
@@ -88,19 +67,31 @@ impl InputState {
         self.facts = facts;
         self.chain = chain;
         self.stored = stored;
-        self.parsed_upto = parsed_upto;
-        self.parsed = parsed;
-        self.waiting = waiting;
     }
 
     /// A new scope reads progress again from the index.
     pub(crate) fn discard_confirmed(&mut self) {
         *self = Self::new(std::mem::take(&mut self.input_id), self.origin);
     }
+}
 
-    pub(crate) fn needs_reading(&self) -> bool {
-        (!self.waiting && self.parsed_upto < self.stored) || !self.parsed
-    }
+/// What a watched input's stored chain needs, judged from its committed
+/// parse state ([`polylogue_model::chain::due`]).
+pub(crate) fn chain_due(
+    origin: &OriginSpec,
+    stored: u64,
+    latest: &LatestChain,
+) -> polylogue_model::chain::Due {
+    polylogue_model::chain::due(
+        &latest.state,
+        &polylogue_model::chain::ChainFacts {
+            stored,
+            repeated_by: None,
+            own_from: 0,
+            parser: Some(origin.parse_version()),
+            finished: latest.imported || origin.route.is_imported(),
+        },
+    )
 }
 
 /// One input's work in this pass, advanced job by job.

@@ -447,21 +447,16 @@ impl Engine {
                 .is_none_or(|at| at.elapsed() >= self.config.live_every);
         let mut deferred_database = false;
         if capture_due && !self.captures.pending() {
-            deferred_database = self.databases.keys().any(|path| {
-                self.inputs
-                    .get(path)
-                    .is_some_and(|state| state.stored > 0 && state.needs_reading())
-            });
-            let sources: Vec<_> = self
-                .databases
-                .iter()
-                .filter(|(path, _)| {
-                    self.inputs
-                        .get(*path)
-                        .is_none_or(|state| state.stored == 0 || !state.needs_reading())
-                })
-                .map(|(path, origin)| (path.clone(), *origin))
-                .collect();
+            // A database whose stored rows wait for their parse is read again
+            // only after that parse.
+            let mut sources = Vec::new();
+            for (path, origin) in &self.databases {
+                if self.watched_pending(path)? {
+                    deferred_database = true;
+                } else {
+                    sources.push((path.clone(), *origin));
+                }
+            }
             let mut databases = Vec::with_capacity(sources.len());
             // Each path is one consistent snapshot. File modification time
             // cannot order database activity (especially in WAL mode).
