@@ -57,8 +57,8 @@ use crate::archive::writer::captured::stored_reading_chain;
 use crate::encoding::{PreparedDocument, PreparedMessage, block_text, unpack_block};
 use crate::index::file::{ARCHIVE_POSITION, Rebuilding, index_generation, index_position};
 pub use batch::{
-    Batch, DatabaseLog, ImportMember, InContainer, InFlight, InputKey, Observation, ParsePart,
-    WriteReport,
+    ArchiveWriteWork, Batch, DatabaseLog, ImportMember, InContainer, InFlight, InputKey,
+    Observation, ParsePart, WriteReport,
 };
 use search::*;
 
@@ -1507,5 +1507,6 @@ fn merge_report(report: &mut WriteReport, other: WriteReport) {
     report.segment_bytes_written += other.segment_bytes_written;
     report.blobs_appended += other.blobs_appended;
     report.blobs_deduplicated += other.blobs_deduplicated;
+    report.archive_write.add(other.archive_write);
     report.errors.extend(other.errors);
 }

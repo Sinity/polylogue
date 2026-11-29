@@ -23,11 +23,12 @@
 use crate::{Archive, Result, StoreError};
 use polylogue_model::{BlobHash, LockExt as _};
 use rusqlite::Connection;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Read;
 use std::ops::Range;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 mod directory;
 mod segments;
@@ -61,7 +62,7 @@ pub trait Bytes: Send + Sync {
 }
 
 /// What one [`Bytes::put_all`] stored.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Put {
     /// The blobs this put added to the archive, with their decoded sizes;
     /// blobs it found stored are not named.
@@ -72,6 +73,7 @@ pub struct Put {
     pub bytes_written: u64,
     pub appended: u64,
     pub deduplicated: u64,
+    pub work: crate::ArchiveWriteWork,
 }
 
 impl Put {
@@ -81,6 +83,7 @@ impl Put {
         report.segment_bytes_written += self.bytes_written;
         report.blobs_appended += self.appended;
         report.blobs_deduplicated += self.deduplicated;
+        report.archive_write.add(self.work);
     }
 }
 
@@ -92,6 +95,8 @@ struct Stored {
     end: Option<u64>,
     syncs: u64,
     bytes_written: u64,
+    append_seconds: f64,
+    sync_wait_seconds: f64,
     /// A token the home needs back once the rows committed.
     acknowledge: Option<hashed_blobs::SyncedGroup>,
 }
@@ -100,6 +105,7 @@ struct Stored {
 trait Home: Send + 'static {
     /// Stores `blobs` durably, opening each prepared encoding only as it
     /// is copied, so a group of any size holds no descriptor per member.
+    /// These are distinct hashes that the put thread found absent.
     fn store(&mut self, conn: &Connection, blobs: Vec<PreparedBlob>) -> Result<Stored>;
     /// The rows of `stored` committed.
     fn recorded(&mut self, stored: Stored) -> Result<()>;
@@ -274,7 +280,7 @@ fn run(
         let mut waiting = vec![first];
         waiting.extend(requests.try_iter());
         let _busy = crate::timing::start_stage(crate::timing::Stage::Writer);
-        let answers: Vec<Result<Put>> = match put_group(&mut conn, &mut home, &waiting) {
+        let answers: Vec<Result<Put>> = match put_group(&mut conn, &mut home, &mut waiting) {
             Ok(answers) => {
                 let mut recent = recent.locked();
                 for answer in &answers {
@@ -306,43 +312,63 @@ fn run(
 /// Stores every blob of `waiting` with one sync and commits their rows. A
 /// blob the archive holds already is not stored again, and a put of only
 /// such blobs writes and syncs nothing.
-fn put_group(conn: &mut Connection, home: &mut impl Home, waiting: &[Request]) -> Result<Vec<Put>> {
+fn put_group(
+    conn: &mut Connection,
+    home: &mut impl Home,
+    waiting: &mut [Request],
+) -> Result<Vec<Put>> {
     let mut answers: Vec<Put> = vec![Put::default(); waiting.len()];
+    let lookup = Instant::now();
     let mut prepared = Vec::new();
     let mut owners = Vec::new();
-    for (n, request) in waiting.iter().enumerate() {
-        for blob in &request.blobs {
-            if crate::blobs::load_extent(conn, "", &hashed_blobs::Hash(blob.hash().0))?.is_some() {
+    let mut seen = HashSet::new();
+    for (n, request) in waiting.iter_mut().enumerate() {
+        for blob in request.blobs.drain(..) {
+            let work = &mut answers[n].work;
+            work.blobs_prepared += 1;
+            work.decoded_bytes_prepared += blob.len();
+            work.blob_preparation_seconds += blob.preparation.as_secs_f64();
+            let hash = blob.hash();
+            if !seen.insert(hash) {
                 answers[n].deduplicated += 1;
                 continue;
             }
-            prepared.push(blob.clone());
+            work.blob_catalog_lookups += 1;
+            if crate::blobs::load_extent(conn, "", &hashed_blobs::Hash(hash.0))?.is_some() {
+                answers[n].deduplicated += 1;
+                continue;
+            }
+            prepared.push(blob);
             owners.push(n);
         }
     }
+    answers[0].work.blob_dedup_seconds = lookup.elapsed().as_secs_f64();
     if prepared.is_empty() {
         return Ok(answers);
     }
     let stored = home.store(conn, prepared)?;
+    let committing = Instant::now();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    answers[owners[0]].syncs = stored.syncs;
-    answers[owners[0]].bytes_written = stored.bytes_written;
+    let first_owner = owners[0];
+    answers[first_owner].syncs = stored.syncs;
+    answers[first_owner].bytes_written = stored.bytes_written;
+    answers[first_owner].work.blob_append_seconds = stored.append_seconds;
+    answers[first_owner].work.blob_sync_wait_seconds = stored.sync_wait_seconds;
     for (extent, owner) in stored.extents.iter().zip(owners) {
+        crate::blobs::insert_extent(&tx, extent)?;
         let answer = &mut answers[owner];
-        if crate::blobs::insert_extent(&tx, extent)? {
-            answer
-                .added
-                .insert(BlobHash(extent.hash.0), extent.decoded_len);
-            answer.appended += 1;
-        } else {
-            answer.deduplicated += 1;
-        }
+        answer
+            .added
+            .insert(BlobHash(extent.hash.0), extent.decoded_len);
+        answer.appended += 1;
     }
     if let Some(end) = stored.end {
         crate::blobs::record_committed_end(&tx, end)?;
     }
     crate::fault::check("bytes.rows", "")?;
     crate::write_lock::commit(tx)?;
+    answers[first_owner].work.blob_catalog_commits = 1;
+    answers[first_owner].work.blob_catalog_commit_seconds = committing.elapsed().as_secs_f64();
     home.recorded(stored)?;
     Ok(answers)
 }

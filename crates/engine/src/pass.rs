@@ -253,7 +253,7 @@ impl Engine {
         if plan.failure_recorded || plan.stored_upto == 0 {
             return;
         }
-        match self.send_failure(plan, failure) {
+        match self.send_failure(plan, failure, pass) {
             Ok(()) => plan.failure_recorded = true,
             Err(error) => pass.errors.push(
                 polylogue_model::Failure::new(plan.path.display(), &error)
@@ -268,6 +268,7 @@ impl Engine {
         &mut self,
         plan: &Plan,
         failure: polylogue_model::ChainFailure,
+        pass: &mut Pass,
     ) -> Result<(), EngineError> {
         let mut step = polylogue_store::ParsePart::failed(plan.parse_pos..plan.parse_pos, failure);
         step.reset = false;
@@ -290,7 +291,10 @@ impl Engine {
             release: Default::default(),
         };
         self.writer.send(batch)?;
-        match self.flush_writes()?.failed() {
+        let report = self.flush_writes()?;
+        let failure = report.failed();
+        pass.record_writes(report);
+        match failure {
             None => Ok(()),
             Some(error) => Err(error.into()),
         }
@@ -957,8 +961,7 @@ impl Engine {
         pass.inputs_changed = changed_inputs;
         if plans.is_empty() && self.rollout_captures.is_empty() {
             progress.enter("committing changes");
-            let report = self.flush_writes()?;
-            pass.errors.extend(report.errors);
+            pass.record_writes(self.flush_writes()?);
         }
         if sources && self.archive.index_build().is_some() {
             let versions = crate::reading_contracts()
@@ -2933,13 +2936,7 @@ impl Engine {
                 }
             }
             drop(pool);
-            let report: WriteReport = self.flush_writes()?;
-            pass.messages_written += report.messages;
-            pass.segment_syncs += report.segment_syncs;
-            pass.segment_bytes_written += report.segment_bytes_written;
-            pass.blobs_appended += report.blobs_appended;
-            pass.blobs_deduplicated += report.blobs_deduplicated;
-            pass.errors.extend(report.errors);
+            pass.record_writes(self.flush_writes()?);
             for (mut plan, failure) in refused {
                 self.record_failure(&mut plan, failure, pass);
                 self.finish_plan(plan);

@@ -71,6 +71,18 @@ fn group_commits_one_sync_and_one_blob_for_equal_bytes() {
         ),
         (1, 1, 2)
     );
+    let work = report.archive_write;
+    assert_eq!(
+        (
+            work.blobs_prepared,
+            work.decoded_bytes_prepared,
+            work.blob_catalog_lookups,
+            work.blob_catalog_commits,
+            work.capture_commits,
+        ),
+        (3, 3 * b"the exact source bytes\n".len() as u64, 1, 1, 1)
+    );
+    assert!(writer.flush_rows().unwrap().archive_write.is_empty());
     let conn = crate::archive::open_read(&archive.archive_db()).unwrap();
     assert_eq!(
         conn.query_row("SELECT count(*) FROM blob", [], |r| r.get::<_, i64>(0))

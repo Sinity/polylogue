@@ -151,6 +151,7 @@ impl Inner {
                 crate::container_members::require_original(&self.conn, &zip.input)?;
             }
         }
+        let committing = std::time::Instant::now();
         let tx = self.begin()?;
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
         let seq = bump_counter(&tx)?;
@@ -170,7 +171,11 @@ impl Inner {
                 .sum();
             // An immutable import named by its bytes may be stored already, or
             // appear twice in a group (equal container members).
-            let known = tx.maybe(&RevisionLength::LATEST, [&b.input.id])?;
+            let known = if b.input.route.is_imported() && b.new_blob.is_some() {
+                tx.maybe(&RevisionLength::LATEST, [&b.input.id])?
+            } else {
+                None
+            };
             let again = !seen.insert(b.input.id.clone());
             if b.input.route.is_imported() && b.new_blob.is_some() && (known.is_some() || again) {
                 let new_blob = b.new_blob.as_ref().expect("checked new_blob");
@@ -215,8 +220,11 @@ impl Inner {
         // commits that only add history or authored records.
         crate::meta_set(&tx, "capture_position", seq)?;
         let position = self.commit(tx, seq, crate::completion::Committed::CONTENT)?;
-        self.shared.report.locked().batches +=
-            batches.iter().filter(|b| b.parse.is_empty()).count() as u64;
+        let seconds = committing.elapsed().as_secs_f64();
+        let mut report = self.shared.report.locked();
+        report.batches += batches.iter().filter(|b| b.parse.is_empty()).count() as u64;
+        report.archive_write.capture_commits += 1;
+        report.archive_write.capture_commit_seconds += seconds;
         Ok(Committed {
             position,
             outcome: stored,

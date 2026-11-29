@@ -101,6 +101,18 @@ fn put_then_open_reads_the_same_bytes_after_restart() {
             (0, 0, 2, 0),
             "{name}"
         );
+        assert_eq!(
+            (
+                put.work.blobs_prepared,
+                put.work.blob_catalog_lookups,
+                put.work.blob_catalog_commits,
+                put.work.blob_append_seconds,
+                put.work.blob_sync_wait_seconds,
+                put.work.blob_catalog_commit_seconds,
+            ),
+            (2, 2, 0, 0.0, 0.0, 0.0),
+            "{name}"
+        );
         assert_eq!(blob_rows(&archive), 2, "{name}");
     }
 }

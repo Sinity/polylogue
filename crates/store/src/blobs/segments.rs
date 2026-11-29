@@ -181,15 +181,8 @@ pub(crate) fn load_extent(
         .transpose()
 }
 
-/// Catalogs a blob's extent; false when the blob was catalogued already.
-pub(crate) fn insert_extent(conn: &Connection, extent: &hashed_blobs::Extent) -> Result<bool> {
-    let old = load_extent(conn, "", &extent.hash)?;
-    if let Some(old) = old {
-        if old.decoded_len != extent.decoded_len {
-            return Err(StoreError::BlobCorrupt(BlobHash(extent.hash.0)));
-        }
-        return Ok(false);
-    }
+/// Catalogs an extent the put thread has already checked is absent.
+pub(crate) fn insert_extent(conn: &Connection, extent: &hashed_blobs::Extent) -> Result<()> {
     conn.execute(
         "INSERT INTO blob(hash,size,stored_size,storage) VALUES (?1,?2,?3,?4)",
         rusqlite::params![
@@ -199,7 +192,7 @@ pub(crate) fn insert_extent(conn: &Connection, extent: &hashed_blobs::Extent) ->
             extent.encode()
         ],
     )?;
-    Ok(true)
+    Ok(())
 }
 
 /// Records how far the current segment is committed, in the transaction that

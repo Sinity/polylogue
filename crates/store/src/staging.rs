@@ -14,11 +14,11 @@ pub struct PreparedBatch {
 /// One private encoded file and the descriptor produced by its encoder.
 /// The archive lock holds its path until storing it opens a file handle.
 /// Closed preparations keep read-ahead independent of the descriptor limit.
-#[derive(Clone)]
 pub struct PreparedBytes {
     pub(crate) owner: std::path::PathBuf,
+    pub(crate) preparation: std::time::Duration,
     descriptor: hashed_blobs::EncodedBlob,
-    temporary: std::sync::Arc<tempfile::TempPath>,
+    temporary: tempfile::TempPath,
 }
 
 impl PreparedBytes {
@@ -33,7 +33,7 @@ impl PreparedBytes {
     }
     pub fn reader(&self) -> Result<hashed_blobs::BlobReader> {
         Ok(self.descriptor.open(
-            std::fs::File::open(self.temporary.as_ref())?,
+            std::fs::File::open(&self.temporary)?,
             None,
             hashed_blobs::ReadLimits::default(),
         )?)
@@ -50,7 +50,7 @@ impl PreparedBytes {
     /// while it copies, and refuses a changed file.
     pub(crate) fn into_prepared(self) -> hashed_blobs::Result<hashed_blobs::Prepared> {
         hashed_blobs::Prepared::from_own_encoding(
-            std::fs::File::open(self.temporary.as_ref()).map_err(hashed_blobs::Error::Io)?,
+            std::fs::File::open(&self.temporary).map_err(hashed_blobs::Error::Io)?,
             self.descriptor,
         )
     }
@@ -130,6 +130,7 @@ impl crate::Archive {
         &self,
         write: impl FnOnce(&mut dyn std::io::Write) -> Result<T>,
     ) -> Result<(PreparedBytes, T)> {
+        let started = std::time::Instant::now();
         let directory = self.staging_dir();
         std::fs::create_dir_all(&directory)?;
         let temporary = tempfile::NamedTempFile::new_in(&directory)?;
@@ -140,8 +141,9 @@ impl crate::Archive {
         Ok((
             PreparedBytes {
                 owner: self.root.clone(),
+                preparation: started.elapsed(),
                 descriptor,
-                temporary: std::sync::Arc::new(temporary.into_temp_path()),
+                temporary: temporary.into_temp_path(),
             },
             value,
         ))

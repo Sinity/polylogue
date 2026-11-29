@@ -385,6 +385,11 @@ pub struct Pass {
     pub segment_bytes_written: u64,
     pub blobs_appended: u64,
     pub blobs_deduplicated: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "polylogue_store::ArchiveWriteWork::is_empty"
+    )]
+    pub archive_write: polylogue_store::ArchiveWriteWork,
     pub messages_written: u64,
     /// Sessions whose derived products the pass recomputed.
     pub sessions_derived: u64,
@@ -419,6 +424,7 @@ impl Pass {
         self.segment_bytes_written += next.segment_bytes_written;
         self.blobs_appended += next.blobs_appended;
         self.blobs_deduplicated += next.blobs_deduplicated;
+        self.archive_write.add(next.archive_write);
         self.messages_written += next.messages_written;
         self.sessions_derived += next.sessions_derived;
         self.derivation_pending = next.derivation_pending;
@@ -430,6 +436,16 @@ impl Pass {
         }
         self.errors.extend(next.errors);
         self.capture_pending = next.capture_pending;
+    }
+
+    fn record_writes(&mut self, report: WriteReport) {
+        self.messages_written += report.messages;
+        self.segment_syncs += report.segment_syncs;
+        self.segment_bytes_written += report.segment_bytes_written;
+        self.blobs_appended += report.blobs_appended;
+        self.blobs_deduplicated += report.blobs_deduplicated;
+        self.archive_write.add(report.archive_write);
+        self.errors.extend(report.errors);
     }
 }
 
