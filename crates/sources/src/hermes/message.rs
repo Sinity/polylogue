@@ -51,6 +51,20 @@ pub(super) fn seed(row: &Json) -> Option<String> {
         "user" | "assistant" | "tool" | "system" => {}
         _ => return None,
     }
+    if let Some(seed) = native_seed(row) {
+        return Some(seed);
+    }
+    let mut value = row.as_object()?.clone();
+    for field in ["id", "session_id", "active", "compacted", "observed"] {
+        value.remove(field);
+    }
+    Some(format!(
+        "~{}",
+        crate::content_ids::untagged_hash(&Json::Object(value))
+    ))
+}
+
+pub(super) fn native_seed(row: &Json) -> Option<String> {
     if let Some(id) = native(row, "platform_message_id") {
         return Some(format!("platform:{}", identity::component(&id)));
     }
@@ -63,14 +77,17 @@ pub(super) fn seed(row: &Json) -> Option<String> {
     {
         return Some(format!("calls:{}", identity::component(&id)));
     }
-    let mut value = row.as_object()?.clone();
-    for field in ["id", "session_id", "active", "compacted", "observed"] {
-        value.remove(field);
+    None
+}
+
+pub(super) fn occurrence(seed: String, number: u64) -> String {
+    if seed.starts_with('~') {
+        format!("{seed}-{number}")
+    } else if number > 0 {
+        format!("{seed}~occurrence-{number}")
+    } else {
+        seed
     }
-    Some(format!(
-        "~{}",
-        crate::content_ids::untagged_hash(&Json::Object(value))
-    ))
 }
 
 pub(super) fn system(id: MessageId, session: SessionId, text: String) -> Message {

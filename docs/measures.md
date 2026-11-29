@@ -184,6 +184,8 @@ Activity sessions, presence, agency, interruption and resumption, cross-day epis
 
 **Shown version of repeated turns.** Two routes without shared turn IDs (a Gemini page capture and its Takeout export) hold one turn twice; without this every count, cost and search hit for those sessions doubles. Prompts match on whitespace-normalized text occurring once in each input, in the same order, with the same roles after; a repeated prompt ("continue") stays shown from both. The export's message is shown; the capture's message names it in `duplicate_of` with `duplicate_reason`. No match means shown. Unit: a message mark. A session derivation; the marked message is excluded from every population. Evidence: precision and recall on 50 matched and 50 unmatched hand-checked turns.
 
+Hermes uses the platform or tool message ID when both the state database and the snapshot give one. When a snapshot message has no such ID, its role and complete ordered text and thinking blocks must match exactly, occur once in each reading, and keep the same order across the two readings. The database message is shown and the snapshot reading is marked as its duplicate. Ambiguous repeated messages and unmatched snapshot messages stay readable.
+
 **Active path.** The path from the provider's newest marked leaf to the root. With no valid marker the value is NULL (unknown, read as on the path). Abandoned branches were run and billed, so usage counts both paths while message counts follow the active one. Evidence: Morrow #7.
 
 **Session columns from records.** Kind, provider title, working directories, branch, harness version and start, merged from every input's session record by order-independent rules. The result is independent of input order.

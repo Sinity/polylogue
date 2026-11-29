@@ -31,15 +31,18 @@ pub(super) fn profile(source: Option<&Json>) -> Result<Option<String>, &'static 
         return Err("not an absolute Hermes state.db source");
     }
     let home = path.parent().ok_or("missing Hermes profile root")?;
+    Ok(Some(home_profile(home)))
+}
+
+pub(super) fn home_profile(home: &Path) -> String {
     let in_profiles = home
         .parent()
         .and_then(Path::file_name)
         .is_some_and(|name| name == "profiles");
-    let name = match home.file_name().and_then(|name| name.to_str()) {
+    match home.file_name().and_then(|name| name.to_str()) {
         Some(name) if in_profiles => component(name),
         _ => "default".to_owned(),
-    };
-    Ok(Some(name))
+    }
 }
 
 // Escape the category and occurrence delimiters without changing the source bytes.

@@ -24,6 +24,28 @@ fn parse(records: Vec<Json>) -> Step {
 }
 
 #[test]
+fn snapshot_uses_the_database_profile_and_the_same_native_message_ids() {
+    let mut request = message(1, "s", "user", "brief request");
+    request["r"]["platform_message_id"] = json!("app:prompt");
+    let database = parse(vec![header("test"), session("s", None, None), request]);
+    let bytes = br#"{"messages":[{"role":"user","content":"brief request","message_id":"app:prompt"},{"role":"assistant","content":[{"type":"text","text":"first reply"}]}],"session_id":"s","session_start":"2026-01-02T03:04:05"}"#;
+    for name in ["sessions/session_s.json", "sessions/saved/a.json"] {
+        let path = Path::new("/synthetic/moved/profiles/test/").join(name);
+        let mut parser = snapshot::open(&path).unwrap();
+        let result = crate::export::fixture::parse(&mut parser, bytes).unwrap();
+        assert_eq!(result.output.sessions[0].id, database.output.sessions[0].id);
+        assert_eq!(result.output.sessions[0].started, None);
+        let rows = result.output.messages;
+        assert_eq!(rows[0].message.id, database.output.messages[0].message.id);
+        assert_eq!(rows[1].message.parent, Some(rows[0].message.id.clone()));
+        assert_eq!(rows[1].message.text(), "first reply");
+        let original: Json =
+            serde_json::from_slice(&bytes[rows[1].offset as usize..rows[1].end as usize]).unwrap();
+        assert_eq!(original["content"][0]["text"], "first reply");
+    }
+}
+
+#[test]
 fn source_order_is_insertion_id_not_export_or_time() {
     let mut second = message(2, "s", "assistant", "second");
     second["r"]["timestamp"] = json!(0);

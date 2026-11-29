@@ -5,13 +5,15 @@
 //! such turn once, from the export, and the capture's messages name the
 //! export message they repeat (`duplicate_of`) and why (`duplicate_reason`).
 //!
-//! A turn is a prompt and the replies after it, in one input's order. Two
+//! A Gemini turn is a prompt and the replies after it, in one input's order. Two
 //! turns are the same only when all of these hold: the prompt's text, with
 //! whitespace runs read as one space, occurs once in each input; the
 //! paired prompts keep the same order in both inputs; and the turns have
 //! the same roles after the prompt. A repeated prompt ("continue") or a
 //! turn whose shape differs stays shown from both inputs. The result
 //! depends only on the stored rows, never on which input arrived first.
+//! Hermes' snapshot has no shared ID for a plain text message. Only unique,
+//! identical message content in the same order pairs with the state database.
 
 use super::{Kind, Summary, Version, When};
 use crate::Result;
@@ -34,10 +36,13 @@ pub(super) const SUMMARY: Summary = Summary {
 
 /// The format of browser captures (`input_ref.format`).
 const CAPTURE: &str = "browser-capture";
+const HERMES_SNAPSHOT: &str = "hermes-snapshot";
+const HERMES_DATABASE: &str = "hermes";
 
 /// Why the export's message is the one shown.
 const REASON: &str =
     "the export records the turn's time and line breaks; the page capture has neither";
+const HERMES_REASON: &str = "the Hermes state database records the same message";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Arrival {
@@ -85,10 +90,13 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<String
 
 pub(super) fn apply(tx: &Transaction<'_>, marks: &[(i64, Option<String>)]) -> Result<()> {
     let mut mark = tx.prepare_cached(
-        "UPDATE message SET duplicate_of = ?2, duplicate_reason = ?3 WHERE pk = ?1",
+        "UPDATE message SET duplicate_of = ?2, duplicate_reason = CASE
+           WHEN ?2 IS NULL THEN NULL
+           WHEN (SELECT origin FROM session WHERE pk=message.session_pk) = ?3 THEN ?4
+           ELSE ?5 END WHERE pk = ?1",
     )?;
     for (pk, of) in marks {
-        mark.execute(params![pk, of, of.as_ref().map(|_| REASON)])?;
+        mark.execute(params![pk, of, HERMES_DATABASE, HERMES_REASON, REASON])?;
     }
     Ok(())
 }
@@ -100,15 +108,17 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
     // session without a capture input costs one look at its few inputs.
     // CROSS JOIN keeps the session's inputs the outer loop; the planner
     // would otherwise scan every input of the format.
-    let has_capture: bool = conn
+    let origin: Option<String> = conn
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM session s CROSS JOIN session_parse p ON p.session_id = s.id
-                            CROSS JOIN input_ref r ON r.pk = p.input_pk
-                            WHERE s.pk = ?1 AND r.origin = ?2)",
+            "SELECT (SELECT r.origin FROM session s CROSS JOIN session_parse p ON p.session_id=s.id
+                     CROSS JOIN input_ref r ON r.pk=p.input_pk
+                     WHERE s.pk=?1 AND r.origin IN (?2, ?3) LIMIT 1)",
         )?
-        .query_row(params![session_pk, CAPTURE], |r| r.get(0))?;
-    if !has_capture {
-        return Ok(wanted);
+        .query_row(params![session_pk, CAPTURE, HERMES_SNAPSHOT], |r| r.get(0))?;
+    match origin.as_deref() {
+        Some(HERMES_SNAPSHOT) => return hermes(conn, session_pk),
+        Some(CAPTURE) => {}
+        _ => return Ok(wanted),
     }
     let mut statement = conn.prepare_cached(
         "SELECT m.pk, m.id, m.role, count(*), sum(r.origin = ?2)
@@ -168,6 +178,103 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
         }
     }
     Ok(wanted)
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct TextMessage {
+    role: String,
+    pieces: Vec<(&'static str, i64)>,
+}
+
+struct Reading {
+    pk: i64,
+    id: String,
+    text: Option<TextMessage>,
+}
+
+fn hermes(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
+    let database: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM session s CROSS JOIN session_parse p ON p.session_id = s.id
+                        CROSS JOIN input_ref r ON r.pk = p.input_pk
+                        WHERE s.pk = ?1 AND r.origin = ?2)",
+        params![session_pk, HERMES_DATABASE],
+        |r| r.get(0),
+    )?;
+    if !database {
+        return Ok(HashMap::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT m.pk,m.id,m.role,r.origin=?2,
+                CASE b.kind WHEN 'text' THEN 1 WHEN 'thinking' THEN 2 END,b.text_id
+         FROM message m CROSS JOIN input_ref r ON r.pk=m.input_pk
+         LEFT JOIN block b ON b.message_pk=m.pk
+         WHERE m.session_pk=?1 AND r.origin IN (?2, ?3)
+           AND (r.origin=?3 OR EXISTS (SELECT 1 FROM message_parse p
+                WHERE p.input_pk=m.input_pk AND p.chain=m.source_chain
+                  AND p.message_id=m.id AND p.id_kind='content'))
+         ORDER BY m.session_order,m.id,b.position",
+    )?;
+    let mut rows = statement.query(params![session_pk, HERMES_SNAPSHOT, HERMES_DATABASE])?;
+    let mut snapshot = Vec::<Reading>::new();
+    let mut database = Vec::<Reading>::new();
+    while let Some(row) = rows.next()? {
+        let pk = row.get(0)?;
+        let messages = if row.get::<_, bool>(3)? {
+            &mut snapshot
+        } else {
+            &mut database
+        };
+        if messages.last().is_none_or(|message| message.pk != pk) {
+            messages.push(Reading {
+                pk,
+                id: row.get(1)?,
+                text: Some(TextMessage {
+                    role: row.get(2)?,
+                    pieces: Vec::new(),
+                }),
+            });
+        }
+        let message = messages.last_mut().unwrap();
+        let kind: Option<u8> = row.get(4)?;
+        let text_id: Option<i64> = row.get(5)?;
+        let kind = match kind {
+            Some(1) => Some("text"),
+            Some(2) => Some("thinking"),
+            _ => None,
+        };
+        match (&mut message.text, kind.zip(text_id)) {
+            (Some(text), Some(piece)) => text.pieces.push(piece),
+            (_, None) => message.text = None,
+            (None, Some(_)) => {}
+        }
+    }
+    Ok(hermes_pairs(&snapshot, &database)
+        .into_iter()
+        .map(|(s, d)| (snapshot[s].pk, database[d].id.clone()))
+        .collect())
+}
+
+fn hermes_pairs(snapshot: &[Reading], database: &[Reading]) -> Vec<(usize, usize)> {
+    fn once(readings: &[Reading]) -> HashMap<&TextMessage, Option<usize>> {
+        let mut seen = HashMap::new();
+        for (index, text) in readings
+            .iter()
+            .enumerate()
+            .filter_map(|(index, reading)| Some((index, reading.text.as_ref()?)))
+        {
+            seen.entry(text)
+                .and_modify(|i| *i = None)
+                .or_insert(Some(index));
+        }
+        seen
+    }
+    let database = once(database);
+    let mut pairs: Vec<_> = once(snapshot)
+        .into_iter()
+        .filter_map(|(text, index)| Some((index?, database.get(text).copied().flatten()?)))
+        .collect();
+    pairs.sort_unstable();
+    longest_increasing(&pairs)
 }
 
 /// The prompt's text blocks, whitespace runs read as one space.

@@ -75,6 +75,144 @@ fn expected_marks(n: u32) -> Vec<String> {
 }
 
 #[test]
+fn hermes_snapshots_merge_with_the_profile_database_and_restore_from_the_record() {
+    let home = ClaudeHome::new();
+    let profile = home.home.join(".hermes/profiles/research");
+    let snapshot = profile.join("sessions/session_sample.json");
+    let saved = profile.join("sessions/saved/hermes_conversation_20260618.json");
+    let request = profile.join("sessions/request_dump_sample.json");
+    let usage = profile.join("observability/nemo-relay/usage.json");
+    let messages = json!([
+        {"role":"user","content":"distinct request","timestamp":100},
+        {"role":"assistant","content":"distinct reply","timestamp":101},
+        {"role":"user","content":"text held only by the snapshot","timestamp":102}
+    ]);
+    let bytes = serde_json::to_vec(
+        &json!({"session_id":"sample","model":"sample-model","messages":messages}),
+    )
+    .unwrap();
+    let saved_bytes = serde_json::to_vec(
+        &json!({"session_id":"saved","model":"sample-model","messages":[
+            {"role":"user","content":"independent saved prompt"}
+        ]}),
+    )
+    .unwrap();
+    for (path, data) in [
+        (&snapshot, bytes.as_slice()),
+        (&saved, saved_bytes.as_slice()),
+        (
+            &request,
+            br#"{"request":{"model":"sample-model"}}"#.as_slice(),
+        ),
+        (&usage, br#"{"runs":3}"#.as_slice()),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+    let database = profile.join("state.db");
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY,source TEXT,model TEXT,started_at REAL,title TEXT);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,timestamp REAL,
+                               active INTEGER,compacted INTEGER);
+         INSERT INTO sessions VALUES('sample','cli','sample-model',99,'Native title');
+         INSERT INTO messages VALUES(1,'sample','user','distinct request',100,1,0),
+                                    (2,'sample','assistant','distinct reply',101,1,0);",
+    ).unwrap();
+    drop(db);
+    let mut before = None;
+    for restoring in [false, true] {
+        if restoring {
+            std::fs::remove_dir_all(home.home.join(".hermes")).unwrap();
+            polylogue_testkit::delete_index(&home.root);
+        }
+        let (mut engine, _lock) = open_engine(&home);
+        engine.config.reads_sources = !restoring;
+        let pass = engine.run_pass().unwrap();
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        let reader = engine.reads.reader().unwrap();
+        let sample = SessionId::parse("hermes:sample@profile-research").unwrap();
+        let rows = reader.messages(&sample, false).unwrap();
+        assert_eq!(
+            rows.iter().map(|m| m.text()).collect::<Vec<_>>(),
+            [
+                "distinct request",
+                "distinct reply",
+                "text held only by the snapshot"
+            ]
+        );
+        let saved_id = SessionId::parse("hermes:saved@profile-research").unwrap();
+        assert_eq!(
+            reader.messages(&saved_id, false).unwrap()[0].text(),
+            "independent saved prompt"
+        );
+        let marks = reader
+            .query(
+                "SELECT r.origin,m.duplicate_reason,m.on_active_path FROM message m
+             JOIN input_ref r ON r.pk=m.input_pk JOIN session s ON s.pk=m.session_pk
+             WHERE s.id='hermes:sample@profile-research' ORDER BY m.id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            marks
+                .iter()
+                .filter(|row| row["duplicate_reason"].is_string())
+                .count(),
+            2
+        );
+        assert_eq!(
+            marks
+                .iter()
+                .filter(|row| row["origin"] == "hermes-snapshot"
+                    && row["duplicate_reason"].is_null()
+                    && row["on_active_path"].is_null())
+                .count(),
+            1
+        );
+        for (path, expected, origin) in [
+            (&snapshot, bytes.as_slice(), "hermes-snapshot"),
+            (&saved, saved_bytes.as_slice(), "hermes-snapshot"),
+            (
+                &request,
+                br#"{"request":{"model":"sample-model"}}"#.as_slice(),
+                "tool-context",
+            ),
+            (&usage, br#"{"runs":3}"#.as_slice(), "tool-context"),
+        ] {
+            let captured = reader
+                .known_input_at("test-machine", path.as_os_str().as_encoded_bytes())
+                .unwrap()
+                .unwrap();
+            let recorded = reader
+                .query(
+                    "SELECT origin FROM a.input WHERE id=?1",
+                    &[polylogue_store::SqlValue::Text(captured.input_id.clone())],
+                )
+                .unwrap();
+            assert_eq!(recorded[0]["origin"], origin);
+            assert_eq!(
+                reader
+                    .stored_range(
+                        &captured.input_id,
+                        1,
+                        0,
+                        expected.len() as u64,
+                        &engine.blobs
+                    )
+                    .unwrap(),
+                expected
+            );
+        }
+        if let Some(before) = before.take() {
+            assert_eq!(rows, before);
+        } else {
+            before = Some(rows);
+        }
+    }
+}
+
+#[test]
 fn gemini_cli_and_hermes_files_are_read_and_so_are_their_changes_found_during_a_pool_run() {
     let home = ClaudeHome::new();
     let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);

@@ -4,6 +4,8 @@ use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
 pub const VERSION: u32 = 5;
 
+pub mod snapshot;
+
 parser_modules! {
     mod identity;
     mod message;
@@ -27,8 +29,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 
-/// Database file names under the Hermes root.
-pub const LOCATIONS: &[&str] = &["state.db", "verification_evidence.db"];
+/// The database and observer formats, in the main home and named profiles.
+pub const LOCATIONS: &[&str] = &[
+    "state.db",
+    "verification_evidence.db",
+    "observability/nemo-relay/atif/*.json",
+    "observability/nemo-relay/atof/*.jsonl",
+    "profiles/*/state.db",
+    "profiles/*/verification_evidence.db",
+    "profiles/*/observability/nemo-relay/atif/*.json",
+    "profiles/*/observability/nemo-relay/atof/*.jsonl",
+];
 pub const ORIGIN: &str = "hermes";
 
 /// The ID of a session in the Hermes state database at `state_db`, as its
@@ -258,15 +269,7 @@ impl Database {
             let n = occurrences
                 .entry((session.clone(), seed.clone()))
                 .or_default();
-            let suffix = if seed.starts_with('~') || *n > 0 {
-                if seed.starts_with('~') {
-                    format!("{seed}-{n}")
-                } else {
-                    format!("{seed}~occurrence-{n}")
-                }
-            } else {
-                seed
-            };
+            let suffix = message::occurrence(seed, *n);
             *n += 1;
             let id = self.mid(&session, &suffix);
             let row = self.selected.get_mut(&key).unwrap();

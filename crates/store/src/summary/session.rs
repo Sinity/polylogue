@@ -7,7 +7,8 @@
 //!   (`message_parse`); an input with none has no time and sorts after
 //!   every timed one;
 //! - kind: the earliest input's (a resumed or copied session's later files
-//!   restate the kind the first one recorded);
+//!   restate the kind the first one recorded); Hermes' state database states
+//!   the kind where a snapshot does not;
 //! - title: the highest-precedence source; among equals, the latest
 //!   input's; then the greater text;
 //! - working directories: each input's in its own order, inputs by their
@@ -144,6 +145,7 @@ struct Input {
     facts: Session,
     first: Option<i64>,
     last: Option<i64>,
+    hermes_snapshot: bool,
 }
 
 /// Earlier first; an input without a time after every timed one.
@@ -176,7 +178,10 @@ pub(crate) struct Facts {
 pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> Result<()> {
     let spans = out.inputs.clone().unwrap_or_default();
     let mut statement = conn.prepare_cached(
-        "SELECT r.input_pk, r.facts
+        "SELECT r.input_pk, r.facts,
+                CASE WHEN substr(r.session_id,1,7)='hermes:' THEN
+                  EXISTS(SELECT 1 FROM input_ref WHERE pk=r.input_pk AND origin='hermes-snapshot')
+                ELSE 0 END
          FROM session_stated x JOIN session_parse r ON r.session_id = x.stated_id
          WHERE x.session_pk = ?1 ORDER BY r.input_pk, r.chain",
     )?;
@@ -198,6 +203,7 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
                 facts,
                 first: span.map(|s| s.0),
                 last: span.map(|s| s.1),
+                hermes_snapshot: row.get(2)?,
             });
             previous = Some(input);
         }
@@ -270,7 +276,11 @@ pub(super) fn apply(tx: &Transaction<'_>, session_pk: i64, facts: &Facts) -> Res
 /// content.
 fn merge(inputs: &[Input]) -> Session {
     let first = &inputs[0].facts;
-    let mut s = Session::new(first.id.clone(), first.kind);
+    let kind = inputs
+        .iter()
+        .find(|input| !input.hermes_snapshot)
+        .map_or(first.kind, |input| input.facts.kind);
+    let mut s = Session::new(first.id.clone(), kind);
     // Title: precedence, then the latest input, then the greater text.
     s.title = inputs
         .iter()
