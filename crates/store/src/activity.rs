@@ -14,15 +14,17 @@
 //! connections the store opens ([`trace_statements`]): a statement's start
 //! adds it to the record of the thread running it and its end removes it.
 //! A statement that ran longer than [`SLOW_STATEMENT`] is logged with its
-//! counters. The hook is a plain function, so it finds the record through a
+//! counters for that execution. The hook finds the record through a
 //! thread-local; each connection runs on one thread at a time.
 //!
 //! It lives in the store beside the log, for the same reason: the store is
 //! the lowest crate whose threads run in the daemon.
 use polylogue_model::LockExt as _;
-use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use rusqlite::StatementStatus;
+use rusqlite::trace::{StmtRef, TraceEvent, TraceEventCodes};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -186,6 +188,48 @@ struct Running {
     connection: &'static str,
     sql: String,
     since: Instant,
+    counters_at_start: StatementCounters,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatementCounters {
+    full_scan_steps: u32,
+    sorts: u32,
+    automatic_index_rows: u32,
+    vm_steps: u32,
+}
+
+impl StatementCounters {
+    fn read(statement: &StmtRef<'_>) -> Self {
+        // SQLite keeps unsigned counters, even though its API returns int.
+        Self {
+            full_scan_steps: statement.get_status(StatementStatus::FullscanStep) as u32,
+            sorts: statement.get_status(StatementStatus::Sort) as u32,
+            automatic_index_rows: statement.get_status(StatementStatus::AutoIndex) as u32,
+            vm_steps: statement.get_status(StatementStatus::VmStep) as u32,
+        }
+    }
+
+    fn since(self, start: Self) -> Self {
+        Self {
+            full_scan_steps: self.full_scan_steps.wrapping_sub(start.full_scan_steps),
+            sorts: self.sorts.wrapping_sub(start.sorts),
+            automatic_index_rows: self
+                .automatic_index_rows
+                .wrapping_sub(start.automatic_index_rows),
+            vm_steps: self.vm_steps.wrapping_sub(start.vm_steps),
+        }
+    }
+}
+
+impl fmt::Display for StatementCounters {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} full-scan steps, {} sorts, {} automatic-index rows, {} virtual machine steps",
+            self.full_scan_steps, self.sorts, self.automatic_index_rows, self.vm_steps,
+        )
+    }
 }
 
 static THREADS: Mutex<Vec<Weak<Record>>> = Mutex::new(Vec::new());
@@ -386,6 +430,13 @@ pub(crate) fn trace_statements(conn: &rusqlite::Connection, connection: Connecti
 }
 
 fn traced<const CONNECTION: usize>(event: TraceEvent<'_>) {
+    trace_statement::<CONNECTION>(event, report_slow_statement);
+}
+
+fn trace_statement<const CONNECTION: usize>(
+    event: TraceEvent<'_>,
+    report: impl FnOnce(&str, &str, Duration, Option<StatementCounters>),
+) {
     match event {
         // The event's text is a copy for a nested statement and a marker
         // for a trigger's subprogram; the statement's own text, which
@@ -411,47 +462,65 @@ fn traced<const CONNECTION: usize>(event: TraceEvent<'_>) {
                     connection: Connection::NAMES[CONNECTION],
                     sql: text,
                     since: Instant::now(),
+                    // SQLite calls STMT from OP_Init before adding this run's
+                    // VM steps. Cached handles keep the preceding runs' totals.
+                    counters_at_start: StatementCounters::read(&statement),
                 });
             });
         }
         TraceEvent::Profile(statement, measured) => {
             let sql = statement.sql();
-            let key = sql.as_ptr() as usize;
-            let _ = RECORD.try_with(|record| {
-                let mut state = record.state.locked();
-                let at = state
-                    .statements
-                    .iter()
-                    .position(|running| running.key == key)?;
-                let running = state.statements.swap_remove(at);
-                state.spare.push(running.sql);
-                Some(())
-            });
+            let start = match &sql {
+                Cow::Borrowed(sql) if !sql.is_empty() => RECORD
+                    .try_with(|record| {
+                        let mut state = record.state.locked();
+                        let key = sql.as_ptr() as usize;
+                        let at = state
+                            .statements
+                            .iter()
+                            .position(|running| running.key == key)?;
+                        let running = state.statements.swap_remove(at);
+                        state.spare.push(running.sql);
+                        Some(running.counters_at_start)
+                    })
+                    .ok()
+                    .flatten(),
+                _ => None,
+            };
             // SQLite's own measure, to the millisecond, saves reading the
             // clock again.
             if measured >= SLOW_STATEMENT {
-                use rusqlite::StatementStatus as Counter;
-                finished_slow_statement(
+                // PROFILE sees the VM steps that SQLite added at the end of
+                // sqlite3VdbeExec. Read final counters only for slow runs.
+                let counters = start.map(|start| StatementCounters::read(&statement).since(start));
+                report(
                     Connection::NAMES[CONNECTION],
                     &single_spaced(&sql),
                     measured,
-                );
-                crate::log!(
-                    progress,
-                    "slow statement on a {} connection: {:.1} s, {} full-scan steps, {} sorts, \
-                     {} automatic-index rows, {} virtual machine steps: {}",
-                    Connection::NAMES[CONNECTION],
-                    measured.as_secs_f64(),
-                    statement.get_status(Counter::FullscanStep),
-                    statement.get_status(Counter::Sort),
-                    statement.get_status(Counter::AutoIndex),
-                    statement.get_status(Counter::VmStep),
-                    single_spaced(&sql),
+                    counters,
                 );
             }
         }
         _ => {}
     }
+}
+
+fn report_slow_statement(
+    connection: &str,
+    sql: &str,
+    measured: Duration,
+    counters: Option<StatementCounters>,
+) {
+    finished_slow_statement(connection, sql, measured);
+    let counters = counters.as_ref().map_or(
+        &"statement counters unavailable" as &dyn fmt::Display,
+        |counts| counts,
+    );
+    crate::log!(
+        progress,
+        "slow statement on a {connection} connection: {:.1} s, {counters}: {sql}",
+        measured.as_secs_f64(),
+    );
 }
 
 #[cfg(test)]
