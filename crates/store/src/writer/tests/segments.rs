@@ -152,8 +152,9 @@ fn record(archive: &Archive) -> Vec<String> {
 
 /// A crash during a put, between a put and the archive commit that cites
 /// it, inside that commit or after it restarts to the state of an
-/// uninterrupted run: an uncommitted tail is cut, and a blob put before the
-/// crash is found by the resumed write and not stored again.
+/// uninterrupted run: an uncommitted tail is cut. A capture's blob rows
+/// commit with its capture rows, so before that commit the synced bytes are
+/// an uncommitted tail too, and the resumed write stores them again.
 #[cfg(feature = "faults")]
 #[test]
 fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
@@ -170,8 +171,8 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
     for (point, put, committed) in [
         ("segment.after_append", false, false),
         ("segment.after_sync", false, false),
-        ("capture.between_put_and_commit", true, false),
-        ("write.archive_commit", true, false),
+        ("capture.between_put_and_commit", false, false),
+        ("write.archive_commit", false, false),
         ("capture.after_commit", true, true),
     ] {
         let directory = tempfile::tempdir().unwrap();

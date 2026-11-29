@@ -61,6 +61,10 @@ impl super::Bytes for Segments {
         self.thread.put_all(blobs)
     }
 
+    fn stage_all(&self, blobs: Vec<super::PreparedBlob>) -> Result<super::StagedBlobs> {
+        self.thread.stage_all(blobs)
+    }
+
     fn open(
         &self,
         hash: &polylogue_model::BlobHash,

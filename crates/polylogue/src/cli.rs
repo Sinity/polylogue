@@ -431,11 +431,45 @@ pub(crate) fn run_command(
                 Err(exit) => exit,
             },
         },
+        // Help and the other answers computed here need no configuration,
+        // no archive and no daemon: they are what a person runs when the
+        // configuration is broken.
+        CommandRunner::Daemon(_)
+            if command.answer_here.is_some()
+                && command.deliver.is_none()
+                && command.output.is_none() =>
+        {
+            answered_here(command, &values, output)
+        }
         CommandRunner::Daemon(_) => match client() {
             Ok(client) => request(command, &values, &client),
             Err(exit) => exit,
         },
     }
+}
+
+/// A command answered in this process from its arguments alone.
+fn answered_here(
+    cmd: &'static Command,
+    values: &ParsedCommand,
+    policy: crate::config::OutputConfig,
+) -> ExitCode {
+    let call = &values.request;
+    if let Err(failure) = crate::daemon::handler::policy(
+        cmd,
+        &call.arguments,
+        polylogue_model::authorship::Channel::Cli,
+    )
+    .and_then(|row_policy| crate::daemon::handler::refused_options(cmd, &row_policy, call))
+    {
+        return fail_with(policy, values.json, &failure.error, &[]);
+    }
+    let answer_here = cmd.answer_here.expect("answered here");
+    let answer = match answer_here(&call.arguments, call.cursor.as_deref()) {
+        Ok(value) => Answer::ok(value),
+        Err(failure) => Answer::error(failure.error),
+    };
+    show(cmd, values, answer, policy, None)
 }
 
 /// Bare `polylogue`: `status`, with the line options the line carried
@@ -511,6 +545,19 @@ fn request(
             Err(e) => return fail(policy, json, polylogue_model::Code::Io, &e.to_string()),
         }
     };
+    show(cmd, values, answer, policy, Some(client))
+}
+
+/// Prints a command's answer; `client` is needed only by a command with its
+/// own output.
+fn show(
+    cmd: &'static Command,
+    values: &ParsedCommand,
+    answer: Answer<serde_json::Value>,
+    policy: crate::config::OutputConfig,
+    client: Option<&crate::config::Client>,
+) -> ExitCode {
+    let json = values.json;
     let outcome_code = answer.exit_code();
     if json && cmd.output.is_none() {
         println!(
@@ -531,9 +578,9 @@ fn request(
         let mismatch = crate::protocol::protocol_mismatch(cmd.name, failure.message);
         return fail_with(policy, json, &mismatch, &[]);
     }
-    match cmd.output {
-        Some(output) => output(values, &answer, client, json),
-        None => {
+    match (cmd.output, client) {
+        (Some(output), Some(client)) => output(values, &answer, client, json),
+        _ => {
             match crate::commands::declarations().render_text(cmd.name, &answer, style(policy)) {
                 Ok(text) => print!("{text}"),
                 Err(failure) => return fail_with(policy, json, &failure, &[]),

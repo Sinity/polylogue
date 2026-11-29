@@ -116,6 +116,7 @@ impl WriterSender {
                     added: Default::default(),
                     agreements: Vec::new(),
                     atomic: false,
+                    staged: Default::default(),
                 });
             }
             let committed = self.0.archive.commit(Group::Captured {
@@ -123,6 +124,7 @@ impl WriterSender {
                 added: Default::default(),
                 agreements: Vec::new(),
                 atomic: false,
+                staged: Default::default(),
             })?;
             let Outcome::Stored(stored) = committed.outcome else {
                 return Err(StoreError::internal("a captured group restored a record"));
@@ -382,20 +384,31 @@ impl WriterSender {
             .iter_mut()
             .flat_map(|item| item.files.drain(..))
             .collect();
-        let put = if files.is_empty() {
-            crate::bytes::PutResult::default()
-        } else {
-            self.0.bytes.put_all(files)?
-        };
-        put.report(&mut self.0.archive.report().locked());
+        // The bytes are synced here; their blob rows commit with the
+        // capture rows in one `inputs.db` transaction.
+        // Agreements read the new bytes from their encodings: their blob
+        // rows are not committed until the capture commit below.
+        let encodings: BTreeMap<polylogue_model::BlobHash, PreparedBytes> = files
+            .iter()
+            .map(|file| (file.hash(), file.clone()))
+            .collect();
+        let staged = self.0.bytes.stage_all(files)?;
+        staged.put.report(&mut self.0.archive.report().locked());
         crate::fault::check("capture.between_put_and_commit", "")?;
-        let agreements = self.agreements(group)?;
+        let agreements = self.agreements(group, &encodings)?;
+        let rows = crate::archive::writer::Staged {
+            extents: staged.extents.clone(),
+            end: staged.end.clone(),
+        };
         let committed = self.0.archive.commit(Group::Captured {
             batches: group.iter().map(|item| item.batch.archive_rows()).collect(),
-            added: put.added,
+            added: Default::default(),
             agreements,
             atomic,
-        })?;
+            staged: rows,
+        });
+        staged.finish(committed.is_ok());
+        let committed = committed?;
         crate::fault::check("capture.after_commit", "")?;
         let Outcome::Stored(stored) = committed.outcome else {
             return Err(StoreError::internal("a captured group restored a record"));
@@ -412,7 +425,11 @@ impl WriterSender {
     /// byte ([`crate::archive::writer::agreement`]). The new bytes are put
     /// already; they are compared here, before the commit, so the archive
     /// writer never reads bytes while user writes wait.
-    fn agreements(&self, group: &[PreparedBatch]) -> Result<Vec<Option<Agreement>>> {
+    fn agreements(
+        &self,
+        group: &[PreparedBatch],
+        encodings: &BTreeMap<polylogue_model::BlobHash, PreparedBytes>,
+    ) -> Result<Vec<Option<Agreement>>> {
         let mut agreements = Vec::with_capacity(group.len());
         let mut reads = None;
         for item in group {
@@ -449,7 +466,10 @@ impl WriterSender {
             let new_bytes = || -> Result<Box<dyn std::io::Read>> {
                 let mut reader: Box<dyn std::io::Read> = Box::new(std::io::empty());
                 for part in new_blob.parts().filter(|part| part.size > 0) {
-                    let blob = store.read(&hashed_blobs::Hash(part.hash.0))?;
+                    let blob: Box<dyn std::io::Read> = match encodings.get(&part.hash) {
+                        Some(encoding) => Box::new(encoding.reader()?),
+                        None => Box::new(store.read(&hashed_blobs::Hash(part.hash.0))?),
+                    };
                     reader = Box::new(reader.chain(blob));
                 }
                 Ok(reader)

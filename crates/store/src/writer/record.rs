@@ -29,6 +29,10 @@ pub struct WriterRecord {
     /// steps.
     pub statements: u64,
     pub vm_steps: u64,
+    /// Of those, the statements and steps writing the chains' parse rows
+    /// (the rest compose, pair, mark summaries and commit).
+    pub parse_statements: u64,
+    pub parse_vm_steps: u64,
     /// Database pages the transactions wrote to the log.
     pub pages_written: u64,
     /// Time writing the chains' parse rows.
@@ -37,6 +41,16 @@ pub struct WriterRecord {
     pub compose: Duration,
     /// Time committing.
     pub commit: Duration,
+    /// Parse steps whose messages went in with multi-row inserts, and those
+    /// written row by row (a step placing messages before or among stored
+    /// ones, or restating stored ones).
+    pub batched_steps: u64,
+    pub per_row_steps: u64,
+    /// Content groups decompressed on the writer thread and on the summary
+    /// thread: mostly reading back content a transaction just wrote, which
+    /// the write path is to keep in its decoded form instead.
+    pub writer_decodes: u64,
+    pub summary_decodes: u64,
     /// Session summary runs (folds) and the session rows they read: a run
     /// resumes from the session's saved state, so the rows read follow what
     /// changed, not the session's length.
@@ -56,10 +70,16 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     rows: 0,
     statements: 0,
     vm_steps: 0,
+    parse_statements: 0,
+    parse_vm_steps: 0,
     pages_written: 0,
     parse_rows: Duration::ZERO,
     compose: Duration::ZERO,
     commit: Duration::ZERO,
+    batched_steps: 0,
+    per_row_steps: 0,
+    writer_decodes: 0,
+    summary_decodes: 0,
     folds: 0,
     fold_rows: 0,
     checkpoints: 0,
@@ -79,9 +99,11 @@ impl WriterRecord {
         let per = |n: u64| n as f64 / self.messages.max(1) as f64;
         format!(
             "{} transactions, {} messages ({} composed on the writer), {} rows, \
-             {} statements ({:.1} per message), {} VM steps ({:.0} per message), \
+             {} statements ({:.1} per message, {:.1} writing parse rows), \
+             {} VM steps ({:.0} per message, {:.0} writing parse rows), \
              {} pages written ({:.2} per message); parse rows {:.3} s, compose {:.3} s, \
-             commit {:.3} s; {} folds read {} session rows; \
+             commit {:.3} s; {} steps batched, {} row by row; content groups decoded on the writer {} ({:.2} per message), \
+             on the summary thread {}; {} folds read {} session rows; \
              {} checkpoints copied {} pages in {:.3} s",
             self.transactions,
             self.messages,
@@ -89,13 +111,20 @@ impl WriterRecord {
             self.rows,
             self.statements,
             per(self.statements),
+            per(self.parse_statements),
             self.vm_steps,
             per(self.vm_steps),
+            per(self.parse_vm_steps),
             self.pages_written,
             per(self.pages_written),
             self.parse_rows.as_secs_f64(),
             self.compose.as_secs_f64(),
             self.commit.as_secs_f64(),
+            self.batched_steps,
+            self.per_row_steps,
+            self.writer_decodes,
+            per(self.writer_decodes),
+            self.summary_decodes,
             self.folds,
             self.fold_rows,
             self.checkpoints,
@@ -110,6 +139,7 @@ impl WriterRecord {
 pub(super) struct TransactionMeter {
     changes: u64,
     statements: crate::activity::WriterStatements,
+    parse_statements: crate::activity::WriterStatements,
     phase_start: Instant,
     parse_rows: Duration,
     compose: Duration,
@@ -122,6 +152,7 @@ impl TransactionMeter {
         Self {
             changes: conn.total_changes(),
             statements: crate::activity::writer_statements(),
+            parse_statements: crate::activity::WriterStatements::default(),
             phase_start: Instant::now(),
             parse_rows: Duration::ZERO,
             compose: Duration::ZERO,
@@ -131,6 +162,11 @@ impl TransactionMeter {
     /// The parse rows are written; composition starts.
     pub(super) fn parse_rows_written(&mut self) {
         self.parse_rows = self.phase_start.elapsed();
+        let now = crate::activity::writer_statements();
+        self.parse_statements = crate::activity::WriterStatements {
+            statements: now.statements - self.statements.statements,
+            vm_steps: now.vm_steps - self.statements.vm_steps,
+        };
         self.phase_start = Instant::now();
     }
 
@@ -153,10 +189,33 @@ impl TransactionMeter {
         record.rows += conn.total_changes().saturating_sub(self.changes);
         record.statements += statements.statements - self.statements.statements;
         record.vm_steps += statements.vm_steps - self.statements.vm_steps;
+        record.parse_statements += self.parse_statements.statements;
+        record.parse_vm_steps += self.parse_statements.vm_steps;
         record.pages_written += pages;
         record.parse_rows += self.parse_rows;
         record.compose += self.compose;
         record.commit += commit;
+    }
+}
+
+/// Records one content group decompression, when it runs on the writer or
+/// the summary thread.
+pub(crate) fn content_decoded() {
+    let thread = std::thread::current();
+    match thread.name() {
+        Some(super::WRITER_THREAD) => RECORD.locked().writer_decodes += 1,
+        Some(super::derive_thread::THREAD) => RECORD.locked().summary_decodes += 1,
+        _ => {}
+    }
+}
+
+/// Records how a parse step's messages were written.
+pub(crate) fn message_step(batched: bool) {
+    let mut record = RECORD.locked();
+    if batched {
+        record.batched_steps += 1;
+    } else {
+        record.per_row_steps += 1;
     }
 }
 

@@ -105,6 +105,13 @@ impl Position {
     }
 }
 
+/// Blob rows a capture commit writes for bytes the byte store staged.
+#[derive(Debug, Clone, Default)]
+pub struct Staged {
+    pub extents: Vec<hashed_blobs::Extent>,
+    pub end: Option<(String, u64)>,
+}
+
 /// A group of rows a writer commits in one transaction.
 pub enum Group {
     /// The rows of captured inputs: input, revision, extents and
@@ -120,6 +127,10 @@ pub enum Group {
         /// ([`agreement`]); `None` records none.
         agreements: Vec<Option<agreement::Agreement>>,
         atomic: bool,
+        /// Blobs stored durably whose rows this commit writes, with the
+        /// segment's committed end ([`crate::bytes::Bytes::stage_all`]): one
+        /// `inputs.db` transaction holds the blob rows and the capture rows.
+        staged: Staged,
     },
     /// A request recorded by another archive, as its bundle states it, for
     /// the authored writer.
@@ -691,16 +702,22 @@ impl WriterThread {
             let mut added = BTreeMap::new();
             let mut agreements = Vec::new();
             let mut counts = Vec::new();
+            let mut staged = Staged::default();
             for (group, _) in &together {
                 let Group::Captured {
                     batches: these,
                     added: their,
                     agreements: theirs,
+                    staged: their_staged,
                     ..
                 } = &**group
                 else {
                     unreachable!()
                 };
+                staged.extents.extend(their_staged.extents.iter().cloned());
+                if their_staged.end.is_some() {
+                    staged.end.clone_from(&their_staged.end);
+                }
                 counts.push(these.len());
                 batches.extend(these.iter().cloned());
                 agreements.extend(
@@ -712,7 +729,7 @@ impl WriterThread {
                 );
                 added.extend(their.iter().map(|(hash, size)| (*hash, *size)));
             }
-            if let Ok(committed) = self.captured(batches, added, agreements) {
+            if let Ok(committed) = self.captured(batches, added, agreements, &staged) {
                 let mut stored = committed.outcome.into_iter();
                 for ((_, reply), count) in together.into_iter().zip(counts) {
                     let outcome = Outcome::Stored(stored.by_ref().take(count).collect());
@@ -746,9 +763,10 @@ impl WriterThread {
                     batches,
                     added,
                     agreements,
+                    staged,
                     ..
                 } => self
-                    .captured(batches, added, agreements)
+                    .captured(batches, added, agreements, &staged)
                     .map(|committed| Committed {
                         position: committed.position,
                         outcome: Outcome::Stored(committed.outcome),
