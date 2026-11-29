@@ -208,13 +208,15 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     reordered.accepted_request = Some(serde_json::Value::Object(envelope));
     assert_eq!(reordered.hash().unwrap(), expected.binding_hash().unwrap());
     let completed = outcome(&expected, 3);
-    drop(
-        archive
-            .writer
-            .archive()
-            .finish_query_run(completed.clone())
-            .unwrap(),
-    );
+    // The outcome is written by the query writer; wait for its answer.
+    archive
+        .writer
+        .archive()
+        .finish_query_run(completed.clone())
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
     assert!(archive.writer.flush_rows().unwrap().errors.is_empty());
     let reader = pool.reader().unwrap();
     assert_eq!(

@@ -83,17 +83,16 @@ fn search_requests_with_resolved_content_hashes_conflict_without_changing_data()
         }
         assert_eq!(recorded, request);
     }
+    // The saved result keeps the first request's result, not the retry's.
     let stored = reader
         .query(
-            "SELECT rows_json FROM authored.saved_result WHERE id='kept'",
+            "SELECT unit, columns_json, row_count FROM authored.saved_result WHERE id='kept'",
             &[],
         )
         .unwrap();
-    let body: serde_json::Value =
-        serde_json::from_str(stored[0]["rows_json"].as_str().unwrap()).unwrap();
     assert_eq!(
-        body,
-        serde_json::json!({"unit":"sessions","columns":[],"rows":[],})
+        stored[0],
+        serde_json::json!({"unit":"sessions","columns_json":"[]","row_count":0})
     );
     assert_eq!(
         reader

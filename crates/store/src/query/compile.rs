@@ -225,6 +225,10 @@ pub struct OrderKey {
     /// The key's values are bytes, which a page carries as hexadecimal text.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub bytes: bool,
+    /// The key is never NULL, so a page after a row is a plain range on it
+    /// that an index seeks (a saved result's row ordinal).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_null: bool,
 }
 
 impl OrderKey {
@@ -282,6 +286,7 @@ fn hidden_order(order: &[String], prefix: &str) -> (Vec<String>, Vec<OrderKey>) 
                     descending,
                     partition,
                     bytes: expr.ends_with(".session_order"),
+                    not_null: false,
                 },
             )
         })

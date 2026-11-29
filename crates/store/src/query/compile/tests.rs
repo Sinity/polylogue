@@ -598,7 +598,7 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
     );
     assert!(
         statements(&compile("result:simple.matches | count", &options).unwrap())
-            .contains("$.matches")
+            .contains("j.part='matches'")
     );
 }
 

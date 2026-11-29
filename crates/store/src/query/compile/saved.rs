@@ -174,7 +174,10 @@ impl Compiler<'_> {
             clock: opts.clock.clone(),
             resolved_times: vec![],
             measure: None,
-            order: vec![OrderKey::ascending("_pk")],
+            order: vec![OrderKey {
+                not_null: true,
+                ..OrderKey::ascending("_pk")
+            }],
         };
         self.program_over(bound, program)
     }

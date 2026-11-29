@@ -376,18 +376,9 @@ fn a_late_page_of_a_saved_result_costs_as_much_as_the_first() {
         false,
         crate::query::compile::PageColumns::All,
     );
-    let plan: Vec<String> = reader
-        .conn()
-        .unwrap()
-        .prepare(&format!("EXPLAIN QUERY PLAN {page}"))
-        .unwrap()
-        .query_map([], |row| row.get(3))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
     assert!(
         late <= early + early / 2 + 200,
-        "first page: {early} VM steps; page after row 2000: {late}\n{page}\n{plan:#?}"
+        "first page: {early} VM steps; page after row 2000: {late}\n{page}"
     );
 }
 

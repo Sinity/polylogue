@@ -128,6 +128,8 @@ fn family_lists_a_subagents_parent_and_siblings() {
     let reader = pool.reader().unwrap();
     let ids = |query: &str, me: Option<&str>| {
         let mut opts = options();
+        // The shared options ask for `at`, which sessions do not have.
+        opts.fields = vec!["id".into()];
         opts.page_size = Some(20);
         opts.self_session = me.map(str::to_owned);
         let program = crate::query::compile(query, &opts).unwrap();
