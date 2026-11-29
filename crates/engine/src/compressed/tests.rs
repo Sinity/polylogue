@@ -405,10 +405,7 @@ fn an_unrecognized_rollout_header_keeps_bytes_and_a_refusal_after_rebuild() {
                 )
             );
         }
-        assert_eq!(
-            captured(e, blake3::hash(&encoded).to_hex().as_ref()),
-            encoded
-        );
+        assert!(recorded_container(&w, &encoded));
         assert_eq!(w.count("SELECT count(*) AS n FROM session"), 0);
     };
     assert_eq!(e.run_pass().unwrap().errors.len(), 2);

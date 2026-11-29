@@ -20,6 +20,7 @@ fn import(engine: &mut Engine, path: &Path) -> ImportReport {
 
 /// Add a real reading without requesting its derived values. This models work
 /// left pending by an earlier writer, independently of the imported selection.
+/// The summary worker runs after every commit: the caller holds it first.
 fn unrelated_reading(engine: &Engine, home: &ClaudeHome) {
     let output = Output {
         sessions: vec![Session::new(
@@ -82,11 +83,11 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     let initial = import(&mut engine, &path);
     assert!(initial.pass.errors.is_empty(), "{initial:?}");
     assert!(!details_pending(&home));
+    let commits = engine.writer.completion_commits();
+    let (returned, held) = held_derivation(&engine);
     unrelated_reading(&engine, &home);
     let revisions = home.count("SELECT COUNT(*) AS n FROM inputs.revision");
     let blobs = home.count("SELECT COUNT(*) AS n FROM inputs.blob");
-    let commits = engine.writer.completion_commits();
-    let (returned, held) = held_derivation(&engine);
 
     let repeat = import(&mut engine, &path);
     // The wave remains held while the caller sees the durable pending state.
@@ -134,10 +135,10 @@ fn changed_import_finishes_its_summaries_while_unrelated_derivation_is_held() {
     let (mut engine, _lock) = engine(&home, 4096);
     let initial = import(&mut engine, &path);
     assert!(initial.pass.errors.is_empty(), "{initial:?}");
+    let (returned, held) = held_derivation(&engine);
     unrelated_reading(&engine, &home);
     let changed_bytes = first + &claude_user("two", "selected", "second");
     std::fs::write(&path, &changed_bytes).unwrap();
-    let (returned, held) = held_derivation(&engine);
     let changed = import(&mut engine, &path);
     let _ = returned.send(());
     assert!(

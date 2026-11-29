@@ -458,9 +458,12 @@ impl Engine {
                 paths.extend(seen);
                 total.add(next);
             }
-            if !total.capture_pending {
-                progress.enter("finishing search");
-                self.writer.finish_search()?;
+            if !self.captures.pending() {
+                // A caller of one pass sees its result: the sessions it
+                // marked are summarized and its texts searchable.
+                progress.enter("finishing summaries and search");
+                total.sessions_derived += self.writer.derive()?;
+                total.capture_pending = self.catch_up.running();
             }
             Ok(total)
         })();
@@ -2017,10 +2020,18 @@ impl Engine {
                             .push(polylogue_model::Failure::new("live inputs", &e)),
                     }
                 }
+                // A bulk export waits while live work is waiting or running:
+                // live inputs go before bulk work.
+                let live_pending = waiting
+                    .iter()
+                    .chain(running.values())
+                    .chain(chains.iter())
+                    .any(|plan| plan.priority == Priority::Live);
                 while !stopping && !yielding && outstanding < room && exporting.len() < export_room
                 {
                     let Some(index) = exports.iter().position(|plan| {
-                        !running.contains_key(&plan.path)
+                        (plan.priority == Priority::Live || !live_pending)
+                            && !running.contains_key(&plan.path)
                             && !exporting.contains(&plan.path)
                             && !capturing.values().any(|input| *input == plan.input.id)
                     }) else {

@@ -209,9 +209,16 @@ impl Engine {
             &self.config.machine,
             path,
             options.authorship.as_ref(),
-            members
-                .iter()
-                .map(|member| (member.path.as_path(), member.bytes.hash())),
+            // A container's own bytes are part of what was read: a changed
+            // container holding the same members is another import.
+            members.iter().flat_map(|member| {
+                std::iter::once((member.path.as_path(), member.bytes.hash())).chain(
+                    member
+                        .in_container
+                        .iter()
+                        .map(|container| (member.path.as_path(), container.container)),
+                )
+            }),
         );
         for member in members {
             let Some(origin) = member.origin else {

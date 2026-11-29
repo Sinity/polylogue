@@ -239,8 +239,11 @@ fn refused_import_can_be_imported_under_its_declared_structure() {
     let w = ClaudeHome::new();
     let unknown = w.dir.path().join("renamed.json");
     let standard = w.dir.path().join("prod-grok-backend.json");
+    // Read whole, a Grok export is recognized whatever its name when its
+    // first conversation has responses; this one's first has none, so only
+    // the export's own name declares it.
     let bytes = format!(
-        r#"{{"metadata":"{}","conversations":[{{"conversation":{{"id":"recognized-later"}},"responses":[{{"responseId":"one","sender":"human","message":"stored later parse"}}]}}]}}"#,
+        r#"{{"metadata":"{}","conversations":[{{"conversation":{{"id":"no-responses"}}}},{{"conversation":{{"id":"recognized-later"}},"responses":[{{"responseId":"one","sender":"human","message":"stored later parse"}}]}}]}}"#,
         "synthetic ".repeat(12)
     );
     std::fs::write(&unknown, &bytes).unwrap();
@@ -248,7 +251,7 @@ fn refused_import_can_be_imported_under_its_declared_structure() {
     let id = blake3::hash(bytes.as_bytes()).to_hex().to_string();
     let (mut e, lock) = engine(&w, 1024);
     let opaque = e.import(std::slice::from_ref(&unknown)).unwrap();
-    assert_eq!(opaque.refused.len(), 1);
+    assert_eq!(opaque.refused.len(), 1, "{opaque:?}");
     assert!(opaque.imported.is_empty());
     let prior = register(&w.root);
     let parsed = e.import(std::slice::from_ref(&standard)).unwrap();

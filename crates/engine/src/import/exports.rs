@@ -252,6 +252,7 @@ pub(crate) fn deliver_export(
     let items = stage
         .child("items")
         .unit(polylogue_store::activity::Unit::Records);
+    let mut in_flight = None;
     let mut pending = ExportBatch::default();
     let mut read = parse_export(plan, parser, blobs, |mut item| {
         // A request or an import's deadline stops the export after its last
@@ -276,12 +277,15 @@ pub(crate) fn deliver_export(
         pending.steps.push(parse);
         if done || pending.bytes >= plan.chunk {
             polylogue_store::fault::check("export.delivery", &plan.input.id)?;
-            send_export_batch(plan, std::mem::take(&mut pending), writer)?;
+            send_export_batch(plan, std::mem::take(&mut pending), writer, &mut in_flight)?;
         }
         Ok(cursor)
     })?;
     if !pending.steps.is_empty() {
-        send_export_batch(plan, pending, writer)?;
+        send_export_batch(plan, pending, writer, &mut in_flight)?;
+    }
+    if let Some(answer) = in_flight.take() {
+        committed(answer)?;
     }
     if plan.origin.is_row_dump(&plan.path) {
         read.bytes_read = read.bytes_read.max(plan.size);
@@ -289,12 +293,19 @@ pub(crate) fn deliver_export(
     Ok(read)
 }
 
-/// Stores one batch of export items and waits for its commit.
+/// Hands one batch of export items to the writer once the batch before it
+/// has committed: one batch commits while the next is parsed, and the
+/// previous batch's failure is reported before a later delivery, which
+/// extends its cursor, is handed over.
 fn send_export_batch(
     plan: &Plan,
     pending: ExportBatch,
     writer: &polylogue_store::WriterSender,
+    in_flight: &mut Option<pool::Answer>,
 ) -> Result<(), EngineError> {
+    if let Some(answer) = in_flight.take() {
+        committed(answer)?;
+    }
     let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
     batch.blobs = pending.blobs;
     batch.parse = pending.steps;
@@ -305,7 +316,12 @@ fn send_export_batch(
             files: pending.files,
         }],
     )?;
-    // The cursor of the next batch extends this one's: wait for its commit.
+    *in_flight = Some(answer);
+    Ok(())
+}
+
+/// Waits for a batch's commit and reports its failure.
+fn committed(answer: pool::Answer) -> Result<(), EngineError> {
     for result in answer
         .recv()
         .map_err(|_| polylogue_store::StoreError::WriterGone)?
