@@ -145,6 +145,11 @@ pub(crate) enum RolloutStep {
 /// The writer's answer to a stored group.
 type GroupReply = Receiver<Vec<polylogue_store::Result<polylogue_store::staging::StoredInput>>>;
 
+struct RolloutReply {
+    receiver: GroupReply,
+    queued_at: std::time::Instant,
+}
+
 /// A rollout capture prepared on the thread that hands out work, holding
 /// everything the capture needs from the engine, so a parse worker prepares
 /// the bytes and hands them to the writer while parsing goes on
@@ -178,7 +183,7 @@ pub(crate) struct CapturedRollout {
     /// stored, and the capture is prepared again from the new file facts.
     outcome: Result<Option<Captured>, EngineError>,
     /// The writer's answer for the group the capture handed it.
-    reply: Option<(GroupReply, std::time::Instant)>,
+    reply: Option<RolloutReply>,
 }
 
 struct Captured {
@@ -193,11 +198,11 @@ impl CapturedRollout {
     /// Waits for the writer's answer to the stored group: off the thread
     /// that hands out work, which then plans the reading.
     pub(crate) fn answered(&mut self) {
-        let Some((reply, queued_at)) = self.reply.take() else {
+        let Some(reply) = self.reply.take() else {
             return;
         };
-        let outcomes = reply.recv();
-        self.capture.write_ack_seconds = queued_at.elapsed().as_secs_f64();
+        let outcomes = reply.receiver.recv();
+        self.capture.write_ack_seconds = reply.queued_at.elapsed().as_secs_f64();
         let outcomes = match outcomes {
             Ok(outcomes) => outcomes,
             Err(_) => {
@@ -290,7 +295,7 @@ impl RolloutCapture {
         read_memory: u64,
         frozen: Option<&read::FrozenFile>,
         work: &mut crate::FileCaptureWork,
-    ) -> Result<Option<(Captured, (GroupReply, std::time::Instant))>, EngineError> {
+    ) -> Result<Option<(Captured, RolloutReply)>, EngineError> {
         let path = &self.path;
         let id = &self.input;
         let found_origin = self.found_origin;
@@ -510,7 +515,10 @@ impl RolloutCapture {
                 added,
                 read: facts.size,
             },
-            (reply, queued_at),
+            RolloutReply {
+                receiver: reply,
+                queued_at,
+            },
         )))
     }
 }
