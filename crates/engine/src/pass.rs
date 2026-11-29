@@ -75,6 +75,20 @@ impl PassProgress {
     }
 }
 
+/// Match the existing one-second scale for slow SQLite operations.
+const SLOW_ARCHIVE_WRITE_SECONDS: f64 = 1.0;
+
+fn slow_archive_write(work: &polylogue_store::ArchiveWriteWork) -> bool {
+    let blob_writer_seconds = work.blob_dedup_seconds
+        + work.blob_append_seconds
+        + work.blob_sync_wait_seconds
+        + work.blob_catalog_commit_seconds;
+    blob_writer_seconds
+        .max(work.capture_commit_seconds)
+        .max(work.longest_blob_preparation_seconds)
+        >= SLOW_ARCHIVE_WRITE_SECONDS
+}
+
 /// The longest a burst of file events delays the next pass.
 const COALESCE: Duration = Duration::from_secs(2);
 /// Jobs queued in the parse pool per worker; the rest of a pass's plans
@@ -191,6 +205,37 @@ impl Requests {
 }
 
 impl Engine {
+    fn finish_writer_work(&mut self, pass: &mut Pass, outcome: &str) {
+        pass.archive_write = std::mem::take(&mut self.archive_write);
+        let work = &pass.archive_write;
+        if slow_archive_write(work) {
+            polylogue_store::log!(
+                progress,
+                concat!(
+                    "archive writes ({outcome} pass, {:.3} s elapsed)",
+                    " · {} encodings, {} decoded bytes, {:.3} worker s preparing, longest {:.3} s",
+                    " · {} catalog lookups, {:.3} s deduplicating",
+                    " · {:.3} s appending, {:.3} s waiting for blob sync",
+                    " · {} blob catalog commits in {:.3} s, {} input commits in {:.3} s"
+                ),
+                pass.seconds,
+                work.blobs_prepared,
+                work.decoded_bytes_prepared,
+                work.blob_preparation_seconds,
+                work.longest_blob_preparation_seconds,
+                work.blob_catalog_lookups,
+                work.blob_dedup_seconds,
+                work.blob_append_seconds,
+                work.blob_sync_wait_seconds,
+                work.blob_catalog_commits,
+                work.blob_catalog_commit_seconds,
+                work.capture_commits,
+                work.capture_commit_seconds,
+                outcome = outcome,
+            );
+        }
+    }
+
     /// Taking a request pauses background parsing, never capture into the spool or
     /// the request currently being answered. Workers and writes drain before
     /// the loop takes the request; the next turn reads committed positions.
@@ -253,7 +298,7 @@ impl Engine {
         if plan.failure_recorded || plan.stored_upto == 0 {
             return;
         }
-        match self.send_failure(plan, failure) {
+        match self.send_failure(plan, failure, pass) {
             Ok(()) => plan.failure_recorded = true,
             Err(error) => pass.errors.push(
                 polylogue_model::Failure::new(plan.path.display(), &error)
@@ -268,6 +313,7 @@ impl Engine {
         &mut self,
         plan: &Plan,
         failure: polylogue_model::ChainFailure,
+        pass: &mut Pass,
     ) -> Result<(), EngineError> {
         let mut step = polylogue_store::ParsePart::failed(plan.parse_pos..plan.parse_pos, failure);
         step.reset = false;
@@ -290,7 +336,12 @@ impl Engine {
             release: Default::default(),
         };
         self.writer.send(batch)?;
-        match self.flush_writes()?.failed() {
+        let mut report = self.flush_writes()?;
+        let failure = report.failed();
+        // The caller adds the joined failure with its chain context.
+        report.errors.clear();
+        pass.record_writes(report);
+        match failure {
             None => Ok(()),
             Some(error) => Err(error.into()),
         }
@@ -410,46 +461,58 @@ impl Engine {
         let _doing = activity::doing("running a pass");
         let mut progress = PassProgress::new();
         self.planned.clear();
-        let (mut total, seen) =
-            match self.one_pass_with_progress(true, &Default::default(), &mut progress) {
-                Ok(done) => done,
-                Err(error) => {
-                    if !matches!(error, EngineError::Stopped) {
-                        self.failure_log.pass_ended(
-                            &[polylogue_model::Failure::of(&error)],
-                            crate::failure_log::Looked {
-                                files: &HashSet::new(),
-                                walked: false,
-                                completed: false,
-                            },
-                        );
-                    }
-                    return Err(error);
+        let result = (|| {
+            let (mut total, seen) =
+                self.one_pass_with_progress(true, &Default::default(), &mut progress)?;
+            let mut paths: std::collections::BTreeSet<_> = seen.into_iter().collect();
+            // A database capture can still be running after all other work ends:
+            // pass again with what it wrote.
+            while total.capture_pending && self.captures.pending() {
+                progress.enter("waiting for database capture");
+                let completed = self.captures.completed(true);
+                total.inputs_seen += completed.inputs_seen;
+                total.bytes_stored += completed.bytes_stored;
+                total.errors.extend(completed.errors);
+                self.refresh_database_progress()
+                    .map_err(|error| self.failed_read_turn(error))?;
+                if completed.finished && self.capture_checked.is_some() {
+                    self.capture_checked = Some(Instant::now());
                 }
-            };
-        let mut paths: std::collections::BTreeSet<_> = seen.into_iter().collect();
-        // A database capture can still be running after all other work ends:
-        // pass again with what it wrote.
-        while total.capture_pending && self.captures.pending() {
-            progress.enter("waiting for database capture");
-            let completed = self.captures.completed(true);
-            total.inputs_seen += completed.inputs_seen;
-            total.bytes_stored += completed.bytes_stored;
-            total.errors.extend(completed.errors);
-            self.refresh_database_progress()
-                .map_err(|error| self.failed_read_turn(error))?;
-            if completed.finished && self.capture_checked.is_some() {
-                self.capture_checked = Some(Instant::now());
+                let (next, seen) = self.one_pass_with_progress(false, &paths, &mut progress)?;
+                paths.extend(seen);
+                total.add(next);
             }
-            let (next, seen) = self.one_pass_with_progress(false, &paths, &mut progress)?;
-            paths.extend(seen);
-            total.add(next);
-        }
-        if !total.capture_pending {
-            progress.enter("finishing search");
-            self.writer.finish_search()?;
-        }
+            if !total.capture_pending {
+                progress.enter("finishing search");
+                self.writer.finish_search()?;
+            }
+            Ok(total)
+        })();
+        let mut total = match result {
+            Ok(pass) => pass,
+            Err(error) => {
+                progress.enter("committing changes");
+                let _ = self.flush_writes();
+                let mut pass = Pass::default();
+                progress.finish(&mut pass);
+                if matches!(error, EngineError::Stopped) {
+                    self.finish_writer_work(&mut pass, "stopped");
+                } else {
+                    self.finish_writer_work(&mut pass, "failed");
+                    self.failure_log.pass_ended(
+                        &[polylogue_model::Failure::of(&error)],
+                        crate::failure_log::Looked {
+                            files: &HashSet::new(),
+                            walked: false,
+                            completed: false,
+                        },
+                    );
+                }
+                return Err(error);
+            }
+        };
         progress.finish(&mut total);
+        self.finish_writer_work(&mut total, "completed");
         let planned = std::mem::take(&mut self.planned);
         self.failure_log.pass_ended(
             &total.errors,
@@ -490,6 +553,7 @@ impl Engine {
         let mut progress = PassProgress::new();
         let (mut pass, seen) = self.one_pass_with_progress(discover, paths, &mut progress)?;
         progress.finish(&mut pass);
+        self.finish_writer_work(&mut pass, "completed");
         Ok((pass, seen))
     }
 
@@ -957,8 +1021,7 @@ impl Engine {
         pass.inputs_changed = changed_inputs;
         if plans.is_empty() && self.rollout_captures.is_empty() {
             progress.enter("committing changes");
-            let report = self.flush_writes()?;
-            pass.errors.extend(report.errors);
+            pass.record_writes(self.flush_writes()?);
         }
         if sources && self.archive.index_build().is_some() {
             let versions = crate::reading_contracts()
@@ -1810,6 +1873,7 @@ impl Engine {
         }
         pass.sessions_derived += self.writer.derive()?;
         pass.seconds = started.elapsed().as_secs_f64();
+        self.finish_writer_work(&mut pass, "completed");
         Ok(pass)
     }
 
@@ -2210,17 +2274,17 @@ impl Engine {
                 polylogue_model::ChainFailure::refused(reason),
                 pass,
             );
-            self.finish_plan(plan);
+            self.finish_plan(plan, pass);
             return Ok(None);
         }
         if let Err(error) = self.restore_captured_authored(&plan, pass) {
             self.chain_failed(&mut plan, "authored restoration", error, pass);
-            self.finish_plan(plan);
+            self.finish_plan(plan, pass);
             return Ok(None);
         }
         if let Err(error) = self.observe_local_references(&plan, pass, None) {
             self.chain_failed(&mut plan, "local references", error, pass);
-            self.finish_plan(plan);
+            self.finish_plan(plan, pass);
             return Ok(None);
         }
         Ok(Some(plan))
@@ -2246,7 +2310,7 @@ impl Engine {
                             .doing("read"),
                     );
                     plan.failed = true;
-                    self.finish_plan(plan);
+                    self.finish_plan(plan, pass);
                     return Ok(None);
                 }
                 PlannedFile::Changed => {}
@@ -2391,7 +2455,7 @@ impl Engine {
                             .doing("store before re-parse"),
                     );
                     plan.failed = true;
-                    self.finish_plan(plan);
+                    self.finish_plan(plan, pass);
                     continue;
                 }
             }
@@ -2448,7 +2512,7 @@ impl Engine {
             }
             Err(error) => self.chain_failed(&mut plan, "parse", error, pass),
         }
-        self.finish_plan(plan);
+        self.finish_plan(plan, pass);
         Ok(())
     }
 
@@ -2730,7 +2794,7 @@ impl Engine {
                         continue 'work;
                     }
                     if plan.finished() {
-                        self.finish_plan(plan);
+                        self.finish_plan(plan, pass);
                         continue;
                     }
                     // Leave the loop free to take a writer reply or notice a
@@ -2746,7 +2810,7 @@ impl Engine {
                         continue;
                     }
                     if plan.finished() {
-                        self.finish_plan(plan);
+                        self.finish_plan(plan, pass);
                         continue;
                     }
                     let (start, end) = plan.next_range();
@@ -2888,23 +2952,17 @@ impl Engine {
                 }
                 plan.apply(d, parsed);
                 if plan.finished() {
-                    self.finish_plan(plan);
+                    self.finish_plan(plan, pass);
                 } else {
                     // The next part of the same input keeps its place.
                     waiting.push_front(plan);
                 }
             }
             drop(pool);
-            let report: WriteReport = self.flush_writes()?;
-            pass.messages_written += report.messages;
-            pass.segment_syncs += report.segment_syncs;
-            pass.segment_bytes_written += report.segment_bytes_written;
-            pass.blobs_appended += report.blobs_appended;
-            pass.blobs_deduplicated += report.blobs_deduplicated;
-            pass.errors.extend(report.errors);
+            pass.record_writes(self.flush_writes()?);
             for (mut plan, failure) in refused {
                 self.record_failure(&mut plan, failure, pass);
-                self.finish_plan(plan);
+                self.finish_plan(plan, pass);
             }
             for (plan, parser) in exports {
                 if self.archive.stop().is_cancelled() || self.yielding() {
@@ -2949,7 +3007,7 @@ impl Engine {
         match written {
             Ok(Some(written)) => {
                 pass.messages_written += written;
-                self.finish_plan(plan);
+                self.finish_plan(plan, pass);
             }
             Ok(None) | Err(EngineError::Stopped) => {}
             Err(error) => {
@@ -2969,13 +3027,13 @@ impl Engine {
     }
 
     /// Finished inputs keep their cursors; an append restores the committed checkpoint.
-    pub(crate) fn finish_plan(&mut self, plan: Plan) {
+    pub(crate) fn finish_plan(&mut self, plan: Plan, pass: &mut Pass) {
         // A parse that failed before the plan stored the rest of the file
         // fails at the length the plan left stored: reading those bytes
         // again would meet the same failure.
         if let Some((failure, at)) = plan.failed_at.clone()
             && plan.stored_upto > at
-            && let Err(error) = self.send_failure(&plan, failure)
+            && let Err(error) = self.send_failure(&plan, failure, pass)
         {
             polylogue_store::log!(
                 warning,
@@ -3102,12 +3160,18 @@ impl Engine {
             {
                 Err(EngineError::Stopped) => {
                     // Writes the pass queued before stopping are committed.
-                    if let Err(error) = self.flush_writes() {
-                        summary
+                    progress.enter("committing changes");
+                    match self.flush_writes() {
+                        Ok(report) => summary.work.record_writes(report),
+                        Err(error) => summary
                             .work
                             .errors
-                            .push(polylogue_model::Failure::of(&error));
+                            .push(polylogue_model::Failure::of(&error)),
                     }
+                    let mut stopped = Pass::default();
+                    progress.finish(&mut stopped);
+                    self.finish_writer_work(&mut stopped, "stopped");
+                    summary.work.archive_write.add(stopped.archive_write);
                     return Ok(self.stopped(summary));
                 }
                 Ok((pass, seen)) => {
@@ -3145,7 +3209,7 @@ impl Engine {
                         || !self.source_retries.is_empty()
                         || discover
                         || !changed.is_empty();
-                    let mut errors = if matches!(
+                    let errors = if matches!(
                         &e,
                         EngineError::Store(polylogue_store::StoreError::ScopeChanged)
                     ) {
@@ -3153,12 +3217,19 @@ impl Engine {
                     } else {
                         vec![polylogue_model::Failure::of(&e)]
                     };
+                    let mut failed = Pass {
+                        full_scans: u64::from(discover && self.config.reads_sources),
+                        errors,
+                        capture_pending: pending,
+                        ..Pass::default()
+                    };
                     progress.enter("committing changes");
                     match self.flush_writes() {
-                        Ok(report) => errors.extend(report.errors),
-                        Err(error) => errors.push(polylogue_model::Failure::of(&error)),
+                        Ok(report) => failed.record_writes(report),
+                        Err(error) => failed.errors.push(polylogue_model::Failure::of(&error)),
                     }
-                    let keys: Vec<_> = errors
+                    let keys: Vec<_> = failed
+                        .errors
                         .iter()
                         .map(|failure| {
                             let (subject, cause, code) = failure.key();
@@ -3171,15 +3242,14 @@ impl Engine {
                             .iter()
                             .any(|(_, cause, _)| *cause != polylogue_model::Cause::Transient);
                     failed_with = Some(keys);
-                    Pass {
-                        full_scans: u64::from(discover && self.config.reads_sources),
-                        errors,
-                        capture_pending: pending,
-                        ..Pass::default()
-                    }
+                    failed
                 }
             };
             progress.finish(&mut finished);
+            self.finish_writer_work(
+                &mut finished,
+                if completed { "completed" } else { "failed" },
+            );
             drop(doing);
             finished.errors.append(&mut watch_errors);
             let planned = std::mem::take(&mut self.planned);
@@ -3203,6 +3273,7 @@ impl Engine {
                     || finished.capture_pending
                     || !finished.errors.is_empty()
                     || !s.last_pass.errors.is_empty()
+                    || !finished.archive_write.is_empty()
                     || s.passes == 0
                 {
                     s.last_pass = finished;

@@ -18,6 +18,7 @@ use crate::{Archive, ConnExt as _, Result, StoreError};
 use rusqlite::Connection;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// The segment new bytes are appended to.
 pub(crate) const CURRENT: &str = "segments/current.hb";
@@ -73,23 +74,28 @@ struct SegmentHome {
 
 impl Home for SegmentHome {
     fn store(&mut self, conn: &Connection, blobs: Vec<super::PreparedBlob>) -> Result<Stored> {
+        let append = Instant::now();
         if self.writer.is_none() {
             self.writer = Some(open(conn, &self.root)?);
         }
         let writer = self.writer.as_mut().expect("opened segment writer");
         let prepared = blobs.into_iter().map(super::PreparedBlob::into_prepared);
-        let pending = writer.append_group(prepared, |hash| {
-            crate::blobs::load_extent(conn, "", hash)
-                .map_err(|error| hashed_blobs::Error::Io(std::io::Error::other(error)))
-        })?;
+        // Only this put thread records blobs. The group already checked
+        // these hashes against its catalog before opening their encodings.
+        let pending = writer.append_group(prepared, |_| Ok(None))?;
+        let append_seconds = append.elapsed().as_secs_f64();
         crate::fault::check("segment.after_append", "")?;
+        let wait = Instant::now();
         let synced = pending.wait()?;
+        let sync_wait_seconds = wait.elapsed().as_secs_f64();
         crate::fault::check("segment.after_sync", "")?;
         Ok(Stored {
             extents: synced.extents.clone(),
             end: Some(synced.end),
             syncs: synced.metrics.syncs,
             bytes_written: synced.metrics.appended_bytes,
+            append_seconds,
+            sync_wait_seconds,
             acknowledge: Some(synced),
         })
     }

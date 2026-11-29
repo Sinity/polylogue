@@ -172,7 +172,7 @@ pub(super) fn answer(
         }
     };
     let now = d.clock.now_ms();
-    let loop_status = d.status.get();
+    let loop_status = loop_status(d, details);
     let (mut store, totals_error) = match &snapshot.store {
         Ok(store) => (
             Some(crate::protocol::status::Store::from_snapshot(
@@ -418,6 +418,14 @@ fn recent_log(whole: bool) -> Vec<polylogue_store::log::Record> {
     })
 }
 
+fn loop_status(d: &Daemon, details: bool) -> polylogue_engine::LoopStatus {
+    let mut status = d.status.get();
+    if !details {
+        status.last_pass.archive_write = Default::default();
+    }
+    status
+}
+
 fn capture_note(
     d: &Daemon,
     mut answer: command_surface::Answer<crate::protocol::status::Answer>,
@@ -445,7 +453,7 @@ fn unread(
         ReadFreshness,
     };
     let building = answers_from == crate::protocol::status::AnswersFrom::Build;
-    let loop_status = d.status.get();
+    let loop_status = loop_status(d, details);
     let signals = d.signals.locked().clone();
     let (signals, signals_error) = match serde_json::from_value(signals) {
         Ok(signals) => (signals, None),

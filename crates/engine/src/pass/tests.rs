@@ -29,6 +29,54 @@ mod sampling;
 mod standings;
 
 #[test]
+fn parallel_preparation_time_does_not_make_a_write_pass_slow() {
+    let work = polylogue_store::ArchiveWriteWork {
+        blob_preparation_seconds: 9.0,
+        longest_blob_preparation_seconds: 0.5,
+        blob_append_seconds: 0.75,
+        capture_commit_seconds: 0.75,
+        ..Default::default()
+    };
+    assert!(!slow_archive_write(&work));
+    assert!(slow_archive_write(&polylogue_store::ArchiveWriteWork {
+        blob_sync_wait_seconds: 0.25,
+        ..work
+    }));
+    assert!(slow_archive_write(&polylogue_store::ArchiveWriteWork {
+        longest_blob_preparation_seconds: 1.0,
+        ..work
+    }));
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn a_search_failure_does_not_carry_archive_writes_into_the_next_pass() {
+    use polylogue_store::fault::{self, Action};
+
+    let home = ClaudeHome::new();
+    home.append(
+        "search-after-capture.jsonl",
+        &claude_user("one", "search-after-capture", "durable source body"),
+    );
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+    fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
+    fault::arm("search.read_queue", "finish", Action::Fail, 0, 1);
+    let failure = engine.run_pass().unwrap_err();
+    fault::clear();
+    assert!(
+        failure
+            .to_string()
+            .contains("injected fault at search.read_queue"),
+        "{failure:?}"
+    );
+    assert_eq!(home.count("SELECT count(*) AS n FROM a.extent"), 1);
+    let next = engine.run_pass().unwrap();
+    assert!(next.errors.is_empty(), "{next:?}");
+    assert!(next.archive_write.is_empty(), "{next:?}");
+    assert_eq!(home.texts("search-after-capture"), ["durable source body"]);
+}
+
+#[test]
 fn finished_pass_times_its_work_in_execution_order() {
     let home = ClaudeHome::new();
     home.append("timed.jsonl", &claude_user("u1", "timed", "one message"));

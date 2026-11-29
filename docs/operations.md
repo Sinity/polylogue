@@ -129,6 +129,10 @@ An update's errors stay in status until a later update checks the failing subjec
 
 For ordinary file ranges and Codex rollout captures, `last_pass.file_capture` reports bytes and time spent comparing the current stored prefix, time waiting after submission to workers, time in workers, and time waiting for the writer's reply. Range reads and parser execution have their own times within worker time. The rollout capture's worker time includes staging bytes, and its subsequent range parse also counts here. The reported durations add work from parallel jobs and so can exceed the pass's elapsed time. A pass without such work omits the section.
 
+`polylogue status --details --json` and MCP status with `details: true` report the latest pass's blob and input writes in `last_pass.archive_write`. Blob preparation counts distinct encodings handed to the writer and their decoded bytes, including separate preparations for equal blobs. Deduplication time includes one catalog lookup for each distinct hash in a group of waiting puts. Append time and time waiting for the byte home to sync are measured separately. The blob catalog and input record each report their count of durable transactions and the elapsed time through the archive write-ahead log sync. The counts and durations measure completed work. Preparation can run in parallel and is also part of the broader file capture worker time. A replay that only updates the index has no archive write work. The section is omitted when empty.
+
+The daemon journal retains an `archive writes` record after status moves on to a later pass. It writes one record when the pass measures at least one second of write work on the blob writer, the input commit thread, or an individual encoding. The record includes the pass elapsed time and the sum of preparation worker times. Completed writes stay in the report if later work fails or the pass stops.
+
 During initial capture and replay, the installed index serves its committed
 rows. Completeness reports the remaining parsing, session figures and
 search work. While watched files are still being discovered or collected,

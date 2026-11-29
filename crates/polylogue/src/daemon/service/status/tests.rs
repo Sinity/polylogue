@@ -649,6 +649,16 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     snapshot.store = Ok(store);
     *d.status_snapshot.latest.locked() = Latest::Read(std::sync::Arc::new(snapshot));
+    d.status.update(|status| {
+        status.last_pass.archive_write = polylogue_store::ArchiveWriteWork {
+            blobs_prepared: 1,
+            decoded_bytes_prepared: 512,
+            blob_catalog_lookups: 1,
+            blob_catalog_commits: 1,
+            capture_commits: 1,
+            ..Default::default()
+        };
+    });
     let request = |details| {
         crate::test_daemon::Call::new("status", serde_json::json!({"details":details})).answer(d)
     };
@@ -666,6 +676,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         text.chars().count()
     );
     let value = default.value().unwrap();
+    assert!(value["last_pass"].get("archive_write").is_none());
     assert_eq!(
         value["store"]["capture_coverage"][0]["roots"][19]["path"],
         "/home/op/root-19"
@@ -676,6 +687,10 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     );
     let details = request(true);
     let value = details.value().unwrap();
+    assert_eq!(
+        value["last_pass"]["archive_write"]["decoded_bytes_prepared"],
+        512
+    );
     assert_eq!(
         value["store"]["capture_coverage"][0]["roots"][19]["entries"][99]["pattern"],
         "pattern-99/**"

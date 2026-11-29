@@ -8,6 +8,7 @@ use crate::{Archive, Result};
 use rusqlite::Connection;
 use std::fs::File;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// The directory under the archive root that holds the blob files.
 const DIR: &str = "bytes";
@@ -52,17 +53,12 @@ struct DirectoryHome {
 }
 
 impl Home for DirectoryHome {
-    fn store(&mut self, conn: &Connection, blobs: Vec<super::PreparedBlob>) -> Result<Stored> {
+    fn store(&mut self, _conn: &Connection, blobs: Vec<super::PreparedBlob>) -> Result<Stored> {
+        let started = Instant::now();
         let mut extents = Vec::with_capacity(blobs.len());
         let mut bytes_written = 0;
-        let mut written = std::collections::BTreeSet::new();
+        let mut sync_wait = Duration::ZERO;
         for blob in blobs {
-            if let Some(extent) =
-                crate::blobs::load_extent(conn, "", &hashed_blobs::Hash(blob.hash().0))?
-            {
-                extents.push(extent);
-                continue;
-            }
             let blob = blob.into_prepared()?;
             let descriptor = blob.descriptor();
             let name = descriptor.hash.hex();
@@ -76,31 +72,33 @@ impl Home for DirectoryHome {
                 index_hash: descriptor.index_hash,
                 encoded_hash: descriptor.encoded_hash,
             };
-            if written.insert(descriptor.hash) {
-                let target = self.dir.join(&name);
-                // A file a crash left before its row committed is this blob's
-                // or a torn copy of it: it is written again.
-                let partial = self.dir.join(format!("{name}.partial"));
-                let mut source = blob.into_file();
-                std::io::Seek::rewind(&mut source)?;
-                let mut file = File::create(&partial)?;
-                std::io::copy(&mut source, &mut file)?;
-                crate::fault::check("segment.after_append", "")?;
-                file.sync_all()?;
-                std::fs::rename(&partial, &target)?;
-                bytes_written += descriptor.stored_len;
-            }
+            let target = self.dir.join(&name);
+            // A file a crash left before its row committed is this blob's
+            // or a torn copy of it: it is written again.
+            let partial = self.dir.join(format!("{name}.partial"));
+            let mut source = blob.into_file();
+            std::io::Seek::rewind(&mut source)?;
+            let mut file = File::create(&partial)?;
+            std::io::copy(&mut source, &mut file)?;
+            crate::fault::check("segment.after_append", "")?;
+            let wait = Instant::now();
+            file.sync_all()?;
+            sync_wait += wait.elapsed();
+            std::fs::rename(&partial, &target)?;
+            bytes_written += descriptor.stored_len;
             extents.push(extent);
         }
-        if !written.is_empty() {
-            File::open(&self.dir)?.sync_all()?;
-        }
+        let wait = Instant::now();
+        File::open(&self.dir)?.sync_all()?;
+        sync_wait += wait.elapsed();
         crate::fault::check("segment.after_sync", "")?;
         Ok(Stored {
             extents,
             end: None,
-            syncs: u64::from(!written.is_empty()),
+            syncs: 1,
             bytes_written,
+            append_seconds: (started.elapsed() - sync_wait).as_secs_f64(),
+            sync_wait_seconds: sync_wait.as_secs_f64(),
             acknowledge: None,
         })
     }

@@ -4,6 +4,9 @@ use crate::ConnExt as _;
 use crate::{Result, StoreError};
 use polylogue_model::BlobHash;
 use rusqlite::Connection;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// One pool batch and the private encodings its new blobs were written to.
 pub struct PreparedBatch {
@@ -18,7 +21,13 @@ pub struct PreparedBatch {
 pub struct PreparedBytes {
     pub(crate) owner: std::path::PathBuf,
     descriptor: hashed_blobs::EncodedBlob,
-    temporary: std::sync::Arc<tempfile::TempPath>,
+    temporary: Arc<StagedEncoding>,
+}
+
+struct StagedEncoding {
+    path: tempfile::TempPath,
+    preparation: Duration,
+    reported: AtomicBool,
 }
 
 impl PreparedBytes {
@@ -33,7 +42,7 @@ impl PreparedBytes {
     }
     pub fn reader(&self) -> Result<hashed_blobs::BlobReader> {
         Ok(self.descriptor.open(
-            std::fs::File::open(self.temporary.as_ref())?,
+            std::fs::File::open(&self.temporary.path)?,
             None,
             hashed_blobs::ReadLimits::default(),
         )?)
@@ -41,7 +50,18 @@ impl PreparedBytes {
     /// Where the encoding is staged, for tests that damage it.
     #[cfg(test)]
     pub(crate) fn staged_path(&self) -> &std::path::Path {
-        self.temporary.as_ref()
+        self.temporary.path.as_ref()
+    }
+    /// Aliases may be held by a parser that also reads the staged encoding.
+    pub(crate) fn record_preparation(&self, work: &mut crate::ArchiveWriteWork) {
+        if !self.temporary.reported.swap(true, Ordering::Relaxed) {
+            work.blobs_prepared += 1;
+            work.decoded_bytes_prepared += self.len();
+            let seconds = self.temporary.preparation.as_secs_f64();
+            work.blob_preparation_seconds += seconds;
+            work.longest_blob_preparation_seconds =
+                work.longest_blob_preparation_seconds.max(seconds);
+        }
     }
     /// The encoding to append, reopened from its staged name: prepared files
     /// stay closed until their append, so a group of any size holds no
@@ -50,7 +70,7 @@ impl PreparedBytes {
     /// while it copies, and refuses a changed file.
     pub(crate) fn into_prepared(self) -> hashed_blobs::Result<hashed_blobs::Prepared> {
         hashed_blobs::Prepared::from_own_encoding(
-            std::fs::File::open(self.temporary.as_ref()).map_err(hashed_blobs::Error::Io)?,
+            std::fs::File::open(&self.temporary.path).map_err(hashed_blobs::Error::Io)?,
             self.descriptor,
         )
     }
@@ -130,6 +150,7 @@ impl crate::Archive {
         &self,
         write: impl FnOnce(&mut dyn std::io::Write) -> Result<T>,
     ) -> Result<(PreparedBytes, T)> {
+        let started = Instant::now();
         let directory = self.staging_dir();
         std::fs::create_dir_all(&directory)?;
         let temporary = tempfile::NamedTempFile::new_in(&directory)?;
@@ -141,7 +162,11 @@ impl crate::Archive {
             PreparedBytes {
                 owner: self.root.clone(),
                 descriptor,
-                temporary: std::sync::Arc::new(temporary.into_temp_path()),
+                temporary: Arc::new(StagedEncoding {
+                    path: temporary.into_temp_path(),
+                    preparation: started.elapsed(),
+                    reported: AtomicBool::new(false),
+                }),
             },
             value,
         ))

@@ -168,14 +168,21 @@ fn replay_uses_recorded_raw_paths() {
     std::fs::rename(&home.home, &raw_home).unwrap();
     home.home = raw_home;
     let path = home.file("native-kept.jsonl");
-    std::fs::write(
-        &path,
-        claude_user("one", "native-kept", "native kept words"),
-    )
-    .unwrap();
+    let contents = claude_user("one", "native-kept", "native kept words");
+    std::fs::write(&path, &contents).unwrap();
     {
         let (mut engine, _lock) = open_engine(&home);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        let pass = engine.run_pass().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+        assert_eq!(
+            (
+                pass.archive_write.blobs_prepared,
+                pass.archive_write.decoded_bytes_prepared,
+                pass.archive_write.blob_catalog_lookups,
+                pass.archive_write.blob_catalog_commits,
+            ),
+            (1, contents.len() as u64, 1, 1)
+        );
         let reader = engine.reads.reader().unwrap();
         let known = reader
             .known_watched_input_at("test-machine", path.as_os_str().as_encoded_bytes())
@@ -214,6 +221,7 @@ fn replay_uses_recorded_raw_paths() {
     engine.config.machine = "another-machine".into();
     let summary = until_idle(&mut engine, Vec::new());
     assert!(summary.work.errors.is_empty(), "{summary:?}");
+    assert!(summary.work.archive_write.is_empty(), "{summary:?}");
     assert_eq!(home.texts("native-kept"), ["native kept words"]);
     assert_eq!(rows(&home), stored);
     assert!(engine.inputs.is_empty());

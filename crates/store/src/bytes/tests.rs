@@ -47,11 +47,12 @@ fn put_then_open_reads_the_same_bytes_after_restart() {
         let hashes = {
             let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
             let home = start(&archive).unwrap();
-            let files = vec![
+            let mut files = vec![
                 archive.prepare_bytes(small.as_slice()).unwrap(),
                 archive.prepare_bytes(large.as_slice()).unwrap(),
             ];
             let hashes: Vec<BlobHash> = files.iter().map(PreparedBlob::hash).collect();
+            files.push(files[0].clone());
             let put = home.put_all(files).unwrap();
             // A put returns with its staged encodings removed.
             assert_eq!(
@@ -61,7 +62,12 @@ fn put_then_open_reads_the_same_bytes_after_restart() {
             );
             assert_eq!(
                 (put.added.len(), put.appended, put.deduplicated, put.syncs),
-                (2, 2, 0, 1),
+                (2, 2, 1, 1),
+                "{name}"
+            );
+            assert_eq!(
+                (put.work.blobs_prepared, put.work.blob_catalog_lookups),
+                (2, 2),
                 "{name}"
             );
             assert_eq!(
@@ -99,6 +105,18 @@ fn put_then_open_reads_the_same_bytes_after_restart() {
         assert_eq!(
             (put.added.len(), put.appended, put.deduplicated, put.syncs),
             (0, 0, 2, 0),
+            "{name}"
+        );
+        assert_eq!(
+            (
+                put.work.blobs_prepared,
+                put.work.blob_catalog_lookups,
+                put.work.blob_catalog_commits,
+                put.work.blob_append_seconds,
+                put.work.blob_sync_wait_seconds,
+                put.work.blob_catalog_commit_seconds,
+            ),
+            (2, 2, 0, 0.0, 0.0, 0.0),
             "{name}"
         );
         assert_eq!(blob_rows(&archive), 2, "{name}");

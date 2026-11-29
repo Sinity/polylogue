@@ -225,7 +225,9 @@ impl Engine {
             },
         )?;
         let written = self.flush_writes()?;
-        if let Some(error) = written.failed() {
+        let failure = written.failed();
+        pass.record_writes(written);
+        if let Some(error) = failure {
             return Err(error.into());
         }
         pass.bytes_stored += bytes;
@@ -352,8 +354,9 @@ impl Engine {
     /// Waits until every queued export batch has committed.
     fn export_batch_committed(&mut self, pass: &mut Pass) -> Result<(), EngineError> {
         let written = self.flush_writes()?;
-        pass.messages_written += written.messages;
-        if let Some(error) = written.failed() {
+        let failure = written.failed();
+        pass.record_writes(written);
+        if let Some(error) = failure {
             return Err(error.into());
         }
         Ok(())
