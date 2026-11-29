@@ -573,8 +573,8 @@ fn an_invalidated_read_phase_does_not_enter_the_authored_writer() {
             &invocation,
             "stale-read-write".into(),
             UserWrite::SetSetting {
-                key: "browser.actions".into(),
-                value: "on".into(),
+                key: "drive.client_id".into(),
+                value: "synthetic-client".into(),
                 machine: None,
             },
         )
@@ -585,13 +585,10 @@ fn an_invalidated_read_phase_does_not_enter_the_authored_writer() {
     );
     let reader = daemon.daemon.reads.reader().unwrap();
     let current = reader
-        .setting_current("browser.actions", &invocation.machine)
+        .setting_current("drive.client_id", &invocation.machine)
         .unwrap();
     assert!(current.authored.is_none());
-    assert_eq!(
-        current.value,
-        Some(polylogue_model::settings::Value::Boolean(false))
-    );
+    assert_eq!(current.value, None);
 }
 
 #[test]
@@ -613,8 +610,8 @@ fn read_derived_write_keeps_its_selected_scope_after_reader_release() {
         &invocation,
         "old-generation-write".into(),
         UserWrite::SetSetting {
-            key: "browser.actions".into(),
-            value: "on".into(),
+            key: "drive.client_id".into(),
+            value: "synthetic-client".into(),
             machine: None,
         },
         selected_scope,
@@ -631,7 +628,7 @@ fn read_derived_write_keeps_its_selected_scope_after_reader_release() {
             .is_none()
     );
     let current = reader
-        .setting_current("browser.actions", &invocation.machine)
+        .setting_current("drive.client_id", &invocation.machine)
         .unwrap();
     assert!(current.authored.is_none());
     let selected_scope = reader.scope_token();
@@ -641,8 +638,8 @@ fn read_derived_write_keeps_its_selected_scope_after_reader_release() {
         &invocation,
         "current-generation-write".into(),
         UserWrite::SetSetting {
-            key: "browser.actions".into(),
-            value: "on".into(),
+            key: "drive.client_id".into(),
+            value: "synthetic-client".into(),
             machine: None,
         },
         selected_scope,

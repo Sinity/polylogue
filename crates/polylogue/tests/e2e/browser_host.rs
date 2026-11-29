@@ -379,7 +379,9 @@ fn web_chat_acts_run_through_the_command_line_and_the_popup() {
 
     // Settings are written once the first index build has finished.
     crate::cli::wait_status(&environment, |_| true);
-    cli(&["set", "browser.actions", "on"]);
+    // Turning on browser actions is the operator's.
+    let set = environment.operator_output(&["set", "browser.actions", "on"]);
+    assert!(set.status.success(), "{set:?}");
     let held = json_of(&[
         "session:chatgpt:conv-1",
         "send",

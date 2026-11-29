@@ -378,6 +378,7 @@ fn typed_write_identity_comes_from_the_request_on_every_surface() {
     let written =
         crate::test_daemon::Call::new("set", json!({"key":"browser.actions","value":"on"}))
             .id("write-request-id")
+            .as_operator()
             .answer(&daemon.daemon);
     crate::test_answers::ok(written);
     assert!(

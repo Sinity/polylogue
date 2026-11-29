@@ -3,13 +3,33 @@ use std::net::TcpListener;
 
 #[test]
 fn host_must_name_this_listener() {
-    assert!(host_allowed(Some("127.0.0.1:8765"), 8765));
-    assert!(host_allowed(Some("localhost:8765"), 8765));
-    assert!(host_allowed(Some("[::1]:8765"), 8765));
-    assert!(!host_allowed(Some("evil.example:8765"), 8765));
-    assert!(!host_allowed(Some("127.0.0.1:8766"), 8765));
-    assert!(!host_allowed(Some("127.0.0.1"), 8765));
-    assert!(!host_allowed(None, 8765));
+    let loopback: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+    assert!(host_allowed(Some("127.0.0.1:8765"), loopback));
+    assert!(host_allowed(Some("localhost:8765"), loopback));
+    assert!(host_allowed(Some("[::1]:8765"), loopback));
+    assert!(!host_allowed(Some("evil.example:8765"), loopback));
+    assert!(!host_allowed(Some("127.0.0.1:8766"), loopback));
+    assert!(!host_allowed(Some("127.0.0.1"), loopback));
+    assert!(!host_allowed(None, loopback));
+    // Off loopback any name at the listener's port reaches it; the token
+    // guards it there.
+    let remote: SocketAddr = "192.0.2.7:8765".parse().unwrap();
+    assert!(host_allowed(Some("reader.example:8765"), remote));
+    assert!(host_allowed(Some("192.0.2.7:8765"), remote));
+    assert!(!host_allowed(Some("reader.example:8766"), remote));
+    assert!(!host_allowed(None, remote));
+}
+
+/// On a loopback bind only this user's processes are admitted; off
+/// loopback every peer is, and its socket owner is not even read.
+#[test]
+fn admission_checks_the_owner_on_loopback_only() {
+    let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let remote: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+    assert!(admits(loopback, || Some(1000), 1000));
+    assert!(!admits(loopback, || Some(1001), 1000));
+    assert!(!admits(loopback, || None, 1000));
+    assert!(admits(remote, || panic!("not read off loopback"), 1000));
 }
 
 #[test]

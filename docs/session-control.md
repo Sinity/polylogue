@@ -56,6 +56,7 @@ $ polylogue @1 answer allow
 $ polylogue @3 answer 'use the staging bucket'
 ```
 
+- **Who may allow.** `allow` on a permission request is the operator's, or that of the author who started that hosted session here (its host record keeps who started it); another author's `allow` is refused (`operator_required`) with the line the operator runs. An observed session's requests have no starter here, so only the operator allows them. `deny` is anyone's.
 - **The first answer wins**, from the terminal, the web, the harness itself or the extension's popup; a later one is refused `conflict` naming what won, and its delivery records `not_sent:already_answered`. An earlier answer counts while it is delivered, prepared or `unknown`; one known not to have been sent (`not_sent`) lets the next answer through.
 - **Hosted sessions.** A hosted session's requests come to Polylogue's connection, and `answer` replies to the oldest one.
 - **Observed sessions.** Polylogue does not hold a harness's own permission prompt, so an answer reaches an observed Claude Code session only ahead of time: `answer allow --standing` records the decision for the pending request's tool and input, and the next `PermissionRequest` hook for the same tool and input in that session returns it once and records `delivered` after writing it to the harness; with none, the hook returns nothing and the harness's own prompt stands. A plain `answer` to an observed session is refused with "answer it in the terminal".

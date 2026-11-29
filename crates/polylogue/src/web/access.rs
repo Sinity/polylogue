@@ -63,10 +63,19 @@ pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
 }
 
 /// Whether a `Host` header names this listener.
-pub fn host_allowed(host: Option<&str>, port: u16) -> bool {
+pub fn host_allowed(host: Option<&str>, listen: SocketAddr) -> bool {
     let Some(host) = host else {
         return false;
     };
+    let port = listen.port();
+    // Off loopback the listener answers whatever name reaches it; every
+    // route but sign-in and assets needs the token there, which a rebound
+    // page does not have.
+    if !listen.ip().is_loopback() {
+        return host
+            .rsplit_once(':')
+            .is_some_and(|(_, named)| named == port.to_string());
+    }
     [
         format!("127.0.0.1:{port}"),
         format!("localhost:{port}"),
@@ -74,6 +83,14 @@ pub fn host_allowed(host: Option<&str>, port: u16) -> bool {
     ]
     .iter()
     .any(|h| h.eq_ignore_ascii_case(host))
+}
+
+/// Whether an accepted connection is admitted. On a loopback bind only
+/// this user's own processes are (`owner` reads the peer socket's owner);
+/// off loopback every peer is, since a token is mandatory there and is
+/// asked for on every route but sign-in and assets.
+pub fn admits(bind: std::net::IpAddr, owner: impl FnOnce() -> Option<u32>, uid: u32) -> bool {
+    !bind.is_loopback() || owner() == Some(uid)
 }
 
 /// The cookie that carries the token for this archive. Cookies are not

@@ -200,7 +200,8 @@ fn one_session_adapter_block_does_not_delay_another() {
     ));
     let start = |text: &str| {
         let hosted = HostedCodex::start(&program, &socket, "/home/op/work", text).unwrap();
-        acts.host_codex(hosted).unwrap()
+        acts.host_codex(hosted, &polylogue_model::Author::Operator)
+            .unwrap()
     };
     let (blocked, free) = (start("first turn"), start("first turn"));
     // The first turns finished: further sends start new turns.

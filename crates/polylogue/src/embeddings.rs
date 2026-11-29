@@ -825,6 +825,27 @@ pub fn handle(
         return crate::daemon::Failure::refusal(polylogue_model::Reason::EmbeddingCallsOff {})
             .answer();
     }
+    // A paid run spends the operator's money: only he confirms it. The
+    // refusal carries what he would confirm.
+    if yes
+        && provider.kind != ProviderKind::Local
+        && context.operation.authorship.author != polylogue_model::Author::Operator
+    {
+        let mut failure =
+            crate::daemon::Failure::refusal(polylogue_model::Reason::PaidEmbeddingNeedsOperator {
+                provider: provider.name().into(),
+            });
+        if let (Ok(preview), Some(reason)) = (
+            preview(reader, &provider, sessions.as_deref()),
+            failure.error.reason().cloned(),
+        ) {
+            let preview = serde_json::to_value(preview).expect("a preview serializes");
+            failure.error = failure
+                .error
+                .with_reason(reason.with_field("preview", preview));
+        }
+        return failure.answer();
+    }
     let result = if yes {
         build(context.clock, reader, &provider, sessions.as_deref()).map(Answer::Built)
     } else {

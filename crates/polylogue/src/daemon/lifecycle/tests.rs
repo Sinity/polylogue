@@ -170,7 +170,8 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
         let daemon = daemon_address(&root);
         let call = command_surface::Request {
             operation: "set".into(),
-            arguments: serde_json::json!({"key":"browser.actions", "value":"on"}),
+            // A setting any author may write.
+            arguments: serde_json::json!({"key":"drive.client_id", "value":"synthetic-client"}),
             request_id: "accepted-before-signal".into(),
             deadline: command_surface::Deadline::Milliseconds(5000),
             budget_tokens: Default::default(),
@@ -203,9 +204,11 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
         let reader = reads.reader().unwrap();
         assert_eq!(
             reader
-                .setting_value("browser.actions", "synthetic-machine")
+                .setting_value("drive.client_id", "synthetic-machine")
                 .unwrap(),
-            Some(polylogue_model::settings::Value::Boolean(true))
+            Some(polylogue_model::settings::Value::Text(
+                "synthetic-client".into()
+            ))
         );
         let request = reader
             .user_request("accepted-before-signal")
@@ -215,7 +218,7 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
         assert!(
             matches!(
                 &request.write,
-                polylogue_model::user::UserWrite::SetSetting { key, .. } if key == "browser.actions"
+                polylogue_model::user::UserWrite::SetSetting { key, .. } if key == "drive.client_id"
             ),
             "{request:?}"
         );

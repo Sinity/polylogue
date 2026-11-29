@@ -839,6 +839,8 @@ mod index_open;
 
 mod entry;
 
+mod again;
+
 #[cfg(target_os = "linux")]
 #[test]
 fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
@@ -1979,4 +1981,36 @@ fn streamed_read_deadline_prints_its_hint_and_next_command() {
         next,
         "polylogue --why=false --all=false --dry-run=false --explain=false --request-id follow-deadline --deadline none -- session:claude-code:s1 read --follow"
     );
+}
+
+/// A setting that grants a power is the operator's: a command line without
+/// a terminal (a script, an agent's shell) is refused with the line the
+/// operator runs, and the same command on the operator's terminal is
+/// written.
+#[test]
+fn an_operator_only_setting_needs_the_operators_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &home,
+        &dir.path().join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let refused = cli(&env, &["--json", "set", "browser.actions", "on"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    let answer: command_surface::Answer<serde_json::Value> =
+        serde_json::from_slice(&refused.stdout).unwrap();
+    let failure = answer.failure().unwrap();
+    assert_eq!(failure.code.as_deref(), Some("operator_required"));
+    assert!(
+        failure
+            .message
+            .contains("polylogue set browser.actions VALUE"),
+        "{}",
+        failure.message
+    );
+    let written = env.operator_output(&["--json", "set", "browser.actions", "on"]);
+    assert!(written.status.success(), "{written:?}");
 }

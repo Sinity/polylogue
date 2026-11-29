@@ -3,7 +3,8 @@ use super::*;
 use serde_json::{Value, json};
 
 pub(super) fn count(env: &crate::Fixture) -> u64 {
-    let barrier = cli(env, &["set", "browser.actions", "on"]);
+    // Any write: the writer answers it after the marks queued before it.
+    let barrier = cli(env, &["set", "drive.client_id", "synthetic-client"]);
     assert!(barrier.status.success(), "{barrier:?}");
     let output = cli(env, &["--json", "annotations where kind:seen"]);
     query_rows(&output)["count"].as_u64().unwrap()

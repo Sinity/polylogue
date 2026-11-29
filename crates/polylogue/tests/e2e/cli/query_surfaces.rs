@@ -651,8 +651,9 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
         error.message.lines().next().unwrap(),
         format!("`origin` on `sessions` is one of: {origins}")
     );
+    // The embedding settings are the operator's to change.
     let set = |key: &str, value: &str| {
-        let output = cli(&env, &["set", key, value]);
+        let output = env.operator_output(&["set", key, value]);
         assert!(output.status.success(), "{output:?}");
     };
     set("embed.provider", "local");

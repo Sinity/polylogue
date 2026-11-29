@@ -129,7 +129,7 @@ fn a_claimed_message_survives_a_restart_unresolved_and_is_not_offered_again() {
     crate::test_answers::ok(
         crate::test_daemon::Call::new(
             "set",
-            serde_json::json!({"key":"browser.actions","value":"on"}),
+            serde_json::json!({"key":"drive.client_id","value":"synthetic-client"}),
         )
         .answer(&d.daemon),
     );
@@ -591,4 +591,24 @@ fn resume_with_missing_directory_is_refused_by_name() {
         detail("claude-code:s9", "resume-missing"),
         "directory_missing(/home/op/gone)"
     );
+}
+
+/// Allowing a request is the operator's, or the starter's of that hosted
+/// session; an observed session's requests (no starter) are the operator's.
+#[test]
+fn only_the_operator_or_the_starter_allows_a_request() {
+    use polylogue_model::{Author, SessionId};
+    let agent = |id: &str| Author::Agent(Some(SessionId::parse(id).unwrap()));
+    let starter = agent("claude-code:starter");
+    assert!(super::may_allow(&Author::Operator, None));
+    assert!(super::may_allow(&Author::Operator, Some(&starter)));
+    assert!(super::may_allow(&starter, Some(&starter)));
+    assert!(!super::may_allow(&agent("codex:other"), Some(&starter)));
+    assert!(!super::may_allow(&starter, None));
+    assert!(!super::may_allow(&Author::Unattributed, None));
+    // An unknown starter matches no one, unknown callers included.
+    assert!(!super::may_allow(
+        &Author::Unattributed,
+        Some(&Author::Unattributed)
+    ));
 }

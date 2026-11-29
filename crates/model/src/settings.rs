@@ -29,7 +29,14 @@ pub struct Declaration {
     pub scope: Scope,
     /// Primary mode receives this value only from Sinex's public context.
     pub standalone_only: bool,
+    /// Why only the operator writes, revises or withdraws this setting: it
+    /// grants a power or spends. `None`: every author may.
+    pub operator_only: Option<&'static str>,
 }
+
+const ACTS_IN_WEB_CHATS: &str =
+    "it lets the extension act in web chats under the operator's accounts";
+const SENDS_OR_SPENDS: &str = "it decides where texts are sent to be embedded and what that costs";
 pub const CATALOG: &[Declaration] = &[
     Declaration {
         key: "browser.actions",
@@ -37,6 +44,7 @@ pub const CATALOG: &[Declaration] = &[
         default: Some("off"),
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(ACTS_IN_WEB_CHATS),
     },
     Declaration {
         key: "drive.client_id",
@@ -44,6 +52,7 @@ pub const CATALOG: &[Declaration] = &[
         default: None,
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: None,
     },
     // Google issues a Desktop client a secret it does not treat as
     // confidential (an installed app cannot keep one); its token endpoint
@@ -54,6 +63,7 @@ pub const CATALOG: &[Declaration] = &[
         default: None,
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: None,
     },
     Declaration {
         key: "reading.alternates",
@@ -61,6 +71,7 @@ pub const CATALOG: &[Declaration] = &[
         default: Some("[]"),
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: None,
     },
     Declaration {
         key: "signal.quiet_hours",
@@ -68,6 +79,7 @@ pub const CATALOG: &[Declaration] = &[
         default: Some("null"),
         scope: Scope::Host,
         standalone_only: true,
+        operator_only: None,
     },
     Declaration {
         key: "signal.interrupts_per_hour",
@@ -75,6 +87,7 @@ pub const CATALOG: &[Declaration] = &[
         default: Some("4"),
         scope: Scope::Host,
         standalone_only: true,
+        operator_only: None,
     },
     Declaration {
         key: "embed.provider",
@@ -82,6 +95,7 @@ pub const CATALOG: &[Declaration] = &[
         default: Some("off"),
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
     },
     Declaration {
         key: "embed.calls",
@@ -89,6 +103,7 @@ pub const CATALOG: &[Declaration] = &[
         default: Some("off"),
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
     },
     Declaration {
         key: "embed.endpoint",
@@ -96,6 +111,7 @@ pub const CATALOG: &[Declaration] = &[
         default: None,
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
     },
     Declaration {
         key: "embed.model",
@@ -103,6 +119,7 @@ pub const CATALOG: &[Declaration] = &[
         default: None,
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
     },
     Declaration {
         key: "embed.price_per_mtok",
@@ -110,6 +127,7 @@ pub const CATALOG: &[Declaration] = &[
         default: None,
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
     },
     Declaration {
         key: "plan.*",
@@ -117,6 +135,7 @@ pub const CATALOG: &[Declaration] = &[
         default: None,
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: None,
     },
 ];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -81,10 +81,8 @@ pub fn start(daemon: Arc<Daemon>) -> std::io::Result<Server> {
 fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     use std::future::IntoFuture;
     let key = crate::runtime_dir::archive_key(&daemon.archive.root);
-    let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(
-        daemon.config.http.listen.ip(),
-        port,
-    ))?;
+    let bind = daemon.config.http.listen.ip();
+    let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(bind, port))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -120,7 +118,7 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     server.thread = Some(polylogue_model::spawn_named("polylogue-http", move || {
         let result = runtime.block_on(async move {
             tokio::select! {
-                result = axum::serve(OwnerListener { inner: listener, uid, stop: stop_request }, router(web).into_make_service_with_connect_info::<connection::Peer>()).into_future() => result,
+                result = axum::serve(OwnerListener { inner: listener, bind, uid, stop: stop_request }, router(web).into_make_service_with_connect_info::<connection::Peer>()).into_future() => result,
                 _ = stopped => Ok(()),
             }
         });
@@ -138,6 +136,8 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
 /// refused too.
 struct OwnerListener {
     inner: tokio::net::TcpListener,
+    /// The address bound; the same-user check applies on loopback only.
+    bind: std::net::IpAddr,
     uid: u32,
     /// The archive's stop request; each connection's requests derive from it.
     stop: polylogue_store::cancellation::Cancellation,
@@ -156,7 +156,7 @@ impl axum::serve::Listener for OwnerListener {
             let Ok(server) = stream.local_addr() else {
                 continue;
             };
-            if access::socket_owner(peer, server) == Some(self.uid)
+            if access::admits(self.bind, || access::socket_owner(peer, server), self.uid)
                 && let Ok(connection) = connection::Connection::new(stream, self.stop.child())
             {
                 return (connection, peer);
@@ -224,7 +224,8 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
     let path = req.uri().path().to_owned();
     let api = path.starts_with("/api/");
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    if !access::host_allowed(host, web.port) {
+    let listen = std::net::SocketAddr::new(web.daemon.config.http.listen.ip(), web.port);
+    if !access::host_allowed(host, listen) {
         return http_refusal(
             &web,
             StatusCode::MISDIRECTED_REQUEST,
@@ -260,7 +261,13 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
     }
     // A write from a page must come from the reader's own origin.
     if req.method() == Method::POST {
-        let ok = origin.is_some_and(|o| access::host_allowed(o.strip_prefix("http://"), web.port));
+        // Off loopback the reader's origin is the name the request reached.
+        let ok = origin
+            .and_then(|o| o.strip_prefix("http://"))
+            .is_some_and(|o| {
+                access::host_allowed(Some(o), listen)
+                    && (listen.ip().is_loopback() || Some(o) == host)
+            });
         let bearer_only = origin.is_none() && bearer_token(headers).is_some();
         if !ok && !bearer_only {
             return http_refusal(

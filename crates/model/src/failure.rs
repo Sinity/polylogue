@@ -305,6 +305,18 @@ reasons! {
     /// A reference to a record of another kind than the operation takes.
     WrongKind "wrong_kind" => BadRequest { reference: String, expected: String }
         "{reference} is not a {expected}";
+    /// An `answer allow` by an author who is neither the operator nor the one
+    /// who started that hosted session here.
+    AllowNeedsOperator "allow_needs_operator" => OperatorRequired { session: String }
+        "only the operator, or the author who started {session} here, allows its requests; anyone may deny one; the operator runs `polylogue {session} answer allow`";
+    /// A paid embedding run asked for by another author than the operator.
+    /// Its preview is attached as the reason's `preview` field.
+    PaidEmbeddingNeedsOperator "paid_embedding_needs_operator" => OperatorRequired { provider: String }
+        "only the operator runs a paid embedding with {provider}; this is its preview; the operator runs `polylogue embed --yes` from a terminal";
+    /// A setting only the operator writes, revises or withdraws, asked for by
+    /// another author.
+    OperatorOnlySetting "operator_required" => OperatorRequired { key: String, reason: String }
+        "only the operator changes {key}: {reason}; the operator runs `polylogue set {key} VALUE` from a terminal";
     /// An annotation's value that does not have its kind's shape.
     BadAnnotationValue "bad_value" => BadValue { kind: String, problem: String }
         "the {kind} value is malformed: {problem}";

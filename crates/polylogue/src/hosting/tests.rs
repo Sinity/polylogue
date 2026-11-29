@@ -470,6 +470,7 @@ fn record() -> Record {
         session: "gemini-cli:s1".into(),
         protocol: HostProtocol::Acp,
         protocol_session: Some("s1".into()),
+        started_by: polylogue_model::Author::Operator,
     }
 }
 
@@ -814,6 +815,7 @@ done
             session: format!("claude-code:{id}"),
             protocol: HostProtocol::ClaudeStreamJson,
             protocol_session: None,
+            started_by: polylogue_model::Author::Operator,
         },
     )
     .unwrap();
@@ -866,6 +868,7 @@ fn records_list_every_hosted_session() {
         session: "codex:t1".into(),
         protocol: HostProtocol::CodexAppServer,
         protocol_session: Some("t1".into()),
+        started_by: polylogue_model::Author::Operator,
     };
     write_record(dir.path(), "codex-t1", &codex).unwrap();
     std::fs::write(dir.path().join("hermes-x.sock"), b"").unwrap();
@@ -873,6 +876,7 @@ fn records_list_every_hosted_session() {
         session: "hermes:x".into(),
         protocol: HostProtocol::Acp,
         protocol_session: Some("x".into()),
+        started_by: polylogue_model::Author::Unattributed,
     };
     write_record(dir.path(), "hermes-x", &hermes).unwrap();
     assert_eq!(

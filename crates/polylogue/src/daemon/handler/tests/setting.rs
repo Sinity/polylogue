@@ -51,3 +51,64 @@ fn set_key_reads_declaration_choices_without_changing_write_or_scope_policy() {
         .unwrap();
     assert!(browser.authored.is_none());
 }
+
+/// Settings that grant a power or spend are the operator's: another
+/// author's write, revision or withdrawal of one is refused with the line
+/// the operator runs, and a setting any author may write stays open.
+#[test]
+fn operator_only_settings_refuse_other_authors_with_the_operators_line() {
+    let daemon = crate::test_daemon::start("synthetic operator settings");
+    let agent = polylogue_model::authorship::Authorship {
+        author: polylogue_model::Author::Agent(Some(
+            polylogue_model::SessionId::parse("claude-code:settings-agent").unwrap(),
+        )),
+        via: polylogue_model::authorship::Channel::Mcp,
+    };
+    for (key, value) in [("browser.actions", "on"), ("embed.provider", "local")] {
+        let refused = crate::test_daemon::Call::new("set", json!({"key":key,"value":value}))
+            .authorship(agent.clone())
+            .answer(&daemon.daemon);
+        let failure = refused.failure().unwrap_or_else(|| panic!("{refused:?}"));
+        assert_eq!(failure.code.as_deref(), Some("operator_required"), "{key}");
+        assert!(
+            failure
+                .message
+                .contains(&format!("polylogue set {key} VALUE")),
+            "{key}: {}",
+            failure.message
+        );
+    }
+    crate::test_answers::ok(
+        crate::test_daemon::Call::new(
+            "set",
+            json!({"key":"drive.client_id","value":"synthetic-client"}),
+        )
+        .authorship(agent.clone())
+        .answer(&daemon.daemon),
+    );
+    // The operator's own value cannot be revised or withdrawn by the agent.
+    daemon.set("browser.actions", "on");
+    let reader = daemon.daemon.reads.reader().unwrap();
+    let current = reader
+        .setting_current("browser.actions", &daemon.config.machine)
+        .unwrap();
+    drop(reader);
+    let authored = current
+        .authored
+        .expect("the operator's setting is authored");
+    assert_eq!(authored.author, polylogue_model::Author::Operator);
+    let revision = authored.reference.to_string();
+    for step in [
+        json!({"verb":"edit","text":"{\"value\":false}"}),
+        json!({"verb":"withdraw","reason":"agent cleanup"}),
+    ] {
+        let refused =
+            crate::test_daemon::Call::new("rows", json!({"selection": revision, "steps": [step]}))
+                .authorship(agent.clone())
+                .answer(&daemon.daemon);
+        assert!(
+            format!("{refused:?}").contains("operator_required"),
+            "{refused:?}"
+        );
+    }
+}

@@ -70,7 +70,8 @@ fn acknowledged_socket_write_survives_runtime_shutdown() {
     let mut stream = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
     let request = command_surface::Request {
         operation: "set".into(),
-        arguments: serde_json::json!({"key":"browser.actions","value":"on"}),
+        // A setting any author may write; this caller is not the operator.
+        arguments: serde_json::json!({"key":"drive.client_id","value":"synthetic-client"}),
         request_id: "saved-socket-setting".into(),
         deadline: command_surface::Deadline::None,
         budget_tokens: Default::default(),
@@ -88,9 +89,11 @@ fn acknowledged_socket_write_survives_runtime_shutdown() {
         reads
             .reader()
             .unwrap()
-            .setting_value("browser.actions", "")
+            .setting_value("drive.client_id", "")
             .unwrap(),
-        Some(polylogue_model::settings::Value::Boolean(true))
+        Some(polylogue_model::settings::Value::Text(
+            "synthetic-client".into()
+        ))
     );
 }
 
@@ -262,7 +265,7 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
             .unwrap();
         let request = command_surface::Request {
             operation: "set".into(),
-            arguments: serde_json::json!({"key":"browser.actions","value":"on"}),
+            arguments: serde_json::json!({"key":"drive.client_id","value":"synthetic-client"}),
             request_id: "handed-over-setting".into(),
             deadline: command_surface::Deadline::None,
             budget_tokens: Default::default(),
@@ -300,8 +303,10 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
         let pool = polylogue_store::ReadPool::open(&Archive::at(&root)).unwrap();
         let reader = pool.reader().unwrap();
         assert_eq!(
-            reader.setting_value("browser.actions", "").unwrap(),
-            Some(polylogue_model::settings::Value::Boolean(true))
+            reader.setting_value("drive.client_id", "").unwrap(),
+            Some(polylogue_model::settings::Value::Text(
+                "synthetic-client".into()
+            ))
         );
         assert!(
             reader
@@ -611,7 +616,7 @@ fn stalled_client_releases_reader_and_wal_stops_growing() {
         &mut writer,
         &request_line(
             "set",
-            serde_json::json!({"key": "browser.actions", "value": "on"}),
+            serde_json::json!({"key": "drive.client_id", "value": "synthetic-client"}),
             "write-during-stall",
         ),
     ));

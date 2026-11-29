@@ -64,6 +64,9 @@ pub(crate) struct Record {
     /// The protocol's own session or thread ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_session: Option<String>,
+    /// The author who started the session here, who may allow its requests
+    /// beside the operator.
+    pub started_by: polylogue_model::Author,
 }
 
 /// The record file of a host key.
@@ -1032,13 +1035,16 @@ impl HostedStdio {
         cwd: &Path,
         spool: &Path,
         text: &str,
+        started_by: &polylogue_model::Author,
     ) -> std::io::Result<(Self, SessionId)> {
         let key = format!("{harness}-{}", uuid::Uuid::now_v7());
         let socket = socket_path(dir, &key);
         let claude_id =
             (protocol == HostProtocol::ClaudeStreamJson).then(|| uuid::Uuid::new_v4().to_string());
         let (host, stream) = spawn_host(harness, &socket, cwd, spool, claude_id.as_deref())?;
-        let started = Self::begin(harness, protocol, dir, &key, cwd, claude_id, stream, text);
+        let started = Self::begin(
+            harness, protocol, dir, &key, cwd, claude_id, stream, text, started_by,
+        );
         if started.is_err() {
             // A host that never became a session would hold its agent
             // with nobody to reattach to it.
@@ -1060,6 +1066,7 @@ impl HostedStdio {
         claude_id: Option<String>,
         stream: UnixStream,
         text: &str,
+        started_by: &polylogue_model::Author,
     ) -> std::io::Result<(Self, SessionId)> {
         let (hosted, _) = Self::connected(stream, protocol, String::new())?;
         let native = match protocol {
@@ -1088,6 +1095,7 @@ impl HostedStdio {
                 session: session.to_string(),
                 protocol,
                 protocol_session: (protocol == HostProtocol::Acp).then_some(native),
+                started_by: started_by.clone(),
             },
         )?;
         hosted.state.0.locked().first_prompt = true;

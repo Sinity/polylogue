@@ -289,13 +289,14 @@ impl TestDaemon {
         }
     }
 
-    /// Sets an archive setting through the daemon.
+    /// Sets an archive setting through the daemon, as the operator (some
+    /// keys are his alone).
     pub(crate) fn set(&self, key: &str, value: &str) {
-        crate::test_answers::ok(call(
-            &self.daemon,
-            "set",
-            serde_json::json!({ "key": key, "value": value }),
-        ));
+        crate::test_answers::ok(
+            Call::new("set", serde_json::json!({ "key": key, "value": value }))
+                .as_operator()
+                .answer(&self.daemon),
+        );
     }
 }
 
@@ -380,6 +381,11 @@ impl Call {
     ) -> Self {
         self.caller.authorship = authorship;
         self
+    }
+    /// Sent by the operator: the author the daemon computes for a command
+    /// line with a controlling terminal and no harness identity.
+    pub(crate) fn as_operator(self) -> Self {
+        self.authorship(operator())
     }
     /// The moment the request is accepted, in place of the daemon's clock.
     pub(crate) fn at(mut self, at: polylogue_model::Timestamp) -> Self {
@@ -521,4 +527,18 @@ impl CallParts {
             query: &self.query,
         }
     }
+}
+
+/// The operator's authorship, as the daemon's own rule gives it: a command
+/// line process with a controlling terminal and no harness identity.
+pub(crate) fn operator() -> polylogue_model::authorship::Authorship {
+    let evidence = command_surface::CallerEvidence {
+        controlling_terminal: true,
+        process_identified: true,
+        ..Default::default()
+    };
+    let authorship: polylogue_model::authorship::Authorship =
+        command_surface::author_of(&evidence, command_surface::Via::Cli, None).into();
+    assert_eq!(authorship.author, polylogue_model::Author::Operator);
+    authorship
 }

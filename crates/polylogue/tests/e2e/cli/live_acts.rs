@@ -182,10 +182,8 @@ done
     );
     assert_eq!(started.status.code(), Some(0), "{started:?}");
     assert_eq!(json(&started)["session"], "gemini-cli:morrow");
-    let answer = cli(
-        &env,
-        &["--json", "session:gemini-cli:morrow", "answer", "allow"],
-    );
+    // Allowing is the operator's (or the starter's, here a script).
+    let answer = env.operator_output(&["--json", "session:gemini-cli:morrow", "answer", "allow"]);
     assert_eq!(answer.status.code(), Some(0), "{answer:?}");
     let value = json(&answer);
     let row = &step(&value)[0];
@@ -309,10 +307,8 @@ done
         step(&json(&out))["reached"][0]["deliveries"][0].clone()
     };
     let release_prompt = || {
-        let result = cli(
-            &env,
-            &["--json", "session:gemini-cli:morrow", "answer", "allow"],
-        );
+        let result =
+            env.operator_output(&["--json", "session:gemini-cli:morrow", "answer", "allow"]);
         assert_eq!(result.status.code(), Some(0), "{result:?}");
     };
     let log = root.path().join("prompts.jsonl");

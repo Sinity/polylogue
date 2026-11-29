@@ -469,7 +469,11 @@ impl Acts {
 
     /// Takes a hosted Codex thread in, recording it for reattachment; its
     /// thread names the session.
-    pub(crate) fn host_codex(&self, hosted: HostedCodex) -> std::io::Result<SessionId> {
+    pub(crate) fn host_codex(
+        &self,
+        hosted: HostedCodex,
+        started_by: &polylogue_model::Author,
+    ) -> std::io::Result<SessionId> {
         let session = SessionId::parse(&format!("codex:{}", hosted.thread()))
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         crate::hosting::write_record(
@@ -479,6 +483,7 @@ impl Acts {
                 session: session.to_string(),
                 protocol: polylogue_model::live::channel::HostProtocol::CodexAppServer,
                 protocol_session: Some(hosted.thread().to_owned()),
+                started_by: started_by.clone(),
             },
         )?;
         self.hold(&session, Hosted::Codex(hosted));
@@ -614,6 +619,15 @@ impl Acts {
             .keys()
             .filter_map(|k| SessionId::parse(k).ok())
             .collect()
+    }
+
+    /// Who started the hosted session `session` here, from its record.
+    pub(crate) fn host_starter(&self, session: &SessionId) -> Option<polylogue_model::Author> {
+        crate::hosting::records(&self.hosts)
+            .into_iter()
+            .flatten()
+            .find(|(_, record)| record.session == session.to_string())
+            .map(|(_, record)| record.started_by)
     }
 
     /// Lets go of a session that ended: its connection and its record.

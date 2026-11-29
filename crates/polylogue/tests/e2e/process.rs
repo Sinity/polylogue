@@ -70,6 +70,31 @@ impl Fixture {
             .arg(self.sandbox.deployment());
         command
     }
+    /// The CLI run as the operator: on a terminal of its own (standard input
+    /// on a new pseudo-terminal that `setsid --ctty` makes its controlling
+    /// terminal) and with no harness identity, which the daemon's evidence
+    /// rules take as the operator. Standard output and error are captured.
+    pub(crate) fn operator_output(&self, args: &[&str]) -> std::process::Output {
+        use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+        let master = openpt(flags).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let terminal = std::fs::File::from(ioctl_tiocgptpeer(&master, flags).unwrap());
+        let mut command = std::process::Command::new("setsid");
+        self.environment(&mut command);
+        command
+            .args(["--ctty", "--wait"])
+            .arg(crate::BIN)
+            .arg("--archive")
+            .arg(&self.archive)
+            .arg("--config")
+            .arg(self.sandbox.deployment())
+            .args(args)
+            .stdin(terminal)
+            .output()
+            .unwrap()
+    }
     /// Chrome's native-host argument occupies argv[1]. Its explicit fixture
     /// deployment is selected through isolated XDG_CONFIG_HOME instead.
     pub(crate) fn native_command(&self) -> std::process::Command {

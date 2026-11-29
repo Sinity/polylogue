@@ -13,7 +13,7 @@ fn after_queued_writes(d: &test_daemon::TestDaemon) {
     crate::test_answers::ok(
         crate::test_daemon::Call::new(
             "set",
-            serde_json::json!({"key":"browser.actions","value":"on"}),
+            serde_json::json!({"key":"drive.client_id","value":"synthetic-client"}),
         )
         .answer(&d.daemon),
     );
@@ -222,7 +222,7 @@ fn hold_writer(
         crate::test_answers::ok(
             crate::test_daemon::Call::new(
                 "set",
-                serde_json::json!({"key":"browser.actions","value":"on"}),
+                serde_json::json!({"key":"drive.client_id","value":"synthetic-client"}),
             )
             .id(id)
             .answer(&daemon),
@@ -680,8 +680,8 @@ fn a_receipt_sent_while_the_writer_is_busy_is_committed_by_the_stop_and_read_by_
     let repeated = invocation.request(
         "busy-delivery-fill".into(),
         UserWrite::SetSetting {
-            key: "browser.actions".into(),
-            value: "on".into(),
+            key: "drive.client_id".into(),
+            value: "synthetic-client".into(),
             machine: None,
         },
     );

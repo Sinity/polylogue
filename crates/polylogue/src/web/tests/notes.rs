@@ -544,7 +544,9 @@ fn semantic_and_mixed_annotation_use_the_public_query_population() {
             ("embed.model", "notes-test"),
             ("embed.endpoint", endpoint.as_str()),
         ] {
-            command(&f, "set", key, json!({"key":key,"value":value})).await;
+            // These keys are the operator's to set; he sets them, not this
+            // connectionless HTTP request.
+            f.daemon.set(key, value);
         }
         {
             let reader = f.daemon.daemon.reads.reader().unwrap();

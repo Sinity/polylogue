@@ -25,6 +25,10 @@ struct Snapshot {
     files: Result<polylogue_store::read::FileCounts, String>,
     side_files: Result<Vec<polylogue_store::read::SideFiles>, String>,
     origins: Result<Vec<polylogue_store::read::OriginSessions>, String>,
+    /// The Drive collector has no token: AI Studio through Drive is not
+    /// collected until the operator authorizes it. Read with the snapshot,
+    /// not on each status request.
+    drive_unauthorized: bool,
 }
 
 impl Snapshot {
@@ -54,6 +58,9 @@ impl Snapshot {
             files: reader.file_counts(&contracts).map_err(text),
             side_files: reader.side_files().map_err(text),
             origins: reader.origin_sessions().map_err(text),
+            drive_unauthorized: polylogue_sources::ai_studio::drive::needs_authorization(
+                &d.state_dir,
+            ),
             missing,
         }
     }
@@ -336,7 +343,14 @@ fn compose(
             && snapshot.commits_read >= d.writes.commits_made();
     }
     status.missing = missing;
-    capture_note(d, finish(status, whole_log, details, problems))
+    let mut answer = finish(status, whole_log, details, problems);
+    if snapshot.is_some_and(|snapshot| snapshot.drive_unauthorized) {
+        answer.envelope.notes.push(
+            "AI Studio through Drive is not authorized; run `polylogue install drive` to collect it"
+                .into(),
+        );
+    }
+    answer
 }
 
 /// The archive's figures, files, sessions and notices from the snapshot.
@@ -580,16 +594,6 @@ fn loop_status(d: &Daemon, details: bool) -> polylogue_engine::LoopStatus {
         status.last_pass.archive_write = Default::default();
     }
     status
-}
-
-fn capture_note(
-    d: &Daemon,
-    mut answer: command_surface::Answer<crate::protocol::status::Answer>,
-) -> command_surface::Answer<crate::protocol::status::Answer> {
-    if polylogue_sources::ai_studio::drive::needs_authorization(&d.state_dir) {
-        answer.envelope.notes.push("AI Studio through Drive is not authorized; run `polylogue install drive` to collect it".into());
-    }
-    answer
 }
 
 fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {
