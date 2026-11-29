@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 mod ai;
 mod record;
 pub use record::{
-    Material, Product, ProductWrite, Reading, SourceLocation, SourceRecord, ToolCall, parse,
+    Material, ParseSource, Product, ProductWrite, SourceLocation, SourceRecord, ToolCall, parse,
 };
 
 /// Decode a confirmed event whose kind definition is the one Polylogue declares.
@@ -320,7 +320,7 @@ pub fn decode(event_kind: &sinex_model::KindRef, payload: Value) -> Result<Produ
     }
     let event_type = event_kind.name.as_str();
     if source_kind(event_type) {
-        let reading: Reading = serde_json::from_value(payload["source"].clone())?;
+        let reading: ParseSource = serde_json::from_value(payload["source"].clone())?;
         let record: SourceRecord = serde_json::from_value(payload["interpretation"].clone())?;
         if reading.chain < 1
             || reading.input.id.is_empty()
@@ -648,16 +648,16 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
                         11
                     } else {
                         match *product {
-                            "message" => 12,
+                            "message" => 13,
                             "request" | "restored_request" => 13,
-                            "session" | "parse_progress" => 9,
-                            "link" => 10,
+                            "session" | "parse_progress" => 10,
+                            "link" => 11,
                             "input" => 9,
-                            "document" => 9,
-                            "event" | "background" | "repository" => 8,
-                            "fragment" => 6,
+                            "document" => 10,
+                            "event" | "background" | "repository" => 9,
+                            "fragment" => 7,
                             "query_run" => 13,
-                            "tool_call" | "prefix_copy" | "prefix_member" => 4,
+                            "tool_call" | "prefix_copy" | "prefix_member" => 5,
                             "query" => 4,
                             "query_run_outcome" => 2,
                             "coverage" => 4,

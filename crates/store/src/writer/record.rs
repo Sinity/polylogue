@@ -19,7 +19,7 @@ pub struct WriterRecord {
     pub transactions: u64,
     /// Messages the transactions stated.
     pub messages: u64,
-    /// Messages composed into shown rows on the writer thread. Until
+    /// Messages composed into session rows on the writer thread. Until
     /// composition moves to the parse workers (WRITE-PATH step 5) that is
     /// every composed message.
     pub composed_messages: u64,
@@ -33,7 +33,7 @@ pub struct WriterRecord {
     pub pages_written: u64,
     /// Time writing the chains' parse rows.
     pub parse_rows: Duration,
-    /// Time composing shown rows, pairing calls and marking summaries due.
+    /// Time composing session rows, pairing calls and marking summaries due.
     pub compose: Duration,
     /// Time committing.
     pub commit: Duration,
@@ -106,7 +106,7 @@ pub(super) struct TransactionMeter {
 }
 
 impl TransactionMeter {
-    /// Starts measuring; the connection's page write counter starts again.
+    /// Starts measuring; the connection's page commit number starts again.
     pub(super) fn start(conn: &Connection) -> Self {
         let _ = cache_writes(conn, true);
         Self {

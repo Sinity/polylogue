@@ -80,7 +80,7 @@ fn every_restore_order_keeps_the_newest_purchase_and_strict_repeat_writes_nothin
             v.restore(&batch)
                 .unwrap()
                 .iter()
-                .all(|r| !matches!(r, Restored::Refused(_)))
+                .all(|r| !matches!(r, VectorRestoreOutcome::Refused(_)))
         );
         assert_eq!(
             state(&v).rows,
@@ -95,7 +95,7 @@ fn every_restore_order_keeps_the_newest_purchase_and_strict_repeat_writes_nothin
         assert_eq!(
             v.restore(&[versions[2].clone(), versions[0].clone()])
                 .unwrap(),
-            vec![Restored::Present; 2]
+            vec![VectorRestoreOutcome::Present; 2]
         );
         assert_eq!(state(&v), before, "order={order:?}");
         assert_eq!(
@@ -114,13 +114,13 @@ fn paid_time_only_changes_are_written_and_ambiguous_or_dimension_conflicts_are_r
     let original = paid(1, 10, &[1., 0.]);
     assert_eq!(
         v.restore(std::slice::from_ref(&original)).unwrap(),
-        vec![Restored::Stored]
+        vec![VectorRestoreOutcome::Stored]
     );
     let before = state(&v);
     let newer = paid(1, 20, &[1., 0.]);
     assert_eq!(
         v.restore(std::slice::from_ref(&newer)).unwrap(),
-        vec![Restored::Stored]
+        vec![VectorRestoreOutcome::Stored]
     );
     let after = state(&v);
     assert_eq!(
@@ -149,7 +149,7 @@ fn paid_time_only_changes_are_written_and_ambiguous_or_dimension_conflicts_are_r
     ] {
         assert_eq!(
             v.restore(&[invalid]).unwrap(),
-            vec![Restored::Refused(reason.into())]
+            vec![VectorRestoreOutcome::Refused(reason.into())]
         );
         assert_eq!(state(&v), after);
     }
@@ -157,7 +157,7 @@ fn paid_time_only_changes_are_written_and_ambiguous_or_dimension_conflicts_are_r
     overflow.dims = i64::MAX;
     assert_eq!(
         v.restore(&[overflow]).unwrap(),
-        vec![Restored::Refused(
+        vec![VectorRestoreOutcome::Refused(
             "it holds 8 bytes, not 9223372036854775807 four-byte values".into()
         )]
     );
@@ -167,7 +167,7 @@ fn paid_time_only_changes_are_written_and_ambiguous_or_dimension_conflicts_are_r
     model.model = "synthetic/model/3/document/unit".into();
     assert_eq!(
         v.restore(&[chunk, model]).unwrap(),
-        vec![Restored::Stored; 2]
+        vec![VectorRestoreOutcome::Stored; 2]
     );
     let addressed: Vec<(i64, i64, String, Vec<u8>, i64)> = v
         .conn
@@ -215,7 +215,7 @@ fn mixed_restore_uses_row_revisions_and_refreshes_replacements_in_the_same_snaps
             paid(2, 30, &[1., 0.]),
         ])
         .unwrap(),
-        vec![Restored::Stored; 3]
+        vec![VectorRestoreOutcome::Stored; 3]
     );
     let after = state(&v);
     assert_eq!(

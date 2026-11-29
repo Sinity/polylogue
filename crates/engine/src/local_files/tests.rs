@@ -101,7 +101,7 @@ fn reopen_observes_local_references_after_raw_commit_before_parse() {
         std::fs::write(&path,format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"interrupted-native\"}}}}\n{row}\n")).unwrap();
         {
             let (mut e, _lock) = engine(&w, 64);
-            let found = crate::collect::Found {
+            let found = crate::collect::FoundFile {
                 path: path.clone(),
                 origin: polylogue_sources::origin::by_name("codex").unwrap(),
             };
@@ -159,7 +159,7 @@ fn a_loop_without_sources_reads_no_referenced_file() {
     .unwrap();
     {
         let (mut e, _lock) = engine(&w, 64);
-        let found = crate::collect::Found {
+        let found = crate::collect::FoundFile {
             path: path.clone(),
             origin: polylogue_sources::origin::by_name("codex").unwrap(),
         };

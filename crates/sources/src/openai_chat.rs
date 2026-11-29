@@ -120,7 +120,7 @@ impl ExportParser for OpenAiChat {
         &mut self,
         length: u64,
         _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::Step>, String> {
+    ) -> Result<Option<crate::parse::ParseStep>, String> {
         let (fallback, doc) = self
             .state
             .metadata
@@ -129,7 +129,7 @@ impl ExportParser for OpenAiChat {
         let mut output = Output::default();
         let mut records = Records::default();
         self.start_session(&doc, &fallback, &mut Sink::new(&mut output, &mut records));
-        Ok(Some(crate::parse::Step {
+        Ok(Some(crate::parse::ParseStep {
             output,
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,

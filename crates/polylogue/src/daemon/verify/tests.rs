@@ -22,8 +22,14 @@ fn verify_through_the_daemon_checks_the_archive_and_writes_a_new_manifest() {
     )
     .unwrap();
     assert!(!policy.changes_archive);
-    assert_eq!(policy.bound, crate::daemon::handler::Bound::CallerOnly);
-    assert_eq!(policy.lane, crate::daemon::handler::Lane::Background);
+    assert_eq!(
+        policy.bound,
+        crate::daemon::handler::ReadTimeLimit::CallerOnly
+    );
+    assert_eq!(
+        policy.lane,
+        crate::daemon::handler::ConnectionClass::Background
+    );
     assert_eq!(crate::client::connection_deadline(&request, None), None);
     let socket = daemon.daemon.address().socket;
     let answer = crate::client::call(&socket, &request).unwrap();

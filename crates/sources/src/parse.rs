@@ -44,7 +44,7 @@ pub trait Parser {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Step {
+pub struct ParseStep {
     pub output: Output,
     pub counts: RecordCounts,
     /// Bytes of the input the step covered; the next step starts there.
@@ -86,7 +86,7 @@ pub fn run<P: Parser>(
     parser_state: &mut P::ParserState,
     bytes: &[u8],
     base: u64,
-) -> Result<Step, ParseError> {
+) -> Result<ParseStep, ParseError> {
     run_to(parser, parser_state, bytes, base, false)
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn run_to<P: Parser>(
     bytes: &[u8],
     base: u64,
     finished: bool,
-) -> Result<Step, ParseError> {
+) -> Result<ParseStep, ParseError> {
     let (records, consumed) = lines::lines(bytes, base, finished);
     let mut output = Output::default();
     let mut sink = Records::lines(records.len() as u64);
@@ -128,7 +128,7 @@ pub(crate) fn run_to<P: Parser>(
     }
     parser.flush(parser_state, &mut output);
     let counts = sink.finish()?;
-    Ok(Step {
+    Ok(ParseStep {
         output,
         counts,
         consumed: consumed as u64,
@@ -140,24 +140,24 @@ pub(crate) fn run_to<P: Parser>(
 /// A parser with its parser state stored as JSON, so the engine can drive any
 /// origin without knowing its parser state type.
 /// `finished` says the bytes reach the end of an input that will not grow.
-pub trait StepParser: Send {
+pub trait IncrementalParser: Send {
     fn step(
         &self,
         parser_state: Option<&Json>,
         bytes: &[u8],
         base: u64,
         finished: bool,
-    ) -> Result<(Step, Json), ParseError>;
+    ) -> Result<(ParseStep, Json), ParseError>;
 }
 
-impl<P: Parser + Send> StepParser for P {
+impl<P: Parser + Send> IncrementalParser for P {
     fn step(
         &self,
         parser_state: Option<&Json>,
         bytes: &[u8],
         base: u64,
         finished: bool,
-    ) -> Result<(Step, Json), ParseError> {
+    ) -> Result<(ParseStep, Json), ParseError> {
         let mut state = match parser_state {
             Some(c) => P::ParserState::deserialize(c).map_err(ParseError::ParserState)?,
             None => P::ParserState::default(),
@@ -181,7 +181,7 @@ pub trait DocumentParser {
 pub fn run_document<D: DocumentParser + ?Sized>(
     parser: &D,
     bytes: &[u8],
-) -> Result<Step, ParseError> {
+) -> Result<ParseStep, ParseError> {
     let mut output = Output::default();
     let mut sink = Records::default();
     parser.document(
@@ -202,7 +202,7 @@ pub fn run_document<D: DocumentParser + ?Sized>(
         event.range.get_or_insert((0, bytes.len() as u64));
     }
     let counts = sink.finish()?;
-    Ok(Step {
+    Ok(ParseStep {
         output,
         counts,
         consumed: bytes.len() as u64,
@@ -217,7 +217,7 @@ pub fn run_document<D: DocumentParser + ?Sized>(
 pub enum Parse {
     /// One record per line; appends are parsed from where the last step
     /// stopped.
-    Lines(Box<dyn StepParser>),
+    Lines(Box<dyn IncrementalParser>),
     /// Stored export records, externally ordered and delivered one at a time.
     Export(Box<dyn crate::export::ExportParser>),
     /// One document (or archive) read whole: an export, a capture the
@@ -251,7 +251,7 @@ impl Parse {
         parser_state: Option<&Json>,
         bytes: &[u8],
         base: u64,
-    ) -> Result<(Step, Json), ParseError> {
+    ) -> Result<(ParseStep, Json), ParseError> {
         self.step_to(parser_state, bytes, base, false)
     }
 
@@ -263,7 +263,7 @@ impl Parse {
         bytes: &[u8],
         base: u64,
         finished: bool,
-    ) -> Result<(Step, Json), ParseError> {
+    ) -> Result<(ParseStep, Json), ParseError> {
         match self {
             Parse::Export(_) => Err(ParseError::Export),
             Parse::Lines(p) => p.step(parser_state, bytes, base, finished),
@@ -294,7 +294,7 @@ impl Parse {
         bytes: &[u8],
         base: u64,
         finished: bool,
-    ) -> Result<(Vec<Step>, Json), ParseError> {
+    ) -> Result<(Vec<ParseStep>, Json), ParseError> {
         match self {
             Parse::CaptureLog(parser) => {
                 Ok((capture_steps(&**parser, bytes, base, finished)?, Json::Null))
@@ -316,7 +316,7 @@ fn capture_steps(
     bytes: &[u8],
     base: u64,
     finished: bool,
-) -> Result<Vec<Step>, ParseError> {
+) -> Result<Vec<ParseStep>, ParseError> {
     use polylogue_model::capture_log::{HEADER_LEN, Header, MAGIC};
     let mut position = 0usize;
     if base == 0 {
@@ -339,7 +339,7 @@ fn capture_steps(
         }
     }
     let mut steps = Vec::new();
-    let start_of = |steps: &Vec<Step>, header_start: usize| {
+    let start_of = |steps: &Vec<ParseStep>, header_start: usize| {
         if base == 0 && steps.is_empty() {
             0
         } else {
@@ -393,13 +393,13 @@ fn capture_steps(
 
 /// A step over capture-log bytes that hold no readable capture: one record,
 /// counted unreadable with its reason, and no rows.
-fn unreadable_capture(reason: &str, start: u64, end: usize) -> Result<Step, ParseError> {
+fn unreadable_capture(reason: &str, start: u64, end: usize) -> Result<ParseStep, ParseError> {
     let mut records = Records::default();
     records.record(
         "capture",
         &RecordOutcome::unreadable(format!("invalid capture log: {reason}")),
     );
-    Ok(Step {
+    Ok(ParseStep {
         output: Output::default(),
         counts: records.finish()?,
         consumed: end as u64,
@@ -408,7 +408,7 @@ fn unreadable_capture(reason: &str, start: u64, end: usize) -> Result<Step, Pars
     })
 }
 
-fn mark_whole_capture(step: &mut Step, start: u64, end: u64) {
+fn mark_whole_capture(step: &mut ParseStep, start: u64, end: u64) {
     for row in &mut step.output.messages {
         row.offset = start;
         row.end = end;
@@ -423,8 +423,8 @@ fn mark_whole_capture(step: &mut Step, start: u64, end: u64) {
     step.repeats_whole_conversations = true;
 }
 
-fn empty_steps() -> Result<Vec<Step>, ParseError> {
-    Ok(vec![Step {
+fn empty_steps() -> Result<Vec<ParseStep>, ParseError> {
+    Ok(vec![ParseStep {
         output: Output::default(),
         counts: RecordCounts::default(),
         consumed: 0,

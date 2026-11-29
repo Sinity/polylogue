@@ -25,7 +25,7 @@ pub(super) fn cases() -> Vec<(String, PathBuf)> {
     cases
 }
 
-pub(super) fn parse_case(origin: &str, dir: &Path) -> Result<polylogue_sources::Step, String> {
+pub(super) fn parse_case(origin: &str, dir: &Path) -> Result<polylogue_sources::ParseStep, String> {
     let spec = by_name(origin).ok_or_else(|| format!("unknown origin {origin}"))?;
     let path = fs::read_to_string(dir.join("path")).map_err(|e| format!("path: {e}"))?;
     let path = Path::new(path.trim());

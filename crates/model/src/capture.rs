@@ -4,20 +4,20 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Coverage {
+pub struct FileWalk {
     pub version: u8,
     pub machine: String,
     pub observed_at: Timestamp,
-    pub roots: Vec<RootCoverage>,
+    pub roots: Vec<RootFileCounts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RootCoverage {
+pub struct RootFileCounts {
     /// Native path bytes; displays are derived without replacing invalid bytes.
     pub path_bytes: Vec<u8>,
     pub status: Accessibility,
-    pub entries: Vec<Entry>,
+    pub entries: Vec<PatternFileCount>,
     pub unavailable_paths: Vec<Vec<u8>>,
 }
 
@@ -45,7 +45,7 @@ pub enum Classification {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Entry {
+pub struct PatternFileCount {
     pub class: Classification,
     pub pattern: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,7 +55,7 @@ pub struct Entry {
     pub newest_mtime_ms: Option<u64>,
 }
 
-impl Coverage {
+impl FileWalk {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.version != 1 {
             return Err("unsupported coverage version");

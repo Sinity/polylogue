@@ -7,11 +7,11 @@ use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::acts;
-use crate::protocol::acts::{Acted, Reached, SendReport, SkipReason, Skipped};
+use crate::protocol::acts::{ActReply, SendReport, SendTarget, SkipReason, SkippedSession};
 use crate::protocol::line::StepAnswer;
 use crate::protocol::steps::{AnswerStep, InterruptStep, SendStep};
 use command_surface::{Answer as Answered, Envelope, Outcome};
-use polylogue_model::live::channel::{Act, Channel, channel};
+use polylogue_model::live::channel::{Channel, SessionAct, channel};
 use polylogue_model::{Reason, Reference, SessionId};
 
 #[cfg(test)]
@@ -63,7 +63,7 @@ impl Verb for Send {
                     ));
                 }
                 let delivery =
-                    would_reach(call, &session, Act::Send { live: several }, several, |_, way| {
+                    would_reach(call, &session, SessionAct::Send { live: several }, several, |_, way| {
                         channel_words(way).to_owned()
                     })?;
                 Ok(format!(
@@ -91,7 +91,7 @@ fn channel_words(way: Channel) -> &'static str {
 fn would_reach(
     call: &Call<'_>,
     session: &SessionId,
-    act: Act,
+    act: SessionAct,
     only_running: bool,
     describe: impl FnOnce(&polylogue_model::live::LiveFacts, Channel) -> String,
 ) -> Result<String, Failure> {
@@ -149,7 +149,7 @@ fn send(
             .ok()
             .filter(|session| acts::web_chat::conversation(session).is_some());
         let reached = if let Some(session) = web_chat {
-            acts::web_chat::send(one, &session, &step.text, &step.attach)?.map(Reached::WebChat)
+            acts::web_chat::send(one, &session, &step.text, &step.attach)?.map(SendTarget::WebChat)
         } else {
             if !step.attach.is_empty() {
                 return Err(crate::protocol::not_built(
@@ -173,7 +173,7 @@ fn send(
                     None => Some(SkipReason::SessionMissing),
                 };
                 if let Some(reason) = reason {
-                    report.skipped.push(Skipped {
+                    report.skipped.push(SkippedSession {
                         session: target.clone(),
                         reason,
                         line: format!(
@@ -194,7 +194,7 @@ fn send(
                 several,
                 step.about.clone(),
             )?
-            .map(Reached::Session)
+            .map(SendTarget::Session)
         };
         report
             .reached
@@ -205,8 +205,8 @@ fn send(
         .reached
         .iter()
         .filter_map(|reached| match reached {
-            Reached::Session(sent) => Some(&sent.deliveries),
-            Reached::WebChat(_) => None,
+            SendTarget::Session(sent) => Some(&sent.deliveries),
+            SendTarget::WebChat(_) => None,
         })
         .flatten()
         .filter(|delivery| matches!(delivery.outcome, ActOutcome::NotSent | ActOutcome::Unknown));
@@ -260,7 +260,7 @@ impl Verb for Answer {
                     &step.value,
                     step.reason.clone(),
                 )?
-                .map(Acted::WebChat));
+                .map(ActReply::WebChat));
             }
             Ok(acts::answer(
                 call.daemon,
@@ -271,7 +271,7 @@ impl Verb for Answer {
                 step.reason.clone(),
                 step.standing,
             )?
-            .map(Acted::Answered))
+            .map(ActReply::Answered))
         })
     }
     fn would(step: &AnswerStep, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
@@ -285,7 +285,7 @@ impl Verb for Answer {
                         step.value
                     ));
                 }
-                let result = would_reach(call, session, Act::Answer, false, |facts, way| {
+                let result = would_reach(call, session, SessionAct::Answer, false, |facts, way| {
                     let waiting = call.daemon.acts.host_request(session).is_some()
                         || facts.pending_request.is_some();
                     match way {
@@ -323,7 +323,7 @@ impl Verb for Interrupt {
         each_session(Self::NAME, selection, call, |session, call| {
             Ok(
                 acts::interrupt(call.daemon, call.invocation, call.request_id, &session)?
-                    .map(Acted::Interrupted),
+                    .map(ActReply::Interrupted),
             )
         })
     }
@@ -331,7 +331,7 @@ impl Verb for Interrupt {
         sessions("interrupt", selection)?
             .iter()
             .map(|session| {
-                let result = would_reach(call, session, Act::Interrupt, false, |_, way| {
+                let result = would_reach(call, session, SessionAct::Interrupt, false, |_, way| {
                     channel_words(way).to_owned()
                 })?;
                 Ok(format!("would interrupt {session}: {result}"))
@@ -356,7 +356,7 @@ fn each_session(
     verb: &str,
     selection: &Selection,
     call: &Call<'_>,
-    one: impl Fn(SessionId, &Call<'_>) -> Result<Answered<Acted>, Failure>,
+    one: impl Fn(SessionId, &Call<'_>) -> Result<Answered<ActReply>, Failure>,
 ) -> Result<StepDone, Failure> {
     let mut acted = Vec::new();
     let mut envelope = Envelope::default();

@@ -4,14 +4,14 @@ use super::*;
 fn interval_union_keeps_unknown_distinct_from_zero_and_merges_overlaps() {
     let conn = Connection::open_in_memory().unwrap();
     register(&conn).unwrap();
-    let union: f64 = conn.query_row("WITH intervals(a,b) AS (VALUES (1.,4.),(3.,6.),(5.,5.),(NULL,100.),(9.5,11.)) SELECT pl_covered(a,b) FROM intervals", [], |row|row.get(0)).unwrap();
+    let union: f64 = conn.query_row("WITH intervals(a,b) AS (VALUES (1.,4.),(3.,6.),(5.,5.),(NULL,100.),(9.5,11.)) SELECT pl_union_length(a,b) FROM intervals", [], |row|row.get(0)).unwrap();
     assert_eq!(union, 6.5);
     let unknown: Option<f64> = conn
-        .query_row("SELECT pl_covered(NULL,3)", [], |row| row.get(0))
+        .query_row("SELECT pl_union_length(NULL,3)", [], |row| row.get(0))
         .unwrap();
     assert_eq!(unknown, None);
     let zero: f64 = conn
-        .query_row("SELECT pl_covered(3,2)", [], |row| row.get(0))
+        .query_row("SELECT pl_union_length(3,2)", [], |row| row.get(0))
         .unwrap();
     assert_eq!(zero, 0.);
 }
@@ -64,7 +64,7 @@ fn finite_extreme_pairs_do_not_overflow_dimensionless_correlation() {
 fn finite_interval_union_does_not_overflow_an_intermediate_sum() {
     let conn = Connection::open_in_memory().unwrap();
     register(&conn).unwrap();
-    let covered: f64 = conn.query_row("WITH intervals(a,b) AS (VALUES (-1e308,0.),(9e307,1e308)) SELECT pl_covered(a,b) FROM intervals", [], |row| row.get(0)).unwrap();
+    let covered: f64 = conn.query_row("WITH intervals(a,b) AS (VALUES (-1e308,0.),(9e307,1e308)) SELECT pl_union_length(a,b) FROM intervals", [], |row| row.get(0)).unwrap();
     assert!((covered / 1e308 - 1.1).abs() < 1e-12);
 }
 
@@ -157,26 +157,26 @@ fn kept_time_and_row_identity_need_captured_scalars() {
     register(&conn).unwrap();
     let timestamp: i64 = conn
         .query_row(
-            "SELECT pl_kept_time('1970-01-01T00:00:01.125Z')",
+            "SELECT pl_saved_time('1970-01-01T00:00:01.125Z')",
             [],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(timestamp, 1125);
     let missing: Option<i64> = conn
-        .query_row("SELECT pl_kept_time(NULL)", [], |row| row.get(0))
+        .query_row("SELECT pl_saved_time(NULL)", [], |row| row.get(0))
         .unwrap();
     assert_eq!(missing, None);
     assert!(
         conn.query_row(
-            "SELECT pl_kept_time('1970-01-01T00:00:01.000000001Z')",
+            "SELECT pl_saved_time('1970-01-01T00:00:01.000000001Z')",
             [],
             |row| row.get::<_, i64>(0)
         )
         .is_err()
     );
     let opaque: String = conn
-        .query_row(r#"SELECT pl_kept_identity('["001"]',0,1)"#, [], |row| {
+        .query_row(r#"SELECT pl_saved_identity('["001"]',0,1)"#, [], |row| {
             row.get(0)
         })
         .unwrap();
@@ -184,7 +184,7 @@ fn kept_time_and_row_identity_need_captured_scalars() {
     for (index, count) in [(-1, 1), (0, -1), (1, 1)] {
         assert!(
             conn.query_row(
-                "SELECT pl_kept_identity('[1]',?1,?2)",
+                "SELECT pl_saved_identity('[1]',?1,?2)",
                 [index, count],
                 |row| row.get::<_, i64>(0)
             )
@@ -193,7 +193,7 @@ fn kept_time_and_row_identity_need_captured_scalars() {
     }
     for value in ["null", "[]", "[null]", "[{}]", "[9223372036854775808]"] {
         assert!(
-            conn.query_row("SELECT pl_kept_identity(?1,0,1)", [value], |row| row
+            conn.query_row("SELECT pl_saved_identity(?1,0,1)", [value], |row| row
                 .get::<_, String>(0))
                 .is_err(),
             "{value}"
@@ -212,16 +212,16 @@ fn money_stays_integer_nano_usd_and_kept_dollars_read_back_exactly() {
     assert_eq!(one("SELECT pl_money(NULL)").unwrap(), None);
     assert!(one("SELECT pl_money(9223372036854775807 + 1)").is_err());
     assert_eq!(
-        one("SELECT pl_kept_money('12345678.123456789')").unwrap(),
+        one("SELECT pl_saved_money('12345678.123456789')").unwrap(),
         Some(12_345_678_123_456_789)
     );
     assert_eq!(
-        one("SELECT pl_kept_money('0.30000000000000004')").unwrap(),
+        one("SELECT pl_saved_money('0.30000000000000004')").unwrap(),
         Some(300_000_000)
     );
-    assert_eq!(one("SELECT pl_kept_money('null')").unwrap(), None);
-    assert_eq!(one("SELECT pl_kept_money(NULL)").unwrap(), None);
-    assert!(one("SELECT pl_kept_money('1e300')").is_err());
+    assert_eq!(one("SELECT pl_saved_money('null')").unwrap(), None);
+    assert_eq!(one("SELECT pl_saved_money(NULL)").unwrap(), None);
+    assert!(one("SELECT pl_saved_money('1e300')").is_err());
     assert_eq!(one("SELECT pl_rounded_quotient(5, 2)").unwrap(), Some(3));
     assert_eq!(one("SELECT pl_rounded_quotient(-5, 2)").unwrap(), Some(-3));
     assert_eq!(one("SELECT pl_rounded_quotient(5, 0)").unwrap(), None);

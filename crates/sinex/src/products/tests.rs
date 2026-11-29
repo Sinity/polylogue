@@ -107,7 +107,7 @@ fn the_save_transition_versions_changed_authored_kinds_and_keeps_the_old_manifes
             saved: None,
             request: "declared-line".into(),
             repeat: false,
-            saved_rows: polylogue_model::saved_queries::KeptSummary {
+            saved_rows: polylogue_model::saved_queries::SavedResultSummary {
                 result: "result:declared-line".into(),
                 rows: 0,
                 at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
@@ -118,7 +118,7 @@ fn the_save_transition_versions_changed_authored_kinds_and_keeps_the_old_manifes
     saved
         .effect
         .saved_rows
-        .push(polylogue_model::authored::KeptResult {
+        .push(polylogue_model::authored::SavedResult {
             id: "declared-line".into(),
             name: None,
             query: "sessions".into(),

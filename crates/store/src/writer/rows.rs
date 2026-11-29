@@ -1,10 +1,10 @@
 //! What one parse step writes in `index.db`: its rows into its chain's
 //! reading ([`super::readings`]), the parse position they cover and the
-//! step's counts and wire shapes, all in the transaction that commits them.
-//! The shown rows of what the transaction's readings state are computed
+//! step's counts and field shapes, all in the transaction that commits them.
+//! The session rows of what the transaction's readings state are computed
 //! when it ends ([`finish`]).
 
-use super::readings::{self, Touched};
+use super::parses::{self, ChangedNames};
 use super::*;
 use crate::change_summary::ChangeSummary;
 use polylogue_model::chain::ChainState;
@@ -12,11 +12,11 @@ use polylogue_model::chain::ChainState;
 mod state;
 
 /// How a step's rows are written.
-pub(crate) struct StepWrite<'a> {
+pub(crate) struct AppendWrite<'a> {
     /// The chain the step's bytes were stored in.
     pub chain: i64,
     /// The record commit that holds the step's bytes.
-    pub source_commit: &'a crate::wire_shapes::ReadingCommit,
+    pub source_commit: &'a crate::wire_shapes::ParseCommit,
     /// The first step of a complete replacement replaces the chain's wire
     /// shapes rather than adding to them.
     pub replacement: bool,
@@ -25,12 +25,12 @@ pub(crate) struct StepWrite<'a> {
 
 /// Writes a parse step's rows into its chain's reading, recording what they
 /// state in `touched`; returns the chain's state after the step.
-pub(crate) fn write_step(
+pub(crate) fn write_append(
     tx: &Transaction<'_>,
     b: &Batch,
     p: &ParsePart,
-    w: StepWrite<'_>,
-    touched: &mut Touched,
+    w: AppendWrite<'_>,
+    touched: &mut ChangedNames,
 ) -> Result<ChainState> {
     p.counts.check()?;
     // Also validates the stated hook fields against the prepared messages.
@@ -62,12 +62,12 @@ pub(crate) fn write_step(
     let source_commit = w.source_commit;
     let next = state::next(&previous, p, b.length)?;
     if p.reset {
-        readings::delete(tx, w.changes, input_pk, chain, w.replacement, touched)?;
+        parses::delete(tx, w.changes, input_pk, chain, w.replacement, touched)?;
     }
     let committed = Some(source_commit.sequence).filter(|n| *n > 0);
-    readings::write(
+    parses::write(
         tx,
-        &readings::Chain {
+        &parses::Chain {
             input_pk,
             input: &b.input.id,
             route: b.input.route,
@@ -164,17 +164,17 @@ pub(crate) fn write_step(
     Ok(next)
 }
 
-/// Ends a transaction that wrote readings: computes the shown rows of what
+/// Ends a transaction that wrote readings: computes the session rows of what
 /// they state and marks the sessions it touched due for their summaries.
 /// Returns the messages written.
 pub(crate) fn finish(
     tx: &Transaction<'_>,
-    touched: Touched,
+    touched: ChangedNames,
     changes: &ChangeSummary,
     counter: i64,
 ) -> Result<u64> {
-    let written = super::shown::compose(
-        &super::shown::Context {
+    let written = super::session_rows::compose(
+        &super::session_rows::Context {
             tx,
             counter,
             changes,
@@ -186,14 +186,14 @@ pub(crate) fn finish(
     Ok(written)
 }
 
-/// Marks the sessions a transaction's shown rows changed due for their
+/// Marks the sessions a transaction's session rows changed due for their
 /// summaries. Nothing of a summary is computed here.
 pub(crate) fn finish_summaries(
     tx: &Transaction<'_>,
     changes: &ChangeSummary,
     counter: i64,
 ) -> Result<()> {
-    changes.mark_due(tx, counter)?;
+    changes.mark_pending(tx, counter)?;
     changes.finish_links(tx)
 }
 

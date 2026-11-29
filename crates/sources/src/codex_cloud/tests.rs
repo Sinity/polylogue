@@ -146,7 +146,7 @@ fn an_empty_branch_falls_through_to_branch_name() {
     );
 }
 
-fn parse_task(turns: serde_json::Value, extra: serde_json::Value) -> crate::parse::Step {
+fn parse_task(turns: serde_json::Value, extra: serde_json::Value) -> crate::parse::ParseStep {
     let mut task = serde_json::json!({"id":"task_e_meta","turns":turns});
     for (key, value) in extra.as_object().unwrap() {
         task[key] = value.clone();

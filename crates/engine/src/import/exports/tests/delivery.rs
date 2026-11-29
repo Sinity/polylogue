@@ -13,7 +13,8 @@ fn plan(home: &ClaudeHome, bytes: &[u8]) -> (Engine, polylogue_store::ArchiveLoc
     let path = home.dir.path().join("conversations.json");
     fs::write(&path, bytes).unwrap();
     let (mut engine, lock) = engine(home, 16);
-    let captured = Captured::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
+    let captured =
+        StagedImport::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
     let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
     let plan = engine
         .import_plan(&path, origin, captured, None, &mut ImportReport::default())
@@ -250,7 +251,7 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
         // coverage names over the source's unreadable record.
         assert_eq!(
             wire.coverage[0].status(),
-            polylogue_store::wire_shapes::CoverageStatus::Refused
+            polylogue_store::wire_shapes::ParseStatus::Refused
         );
         fs::remove_file(&plan.path).unwrap();
         let (progress, stored) = {
@@ -442,7 +443,7 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
         home.count("SELECT sum(used+skipped+unreadable) AS n FROM parse_state"),
         2
     );
-    polylogue_store::fixture::older_reading(&engine.archive, "chatgpt").unwrap();
+    polylogue_store::fixture::older_parse(&engine.archive, "chatgpt").unwrap();
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, 0, "{pass:?}");

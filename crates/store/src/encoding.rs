@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 // Fast row-body compression; the format remains readable across compression levels.
 const LEVEL: i32 = 1;
 
-// Fixed for one index generation. Archive rows use pack_bytes
+// Fixed for one index instance. Archive rows use pack_bytes
 // below; only RowPacker may introduce dictionary frames.
 const ROW_DICTIONARY: &[u8] = include_bytes!("encoding/rows.dict");
 static ROW_ENCODER: LazyLock<zstd::dict::EncoderDictionary<'static>> =
@@ -181,7 +181,7 @@ pub(crate) struct PreparedMessage {
     pub(crate) hash: [u8; 32],
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub(crate) texts: Vec<Option<[u8; 32]>>,
-    pub(crate) content: crate::content::Placed,
+    pub(crate) content: crate::content::PieceLocation,
 }
 
 impl PreparedMessage {
@@ -330,7 +330,7 @@ pub(crate) struct PreparedEvent {
     /// The hash of its data, by which composition chooses between readings.
     pub(crate) hash: [u8; 32],
     /// Its fields then its data.
-    pub(crate) content: crate::content::Placed,
+    pub(crate) content: crate::content::PieceLocation,
     pub(crate) fields_length: u64,
 }
 
@@ -596,7 +596,7 @@ pub(crate) fn event_content_id(e: &Event) -> Result<String> {
 
 fn event_bytes(e: &Event) -> Result<(String, Vec<u8>)> {
     let data = serde_json::to_vec(&e.data)?;
-    if let Some(id) = reading_id(e).or_else(|| hook_event_id(e)) {
+    if let Some(id) = parse_row_id(e).or_else(|| hook_event_id(e)) {
         return Ok((id, data));
     }
     let mut h = blake3::Hasher::new();
@@ -624,7 +624,7 @@ fn event_bytes(e: &Event) -> Result<(String, Vec<u8>)> {
 
 /// A usage or quota reading names its own identity, which every copy of
 /// it shares: it is stored once per origin under that identity.
-fn reading_id(e: &Event) -> Option<String> {
+fn parse_row_id(e: &Event) -> Option<String> {
     use polylogue_model::reports::{QUOTA_REPORT, USAGE_REPORT};
     if e.kind != USAGE_REPORT && e.kind != QUOTA_REPORT {
         return None;
@@ -723,7 +723,7 @@ pub(crate) fn restore_text(block: &mut Block, text: String) {
 /// then the sequence and the record position. Each number is eight
 /// big-endian bytes of its value with the sign bit flipped. Every order has
 /// the same length, so a key may follow it directly.
-pub(crate) fn session_order(
+pub(crate) fn message_order_key(
     order_time: Option<i64>,
     input: &str,
     seq: i64,

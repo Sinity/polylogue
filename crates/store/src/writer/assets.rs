@@ -1,7 +1,7 @@
 //! Export assets: their metadata and attachment bindings.
 use super::*;
 
-impl Inner {
+impl IndexWriterThread {
     pub(super) fn install_assets(
         &mut self,
         staged: crate::export_items::ExportItems,

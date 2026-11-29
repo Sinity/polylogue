@@ -122,7 +122,7 @@ fn write_answer(
 }
 
 /// What every connection of one server shares.
-struct Shared {
+struct ServerShared {
     daemon: Arc<Daemon>,
     hangups: super::hangup::Watcher,
     clients: Clients,
@@ -265,7 +265,7 @@ fn via_of_command_line(arguments: &[std::ffi::OsString]) -> command_surface::Via
     }
 }
 
-fn serve_client(stream: UnixStream, shared: &Shared) {
+fn serve_client(stream: UnixStream, shared: &ServerShared) {
     let d = &shared.daemon;
     let Ok(read_half) = stream.try_clone() else {
         return;
@@ -320,7 +320,7 @@ fn serve_client(stream: UnixStream, shared: &Shared) {
             }
             continue;
         }
-        let crate::protocol::wire::Incoming {
+        let crate::protocol::wire::IncomingRequest {
             request,
             caller,
             parent_deadline_ms,
@@ -373,25 +373,25 @@ fn raise_open_file_limit() {
 /// How `polylogue daemon` runs: whether its loop reads capture sources,
 /// and whether it stops once its loop is idle.
 #[derive(Debug, Clone, Copy)]
-pub struct Run {
+pub struct DaemonRun {
     pub reads_sources: bool,
     pub lifetime: polylogue_engine::Lifetime,
 }
 
 /// Why `serve` failed: before the daemon served its socket, or while it ran.
 #[derive(Debug)]
-pub enum Failed {
+pub enum ServeFailure {
     Start(std::io::Error),
     Run(std::io::Error),
 }
-impl Failed {
+impl ServeFailure {
     pub fn error(&self) -> &std::io::Error {
         match self {
             Self::Start(error) | Self::Run(error) => error,
         }
     }
 }
-impl std::fmt::Display for Failed {
+impl std::fmt::Display for ServeFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.error().fmt(f)
     }
@@ -402,16 +402,16 @@ impl std::fmt::Display for Failed {
 /// Each transport is dropped before the application workers and archive lock.
 pub fn serve(
     startup: &crate::config::Startup,
-    run: Run,
-) -> Result<Option<polylogue_engine::RunSummary>, Failed> {
+    run: DaemonRun,
+) -> Result<Option<polylogue_engine::RunSummary>, ServeFailure> {
     // A `sinex.toml` that cannot be read or asks for primary mode refuses
     // the start before anything opens the archive.
     if let Some(refused) = &startup.mode_refusal {
-        return Err(Failed::Start(std::io::Error::other(refused.clone())));
+        return Err(ServeFailure::Start(std::io::Error::other(refused.clone())));
     }
     raise_open_file_limit();
     let supervisor =
-        super::lifecycle::Supervisor::start(&startup.lifecycle).map_err(Failed::Start)?;
+        super::lifecycle::Supervisor::start(&startup.lifecycle).map_err(ServeFailure::Start)?;
     let root = &startup.config.archive;
     let mut engine = startup.engine.clone();
     engine.reads_sources = run.reads_sources;
@@ -421,16 +421,16 @@ pub fn serve(
         run.lifetime,
         supervisor.progress(),
     )
-    .map_err(Failed::Start)?;
+    .map_err(ServeFailure::Start)?;
     let idle = runtime.idle();
     let mut steps = supervisor
         .progress()
-        .steps(super::lifecycle::Phase::Opening);
+        .steps(super::lifecycle::LifecycleStage::Opening);
     steps.next("binding the socket");
-    let server = Server::start(Arc::clone(&runtime.daemon)).map_err(Failed::Start)?;
+    let server = Server::start(Arc::clone(&runtime.daemon)).map_err(ServeFailure::Start)?;
     let socket = runtime.daemon.address().socket;
     if let Some(path) = &startup.client.mcp_socket {
-        crate::socket::publish_mcp_link(path, &socket).map_err(Failed::Start)?;
+        crate::socket::publish_mcp_link(path, &socket).map_err(ServeFailure::Start)?;
     }
     polylogue_store::log!(
         info,
@@ -455,7 +455,9 @@ pub fn serve(
         }
     };
     steps.finish();
-    supervisor.run(runtime, server, web).map_err(Failed::Run)?;
+    supervisor
+        .run(runtime, server, web)
+        .map_err(ServeFailure::Run)?;
     let summary = idle.borrow().clone();
     Ok(summary)
 }
@@ -480,7 +482,7 @@ impl Server {
         let listener = crate::socket::bind(&socket)?;
         let (stop, stopped) = UnixStream::pair()?;
         let (stopped_sender, listener_stopped) = tokio::sync::oneshot::channel();
-        let shared = Arc::new(Shared {
+        let shared = Arc::new(ServerShared {
             daemon: Arc::clone(&daemon),
             hangups: super::hangup::Watcher::start()?,
             clients: Clients::default(),
@@ -491,7 +493,7 @@ impl Server {
             socket: Some(socket),
             listener_stopped: Some(listener_stopped),
         };
-        let accept = Accept { listener, stopped };
+        let accept = AcceptLoop { listener, stopped };
         server.thread = Some(polylogue_model::spawn_named(
             "polylogue-socket",
             move || listen(accept, shared, stopped_sender),
@@ -545,12 +547,12 @@ impl Drop for Server {
 }
 
 /// The listener and the stop signal the accept thread blocks on.
-struct Accept {
+struct AcceptLoop {
     listener: UnixListener,
     stopped: UnixStream,
 }
 
-impl Accept {
+impl AcceptLoop {
     /// Blocks until a connection arrives or the stop signal is written;
     /// `None` on stop.
     fn next(&self) -> std::io::Result<Option<UnixStream>> {
@@ -582,8 +584,8 @@ impl Accept {
 }
 
 fn listen(
-    accept: Accept,
-    shared: Arc<Shared>,
+    accept: AcceptLoop,
+    shared: Arc<ServerShared>,
     stopped_sender: tokio::sync::oneshot::Sender<()>,
 ) -> std::io::Result<()> {
     let mut failure = accept.listener.set_nonblocking(true).err();
@@ -628,15 +630,15 @@ fn listen(
 
 /// Serves one connection on a thread of its own; the thread removes the
 /// connection from the open set when it ends, however it ends.
-fn start_client(shared: &Arc<Shared>, stream: UnixStream) -> std::io::Result<()> {
+fn start_client(shared: &Arc<ServerShared>, stream: UnixStream) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     let id = shared
         .clients
         .next
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     shared.clients.open.locked().push((id, stream.try_clone()?));
-    struct Close<'a>(&'a Clients, u64);
-    impl Drop for Close<'_> {
+    struct ClientRemover<'a>(&'a Clients, u64);
+    impl Drop for ClientRemover<'_> {
         fn drop(&mut self) {
             if std::thread::panicking() {
                 self.0
@@ -649,7 +651,7 @@ fn start_client(shared: &Arc<Shared>, stream: UnixStream) -> std::io::Result<()>
     }
     let worker = Arc::clone(shared);
     let started = polylogue_model::spawn_named("polylogue-client", move || {
-        let _close = Close(&worker.clients, id);
+        let _close = ClientRemover(&worker.clients, id);
         serve_client(stream, &worker);
     });
     if let Err(error) = started {

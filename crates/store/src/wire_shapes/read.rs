@@ -56,12 +56,12 @@ pub fn read(conn: &Connection, scope: Scope<'_>) -> Result<Report> {
         let format: String = row.get(0)?;
         let version: String = row.get(1)?;
         coverage_keys.insert((format.clone(), version.clone()), report.coverage.len());
-        report.coverage.push(Coverage {
+        report.coverage.push(ParseTotals {
             format,
             parse_version: version,
             readings: integer(row, 2)?,
             inputs: integer(row, 3)?,
-            current_readings: integer(row, 4)?,
+            current_parses: integer(row, 4)?,
             states: BTreeMap::new(),
             parsed_bytes: decimal(row, 5)?,
             known_source_bytes: decimal(row, 6)?,
@@ -220,13 +220,13 @@ ORDER BY r.origin,t.parser_version,t.record_kind,t.path,json_extract(t.table_key
         if !shape.path.is_empty()
             && shape.complete_presence.is_some()
             && !shape.present_in_latest
-            && source.status() == CoverageStatus::Complete
+            && source.status() == ParseStatus::Complete
             && latest_kinds.contains(&shape.record_key())
         {
             report.drift.push(Drift {
                 kind: Kind::StoppedField,
                 shape: shape.clone(),
-                coverage: CoverageStatus::Complete,
+                coverage: ParseStatus::Complete,
                 reason: DriftReason::MaybeOptional,
                 compared_with: vec![source.clone()],
             });
@@ -244,31 +244,31 @@ ORDER BY r.origin,t.parser_version,t.record_kind,t.path,json_extract(t.table_key
     });
     Ok(report)
 }
-fn status_of(status: &str) -> CoverageStatus {
+fn status_of(status: &str) -> ParseStatus {
     match status {
-        "complete" | "done" => CoverageStatus::Complete,
-        "partial" | "waiting" | "parsing" => CoverageStatus::Partial,
-        "unreadable" => CoverageStatus::Unreadable,
-        "refused" => CoverageStatus::Refused,
-        "failed" => CoverageStatus::Failed,
-        _ => CoverageStatus::Unknown,
+        "complete" | "done" => ParseStatus::Complete,
+        "partial" | "waiting" | "parsing" => ParseStatus::Partial,
+        "unreadable" => ParseStatus::Unreadable,
+        "refused" => ParseStatus::Refused,
+        "failed" => ParseStatus::Failed,
+        _ => ParseStatus::Unknown,
     }
 }
 // Parser activity may withhold completeness, but does not erase source
 // diagnostics. Explicit parser failure/refusal remains visible as its own cause.
-fn coverage_status(wire: CoverageStatus, parser: Option<&str>) -> CoverageStatus {
+fn field_shape_count_status(wire: ParseStatus, parser: Option<&str>) -> ParseStatus {
     let parser = parser.map(status_of);
-    if let Some(status @ (CoverageStatus::Failed | CoverageStatus::Refused)) = parser {
+    if let Some(status @ (ParseStatus::Failed | ParseStatus::Refused)) = parser {
         return status;
     }
     if matches!(
         wire,
-        CoverageStatus::Unreadable | CoverageStatus::Refused | CoverageStatus::Failed
+        ParseStatus::Unreadable | ParseStatus::Refused | ParseStatus::Failed
     ) {
         return wire;
     }
     match parser {
-        None | Some(CoverageStatus::Complete) => wire,
+        None | Some(ParseStatus::Complete) => wire,
         Some(status) => status,
     }
 }
@@ -408,11 +408,13 @@ fn register(conn: &Connection) -> Result<()> {
     }
     conn.create_scalar_function("pl_wire_status", 2, FLAGS, |ctx| {
         let json: String = ctx.get(0)?;
-        let reading: Reading = serde_json::from_str(&json).map_err(error)?;
+        let reading: ChainParse = serde_json::from_str(&json).map_err(error)?;
         let parser: Option<String> = ctx.get(1)?;
-        Ok(coverage_status(reading.status(), parser.as_deref())
-            .as_str()
-            .to_owned())
+        Ok(
+            field_shape_count_status(reading.status(), parser.as_deref())
+                .as_str()
+                .to_owned(),
+        )
     })?;
     Ok(())
 }

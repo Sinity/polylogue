@@ -23,7 +23,7 @@ fn message(tx: &Transaction<'_>, pk: i64, session: i64) {
             pk,
             format!("claude-code:m-{pk}"),
             session,
-            crate::encoding::session_order(None, "fixture", pk, 0)
+            crate::encoding::message_order_key(None, "fixture", pk, 0)
         ],
     )
     .unwrap();

@@ -156,7 +156,7 @@ impl ExportParser for GeminiCli {
         &mut self,
         length: u64,
         _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::Step>, String> {
+    ) -> Result<Option<crate::parse::ParseStep>, String> {
         let doc = self
             .state
             .metadata
@@ -168,7 +168,7 @@ impl ExportParser for GeminiCli {
         for event in &mut output.events {
             event.range = Some((0, length));
         }
-        Ok(Some(crate::parse::Step {
+        Ok(Some(crate::parse::ParseStep {
             output,
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,

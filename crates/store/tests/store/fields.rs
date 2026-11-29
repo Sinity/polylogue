@@ -6,7 +6,7 @@ use polylogue_model::user::{Delivery, UserWrite};
 use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender};
 use polylogue_query::ast::Unit;
 use polylogue_query::fields::{FIELDS, Kind};
-use polylogue_testkit::{Morrow, Set, session, short};
+use polylogue_testkit::{Morrow, MorrowSet, session, short};
 use serde_json::{Value, json};
 
 /// `rows` as tuples of the named fields, Morrow's session IDs as `#n`,
@@ -32,7 +32,7 @@ fn tuples(rows: &[Value], fields: &[&str]) -> Vec<Vec<Value>> {
 /// selected column over an archive the engine built.
 #[test]
 fn every_field_of_sessions_messages_tool_calls_and_deliveries_runs_as_a_column() {
-    let morrow = Morrow::build(Set::Main);
+    let morrow = Morrow::build(MorrowSet::Main);
     let pool = morrow.reads();
     let reader = pool.reader().unwrap();
     let mut refused = Vec::new();
@@ -60,7 +60,7 @@ fn every_field_of_sessions_messages_tool_calls_and_deliveries_runs_as_a_column()
 /// documents: the last stage's program and subcommand, arguments dropped.
 #[test]
 fn shell_calls_show_the_typed_command_beside_its_normalized_form() {
-    let morrow = Morrow::build(Set::Main);
+    let morrow = Morrow::build(MorrowSet::Main);
     let pool = morrow.reads();
     let reader = pool.reader().unwrap();
     let fields = ["session", "command", "command_norm"];
@@ -104,7 +104,7 @@ fn shell_calls_show_the_typed_command_beside_its_normalized_form() {
 /// every session.
 #[test]
 fn session_counts_each_count_their_own_rows() {
-    let morrow = Morrow::build(Set::Main);
+    let morrow = Morrow::build(MorrowSet::Main);
     let pool = morrow.reads();
     let reader = pool.reader().unwrap();
     let fields = ["id", "messages", "human_prompts", "tool_calls"];
@@ -132,7 +132,7 @@ fn session_counts_each_count_their_own_rows() {
 /// (the file's records after the copied prefix of #2; FACTS.md, #4).
 #[test]
 fn a_message_shows_its_role_and_its_writer_apart() {
-    let morrow = Morrow::build(Set::Main);
+    let morrow = Morrow::build(MorrowSet::Main);
     let pool = morrow.reads();
     let reader = pool.reader().unwrap();
     let got = rows(
@@ -163,7 +163,7 @@ fn a_message_shows_its_role_and_its_writer_apart() {
 /// senders, references and outcomes.
 #[test]
 fn deliveries_show_their_recipient_event_sender_and_outcome() {
-    let morrow = Morrow::build(Set::Main);
+    let morrow = Morrow::build(MorrowSet::Main);
     let (engine, _lock) = morrow.engine();
     let writer = engine.writer();
     let deliver = |id: &str, recipient: u8, sender, event, about: u8, outcome| {

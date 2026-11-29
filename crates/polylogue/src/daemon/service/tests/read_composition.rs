@@ -4,10 +4,10 @@ use crate::daemon::service::{Daemon, Runtime};
 use crate::test_daemon::{Call, read_call};
 use polylogue_model::Reference;
 use polylogue_model::read::*;
-use polylogue_testkit::{Morrow, Set, session};
+use polylogue_testkit::{Morrow, MorrowSet, session};
 
 fn morrow() -> (Morrow, Runtime) {
-    let archive = Morrow::build(Set::Main);
+    let archive = Morrow::build(MorrowSet::Main);
     let runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     (archive, runtime)
 }

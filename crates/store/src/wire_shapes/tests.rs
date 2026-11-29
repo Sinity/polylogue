@@ -106,7 +106,7 @@ fn partial_retry_is_idempotent_and_keeps_first_last() {
     assert_eq!(body.first.write_counter, 1);
     assert_eq!(body.last.write_counter, 2);
     assert!(body.first.observed_at > body.last.observed_at);
-    assert_eq!(report.coverage[0].status(), CoverageStatus::Complete);
+    assert_eq!(report.coverage[0].status(), ParseStatus::Complete);
     assert!(
         report
             .drift
@@ -130,7 +130,7 @@ fn an_incomplete_append_advances_wire_length_and_keeps_past_completion() {
     let before = report(&incremental);
     for observed in [&before, &report(&rebuilt)] {
         let coverage = &observed.coverage[0];
-        assert_eq!(coverage.status(), CoverageStatus::Partial);
+        assert_eq!(coverage.status(), ParseStatus::Partial);
         assert_eq!(coverage.parsed_bytes, 10);
         assert_eq!(coverage.known_source_bytes, 15);
         assert_eq!(at(observed, "").types["object"].count, 1);
@@ -149,7 +149,7 @@ fn an_incomplete_append_advances_wire_length_and_keeps_past_completion() {
     for conn in [&mut incremental, &mut rebuilt] {
         store(conn, source(1, 1, 15, 3), &rest);
         let observed = report(conn);
-        assert_eq!(observed.coverage[0].status(), CoverageStatus::Complete);
+        assert_eq!(observed.coverage[0].status(), ParseStatus::Complete);
         assert_eq!(at(&observed, "").types["object"].count, 2);
         assert_eq!(
             at(&observed, "").complete_presence,
@@ -253,7 +253,7 @@ fn drift_reported_new_path_changed_type_and_stopped_optional_field() {
         stopped.compared_with[0].last.as_ref().unwrap().input,
         "second"
     );
-    assert_eq!(stopped.coverage, CoverageStatus::Complete);
+    assert_eq!(stopped.coverage, ParseStatus::Complete);
 }
 #[test]
 fn wire_shape_incomplete_or_unreadable_population_never_establishes_absence() {
@@ -281,7 +281,7 @@ fn wire_shape_incomplete_or_unreadable_population_never_establishes_absence() {
         report
             .coverage
             .iter()
-            .any(|row| row.states.contains_key(&CoverageStatus::Partial))
+            .any(|row| row.states.contains_key(&ParseStatus::Partial))
     );
     later = step("v1", 10..20, true, vec![root()]);
     later.counts.used.clear();
@@ -295,7 +295,7 @@ fn wire_shape_incomplete_or_unreadable_population_never_establishes_absence() {
         report
             .coverage
             .iter()
-            .any(|row| row.states.contains_key(&CoverageStatus::Unreadable))
+            .any(|row| row.states.contains_key(&ParseStatus::Unreadable))
     );
     assert!(
         !report
@@ -360,7 +360,7 @@ fn wire_shape_parse_versions_and_input_chains_keep_their_history() {
     assert_eq!(at(&history, "/old").types.len(), 1);
     assert_eq!(at(&history, "/old").types["number"].count, 1);
     assert_eq!(history.coverage[0].readings, 2);
-    assert_eq!(history.coverage[0].current_readings, 1);
+    assert_eq!(history.coverage[0].current_parses, 1);
 }
 #[test]
 fn reset_replaces_counts_keeping_complete_presence() {
@@ -429,7 +429,7 @@ fn a_chain_read_again_from_its_start_in_other_ranges_starts_its_observations_aga
     );
     let report = read(&conn, Scope::current(None)).unwrap();
     assert_eq!(report.coverage[0].parsed_bytes, 70);
-    assert_eq!(report.coverage[0].status(), CoverageStatus::Complete);
+    assert_eq!(report.coverage[0].status(), ParseStatus::Complete);
     assert_eq!(at(&report, "").types["object"].count, 2);
     assert_eq!(at(&report, "/first").types["string"].count, 1);
     assert_eq!(at(&report, "/second").types["string"].count, 1);
@@ -456,7 +456,7 @@ fn a_step_that_starts_inside_what_was_observed_is_counted_with_partial_coverage(
     store(&mut conn, source(1, 1, 70, 2), &later);
     let report = read(&conn, Scope::current(None)).unwrap();
     assert_eq!(report.coverage[0].parsed_bytes, 70);
-    assert_eq!(report.coverage[0].status(), CoverageStatus::Partial);
+    assert_eq!(report.coverage[0].status(), ParseStatus::Partial);
     assert_eq!(at(&report, "/first").types["string"].count, 1);
     assert_eq!(at(&report, "/second").types["string"].count, 1);
 }
@@ -473,7 +473,7 @@ fn wire_shape_empty_eof_finishes_coverage_without_recounting() {
     eof.counts = RecordCounts::default();
     store(&mut conn, source(1, 1, 10, 2), &eof);
     let report = read(&conn, Scope::current(None)).unwrap();
-    assert_eq!(report.coverage[0].status(), CoverageStatus::Complete);
+    assert_eq!(report.coverage[0].status(), ParseStatus::Complete);
     assert_eq!(at(&report, "").types["object"].count, 1);
 }
 #[test]
@@ -491,7 +491,7 @@ fn wire_shape_missing_prefix_remains_incomplete_after_later_eof() {
     );
     assert_eq!(
         read(&conn, Scope::current(None)).unwrap().coverage[0].status(),
-        CoverageStatus::Partial
+        ParseStatus::Partial
     );
 }
 #[test]
@@ -528,13 +528,13 @@ fn wire_shape_failed_and_refused_coverage_are_visible() {
         report
             .coverage
             .iter()
-            .any(|row| row.states.contains_key(&CoverageStatus::Failed))
+            .any(|row| row.states.contains_key(&ParseStatus::Failed))
     );
     assert!(
         report
             .coverage
             .iter()
-            .any(|row| row.states.contains_key(&CoverageStatus::Refused))
+            .any(|row| row.states.contains_key(&ParseStatus::Refused))
     );
     assert!(report.drift.is_empty());
 }
@@ -755,14 +755,14 @@ fn writer_stores_occurrences_and_reparse_versions() {
         &[crate::source::ArchiveSchema::Inputs],
     )
     .unwrap();
-    let commit_seq: i64 = source
+    let commit_number: i64 = source
         .query_row(
             "SELECT commit_number FROM inputs.revision WHERE input='wire-input'",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(observed.last.write_counter, commit_seq);
+    assert_eq!(observed.last.write_counter, commit_number);
     archive.writer.send(batch.clone()).unwrap();
     let report = archive.writer.flush().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -799,7 +799,7 @@ fn writer_stores_occurrences_and_reparse_versions() {
     assert_eq!(current.shapes.len(), 2);
     assert!(current.drift.is_empty());
     assert_eq!(current.shapes[0].parse_version, "v2");
-    assert_eq!(current.shapes[0].last.write_counter, commit_seq);
+    assert_eq!(current.shapes[0].last.write_counter, commit_number);
     let history = pool
         .reader()
         .unwrap()
@@ -882,7 +882,7 @@ fn complete_chain_replacement_rebuilds_chunk_counts_and_rolls_back_overlaps() {
         at(&after, "/gone").complete_presence,
         at(&before, "/gone").complete_presence
     );
-    assert_eq!(after.coverage[0].status(), CoverageStatus::Complete);
+    assert_eq!(after.coverage[0].status(), ParseStatus::Complete);
     assert_eq!(after.coverage[0].parsed_bytes, 4);
     assert_eq!(after.coverage[0].known_source_bytes, 4);
     sender
@@ -906,20 +906,16 @@ fn complete_chain_replacement_rebuilds_chunk_counts_and_rolls_back_overlaps() {
 #[test]
 fn wire_coverage_survives_parser_status_changes() {
     for wire in [
-        CoverageStatus::Unreadable,
-        CoverageStatus::Complete,
-        CoverageStatus::Partial,
+        ParseStatus::Unreadable,
+        ParseStatus::Complete,
+        ParseStatus::Partial,
     ] {
         let mut conn = database();
         let version = "v1";
-        let end = if wire == CoverageStatus::Partial {
-            0
-        } else {
-            10
-        };
+        let end = if wire == ParseStatus::Partial { 0 } else { 10 };
         let mut reading = step(version, 0..end, end == 10, vec![]);
         reading.counts = RecordCounts::default();
-        if wire == CoverageStatus::Unreadable {
+        if wire == ParseStatus::Unreadable {
             reading.counts.records = 1;
             reading.counts.add(
                 "record",
@@ -950,9 +946,9 @@ fn wire_coverage_survives_parser_status_changes() {
             )
             .unwrap();
             let expected = match status {
-                "failed" => CoverageStatus::Failed,
-                "refused" => CoverageStatus::Refused,
-                "waiting" if wire == CoverageStatus::Complete => CoverageStatus::Partial,
+                "failed" => ParseStatus::Failed,
+                "refused" => ParseStatus::Refused,
+                "waiting" if wire == ParseStatus::Complete => ParseStatus::Partial,
                 _ => wire,
             };
             let report = read(&conn, Scope::current(Some("fixture"))).unwrap();

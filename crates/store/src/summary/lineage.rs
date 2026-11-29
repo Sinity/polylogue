@@ -1,7 +1,7 @@
 //! The session lineage row (root, depth, pending root and issue), computed by
 //! [`crate::lineage`] and written to `session_lineage`.
 
-use super::{Kind, Summary, Version, When};
+use super::{Kind, Summary, SummaryTrigger, Version};
 use crate::Result;
 use polylogue_model::read::SessionLineage;
 use rusqlite::{Transaction, params};
@@ -17,7 +17,7 @@ pub(super) const SUMMARY: Summary = Summary {
             );
             Ok(())
         },
-        when: When::Lineage,
+        when: SummaryTrigger::Lineage,
     },
 };
 

@@ -63,7 +63,7 @@ fn parse_id(name: &str) -> Result<QuestionId, QueryError> {
         .map_err(|_| QueryError::invalid("invalid question identity"))
 }
 /// Parse the `query:<hash>` reference carried by saved figure denominators.
-pub fn question_id_from_reference(reference: &str) -> Result<QuestionId, QueryError> {
+pub fn query_id_from_reference(reference: &str) -> Result<QuestionId, QueryError> {
     polylogue_model::Reference::parse(reference)
         .ok()
         .and_then(|reference| reference.question_id())
@@ -96,7 +96,7 @@ pub fn referenced_saved_names(query: &Query) -> Vec<String> {
 
 /// Kept results (`result:<id>`, by id) read as sources anywhere in the query,
 /// nested queries included. Syntax only, like [`referenced_saved_names`].
-pub fn referenced_kept_results(query: &Query) -> Vec<String> {
+pub fn referenced_saved_results(query: &Query) -> Vec<String> {
     let ids = std::cell::RefCell::new(BTreeSet::new());
     let mut query = query.clone();
     walk(
@@ -120,7 +120,7 @@ pub fn referenced_kept_results(query: &Query) -> Vec<String> {
 
 /// Saved query objects the parsed query names by hash. Other text, field
 /// values and saved names are not object lookups.
-pub fn referenced_question_ids(query: &Query) -> Vec<QuestionId> {
+pub fn referenced_query_ids(query: &Query) -> Vec<QuestionId> {
     referenced_saved_names(query)
         .iter()
         .filter_map(|name| parse_id(name).ok())
@@ -338,7 +338,7 @@ pub fn saved_query_bindings(
 ) -> Result<BTreeMap<String, Vec<crate::SavedQuery>>, QueryError> {
     validate_object(object)?;
     let catalog = runtime_catalog(object)?;
-    let mut saved = replay_bindings(object, &catalog)?.saved;
+    let mut saved = rerun_bindings(object, &catalog)?.saved;
     let id = object.id.to_string();
     let syntax = query_language::format::format_query(&object.query, &catalog).map_err(language)?;
     let (text, body) = (
@@ -412,7 +412,7 @@ pub(super) fn definition_with_dependencies(
 fn runtime_catalog(object: &QueryObject) -> Result<Arc<Catalog>, QueryError> {
     Ok(catalog(&all_outputs(object)?))
 }
-fn replay_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, QueryError> {
+fn rerun_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, QueryError> {
     let mut bindings = Bindings::default();
     let captured = std::sync::Arc::new(object.clone());
     for node in &object.definitions {
@@ -478,17 +478,18 @@ fn replay_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, 
                     }
                 })
                 .collect();
-            let kept = bindings
-                .kept
-                .entry(id.to_owned())
-                .or_insert_with(|| crate::Kept {
-                    output_metadata: Default::default(),
-                    shape: None,
-                    row_identity: false,
-                    unit: unit.clone(),
-                    columns: vec![],
-                    match_columns: vec![],
-                });
+            let kept =
+                bindings
+                    .kept
+                    .entry(id.to_owned())
+                    .or_insert_with(|| crate::SavedResultSource {
+                        output_metadata: Default::default(),
+                        shape: None,
+                        row_identity: false,
+                        unit: unit.clone(),
+                        columns: vec![],
+                        match_columns: vec![],
+                    });
             if !kept.unit.is_empty() && !unit.is_empty() && kept.unit != unit {
                 return Err(QueryError::invalid(
                     "kept output parts disagree about their row domain",
@@ -618,7 +619,7 @@ pub fn validate_object(object: &QueryObject) -> Result<(), QueryError> {
             "question contains an unrelated saved definition",
         ));
     }
-    let bindings = replay_bindings(object, &catalog)?;
+    let bindings = rerun_bindings(object, &catalog)?;
     // A supplied schema cannot add a field outside the relation its saved
     // definition declares. Kept outputs remain identified immutable inputs.
     for output in &catalog.source_outputs {
@@ -647,8 +648,8 @@ pub fn validate_object(object: &QueryObject) -> Result<(), QueryError> {
 }
 /// Rebuild the same question from accepted execution inputs, without resolving
 /// saved names against a newer catalog snapshot.
-pub fn replay_binding(
-    binding: &polylogue_model::query_objects::ReplayBinding,
+pub fn rerun_binding(
+    binding: &polylogue_model::query_objects::RerunBinding,
 ) -> Result<Plan, QueryError> {
     let outputs: Vec<SourceOutput> = binding
         .source_outputs
@@ -702,7 +703,7 @@ pub fn replay_binding(
             reason: "the query declarations changed since this run; run the query again".into(),
         });
     }
-    let mut plan = replay(&object)?;
+    let mut plan = rerun(&object)?;
     plan.text = binding.original_text.clone();
     plan.definitions = binding
         .definitions
@@ -720,11 +721,11 @@ pub fn replay_binding(
 /// Reconstruct a pure plan without resolving current aliases or reading data.
 /// The object is checked against the current declarations, which may have
 /// changed since it was stored.
-pub fn replay(object: &QueryObject) -> Result<Plan, QueryError> {
+pub fn rerun(object: &QueryObject) -> Result<Plan, QueryError> {
     validate_object(object)?;
     let catalog = runtime_catalog(object)?;
     let original = query_language::bind::bind(&object.query, &catalog).map_err(language)?;
-    let bindings = replay_bindings(object, &catalog)?;
+    let bindings = rerun_bindings(object, &catalog)?;
     let expanded = expand(original.query(), &catalog, &bindings)?;
 
     let (expanded, expanded_text) = bind_spelled(&expanded, &catalog).map_err(language)?;

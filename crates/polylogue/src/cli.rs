@@ -18,7 +18,7 @@ pub(crate) mod staged_file;
 pub(crate) mod status_view;
 pub(crate) mod write_out;
 
-use crate::commands::{COMMANDS, Cli, Command, GROUPS, LocalRun, Run};
+use crate::commands::{COMMANDS, Cli, Command, CommandRunner, GROUPS, LocalRun};
 use clap::ArgAction;
 use clap::parser::{ArgMatches, ValueSource};
 use command_surface::{Answer, ArgumentForm, CliArgument, ParsedCommand, TextStyle};
@@ -393,7 +393,7 @@ fn command_values(
     };
     let parsed = parsed(command, matches)
         .map_err(|error| fail(output, json, polylogue_model::Code::BadRequest, &error))?;
-    if let Run::Local(local) = command.run {
+    if let CommandRunner::Local(local) = command.run {
         (local.validate)(&parsed.request.arguments).map_err(|error| {
             fail(
                 output,
@@ -420,7 +420,7 @@ pub(crate) fn run_command(
     };
     let json = values.json;
     match command.run {
-        Run::Local(local) => match local.run {
+        CommandRunner::Local(local) => match local.run {
             LocalRun::Alone(run) => run(command, &values, output, json),
             LocalRun::Client(run) => match client() {
                 Ok(client) => run(command, &values, &client, json),
@@ -431,7 +431,7 @@ pub(crate) fn run_command(
                 Err(exit) => exit,
             },
         },
-        Run::Daemon(_) => match client() {
+        CommandRunner::Daemon(_) => match client() {
             Ok(client) => request(command, &values, &client),
             Err(exit) => exit,
         },

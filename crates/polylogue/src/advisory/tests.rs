@@ -107,17 +107,17 @@ fn judge(w: &TestDaemon, reference: &RevisionReference, id: &str) {
         },
     );
 }
-/// A scope index at `reader`'s snapshot that only the test holds.
-/// Selection reads the scope index without waiting for its lock, and the
+/// A map of sessions by directory at `reader`'s snapshot that only the test holds.
+/// Selection reads the map of sessions by directory without waiting for its lock, and the
 /// daemon's scope worker takes that lock on its own thread after every
 /// commit, so selecting from the daemon's index could find it held and
 /// answer empty.
-fn scope_at(reader: &Reader<'_>) -> SharedScopeIndex {
-    let scope = SharedScopeIndex::default();
+fn scope_at(reader: &Reader<'_>) -> SharedSessionsByDirectory {
+    let scope = SharedSessionsByDirectory::default();
     scope.refresh(reader).unwrap();
     scope
 }
-pub(crate) fn selected(w: &TestDaemon, prompt: &str, cwd: &str) -> Prepared {
+pub(crate) fn selected(w: &TestDaemon, prompt: &str, cwd: &str) -> PreparedBrief {
     let reader = w.daemon.reads.reader().unwrap();
     prepare(
         &reader,

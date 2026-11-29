@@ -763,7 +763,7 @@ pub fn perf_instructions(text: &str) -> Option<f64> {
 
 /// The daemon's opening steps and their seconds, from its log lines
 /// `opening: STEP took N s`.
-pub fn opening_steps(log: &str) -> Vec<(String, f64)> {
+pub fn opening_stages(log: &str) -> Vec<(String, f64)> {
     log.lines()
         .filter_map(|line| {
             let rest = line.split_once("opening: ")?.1;

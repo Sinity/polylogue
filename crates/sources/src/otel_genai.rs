@@ -20,7 +20,7 @@ use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id};
 use crate::export::{ExportParser, ExportState};
 use crate::fields::{ExpectedType as T, Fields, Rule};
-use crate::parse::{MessageRow, Parse, Step};
+use crate::parse::{MessageRow, Parse, ParseStep};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Block, Event, Json, Message, PromptKind, Role, Session, SessionKind, ToolAction, ToolOutcome,
@@ -137,7 +137,7 @@ impl ExportParser for OtelGenAi {
         self.refused_lines = refused;
         Ok(stats)
     }
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<Step>, String> {
+    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
         if self.refused_lines == 0 {
             return Ok(None);
         }
@@ -145,7 +145,7 @@ impl ExportParser for OtelGenAi {
         for _ in 0..self.refused_lines {
             records.record("line", &RecordOutcome::unreadable("malformed JSON line"));
         }
-        Ok(Some(Step {
+        Ok(Some(ParseStep {
             output: Default::default(),
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,
@@ -362,7 +362,8 @@ fn model_span(
         let (id, id_kind) = match m.str("id").filter(|s| !s.is_empty()) {
             Some(native) => (message_id(ORIGIN, native), polylogue_model::IdKind::Native),
             None => {
-                let Some(name) = crate::content_ids::content_name(sid, role, &blocks) else {
+                let Some(name) = crate::content_ids::unnumbered_message_id(sid, role, &blocks)
+                else {
                     continue;
                 };
                 let occurrence = occurrences.entry(name.clone()).or_default();

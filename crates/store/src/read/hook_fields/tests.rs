@@ -58,21 +58,21 @@ fn capture(
     batch.parse[0].parsed_upto = batch.length;
     // Even a kept capture-read record of the harness file cannot authenticate
     // who sent the field.
-    batch.capture_read = Some(crate::capture_read::CaptureRead {
-        version: crate::capture_read::CaptureRead::VERSION,
-        route: crate::capture_read::ReadRoute::NativeCapture,
-        source: crate::capture_read::SourceSelector {
+    batch.capture_read = Some(crate::source_read::SourceRead {
+        version: crate::source_read::SourceRead::VERSION,
+        route: crate::source_read::ReadRoute::NativeCapture,
+        source: crate::source_read::SourceSelector {
             origin: "claude-code".into(),
             machine: "m".into(),
             path_bytes: b"/p/hook.jsonl".to_vec(),
         },
-        range: crate::capture_read::RawRange {
+        range: crate::source_read::RawRange {
             start: 0,
             end: batch.length,
         },
         hash: BlobHash::of(&bytes),
         observed_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
-        generation: None,
+        file_state: None,
         raw_total: None,
         chunks: Vec::new(),
     });

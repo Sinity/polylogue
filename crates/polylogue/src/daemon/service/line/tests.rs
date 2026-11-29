@@ -983,7 +983,7 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
         .reads
         .reader()
         .unwrap()
-        .missing(&polylogue_engine::reading_contracts())
+        .missing(&polylogue_engine::parser_contracts())
         .unwrap();
     assert!(
         polylogue_model::missing::degrades(&missing),
@@ -1036,7 +1036,7 @@ fn listing_value(d: &TestDaemon, selection: &str) -> Value {
     value["reply"].clone()
 }
 
-fn kept_result(d: &TestDaemon, report: &Value) -> Value {
+fn saved_result(d: &TestDaemon, report: &Value) -> Value {
     assert_eq!(report["outcome"]["status"], "done", "{report}");
     let result = report["outcome"]["reply"]["reply"]["saved_rows"]["result"]
         .as_str()
@@ -1058,7 +1058,7 @@ fn empty_entity_population_stays_empty_across_two_saves_and_retry() {
         }
         let reports = steps(&d, "fixed-empty-save", request.clone());
         for report in reports {
-            let result = kept_result(&d, &report);
+            let result = saved_result(&d, &report);
             for field in ["unit", "columns", "rows", "count"] {
                 assert_eq!(result[field], expected[field], "{field}: {result}");
             }
@@ -1082,7 +1082,7 @@ fn keyed_save_hydrates_earlier_title_and_read_sees_earlier_annotations() {
             ]
         }),
     );
-    let kept = kept_result(&d, &reports[2]);
+    let kept = saved_result(&d, &reports[2]);
     assert_eq!(
         kept["rows"][0]["title"], "Title from earlier step",
         "{kept}"
@@ -1105,7 +1105,7 @@ fn unkeyed_aggregate_is_unchanged_by_its_own_saves() {
         ]}),
     );
     for report in reports {
-        let kept = kept_result(&d, &report);
+        let kept = saved_result(&d, &report);
         assert_eq!(kept["rows"], expected["rows"], "{kept}");
         assert_eq!(kept["columns"], expected["columns"], "{kept}");
     }
@@ -1126,7 +1126,7 @@ fn projected_native_relation_is_fixed_while_a_later_read_is_current() {
             {"verb":"read"}
         ]}),
     );
-    let kept = kept_result(&d, &reports[1]);
+    let kept = saved_result(&d, &reports[1]);
     assert_eq!(kept["rows"], expected["rows"], "{kept}");
     assert!(
         reports[2]["outcome"]["reply"]["reply"]
@@ -1148,20 +1148,20 @@ fn saving_a_saved_kept_relation_retains_nested_output_schemas() {
     let source = original[0]["outcome"]["reply"]["reply"]["saved_rows"]["result"]
         .as_str()
         .unwrap();
-    let expected = kept_result(&d, &original[0]);
+    let expected = saved_result(&d, &original[0]);
     let named = steps(
         &d,
         "name-kept-source",
         json!({"selection":source,"steps":[{"verb":"save","name":"kept-source"}]}),
     );
-    assert_eq!(kept_result(&d, &named[0])["rows"], expected["rows"]);
+    assert_eq!(saved_result(&d, &named[0])["rows"], expected["rows"]);
     let request =
         json!({"selection":"query:kept-source","steps":[{"verb":"save","name":"nested-kept"}]});
     let nested = steps(&d, "nested-kept-source", request.clone());
-    assert_eq!(kept_result(&d, &nested[0])["rows"], expected["rows"]);
+    assert_eq!(saved_result(&d, &nested[0])["rows"], expected["rows"]);
     d.restart();
     let repeated = steps(&d, "nested-kept-source", request);
-    assert_eq!(kept_result(&d, &repeated[0])["rows"], expected["rows"]);
+    assert_eq!(saved_result(&d, &repeated[0])["rows"], expected["rows"]);
 }
 
 #[test]
@@ -1193,7 +1193,7 @@ fn kept_paged_measure_follows_every_page_with_its_original_population() {
     );
     let request = json!({"selection":query,"steps":[{"verb":"save","name":"complete-measure","denominator":"sessions"}]});
     let reports = steps(&d, "complete-paged-measure", request.clone());
-    let kept = kept_result(&d, &reports[0]);
+    let kept = saved_result(&d, &reports[0]);
     assert_eq!(kept["shape"], "summary", "{kept}");
     assert_eq!(kept["rows"].as_array().unwrap().len(), 1, "{kept}");
     assert_eq!(kept["rows"][0]["measure"], "compare:origin");
@@ -1208,7 +1208,7 @@ fn kept_paged_measure_follows_every_page_with_its_original_population() {
         .collect();
     assert_eq!(actual, expected);
     let repeated = steps(&d, "complete-paged-measure", request);
-    assert_eq!(kept_result(&d, &repeated[0])["rows"], kept["rows"]);
+    assert_eq!(saved_result(&d, &repeated[0])["rows"], kept["rows"]);
 }
 
 #[test]
@@ -1337,13 +1337,13 @@ fn a_save_retry_retains_original_child_revisions_and_undo_after_definition_chang
 
 #[test]
 fn an_owned_save_finishes_atomically_after_deadline_then_stops_later_steps() {
-    use polylogue_store::{read::limit::ReadLimit, writer::DispatchPhase};
+    use polylogue_store::{read::limit::ReadLimit, writer::DispatchStage};
     use std::time::Duration;
     let d = test_daemon::start("atomic Save ownership");
     let pause = d
         .daemon
         .writes
-        .pause_user_dispatch_for_test("owned-save-1", DispatchPhase::Owned);
+        .pause_user_dispatch_for_test("owned-save-1", DispatchStage::Owned);
     let limit = ReadLimit::new(Duration::from_secs(2), Default::default());
     let request = Call::new(
         "rows",
@@ -1389,7 +1389,7 @@ fn an_owned_save_finishes_atomically_after_deadline_then_stops_later_steps() {
     }
     drop(reader);
     assert_eq!(count(&d, "annotations where kind:saved_query"), 1);
-    assert_eq!(count(&d, "annotations where kind:signal"), 1);
+    assert_eq!(count(&d, "annotations where kind:notice_rule"), 1);
     assert_eq!(count(&d, "annotations where kind:tag"), 0);
     assert_eq!(count(&d, "result:owned-save-1"), 1);
 }
@@ -1474,7 +1474,7 @@ fn save_keeps_the_accepted_membership_after_an_earlier_step_changes_the_predicat
         0,
         "the original predicate must now be false"
     );
-    let kept = kept_result(&d, &reports[1]);
+    let kept = saved_result(&d, &reports[1]);
     assert_eq!(kept["count"], 1, "{kept}");
     assert_eq!(kept["rows"][0]["id"], "claude-code:s1", "{kept}");
     assert_eq!(

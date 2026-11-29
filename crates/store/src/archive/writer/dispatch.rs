@@ -45,7 +45,7 @@ impl ParentLifetime {
     }
 }
 
-impl Inner {
+impl WriterThread {
     pub(super) fn check_user_parent(
         &self,
         id: &str,
@@ -54,14 +54,14 @@ impl Inner {
         #[cfg(any(test, feature = "fixture"))]
         self.shared
             .dispatch
-            .reach(id, DispatchPhase::BeforeParentCheck)?;
+            .reach(id, DispatchStage::BeforeParentCheck)?;
         if let Some(parent) = parent {
             parent.check()?;
         }
         // This successful dispatch check transfers ownership to the writer.
         // Expiry after this point must not suppress effects or their ACK cleanup.
         #[cfg(any(test, feature = "fixture"))]
-        self.shared.dispatch.reach(id, DispatchPhase::Owned)?;
+        self.shared.dispatch.reach(id, DispatchStage::Owned)?;
         let _ = id;
         Ok(())
     }
@@ -74,20 +74,20 @@ mod fixture {
     use std::time::Duration;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum DispatchPhase {
+    pub enum DispatchStage {
         BeforeParentCheck,
         Owned,
     }
 
-    struct Pause {
+    struct DispatchPauseEntry {
         id: String,
-        phase: DispatchPhase,
+        phase: DispatchStage,
         reached: SyncSender<()>,
         release: Receiver<()>,
     }
 
     #[derive(Clone, Default)]
-    pub(crate) struct DispatchPauses(Arc<Mutex<Vec<Pause>>>);
+    pub(crate) struct DispatchPauses(Arc<Mutex<Vec<DispatchPauseEntry>>>);
 
     /// One writer dispatch pause. Dropping it releases the worker thread.
     pub struct DispatchPause {
@@ -111,7 +111,7 @@ mod fixture {
         }
     }
     impl DispatchPauses {
-        pub(crate) fn reach(&self, id: &str, phase: DispatchPhase) -> Result<()> {
+        pub(crate) fn reach(&self, id: &str, phase: DispatchStage) -> Result<()> {
             let pause = {
                 let mut pauses = self.0.lock().map_err(|_| StoreError::WriterGone)?;
                 pauses
@@ -132,11 +132,11 @@ mod fixture {
         pub fn pause_user_dispatch_for_test(
             &self,
             id: &str,
-            phase: DispatchPhase,
+            phase: DispatchStage,
         ) -> DispatchPause {
             let (reached, wait) = sync_channel(1);
             let (release, resume) = sync_channel(1);
-            self.0.dispatch.0.lock().unwrap().push(Pause {
+            self.0.dispatch.0.lock().unwrap().push(DispatchPauseEntry {
                 id: id.into(),
                 phase,
                 reached,
@@ -152,4 +152,4 @@ mod fixture {
 #[cfg(any(test, feature = "fixture"))]
 pub(crate) use fixture::DispatchPauses;
 #[cfg(any(test, feature = "fixture"))]
-pub use fixture::{DispatchPause, DispatchPhase};
+pub use fixture::{DispatchPause, DispatchStage};

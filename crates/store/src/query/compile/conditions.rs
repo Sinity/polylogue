@@ -3,7 +3,7 @@
 //! binding gave its value.
 
 use super::*;
-use polylogue_query::filter::{FieldTest, Filter, Special, Test, TimeTest};
+use polylogue_query::filter::{FieldTest, Filter, SpecialCondition, Test, TimeTest};
 
 impl<'a> Compiler<'a> {
     /// A bound condition over `scope`'s rows. At the selection's top level
@@ -13,7 +13,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         filter: &Filter,
         scope: &RowContext,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
         query_language::depth::deeper(|| {
             Ok(match filter {
@@ -102,7 +102,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         all: &[Filter],
         scope: &RowContext,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
         let time_bounds = if scope.unit != Unit::ToolCalls {
             fields::time_window(scope.unit, true, &scope.a).filter(|lower| {
@@ -208,7 +208,7 @@ impl<'a> Compiler<'a> {
         words: &[(String, bool, Span)],
         scope: &RowContext,
         index: Index,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
         let mut phrases = vec![];
         // A quoted phrase and a bare word with punctuation both search
@@ -315,7 +315,7 @@ impl<'a> Compiler<'a> {
             None
         };
         let start = self.ctes.len();
-        let leg = ranking::SearchLeg {
+        let leg = ranking::FullTextPart {
             index: snippet_index.unwrap_or(polylogue_query::search::SnippetIndex::Prose),
             expression: match_text,
             parameter: param,
@@ -327,7 +327,7 @@ impl<'a> Compiler<'a> {
         self.ctes.push(leg.indexed(None));
         self.ctes.extend(hits_relation.ctes);
         if let Some(top) = top {
-            let leg = ranking::SearchLeg {
+            let leg = ranking::FullTextPart {
                 ctes: start..self.ctes.len(),
                 ..leg
             };
@@ -369,13 +369,13 @@ impl<'a> Compiler<'a> {
                     &super::custom_fields::Call {
                         unit: scope.unit,
                         name: "here",
-                        test: &Test::Special(Special::One {
+                        test: &Test::Special(SpecialCondition::One {
                             text: "here".into(),
                             quoted: false,
                         }),
                         scope,
                         span,
-                        cx: Cx::plain(false),
+                        cx: LoweringContext::plain(false),
                     },
                     false,
                 );
@@ -577,7 +577,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         t: &FieldTest,
         scope: &RowContext,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
         let def = t.field.declaration();
         // `F:*` names a field without restricting it; the one exception is
@@ -837,7 +837,7 @@ impl<'a> Compiler<'a> {
         filter: &Filter,
         scope: &RowContext,
         span: Span,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
         let cx = cx.inner();
         let a = &scope.a;

@@ -26,21 +26,21 @@ fn current_quota_tracks_replaced_readings_and_time_in_pinned_snapshots() {
     let known = [("claude-code", limits.as_slice())];
     let messages = |used_percent| {
         let mut messages = bash("quota-status", 1, T0, "true", true, "");
-        messages[0].production.quota = Some(QuotaReading {
+        messages[0].production.quota = Some(QuotaSample {
             windows: vec![QuotaWindow {
                 limit: five_hour.clone(),
                 used_percent: Some(used_percent),
                 resets_at: Timestamp::from_unix_ms(T0 + HOUR),
                 status: None,
             }],
-            ..QuotaReading::default()
+            ..QuotaSample::default()
         });
         messages
     };
     archive.write_snapshot("quota-status", messages(20.0));
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let old = pool.reader().unwrap();
-    let mut cache = CurrentReadings::default();
+    let mut cache = CurrentQuotaSamples::default();
     let before = current_cached(&old, T0, &known, &mut cache).unwrap();
     assert!(
         matches!(before[0].state, CurrentUse::Measured { used_percent, .. } if used_percent == 20.0)
@@ -58,7 +58,7 @@ fn current_quota_tracks_replaced_readings_and_time_in_pinned_snapshots() {
     );
     assert_eq!(
         after,
-        current_cached(&new, T0, &known, &mut CurrentReadings::default()).unwrap()
+        current_cached(&new, T0, &known, &mut CurrentQuotaSamples::default()).unwrap()
     );
     assert_eq!(
         current_cached(&old, T0, &known, &mut cache).unwrap(),
@@ -67,7 +67,7 @@ fn current_quota_tracks_replaced_readings_and_time_in_pinned_snapshots() {
     let later = T0 + WEEK * MINUTE + 1;
     assert_eq!(
         current_cached(&new, later, &known, &mut cache).unwrap(),
-        current_cached(&new, later, &known, &mut CurrentReadings::default()).unwrap()
+        current_cached(&new, later, &known, &mut CurrentQuotaSamples::default()).unwrap()
     );
 }
 

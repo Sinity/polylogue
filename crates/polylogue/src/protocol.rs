@@ -176,7 +176,7 @@ pub mod schema {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
-    pub struct Infer {
+    pub struct InferArguments {
         /// One origin (default: all origins)
         #[schemars(extend("argument_form" = "positional"))]
         pub origin: Option<String>,
@@ -202,7 +202,7 @@ pub mod schema {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
-    pub struct Unread {
+    pub struct UnreadArguments {
         /// One origin (default: all origins)
         #[schemars(extend("argument_form" = "positional"))]
         pub origin: Option<String>,
@@ -234,7 +234,7 @@ pub mod setting {
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(untagged)]
     pub enum Answer {
-        Catalog(Vec<polylogue_model::settings::Current>),
+        Catalog(Vec<polylogue_model::settings::SettingValue>),
         Current(Box<polylogue_model::settings::Details>),
         Outcome(polylogue_model::user::UserOutcome),
     }
@@ -417,7 +417,7 @@ pub fn store_failure(error: &polylogue_store::StoreError) -> Failure {
         polylogue_store::StoreError::Refused(reason) => refusal(reason),
         error => {
             let mut failure = failure(error.code(), error.to_string());
-            failure.retryable = polylogue_model::Caused::cause(error).retryable();
+            failure.retryable = polylogue_model::HasCause::cause(error).retryable();
             match error {
                 polylogue_store::StoreError::Ambiguous { candidates, .. } => {
                     failure.with_candidates(candidates.clone())

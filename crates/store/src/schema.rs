@@ -27,7 +27,7 @@ pub use groups::{
     GroupIdentity, LIVE_VERSION, PARSE_ROWS_VERSION, SEARCH_VERSION, SUMMARY_TABLES_VERSION,
     check_groups, create_index, identity,
 };
-pub use steps::{STEPS, Step};
+pub use steps::{InPlaceStep, STEPS};
 
 /// The SQLite `application_id` of every Polylogue file ("PLG1").
 pub const FORMAT_ID: i32 = 0x504c_4731;

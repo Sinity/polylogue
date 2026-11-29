@@ -54,11 +54,11 @@ pub struct Record {
 
 /// The records kept, oldest first.
 #[derive(Default)]
-pub(crate) struct Recent {
+pub(crate) struct RecentLogRecords {
     records: VecDeque<Record>,
 }
 
-impl Recent {
+impl RecentLogRecords {
     pub(crate) fn push(&mut self, record: Record) {
         if self.records.len() == KEPT {
             if let Some(at) = self
@@ -82,7 +82,7 @@ impl Recent {
     }
 }
 
-static RECENT: Mutex<Recent> = Mutex::new(Recent {
+static RECENT: Mutex<RecentLogRecords> = Mutex::new(RecentLogRecords {
     records: VecDeque::new(),
 });
 
@@ -133,7 +133,7 @@ pub fn recent(count: usize) -> Vec<Record> {
     RECENT.locked().last(count)
 }
 
-/// Logs a daemon message: `log!(warning, "scope index: {error}")`.
+/// Logs a daemon message: `log!(warning, "map of sessions by directory: {error}")`.
 #[macro_export]
 macro_rules! log {
     (error, $($message:tt)+) => {

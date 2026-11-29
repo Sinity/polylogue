@@ -1,5 +1,5 @@
 use super::*;
-use crate::completion::{CommitEvents, Committed};
+use crate::completion::{CommitEvents, CommittedParts};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -43,7 +43,7 @@ fn repeated_failure_logs_once_and_recovery_once() {
     for attempt in 1..=5 {
         assert_eq!(attempts.recv().unwrap(), attempt);
         changes.recv().unwrap();
-        events.committed(Committed::default());
+        events.committed(CommittedParts::default());
     }
     assert_eq!(attempts.recv().unwrap(), 6);
     changes.recv().unwrap();
@@ -96,7 +96,7 @@ fn a_failing_worker_waits_for_a_commit() {
         attempts.recv_timeout(Duration::from_millis(150)),
         Err(mpsc::RecvTimeoutError::Timeout)
     );
-    events.committed(Committed::default());
+    events.committed(CommittedParts::default());
     attempts.recv().unwrap();
     stop.store(true, Ordering::Release);
     let _ = wake.try_send(());
@@ -150,7 +150,7 @@ fn unrecoverable_worker_error_halts_and_shows_halted() {
             state.problem("halted test").as_deref(),
             Some("halted test: halted: cannot read")
         );
-        events.committed(Committed::default());
+        events.committed(CommittedParts::default());
         assert_eq!(
             attempts.recv_timeout(Duration::from_millis(150)),
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -212,7 +212,7 @@ fn a_changed_error_is_logged_once_more() {
         now,
         || {},
         || {
-            events.committed(Committed::default());
+            events.committed(CommittedParts::default());
             if let Some(message) = messages.next() {
                 Err(StoreError::Failed(Failure::stated(
                     "",

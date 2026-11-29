@@ -31,15 +31,15 @@ pub struct Measure {
     pub argument: Option<&'static str>,
     /// Closed series choices, for measures such as daily:tokens.
     pub metrics: &'static [&'static str],
-    pub compute: Compute,
+    pub compute: MeasureCompute,
     /// The answer as text for a person.
     pub text: fn(&Value, &jiff::tz::TimeZone) -> String,
 }
 
 /// How a measure's data is computed.
-pub enum Compute {
+pub enum MeasureCompute {
     /// In one call over the selected sessions.
-    Whole(fn(&Reader<'_>, &Run<'_>) -> polylogue_store::Result<Value>),
+    Whole(fn(&Reader<'_>, &MeasureInput<'_>) -> polylogue_store::Result<Value>),
     /// One page of the query's rows at a time, continued by its cursor.
     Paged(Paging, fn(&Reader<'_>, Page<'_>) -> Result<Value, Failure>),
 }
@@ -48,8 +48,8 @@ impl Measure {
     /// How the query cursor pages it; none when it answers in one call.
     pub fn paging(&self) -> Option<Paging> {
         match self.compute {
-            Compute::Whole(_) => None,
-            Compute::Paged(paging, _) => Some(paging),
+            MeasureCompute::Whole(_) => None,
+            MeasureCompute::Paged(paging, _) => Some(paging),
         }
     }
 }
@@ -59,7 +59,7 @@ impl Measure {
 pub struct Page<'a> {
     pub program: &'a Program,
     pub rows: Vec<Value>,
-    pub run: Run<'a>,
+    pub run: MeasureInput<'a>,
 }
 
 /// Join pages produced by the measure's existing declared paging mode.
@@ -93,7 +93,7 @@ pub(crate) fn append_page(paging: Paging, all: &mut Value, mut page: Value) -> R
 }
 
 /// What a measurement runs over.
-pub struct Run<'a> {
+pub struct MeasureInput<'a> {
     pub selection: Selection,
     pub now: i64,
     pub day: &'a DaySetting,
@@ -113,7 +113,7 @@ pub static MEASURES: &[Measure] = &[
         messages: false,
         argument: Some("family"),
         metrics: &[],
-        compute: Compute::Paged(Paging::Facets, facets_page),
+        compute: MeasureCompute::Paged(Paging::Facets, facets_page),
         text: |data, _| text::json(data),
     },
     Measure {
@@ -123,7 +123,7 @@ pub static MEASURES: &[Measure] = &[
         messages: false,
         argument: Some("provider:method"),
         metrics: &[],
-        compute: Compute::Whole(|r, x| {
+        compute: MeasureCompute::Whole(|r, x| {
             json(measure::outlook::outlook(r, &x.selection, x.now, x.metric))
         }),
         text: |data, _| text::outlook(data),
@@ -135,7 +135,7 @@ pub static MEASURES: &[Measure] = &[
         messages: false,
         argument: None,
         metrics: &[],
-        compute: Compute::Paged(Paging::Sessions, time_page),
+        compute: MeasureCompute::Paged(Paging::Sessions, time_page),
         text: |data, _| text::json(data),
     },
     Measure {
@@ -145,7 +145,7 @@ pub static MEASURES: &[Measure] = &[
         messages: false,
         argument: Some("fields"),
         metrics: &[],
-        compute: Compute::Paged(Paging::Sessions, compare_page),
+        compute: MeasureCompute::Paged(Paging::Sessions, compare_page),
         text: |data, _| text::json(data),
     },
     Measure {
@@ -155,7 +155,7 @@ pub static MEASURES: &[Measure] = &[
         messages: true,
         argument: None,
         metrics: &[],
-        compute: Compute::Whole(|r, x| json(measure::usage(r, &x.selection))),
+        compute: MeasureCompute::Whole(|r, x| json(measure::usage(r, &x.selection))),
         text: |data, _| text::usage(data),
     },
     Measure {
@@ -165,7 +165,7 @@ pub static MEASURES: &[Measure] = &[
         messages: true,
         argument: Some("model"),
         metrics: &[],
-        compute: Compute::Paged(Paging::Responses, responses_page),
+        compute: MeasureCompute::Paged(Paging::Responses, responses_page),
         text: |data, zone| text::responses(data, zone),
     },
     Measure {
@@ -175,7 +175,7 @@ pub static MEASURES: &[Measure] = &[
         messages: false,
         argument: None,
         metrics: &[],
-        compute: Compute::Whole(|r, x| json(measure::sessions(r, &x.selection))),
+        compute: MeasureCompute::Whole(|r, x| json(measure::sessions(r, &x.selection))),
         text: |data, _| text::json(data),
     },
     Measure {
@@ -185,7 +185,7 @@ pub static MEASURES: &[Measure] = &[
         messages: false,
         argument: None,
         metrics: &[],
-        compute: Compute::Whole(|r, x| json(quota::quota(r, x.now, &quota_limits()))),
+        compute: MeasureCompute::Whole(|r, x| json(quota::quota(r, x.now, &quota_limits()))),
         text: |data, _| text::quota(data),
     },
     Measure {
@@ -195,7 +195,7 @@ pub static MEASURES: &[Measure] = &[
         messages: true,
         argument: None,
         metrics: &[],
-        compute: Compute::Whole(|r, x| json(tool_calls::outcomes(r, &x.selection))),
+        compute: MeasureCompute::Whole(|r, x| json(tool_calls::outcomes(r, &x.selection))),
         text: |data, _| text::json(data),
     },
     Measure {
@@ -205,7 +205,7 @@ pub static MEASURES: &[Measure] = &[
         messages: true,
         argument: None,
         metrics: &[],
-        compute: Compute::Whole(|r, x| json(tool_calls::shell_stages(r, &x.selection))),
+        compute: MeasureCompute::Whole(|r, x| json(tool_calls::pipeline_commands(r, &x.selection))),
         text: |data, _| text::json(data),
     },
     Measure {
@@ -215,7 +215,7 @@ pub static MEASURES: &[Measure] = &[
         messages: true,
         argument: None,
         metrics: &[],
-        compute: Compute::Whole(|r, x| json(tool_calls::failing_commands(r, &x.selection))),
+        compute: MeasureCompute::Whole(|r, x| json(tool_calls::failing_commands(r, &x.selection))),
         text: text::failing,
     },
     Measure {
@@ -225,7 +225,9 @@ pub static MEASURES: &[Measure] = &[
         messages: false,
         argument: None,
         metrics: &[],
-        compute: Compute::Whole(|r, x| json(survival::unanswered_end(r, &x.selection, x.now))),
+        compute: MeasureCompute::Whole(|r, x| {
+            json(survival::unanswered_end(r, &x.selection, x.now))
+        }),
         text: |data, _| text::json(data),
     },
     Measure {
@@ -235,7 +237,9 @@ pub static MEASURES: &[Measure] = &[
         messages: false,
         argument: None,
         metrics: &[],
-        compute: Compute::Whole(|r, x| json(survival::first_failure(r, &x.selection, false))),
+        compute: MeasureCompute::Whole(|r, x| {
+            json(survival::first_failure(r, &x.selection, false))
+        }),
         text: |data, _| text::json(data),
     },
     Measure {
@@ -245,7 +249,7 @@ pub static MEASURES: &[Measure] = &[
         messages: false,
         argument: None,
         metrics: &[],
-        compute: Compute::Whole(|r, x| json(survival::first_failure(r, &x.selection, true))),
+        compute: MeasureCompute::Whole(|r, x| json(survival::first_failure(r, &x.selection, true))),
         text: |data, _| text::json(data),
     },
     Measure {
@@ -255,7 +259,7 @@ pub static MEASURES: &[Measure] = &[
         messages: true,
         argument: None,
         metrics: daily::DAILY_METRICS,
-        compute: Compute::Whole(|r, x| json(daily::daily(r, &x.selection, x.metric, x.day))),
+        compute: MeasureCompute::Whole(|r, x| json(daily::daily(r, &x.selection, x.metric, x.day))),
         text: |data, _| text::json(data),
     },
     Measure {
@@ -265,7 +269,7 @@ pub static MEASURES: &[Measure] = &[
         messages: true,
         argument: None,
         metrics: &[],
-        compute: Compute::Whole(|r, x| json(tool_calls::process(r, &x.selection, 20))),
+        compute: MeasureCompute::Whole(|r, x| json(tool_calls::process(r, &x.selection, 20))),
         text: |data, _| text::json(data),
     },
     Measure {
@@ -275,7 +279,7 @@ pub static MEASURES: &[Measure] = &[
         messages: true,
         argument: None,
         metrics: &[],
-        compute: Compute::Whole(|r, x| json(daily::rhythm(r, &x.selection, x.day))),
+        compute: MeasureCompute::Whole(|r, x| json(daily::rhythm(r, &x.selection, x.day))),
         text: |data, _| text::json(data),
     },
 ];
@@ -300,7 +304,7 @@ pub fn run(
     day: &DaySetting,
 ) -> Result<Value, Failure> {
     let (m, metric) = find_checked(what)?;
-    let Compute::Whole(compute) = m.compute else {
+    let MeasureCompute::Whole(compute) = m.compute else {
         return Err(Failure::internal("a paged measure runs a page at a time"));
     };
     let run = over(m, metric, sessions, window, now, day)?;
@@ -317,7 +321,7 @@ pub(crate) fn page(
     day: &DaySetting,
 ) -> Result<Value, Failure> {
     let (m, metric) = find_checked(what)?;
-    let Compute::Paged(_, assemble) = m.compute else {
+    let MeasureCompute::Paged(_, assemble) = m.compute else {
         return Err(Failure::internal("an unpaged measure runs in one call"));
     };
     let sessions = rows.iter().filter_map(|row| row["_pk"].as_i64()).collect();
@@ -335,7 +339,7 @@ fn over<'a>(
     window: (Option<i64>, Option<i64>),
     now: i64,
     day: &'a DaySetting,
-) -> Result<Run<'a>, Failure> {
+) -> Result<MeasureInput<'a>, Failure> {
     if m.whole_archive && sessions.is_some() {
         return Err(Failure::bad_request(format!(
             "{0} covers every session; measure it without conditions (`sessions | measure {0}`)",
@@ -343,7 +347,7 @@ fn over<'a>(
         )));
     }
     let (since, until) = if m.messages { window } else { (None, None) };
-    Ok(Run {
+    Ok(MeasureInput {
         selection: Selection {
             sessions,
             since,

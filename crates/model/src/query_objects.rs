@@ -1,7 +1,7 @@
 //! Immutable questions and the bindings of their executions.
 
 use crate::bundle::{
-    TextCoverage, TextFragmentError, TextSourceVersion, TextSpanOrigin,
+    TextFragmentError, TextFragmentRange, TextSourceVersion, TextSpanOrigin,
     fragments::seek::SourceSpanSeek,
 };
 use crate::{ReadPosition, Timestamp, authorship::Authorship};
@@ -97,7 +97,7 @@ pub struct QueryExecutionOptions {
 /// Rebinding uses these captured inputs, never current names or the wall clock.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ReplayBinding {
+pub struct RerunBinding {
     pub bound_ast: Query,
     pub source_outputs: Vec<SourceOutput>,
     pub definitions: Vec<FrozenDefinition>,
@@ -106,7 +106,7 @@ pub struct ReplayBinding {
     pub original_text: String,
 }
 
-impl PartialEq for ReplayBinding {
+impl PartialEq for RerunBinding {
     fn eq(&self, other: &Self) -> bool {
         self.bound_ast == other.bound_ast
             && self.source_outputs == other.source_outputs
@@ -126,7 +126,7 @@ impl PartialEq for ReplayBinding {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionBinding {
-    pub replay: ReplayBinding,
+    pub replay: RerunBinding,
     pub query_options: QueryExecutionOptions,
     pub presentation: ExecutionPresentation,
     /// Original trusted envelope without credentials; provenance grants no authority.
@@ -246,8 +246,8 @@ impl NormalizedReadSpan {
         Ok(value)
     }
     /// Global UTF-8 bounds only. The unavailable remainder stays unknown.
-    pub fn coverage(&self) -> TextCoverage {
-        TextCoverage {
+    pub fn coverage(&self) -> TextFragmentRange {
+        TextFragmentRange {
             start: self.origin.start,
             end: self.origin.end,
             total_bytes: None,

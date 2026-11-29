@@ -2,7 +2,7 @@ use super::*;
 use polylogue_model::Timestamp;
 
 /// Applies one request in `tx`, which the test commits; `seq` is the
-/// archive's write counter for this transaction.
+/// archive's commit number for this transaction.
 pub(crate) fn apply(
     tx: &rusqlite::Transaction<'_>,
     r: &UserRequest,
@@ -49,7 +49,7 @@ fn search_requests_with_resolved_content_hashes_conflict_without_changing_data()
     for request in [&kept, &saved] {
         w.writer
             .archive()
-            .user(crate::writer::UserSubmission {
+            .user(crate::writer::CheckedRequest {
                 request: request.clone(),
                 scope: None,
                 preparation: Some(PreparationContext::new(vec!["codex".into()])),
@@ -138,7 +138,7 @@ fn a_kept_body_later_preparations_cannot_decode_is_refused_without_recording_a_r
         assert!(
             matches!(
                 w.writer.archive().user(request),
-                Err(StoreError::Refused(polylogue_model::Reason::BadKeptResult { id: refused, field: named, .. })) if refused == id && named == field
+                Err(StoreError::Refused(polylogue_model::Reason::BadSavedResult { id: refused, field: named, .. })) if refused == id && named == field
             ),
             "{id}"
         );
@@ -166,7 +166,7 @@ fn a_kept_body_later_preparations_cannot_decode_is_refused_without_recording_a_r
     );
     w.writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: saved,
             scope: None,
             preparation: Some(PreparationContext::new(vec!["codex".into()])),
@@ -181,7 +181,7 @@ fn typed_setting_catalog_refuses_bad_writes_without_recording_a_request() {
     for (id, key, value) in [
         ("unknown", "day.timezone", "UTC"),
         ("blank", "browser.actions", " "),
-        ("bad-type", "signal.interrupts_per_hour", "many"),
+        ("bad-type", "notice.interrupts_per_hour", "many"),
     ] {
         let request = UserRequest {
             authorship: polylogue_model::authorship::Authorship {
@@ -258,7 +258,7 @@ fn host_settings_default_to_the_accepting_machine_and_do_not_leak_to_other_hosts
         machine: "host-a".into(),
         at: Timestamp::from_unix_ms(123).unwrap(),
         write: UserWrite::SetSetting {
-            key: "signal.interrupts_per_hour".into(),
+            key: "notice.interrupts_per_hour".into(),
             value: "7".into(),
             machine: None,
         },
@@ -268,19 +268,19 @@ fn host_settings_default_to_the_accepting_machine_and_do_not_leak_to_other_hosts
     let reader = reads.reader().unwrap();
     assert_eq!(
         reader
-            .setting_value("signal.interrupts_per_hour", "host-a")
+            .setting_value("notice.interrupts_per_hour", "host-a")
             .unwrap(),
         Some(polylogue_model::settings::Value::InterruptBudget(7))
     );
     assert_eq!(
         reader
-            .setting_value("signal.interrupts_per_hour", "host-b")
+            .setting_value("notice.interrupts_per_hour", "host-b")
             .unwrap(),
         Some(polylogue_model::settings::Value::InterruptBudget(4))
     );
     assert_eq!(
         reader
-            .setting_current("signal.interrupts_per_hour", "host-a")
+            .setting_current("notice.interrupts_per_hour", "host-a")
             .unwrap()
             .authored
             .unwrap()
@@ -357,7 +357,7 @@ fn save_selection_rolls_back_every_effect_when_the_kept_insert_fails() {
                 saved: None,
                 request: "forged-request".into(),
                 repeat: true,
-                saved_rows: polylogue_model::saved_queries::KeptSummary {
+                saved_rows: polylogue_model::saved_queries::SavedResultSummary {
                     result: "result:caller-cannot-choose-this".into(),
                     rows: 0,
                     at: Timestamp::from_unix_ms(1).unwrap(),
@@ -379,7 +379,7 @@ fn save_selection_rolls_back_every_effect_when_the_kept_insert_fails() {
         w.writer
             .archive()
             .submit(
-                crate::writer::UserSubmission {
+                crate::writer::CheckedRequest {
                     request: request.clone(),
                     scope: None,
                     preparation: Some(PreparationContext::new(vec!["codex".into()])),

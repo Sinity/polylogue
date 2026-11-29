@@ -582,7 +582,7 @@ fn the_codex_reader_turns_status_notifications_into_lines() {
     reader.connection = Some(CodexConnection::open(&program, &socket).unwrap());
     let wait = Duration::from_secs(5);
     let running = crossbeam_channel::never();
-    let Next::Arrived(line) = reader.next_change(wait, now(), &running) else {
+    let WaitOutcome::Arrived(line) = reader.next_change(wait, now(), &running) else {
         panic!("the status change is a line");
     };
     assert_eq!(line["event"], "ThreadStatus");
@@ -590,17 +590,17 @@ fn the_codex_reader_turns_status_notifications_into_lines() {
     assert_eq!(line["payload"]["status"], "waitingOnUserInput");
     assert_eq!(
         reader.next_change(wait, now(), &running),
-        Next::Quiet,
+        WaitOutcome::Quiet,
         "same status again"
     );
     assert_eq!(
         reader.next_change(wait, now(), &running),
-        Next::Quiet,
+        WaitOutcome::Quiet,
         "another method"
     );
     assert_eq!(
         reader.next_change(Duration::from_millis(50), now(), &running),
-        Next::Quiet
+        WaitOutcome::Quiet
     );
 }
 
@@ -615,9 +615,15 @@ fn a_stop_ends_the_codex_readers_wait() {
     let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
     drop(stop);
     let mut reader = CodexStatus::new(program.clone(), socket.clone());
-    assert_eq!(reader.next_change(hour, now(), &stopped), Next::Stopped);
+    assert_eq!(
+        reader.next_change(hour, now(), &stopped),
+        WaitOutcome::Stopped
+    );
     reader.connection = Some(CodexConnection::open(&program, &socket).unwrap());
-    assert_eq!(reader.next_change(hour, now(), &stopped), Next::Stopped);
+    assert_eq!(
+        reader.next_change(hour, now(), &stopped),
+        WaitOutcome::Stopped
+    );
 }
 
 /// The live clock announces a session once its instant from the previous

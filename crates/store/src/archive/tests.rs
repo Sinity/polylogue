@@ -90,7 +90,7 @@ fn a_new_home_creates_every_archive_file_under_one_identity() {
             .as_deref(),
         Some(json.archive_id.0.as_str())
     );
-    assert!(archive.index_files().unwrap().serves());
+    assert!(archive.index_state().unwrap().serves());
 }
 
 /// A file `archive.json` records that is gone is refused, and nothing is made
@@ -457,7 +457,7 @@ fn a_moved_group_rule_recomputes_only_that_group() {
         schema::groups::check_groups(&index).unwrap(),
         schema::groups::GroupCheck::Current
     );
-    assert!(archive.index_files().unwrap().serves());
+    assert!(archive.index_state().unwrap().serves());
 }
 
 #[test]

@@ -236,7 +236,7 @@ pub enum SpawnDisplay {
 
 /// What the show and hide words ask of one item kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Asked<'a> {
+enum ItemLevelRequest<'a> {
     Hidden,
     /// The level a show word names, its fullest when it names none.
     Level(&'a str),
@@ -245,16 +245,17 @@ enum Asked<'a> {
 impl ReadOptions {
     /// What the words ask of `kind`: a hide word wins, then the last show
     /// word; none when no word names the kind.
-    fn asked(&self, kind: ShowKind) -> Option<Asked<'_>> {
+    fn asked(&self, kind: ShowKind) -> Option<ItemLevelRequest<'_>> {
         if self.hide.iter().any(|word| word == kind.name()) {
-            return Some(Asked::Hidden);
+            return Some(ItemLevelRequest::Hidden);
         }
         self.show.iter().rev().find_map(|word| {
             let (name, level) = word
                 .split_once(':')
                 .map_or((word.as_str(), None), |(name, level)| (name, Some(level)));
-            (name == kind.name())
-                .then(|| Asked::Level(level.unwrap_or(kind.levels()[kind.levels().len() - 1])))
+            (name == kind.name()).then(|| {
+                ItemLevelRequest::Level(level.unwrap_or(kind.levels()[kind.levels().len() - 1]))
+            })
         })
     }
 
@@ -265,17 +266,19 @@ impl ReadOptions {
 
     fn expansion(&self, kind: ShowKind) -> Expansion {
         match self.asked(kind) {
-            Some(Asked::Hidden) => Expansion::None,
-            Some(Asked::Level("full")) => Expansion::Full,
-            Some(Asked::Level(level)) if Self::number(level).is_some() => Expansion::Full,
-            Some(Asked::Level(_)) | None => Expansion::Collapsed,
+            Some(ItemLevelRequest::Hidden) => Expansion::None,
+            Some(ItemLevelRequest::Level("full")) => Expansion::Full,
+            Some(ItemLevelRequest::Level(level)) if Self::number(level).is_some() => {
+                Expansion::Full
+            }
+            Some(ItemLevelRequest::Level(_)) | None => Expansion::Collapsed,
         }
     }
 
     fn shown(&self, kind: ShowKind, default: bool) -> bool {
         match self.asked(kind) {
-            Some(Asked::Hidden) => false,
-            Some(Asked::Level(_)) => true,
+            Some(ItemLevelRequest::Hidden) => false,
+            Some(ItemLevelRequest::Level(_)) => true,
             None => default,
         }
     }
@@ -292,8 +295,8 @@ impl ReadOptions {
     /// Head and tail lines of expanded tool output; zero keeps all of it.
     pub fn output_lines(&self) -> u64 {
         match self.asked(ShowKind::Tools) {
-            Some(Asked::Level("full")) => 0,
-            Some(Asked::Level(level)) => Self::number(level).unwrap_or(OUTPUT_LINES),
+            Some(ItemLevelRequest::Level("full")) => 0,
+            Some(ItemLevelRequest::Level(level)) => Self::number(level).unwrap_or(OUTPUT_LINES),
             _ => OUTPUT_LINES,
         }
     }
@@ -325,10 +328,10 @@ impl ReadOptions {
     /// Spawned sessions at their calls: hidden, a card, or inline.
     pub fn spawns(&self) -> SpawnDisplay {
         match self.asked(ShowKind::Spawns) {
-            Some(Asked::Hidden) => SpawnDisplay::Hidden,
-            Some(Asked::Level("card")) | None => SpawnDisplay::Card,
-            Some(Asked::Level("full")) => SpawnDisplay::Inline { depth: None },
-            Some(Asked::Level(level)) => SpawnDisplay::Inline {
+            Some(ItemLevelRequest::Hidden) => SpawnDisplay::Hidden,
+            Some(ItemLevelRequest::Level("card")) | None => SpawnDisplay::Card,
+            Some(ItemLevelRequest::Level("full")) => SpawnDisplay::Inline { depth: None },
+            Some(ItemLevelRequest::Level(level)) => SpawnDisplay::Inline {
                 // A depth past u32::MAX reaches every level a session tree has.
                 depth: Some(
                     Self::number(level).map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX)),

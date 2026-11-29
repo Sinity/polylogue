@@ -234,7 +234,7 @@ fn zip_time(time: zip::DateTime) -> Option<i64> {
 }
 
 /// One member as the container lists it, before its bytes are read.
-struct Listed {
+struct ListedMember {
     name: Vec<u8>,
     position: u64,
     length: u64,
@@ -334,7 +334,7 @@ fn expand(
                 continue;
             }
             declared = declared.saturating_add(member.size());
-            listed.push(Listed {
+            listed.push(ListedMember {
                 name: member.name_raw().to_vec(),
                 position: i as u64,
                 length: member.size(),
@@ -421,7 +421,7 @@ fn expand(
                 None,
             )?;
             children.push((
-                Listed {
+                ListedMember {
                     name,
                     position: i as u64,
                     length,
@@ -532,7 +532,7 @@ fn classify(
     root: &Path,
     origin: Option<&str>,
 ) -> std::io::Result<()> {
-    use polylogue_sources::origin::{Others, Package};
+    use polylogue_sources::origin::{Package, UnclaimedMemberRule};
     let mut package_roots = Vec::new();
     for member in pending.iter_mut().filter(|item| !item.is_container()) {
         let bytes = member
@@ -649,9 +649,9 @@ fn classify(
                     })
                 })
                 .or(match package.others(&path) {
-                    Others::Kept => kept,
-                    Others::Refused => None,
-                    Others::Alone => generic,
+                    UnclaimedMemberRule::Kept => kept,
+                    UnclaimedMemberRule::Refused => None,
+                    UnclaimedMemberRule::Alone => generic,
                 }),
             None => generic,
         };

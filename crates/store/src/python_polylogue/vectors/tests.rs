@@ -22,7 +22,7 @@ fn an_addressed_store_yields_every_vector_from_its_chunk() {
     assert_eq!(identities.len(), 3);
     assert_eq!(
         identities[2],
-        Addressed {
+        VectorAddress {
             address: [3; 32],
             model: "voyage-4".into(),
             dims: 4,

@@ -91,7 +91,7 @@ fn accepting_preparation_uses_original_rows() {
     )
     .unwrap();
     assert_eq!(by_hash.definitions()[0].question_id, unnamed.id);
-    let restored = polylogue_query::plan::replay(&unnamed).unwrap();
+    let restored = polylogue_query::plan::rerun(&unnamed).unwrap();
     assert_eq!(
         by_hash.expanded_query().query(),
         restored.expanded_query().query()
@@ -380,10 +380,10 @@ fn provisional_prefix_shared_by_two_questions_is_ambiguous() {
 #[test]
 fn kept_result_ids_are_read_quoted_or_bare() {
     assert_eq!(
-        spelled_kept_results(
+        spelled_saved_results(
             r#"join (result:"a:b.c") on id = id | join (result:plain-1) on id = id | result:"q\"x\\y""#
         ),
         ["a:b.c", "plain-1", r#"q"x\y"#]
     );
-    assert!(spelled_kept_results(r#"result:"never closed"#).is_empty());
+    assert!(spelled_saved_results(r#"result:"never closed"#).is_empty());
 }

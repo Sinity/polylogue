@@ -24,9 +24,9 @@ fn a_new_archive_opens_with_an_empty_current_index() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     assert_eq!(
-        archive.index_files().unwrap(),
-        IndexFiles {
-            installed: Installed::Current {
+        archive.index_state().unwrap(),
+        IndexState {
+            installed: InstalledIndex::Current {
                 archive: archive_id(&archive),
                 position: Position::default(),
             },
@@ -43,14 +43,15 @@ fn an_index_moved_with_its_archive_stays_current() {
     let moved = dir.path().join("moved-here");
     let generation = {
         let (archive, _lock) = Archive::open_or_create(&first).unwrap();
-        index_generation(&crate::archive::open_read(&archive.paths.index_db()).unwrap()).unwrap()
+        read_index_instance(&crate::archive::open_read(&archive.paths.index_db()).unwrap()).unwrap()
     };
     std::fs::rename(&first, &moved).unwrap();
     let (archive, _lock) = Archive::open_or_create(&moved).unwrap();
-    assert!(archive.index_files().unwrap().serves());
+    assert!(archive.index_state().unwrap().serves());
     // The same index file, not a new empty one.
     assert_eq!(
-        index_generation(&crate::archive::open_read(&archive.paths.index_db()).unwrap()).unwrap(),
+        read_index_instance(&crate::archive::open_read(&archive.paths.index_db()).unwrap())
+            .unwrap(),
         generation
     );
 }
@@ -64,13 +65,13 @@ fn an_index_of_another_archive_is_replaced_by_an_empty_one() {
     };
     set_index_meta(&paths, ARCHIVE_ID, "0123456789abcdef0123456789abcdef");
     assert_eq!(
-        IndexFiles::read_paths(&paths).unwrap().installed,
-        Installed::Unusable {
+        IndexState::read_paths(&paths).unwrap().installed,
+        InstalledIndex::Unusable {
             why: IndexStart::OtherArchive
         }
     );
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
-    assert!(archive.index_files().unwrap().serves());
+    assert!(archive.index_state().unwrap().serves());
     assert_eq!(recorded_start(&paths), Some(IndexStart::OtherArchive));
 }
 
@@ -93,7 +94,7 @@ fn an_index_of_another_layout_is_replaced_and_says_its_base_changed() {
         index.execute_batch(change).unwrap();
         drop(index);
         let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
-        assert!(archive.index_files().unwrap().serves(), "{change}");
+        assert!(archive.index_state().unwrap().serves(), "{change}");
         let marker = crate::meta_get(
             &crate::archive::open_read(&paths.index_db()).unwrap(),
             "kept-marker",
@@ -127,11 +128,11 @@ fn an_index_ahead_of_its_archive_is_replaced_by_an_empty_one() {
         archive: archive_at,
     };
     assert_eq!(
-        IndexFiles::read_paths(&paths).unwrap().installed,
-        Installed::Unusable { why: why.clone() }
+        IndexState::read_paths(&paths).unwrap().installed,
+        InstalledIndex::Unusable { why: why.clone() }
     );
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
-    assert!(archive.index_files().unwrap().serves());
+    assert!(archive.index_state().unwrap().serves());
     assert_eq!(recorded_start(&paths), Some(why));
 }
 
@@ -145,11 +146,11 @@ fn an_index_file_whose_creation_did_not_commit_reads_as_none() {
     remove_database(&paths.index_db()).unwrap();
     std::fs::write(paths.index_db(), b"").unwrap();
     assert_eq!(
-        IndexFiles::read_paths(&paths).unwrap().installed,
-        Installed::None
+        IndexState::read_paths(&paths).unwrap().installed,
+        InstalledIndex::None
     );
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
-    assert!(archive.index_files().unwrap().serves());
+    assert!(archive.index_state().unwrap().serves());
     assert_eq!(recorded_start(&paths), Some(IndexStart::NoIndex));
 }
 
@@ -158,8 +159,8 @@ fn a_second_process_sees_the_index_the_open_made() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     assert_eq!(
-        IndexFiles::read_paths(&archive.paths).unwrap(),
-        archive.index_files().unwrap()
+        IndexState::read_paths(&archive.paths).unwrap(),
+        archive.index_state().unwrap()
     );
 }
 
@@ -175,7 +176,7 @@ fn invalid_search_files_queue_the_search_group_and_keep_the_index() {
         index
             .execute("INSERT INTO meta VALUES ('index-marker', 'present')", [])
             .unwrap();
-        let generation = index_generation(&index).unwrap();
+        let generation = read_index_instance(&index).unwrap();
         let set = crate::meta_get(&index, "search_files").unwrap().unwrap();
         drop(index);
         drop(lock);
@@ -194,9 +195,9 @@ fn invalid_search_files_queue_the_search_group_and_keep_the_index() {
         }
 
         let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
-        assert!(archive.index_files().unwrap().serves(), "{damage}");
+        assert!(archive.index_state().unwrap().serves(), "{damage}");
         let index = crate::archive::open_read(&archive.paths.index_db()).unwrap();
-        assert_eq!(index_generation(&index).unwrap(), generation, "{damage}");
+        assert_eq!(read_index_instance(&index).unwrap(), generation, "{damage}");
         assert_eq!(
             crate::meta_get(&index, "index-marker").unwrap().as_deref(),
             Some("present"),

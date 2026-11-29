@@ -261,7 +261,7 @@ impl Engine {
         let context = self.source_read_context(
             path,
             origin.name,
-            polylogue_store::capture_read::ReadRoute::NativeCapture,
+            polylogue_store::source_read::ReadRoute::NativeCapture,
         );
         // A FIFO can block during open, before metadata can reject it. Check
         // the opened descriptor so replacing the path cannot bypass the check.
@@ -299,7 +299,7 @@ impl Engine {
         let exists = self.reads.reader()?.latest_chain(&id)?.is_some();
         let observation = self.observation(path, Some(facts));
         let source_read = context.finish(
-            polylogue_store::capture_read::RawRange {
+            polylogue_store::source_read::RawRange {
                 start: 0,
                 end: prepared.len(),
             },

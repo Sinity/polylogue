@@ -23,7 +23,7 @@
 //! greatest clock up to that message (`time_bound`), so a run can find the
 //! same boundary in already written lines.
 
-use super::fold::Key;
+use super::ordered::Key;
 use crate::items::entry_bytes::{EntryOf, decode, encode};
 use crate::items::{decode_counts, encode_counts, read_entries};
 use crate::row::Columns;
@@ -493,7 +493,7 @@ enum EventBody {
         data_bytes: u64,
         data: Option<Vec<u8>>,
         /// Where `data` is stored, until it is read.
-        data_at: Option<crate::content::Stretch>,
+        data_at: Option<crate::content::ContentRange>,
     },
     /// An unchanged event: its stored identity and entry stand for its row.
     Kept {
@@ -635,7 +635,7 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
             data_bytes: row.get::<_, i64>(4)?.max(0) as u64,
             data: None,
             data_at: match row.get::<_, Option<i64>>(7)? {
-                Some(group) => Some(crate::content::Stretch {
+                Some(group) => Some(crate::content::ContentRange {
                     group,
                     start: row.get(8)?,
                     length: row.get(9)?,
@@ -704,7 +704,7 @@ fn units_from(
             }
             // An anchor outside the loaded suffix and its events stay put.
             (Some(_), _) => {}
-            // Written events ahead of the start stay there. Any changed
+            // WrittenLine events ahead of the start stay there. Any changed
             // event whose new time reaches back moves the start with it.
             (None, Some(at)) => timed.push((at, event.unit())),
             (None, None) => unplaced.push(event.unit()),
@@ -883,7 +883,7 @@ fn reached_events(conn: &Connection, session_pk: i64, from: &Key) -> Result<BTre
 
 /// A unit already written from the run's start on: where it is and its
 /// identity.
-struct Written {
+struct WrittenLine {
     seq: i64,
     unit: Vec<u8>,
     message_pk: Option<i64>,
@@ -910,13 +910,13 @@ fn rebuild(
     };
     let units = units_from(conn, session_pk, point, &extra)?;
     let identities: Vec<Vec<u8>> = units.iter().map(Unit::identity).collect::<Result<_>>()?;
-    let written: Vec<Written> = conn
+    let written: Vec<WrittenLine> = conn
         .prepare_cached(
             "SELECT position, source_key, message_pk, event_pk, row_key, time_bound FROM transcript_line
              WHERE session_pk = ?1 AND position >= ?2 AND source_key IS NOT NULL ORDER BY position",
         )?
         .query_map(params![session_pk, first_seq], |row| {
-            Ok(Written {
+            Ok(WrittenLine {
                 seq: row.get(0)?,
                 unit: row.get(1)?,
                 message_pk: row.get(2)?,
@@ -1031,7 +1031,7 @@ fn rebuild(
         counted::add(&counted::UNITS, units.len() as u64);
         counted::add(&counted::LINES, lines.len() as u64);
     }
-    // A rewrite version is never below the write counter of the change that
+    // A rewrite version is never below the commit number of the change that
     // set it, so a session removed and stored again never repeats a version
     // an earlier cursor saw.
     let (append_seq, rewrite_version) = match &state {

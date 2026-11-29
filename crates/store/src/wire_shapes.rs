@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 /// The commit that confirmed the reading's source. Sequence is the inputs.db
 /// commit order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ReadingCommit {
+pub struct ParseCommit {
     pub sequence: i64,
     pub id: Option<String>,
     pub observation: Option<String>,
@@ -103,7 +103,7 @@ impl PathShape {
 
 polylogue_model::stored_names! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    pub enum CoverageStatus {
+    pub enum ParseStatus {
         Complete => "complete",
         Incomplete => "incomplete",
         Partial => "partial",
@@ -114,29 +114,29 @@ polylogue_model::stored_names! {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Coverage {
+pub struct ParseTotals {
     pub format: String,
     pub parse_version: String,
     pub readings: u64,
     pub inputs: u64,
-    pub current_readings: u64,
-    pub states: BTreeMap<CoverageStatus, u64>,
+    pub current_parses: u64,
+    pub states: BTreeMap<ParseStatus, u64>,
     pub parsed_bytes: u64,
     pub known_source_bytes: u64,
     pub unknown_lengths: u64,
     pub first: Option<Occurrence>,
     pub last: Option<Occurrence>,
 }
-impl Coverage {
-    pub fn status(&self) -> CoverageStatus {
+impl ParseTotals {
+    pub fn status(&self) -> ParseStatus {
         if self.states.len() == 1 {
             self.states
                 .keys()
                 .next()
                 .copied()
-                .unwrap_or(CoverageStatus::Unknown)
+                .unwrap_or(ParseStatus::Unknown)
         } else {
-            CoverageStatus::Incomplete
+            ParseStatus::Incomplete
         }
     }
 }
@@ -188,19 +188,19 @@ pub enum DriftReason {
 pub struct Drift {
     pub kind: Kind,
     pub shape: PathShape,
-    pub coverage: CoverageStatus,
+    pub coverage: ParseStatus,
     pub reason: DriftReason,
-    pub compared_with: Vec<Coverage>,
+    pub compared_with: Vec<ParseTotals>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Report {
     pub shapes: Vec<PathShape>,
     pub drift: Vec<Drift>,
-    pub coverage: Vec<Coverage>,
+    pub coverage: Vec<ParseTotals>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
-struct Reading {
+struct ChainParse {
     input: String,
     parsed_to: u64,
     length: u64,
@@ -252,7 +252,7 @@ fn occurrence_number(
         .query_row(key, |row| row.get(0))?)
 }
 
-impl Reading {
+impl ChainParse {
     /// Records that the reading now covers its whole source.
     fn complete(&mut self, source: Source<'_>, occurrence: &Occurrence) {
         self.completed = Some(if matches!(occurrence.covered, ReadRange::Bytes { .. }) {
@@ -262,21 +262,21 @@ impl Reading {
         });
     }
 
-    fn status(&self) -> CoverageStatus {
+    fn status(&self) -> ParseStatus {
         if self.unreadable > 0 {
-            CoverageStatus::Unreadable
+            ParseStatus::Unreadable
         } else if self.refused {
-            CoverageStatus::Refused
+            ParseStatus::Refused
         } else if self.reached_end && !self.prefix_missing && self.parsed_to >= self.length {
-            CoverageStatus::Complete
+            ParseStatus::Complete
         } else {
-            CoverageStatus::Partial
+            ParseStatus::Partial
         }
     }
 }
 
 /// The stored state of one chain's reading under a parse version.
-fn stored_reading(tx: &Connection, source: Source<'_>, version: &str) -> Result<Option<Reading>> {
+fn stored_parse(tx: &Connection, source: Source<'_>, version: &str) -> Result<Option<ChainParse>> {
     let state: Option<String> = tx
         .prepare_cached(
             "SELECT state FROM field_shape_parse WHERE input_pk=?1 AND chain=?2 AND parser_version=?3",
@@ -286,7 +286,7 @@ fn stored_reading(tx: &Connection, source: Source<'_>, version: &str) -> Result<
         })
         .optional()?;
     Ok(state
-        .map(|json| serde_json::from_str::<Reading>(&json))
+        .map(|json| serde_json::from_str::<ChainParse>(&json))
         .transpose()?)
 }
 
@@ -366,7 +366,7 @@ fn apply_inner(
     let hash = step
         .delivery
         .map_or(computed_hash, |delivery| delivery.body_hash.to_string());
-    let previous = stored_reading(tx, source, &step.parse_version)?;
+    let previous = stored_parse(tx, source, &step.parse_version)?;
     // The observations are of the reading's rows and follow them. A step
     // from the chain's first byte that ends before the observations do
     // starts the reading again: the row writer drops the chain's rows and
@@ -417,7 +417,7 @@ fn apply_inner(
                 }
                 old.length = old.length.max(source.length);
                 old.last = occurrence.clone();
-                if old.status() == CoverageStatus::Complete {
+                if old.status() == ParseStatus::Complete {
                     old.complete(source, &occurrence);
                 }
                 tx.prepare_cached("UPDATE field_shape_parse SET state=?4 WHERE input_pk=?1 AND chain=?2 AND parser_version=?3")?.execute(params![source.input_pk,source.chain,step.parse_version,serde_json::to_string(&old)?])?;
@@ -426,7 +426,7 @@ fn apply_inner(
         return Ok(());
     }
     let export_refusal = export_delivery && export::is_refusal(step);
-    let mut reading = Reading {
+    let mut reading = ChainParse {
         input: source.input.to_owned(),
         parsed_to: step.parsed_upto,
         length: source.length,
@@ -489,7 +489,7 @@ fn apply_inner(
     if previous.is_none() && step.start != 0 && !step.reset && !export_delivery {
         reading.reached_end = false;
     }
-    if reading.status() == CoverageStatus::Complete {
+    if reading.status() == ParseStatus::Complete {
         reading.complete(source, &occurrence);
     }
     tx.prepare_cached(

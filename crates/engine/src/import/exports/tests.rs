@@ -245,7 +245,7 @@ fn stopped_array_delivery_replays_stored_bytes_when_the_parser_version_changes()
         2
     );
     assert!(texts(&w, "chatgpt:new").is_empty());
-    polylogue_store::fixture::older_reading(&e.archive, "chatgpt").unwrap();
+    polylogue_store::fixture::older_parse(&e.archive, "chatgpt").unwrap();
     let retry = e.run_pass().unwrap();
     assert!(retry.errors.is_empty(), "{:?}", retry.errors);
     assert_eq!(retry.bytes_stored, 0, "{retry:?}");
@@ -290,7 +290,7 @@ fn array_delivery_waits_for_the_previous_batchs_commit() {
         scope.spawn(move || {
             let (mut e, _lock) = engine(w, 1);
             let captured =
-                Captured::stream(&e.archive, &mut fs::File::open(&path).unwrap()).unwrap();
+                StagedImport::stream(&e.archive, &mut fs::File::open(&path).unwrap()).unwrap();
             let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
             let mut report = ImportReport::default();
             let mut plan = e
@@ -402,7 +402,7 @@ fn pending_live_input_commits_before_bulk_array_delivery() {
         (&path, "chatgpt", Priority::Bulk),
         (&live_path, "claude-code", Priority::Live),
     ] {
-        let captured = Captured::stream(&e.archive, fs::File::open(path).unwrap()).unwrap();
+        let captured = StagedImport::stream(&e.archive, fs::File::open(path).unwrap()).unwrap();
         let mut plan = e
             .import_plan(
                 path,
@@ -479,7 +479,8 @@ fn a_live_append_during_bulk_array_processing_is_served_by_the_next_pass() {
         scope.spawn(move || {
             let (mut e, _lock) = engine(w, 8);
             e.run_pass().unwrap();
-            let captured = Captured::stream(&e.archive, fs::File::open(&bulk).unwrap()).unwrap();
+            let captured =
+                StagedImport::stream(&e.archive, fs::File::open(&bulk).unwrap()).unwrap();
             let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
             let mut plan = e
                 .import_plan(&bulk, origin, captured, None, &mut ImportReport::default())

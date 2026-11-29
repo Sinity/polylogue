@@ -88,7 +88,7 @@ fn cli_read_pages_cover_utf8_once_and_refuse_malformed_and_revoked_cursors() {
     wait_status(&env, |status| {
         status["store"]["messages"] == 1 && status["store"]["search_pending"] == 0
     });
-    // A cursor from an earlier index generation is `stale_cursor`, never
+    // A cursor from an earlier index instance is `stale_cursor`, never
     // restarted and never confused with a broken one (docs/query.md, Paging).
     let stale = read_failure(follow(&env, &next));
     assert_eq!(serde_json::to_value(stale).unwrap()["kind"], "stale_cursor");

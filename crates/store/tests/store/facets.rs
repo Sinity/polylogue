@@ -5,7 +5,7 @@
 use crate::{program, session_list};
 use polylogue_store::measure::{Paging, Selection, facets};
 use polylogue_store::query::execute::{QueryPopulation, prepare_measure};
-use polylogue_testkit::{Morrow, Set};
+use polylogue_testkit::{Morrow, MorrowSet};
 use serde_json::{Value, json};
 
 /// The selection `origin:claude-code` holds the logical sessions #1, #2
@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 ///   lift (1/3)/(2/6) = 1.
 #[test]
 fn facets_count_selected_and_global_sessions_and_weigh_them() {
-    let morrow = Morrow::build(Set::Main);
+    let morrow = Morrow::build(MorrowSet::Main);
     let pool = morrow.reads();
     let reader = pool.reader().unwrap();
     assert_eq!(

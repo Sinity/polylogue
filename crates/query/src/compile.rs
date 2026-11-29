@@ -2,8 +2,8 @@
 use crate::{QueryError, ast::*};
 use query_language::time::Clock;
 use serde::{Deserialize, Serialize};
-mod kept;
 pub(crate) mod saved;
+mod saved_result;
 pub(crate) mod schema;
 pub(crate) mod source;
 /// What compiling needs besides the text.
@@ -32,8 +32,8 @@ pub struct Options {
     /// The columns to show instead of the unit's defaults (`--fields`):
     /// field names, `prefix.field` paths included.
     pub fields: Vec<String>,
-    /// Kept results by ID (`result:<id>`): what their stored rows hold.
-    pub kept: std::collections::BTreeMap<String, Kept>,
+    /// SavedResultSource results by ID (`result:<id>`): what their stored rows hold.
+    pub kept: std::collections::BTreeMap<String, SavedResultSource>,
     /// Declared provider conversation URLs, when this caller accepts them.
     pub provider_catalog: Option<std::sync::Arc<references::Catalog>>,
 }
@@ -94,13 +94,13 @@ pub struct Definition {
     pub revision: String,
 }
 
-/// A kept result's stored shape: the unit
+/// A saved result's stored shape: the unit
 /// its rows are, their columns, and the columns of its match rows when it
 /// stored them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Kept {
+pub struct SavedResultSource {
     #[serde(default)]
-    pub output_metadata: polylogue_model::kept::OutputMetadata,
+    pub output_metadata: polylogue_model::saved_result::OutputMetadata,
     pub unit: String,
     pub columns: Vec<Column>,
     #[serde(default)]
@@ -208,7 +208,7 @@ pub fn definition_parameters(
 }
 #[cfg(any(test, feature = "fixture"))]
 pub fn columns_schema(unit: &str, columns: &[Column]) -> query_language::catalog::OutputSchema {
-    kept::physical_schema(unit, columns)
+    saved_result::physical_schema(unit, columns)
 }
 impl Options {
     pub fn definition_parameters(&self, text: &str) -> Result<Vec<String>, QueryError> {
@@ -233,7 +233,7 @@ pub fn compile(text: &str, options: &Options) -> Result<crate::plan::Plan, Query
 pub struct Bindings {
     pub origins: Vec<String>,
     pub saved: std::collections::BTreeMap<String, Vec<SavedQuery>>,
-    pub kept: std::collections::BTreeMap<String, Kept>,
+    pub kept: std::collections::BTreeMap<String, SavedResultSource>,
     /// Names resolved in this snapshot, before the question is identified.
     pub kept_names: std::collections::BTreeMap<String, String>,
 }

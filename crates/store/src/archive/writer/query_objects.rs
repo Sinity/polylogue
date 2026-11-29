@@ -1,6 +1,6 @@
 //! Saved questions are written before their asynchronous execution history.
 use super::*;
-use crate::completion::Committed as Changed;
+use crate::completion::CommittedParts as Changed;
 use polylogue_model::query_objects::{QueryObject, QueryRun, QueryRunOutcome};
 
 /// Content and scope validation of a saved query.s objects.
@@ -123,7 +123,7 @@ impl ArchiveSender {
     }
 }
 
-impl Inner {
+impl WriterThread {
     pub(super) fn write_prepared_objects(
         &mut self,
         prepared: PreparedObjects,
@@ -158,13 +158,13 @@ impl Inner {
         }
         crate::query_objects::validate_result_bindings(&self.conn, object)?;
         let tx = self.begin()?;
-        let commit_seq = self.bump(&tx)?;
+        let commit_number = self.bump(&tx)?;
         let before = tx.total_changes();
-        crate::query_objects::apply_object(&tx, object, commit_seq)?;
-        crate::query_objects::apply_run(&tx, run, commit_seq)?;
+        crate::query_objects::apply_object(&tx, object, commit_number)?;
+        crate::query_objects::apply_run(&tx, run, commit_number)?;
         crate::query_objects::apply_run_outcome(&tx, outcome)?;
         if tx.total_changes() != before {
-            self.commit(tx, commit_seq, Changed::QUERY_RECORDS)?;
+            self.commit(tx, commit_number, Changed::QUERY_RECORDS)?;
         } else {
             tx.rollback()?;
         }
@@ -187,12 +187,12 @@ impl Inner {
     ) -> Result<()> {
         scoped::require_current(&self.shared.location, scope)?;
         let tx = self.begin()?;
-        let commit_seq = self.bump(&tx)?;
+        let commit_number = self.bump(&tx)?;
         let before = tx.total_changes();
-        crate::query_objects::apply_object(&tx, object, commit_seq)?;
+        crate::query_objects::apply_object(&tx, object, commit_number)?;
         if tx.total_changes() != before {
             scoped::require_current(&self.shared.location, scope)?;
-            self.commit(tx, commit_seq, Changed::QUERY_RECORDS)?;
+            self.commit(tx, commit_number, Changed::QUERY_RECORDS)?;
         } else {
             tx.rollback()?;
         }
@@ -202,11 +202,11 @@ impl Inner {
     pub(super) fn write_query_run(&mut self, run: &QueryRun) -> Result<()> {
         crate::query_objects::validate_run(run)?;
         let tx = self.begin()?;
-        let commit_seq = self.bump(&tx)?;
+        let commit_number = self.bump(&tx)?;
         let before = tx.total_changes();
-        crate::query_objects::apply_run(&tx, run, commit_seq)?;
+        crate::query_objects::apply_run(&tx, run, commit_number)?;
         if tx.total_changes() != before {
-            self.commit(tx, commit_seq, Changed::QUERY_RECORDS)?;
+            self.commit(tx, commit_number, Changed::QUERY_RECORDS)?;
         } else {
             tx.rollback()?;
         }
@@ -218,8 +218,8 @@ impl Inner {
         let before = tx.total_changes();
         crate::query_objects::apply_run_outcome(&tx, outcome)?;
         if tx.total_changes() != before {
-            let commit_seq = self.bump(&tx)?;
-            self.commit(tx, commit_seq, Changed::QUERY_RECORDS)?;
+            let commit_number = self.bump(&tx)?;
+            self.commit(tx, commit_number, Changed::QUERY_RECORDS)?;
         } else {
             tx.rollback()?;
         }

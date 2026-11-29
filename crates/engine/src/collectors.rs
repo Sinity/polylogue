@@ -36,7 +36,7 @@ impl Collectors {
                 }
                 Err(panic) => errors.push(Failure::new(
                     &subject,
-                    &polylogue_model::Panicked {
+                    &polylogue_model::CaughtPanic {
                         message: polylogue_model::cause::panic_message(panic.as_ref()),
                         location: None,
                     },

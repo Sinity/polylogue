@@ -146,7 +146,7 @@ fn a_step_cannot_place_bytes_over_a_stored_extent() {
 /// (docs/archive.md, parse state).
 #[test]
 fn a_stale_step_is_refused_for_its_own_cause_not_the_bytes() {
-    use polylogue_model::{Cause, Caused as _};
+    use polylogue_model::{Cause, HasCause as _};
     let w = test_archive();
     let step = |range: std::ops::Range<u64>| {
         let mut step = ParsePart::new(Output::default(), counts(0), range, false);

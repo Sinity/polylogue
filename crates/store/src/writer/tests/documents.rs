@@ -416,7 +416,7 @@ fn a_later_record_of_the_same_chain_can_supply_a_newer_document_time() {
 
 /// The search worker can hold a prepared batch while ordinary summaries
 /// and more parsed rows commit. An explicit finish takes the already
-/// committed range, publishes its change, and leaves later text to upkeep.
+/// committed range, publishes its change, and leaves later text to catch-up.
 #[cfg(feature = "faults")]
 #[test]
 fn search_completion_leaves_later_rows_to_upkeep() {
@@ -437,7 +437,7 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     write("project:a:doc:first", "walrus tusk");
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
     // Each full-text file has its own search thread; the others' ordinary
-    // upkeep is kept from running too, so only a finish request writes
+    // catch-up is kept from running too, so only a finish request writes
     // entries from here on.
     fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
 
@@ -472,7 +472,11 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     drop(reader);
 
     let (reply, finished) = sync_channel(1);
-    w.writer.sender().0.send(Msg::FinishSearch(reply)).unwrap();
+    w.writer
+        .sender()
+        .0
+        .send(IndexWriterMessage::FinishSearch(reply))
+        .unwrap();
     // This follows the writer taking the boundary while search remains held.
     w.writer.flush_rows().unwrap();
     assert!(matches!(finished.try_recv(), Err(TryRecvError::Empty)));
@@ -546,7 +550,11 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
 
     let (reply, finished) = sync_channel(1);
     fault::arm("search.before_apply", "finish", Action::Hold, 0, 1);
-    w.writer.sender().0.send(Msg::FinishSearch(reply)).unwrap();
+    w.writer
+        .sender()
+        .0
+        .send(IndexWriterMessage::FinishSearch(reply))
+        .unwrap();
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
     w.archive.stop().cancel();
     fault::release();
@@ -611,7 +619,11 @@ fn superseded_search_entry(pause: &str) {
 
     let (reply, finished) = sync_channel(1);
     fault::arm(pause, "finish", Action::Hold, 0, 1);
-    w.writer.sender().0.send(Msg::FinishSearch(reply)).unwrap();
+    w.writer
+        .sender()
+        .0
+        .send(IndexWriterMessage::FinishSearch(reply))
+        .unwrap();
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
 
     let mut newer = doc_batch("changing", document("changing", "porpoise", 2), true);

@@ -64,13 +64,13 @@ fn batched_hits_keep_priority_scope_and_cyclic_ancestry() {
         },
     ];
     let scopes = [
-        Within::Session(root),
-        Within::Message(needle),
-        Within::Session(empty),
-        Within::Message(inactive),
-        Within::Message(harness),
-        Within::Session(root),
-        Within::Message(cedar),
+        HitScope::Session(root),
+        HitScope::Message(needle),
+        HitScope::Session(empty),
+        HitScope::Message(inactive),
+        HitScope::Message(harness),
+        HitScope::Session(root),
+        HitScope::Message(cedar),
     ];
     let snippets = reader.snippets(&queries, &scopes).unwrap();
     let chosen = snippets
@@ -164,7 +164,7 @@ fn a_large_scope_uses_index_hits_and_preserves_unicode_prefixes_and_nested_index
         let result = reader
             .snippets(
                 &queries,
-                &[Within::Session(session), Within::Session(session)],
+                &[HitScope::Session(session), HitScope::Session(session)],
             )
             .unwrap();
         assert_eq!(result[0], result[1]);

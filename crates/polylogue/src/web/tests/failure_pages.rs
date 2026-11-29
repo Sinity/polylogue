@@ -137,7 +137,7 @@ fn listings_and_read_pages_name_an_unparsed_file() {
         .reads
         .reader()
         .unwrap()
-        .file_counts(&polylogue_engine::reading_contracts())
+        .file_counts(&polylogue_engine::parser_contracts())
         .unwrap();
     rt().block_on(async {
         for path in [

@@ -157,7 +157,7 @@ fn a_moved_or_removed_compaction_is_counted_where_it_is() {
                 )
                 .unwrap();
             }
-            changes.mark_due(&tx, 2).unwrap();
+            changes.mark_pending(&tx, 2).unwrap();
             tx.commit().unwrap();
         }
         summarize(&mut c);

@@ -13,7 +13,7 @@ mod source_time;
 use source_time::read as source_time;
 
 pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
-    conn.create_aggregate_function("pl_time_latest", 1, FLAGS, source_time::Latest)?;
+    conn.create_aggregate_function("pl_time_latest", 1, FLAGS, source_time::LatestSourceTime)?;
     order::register(conn)?;
     conn.create_scalar_function("pl_time_attribute", 3, FLAGS, |ctx| {
         let bytes: Option<Vec<u8>> = ctx.get(0)?;

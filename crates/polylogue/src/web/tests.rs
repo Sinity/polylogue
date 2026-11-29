@@ -421,7 +421,7 @@ fn pages_and_api_never_carry_the_archive_path() {
 fn the_session_page_escapes_archive_text_and_matches_the_socket() {
     let mut r = reader();
     // Signal commits advance the archive independently of this read comparison.
-    r.w.pause_signals();
+    r.w.pause_notices();
     let wait_for_runs = |expected| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {

@@ -10,9 +10,8 @@ use std::collections::BTreeMap;
 mod objects;
 mod values;
 pub use objects::{
-    catalog_fingerprint, question_id_from_reference, referenced_kept_results,
-    referenced_question_ids, referenced_saved_names, replay, replay_binding, saved_query_bindings,
-    validate_object,
+    catalog_fingerprint, query_id_from_reference, referenced_query_ids, referenced_saved_names,
+    referenced_saved_results, rerun, rerun_binding, saved_query_bindings, validate_object,
 };
 use std::sync::Arc;
 
@@ -109,9 +108,11 @@ impl Plan {
     }
     /// The expanded question bound whole for one execution: times resolved
     /// against its clock, its columns, origins and provider catalog.
-    pub fn bound(&self, options: &crate::Options) -> Result<crate::bound::Bound, QueryError> {
-        let typing =
-            crate::bound::QuestionTyping::new(self.expanded.query(), self.expanded.typing());
+    pub fn bound(
+        &self,
+        options: &crate::Options,
+    ) -> Result<crate::bound::QueryBinding, QueryError> {
+        let typing = crate::bound::QueryTyping::new(self.expanded.query(), self.expanded.typing());
         let binder = crate::filter::Binder {
             text: &self.expanded_text,
             origins: &options.origins,
@@ -124,7 +125,7 @@ impl Plan {
             kept: &self.bindings.kept,
             typing: Some(&typing),
         };
-        crate::bound::Bound::of(
+        crate::bound::QueryBinding::of(
             self.expanded.query().clone(),
             Some(crate::bound::TypingAt {
                 typing: self.expanded.typing(),
@@ -164,7 +165,7 @@ impl Plan {
     pub fn requires_denominator(&self) -> bool {
         self.expanded.query().transforms.iter().any(|transform| {
             matches!(transform.kind, TransformKind::Aggregate { .. })
-                || crate::stages::measures(transform)
+                || crate::transform_spans::measures(transform)
         })
     }
 }
@@ -361,7 +362,10 @@ fn prepare_inner(
         } else {
             (original.clone(), original_text)
         };
-        crate::stages::check_measure_last(&expanded.query().transforms, &written.transforms)?;
+        crate::transform_spans::check_measure_last(
+            &expanded.query().transforms,
+            &written.transforms,
+        )?;
         let mut bindings = options.clone();
         // Names are presentation bindings, never additional stored results.
         // Every source in this plan now names the resolved immutable ID.

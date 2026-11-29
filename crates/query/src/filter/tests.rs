@@ -143,7 +143,7 @@ fn fields_resolve_through_the_session_and_relations() {
         inner,
         Filter::Field(FieldTest {
             field: FieldId::SessionsRepo,
-            test: Test::Special(Special::One { ref text, .. }),
+            test: Test::Special(SpecialCondition::One { ref text, .. }),
             ..
         }) if text == "Morrow"
     ));

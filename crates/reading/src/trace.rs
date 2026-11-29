@@ -17,7 +17,7 @@ fn not_built(target: &str) -> Error {
 fn prepare(
     reader: &Reader<'_>,
     request: &ReadRequest,
-) -> Result<(Reading, ReadRecord, BlobHash), Error> {
+) -> Result<(ResolvedRead, ReadRecord, BlobHash), Error> {
     if request.target.starts_with("file:") {
         return Err(not_built("file-line lineage"));
     }
@@ -46,7 +46,7 @@ fn prepare(
         .chain
         .iter()
         .find_map(|step| match step {
-            ChainStep::Record {
+            TraceStep::Record {
                 reference: Reference::Message(message),
             } => Some(message.clone()),
             _ => None,
@@ -71,7 +71,7 @@ fn prepare(
 fn trace_header(
     reader: &Reader<'_>,
     request: &ReadRequest,
-    compiled: &Compiled<'_>,
+    compiled: &CompiledTarget<'_>,
     mut header: ReadHeader,
     near: Option<&NearFn<'_>>,
 ) -> Result<ReadHeader, Error> {

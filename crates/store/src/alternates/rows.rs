@@ -19,7 +19,7 @@ fn alternate(row: &rusqlite::Row<'_>) -> Result<Alternate> {
         machine: row.get(11)?,
         created_at: Timestamp::from_unix_ms(row.get(12)?)
             .ok_or_else(|| StoreError::stored(12, "alternate time is out of range"))?,
-        commit_seq: row.get(13)?,
+        commit_number: row.get(13)?,
     })
 }
 /// A time as the alternate table stores it, in whole milliseconds.
@@ -101,7 +101,7 @@ pub(super) fn get_part(conn: &Connection, id: &str, n: u64) -> Result<Option<Alt
 pub(super) fn insert(conn: &Connection, v: &Alternate, counter: i64) -> Result<()> {
     if let Some(existing) = get(conn, &v.id)? {
         let mut expected = v.clone();
-        expected.commit_seq = existing.commit_seq;
+        expected.commit_number = existing.commit_number;
         // The time is stored in Unix milliseconds.
         expected.created_at = millis(v.created_at)?;
         return if existing == expected {

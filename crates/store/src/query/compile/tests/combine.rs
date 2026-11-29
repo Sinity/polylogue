@@ -231,7 +231,7 @@ fn snapshot_operands_refuse_rebuilding_current_rows() {
     let mut options = opts(&[]);
     options.kept.insert(
         "captured".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: Some(Shape::Rows),
             row_identity: true,

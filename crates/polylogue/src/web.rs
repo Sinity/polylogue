@@ -80,7 +80,7 @@ pub fn start(daemon: Arc<Daemon>) -> std::io::Result<Server> {
 
 fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     use std::future::IntoFuture;
-    let key = crate::runtime_dir::archive_key(&daemon.archive.root);
+    let key = crate::runtime_dir::archive_path_hash(&daemon.archive.root);
     let bind = daemon.config.http.listen.ip();
     let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(bind, port))?;
     listener.set_nonblocking(true)?;

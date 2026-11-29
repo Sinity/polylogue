@@ -106,7 +106,7 @@ impl Compiler<'_> {
         }
         let mut conditions = defaults.to_vec();
         if let Some(filter) = filter {
-            conditions.push(self.lower(&filter, scope, Cx::plain(measured))?);
+            conditions.push(self.lower(&filter, scope, LoweringContext::plain(measured))?);
         }
         Ok(Some(SearchScope {
             from: self.from(scope, ranking),
@@ -122,7 +122,7 @@ impl Compiler<'_> {
     pub(super) fn search_plans(
         &self,
         scope: &RowContext,
-        leg: &ranking::SearchLeg,
+        leg: &ranking::FullTextPart,
         search_scope: Option<&SearchScope>,
         keys: impl Fn(&str, Option<&str>) -> String,
     ) -> TextSearch {
@@ -169,7 +169,7 @@ impl Compiler<'_> {
     fn scoped_ctes(
         &self,
         scope: &RowContext,
-        leg: &ranking::SearchLeg,
+        leg: &ranking::FullTextPart,
         search_scope: &SearchScope,
         rows: ScopeRows<'_>,
     ) -> Vec<String> {

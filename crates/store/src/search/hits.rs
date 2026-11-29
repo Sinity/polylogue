@@ -11,7 +11,7 @@ impl Reader<'_> {
     pub(super) fn snippet_hits(
         &self,
         queries: &[SnippetQuery<'_>],
-        scopes: &[Within],
+        scopes: &[HitScope],
     ) -> Result<Vec<Option<Hit>>> {
         let mut hits = (0..scopes.len()).map(|_| None).collect::<Vec<_>>();
         for (query, terms) in queries.iter().enumerate() {
@@ -21,8 +21,8 @@ impl Reader<'_> {
                 .enumerate()
                 .filter(|(i, _)| hits[*i].is_none())
                 .map(|(i, scope)| match scope {
-                    Within::Session(pk) => (i, *pk, true),
-                    Within::Message(pk) => (i, *pk, false),
+                    HitScope::Session(pk) => (i, *pk, true),
+                    HitScope::Message(pk) => (i, *pk, false),
                 })
                 .collect::<Vec<_>>();
             if pending.is_empty() {

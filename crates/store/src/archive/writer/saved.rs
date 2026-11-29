@@ -3,7 +3,7 @@
 use super::*;
 use polylogue_model::annotation::AnnotationKind;
 
-impl Inner {
+impl WriterThread {
     pub(super) fn preflight_saved(
         &mut self,
         index: &Connection,

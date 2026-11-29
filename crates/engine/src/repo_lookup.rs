@@ -33,10 +33,10 @@ pub struct Lookup {
 /// unchanged. Missing history is retried because a fetch can fill it.
 #[derive(Default)]
 pub struct Cache {
-    lookups: HashMap<PathBuf, Cached>,
+    lookups: HashMap<PathBuf, RepositoryLookupCache>,
 }
 
-struct Cached {
+struct RepositoryLookupCache {
     head: Option<String>,
     files: Vec<(PathBuf, Option<(SystemTime, u64)>)>,
     lookup: Lookup,
@@ -153,7 +153,7 @@ fn read_with(
     };
     cache.lookups.insert(
         repo.to_path_buf(),
-        Cached {
+        RepositoryLookupCache {
             head,
             files,
             lookup: lookup.clone(),

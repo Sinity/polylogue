@@ -2,7 +2,7 @@
 //! items through the record projection, and what the reading adds around
 //! them (`continues` lines, cards, turn dividers, the context meter, stored
 //! bytes for the raw view).
-use super::compose::{Composed, Runs};
+use super::compose::{ComposedSession, Runs};
 use super::entries::{PageEntry, ShownEntries};
 use super::still_wanted;
 use crate::records::SelectedRecord;
@@ -17,7 +17,7 @@ use std::collections::HashSet;
 /// prefix shown as one line, link problems, and for the context view what
 /// was not recorded and what the newest boundary removed.
 pub(super) fn lead_items(
-    composed: &Composed,
+    composed: &ComposedSession,
     runs: &Runs,
     options: &ReadOptions,
     target: &str,
@@ -233,7 +233,7 @@ pub(super) struct LaidOut {
 pub(super) fn lay_out(
     reader: &Reader<'_>,
     services: &impl ReadServices,
-    composed: &Composed,
+    composed: &ComposedSession,
     reading: &Runs,
     page: &[PageEntry],
     options: &ReadOptions,
@@ -349,7 +349,7 @@ pub(super) fn lay_out(
 pub(super) fn decorate(
     services: &impl ReadServices,
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     shown: &ShownEntries,
     page: &[PageEntry],
     laid: &mut [Vec<ReadItem>],
@@ -450,7 +450,7 @@ pub(super) fn decorate(
 /// across the pieces of a part split at a spawning call.
 fn turn(
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     part: usize,
     at: usize,
 ) -> Result<(u64, u64), Error> {
@@ -501,7 +501,7 @@ fn turn(
 /// removed), from the stored running sums.
 fn context_meter(
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     part: usize,
     at: usize,
     entry: &IndexEntry,
@@ -593,7 +593,7 @@ type PlacedCards = std::collections::HashMap<usize, (Vec<ReadItem>, Vec<ReadItem
 fn place_cards(
     services: &impl ReadServices,
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     shown: &ShownEntries,
     page: &[PageEntry],
     options: &ReadOptions,

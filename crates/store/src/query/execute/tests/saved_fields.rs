@@ -743,7 +743,7 @@ fn queries_runs_results_units_list_rows() {
     )
     .unwrap();
     f.saved_query("example", &plan).unwrap();
-    f.kept_result("018f0000-0000-7000-8000-000000000001","sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:work"}]}"#).unwrap();
+    f.saved_result("018f0000-0000-7000-8000-000000000001","sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:work"}]}"#).unwrap();
     let named = rows(&f, "queries where name:*", &["name", "text", "query"]);
     assert_eq!(named.len(), 1);
     assert_eq!(named[0]["name"], "example");
@@ -815,7 +815,7 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
         let object: polylogue_model::query_objects::QueryObject =
             serde_json::from_str(original).unwrap();
         assert_eq!(object.id.to_string(), record["hash"].as_str().unwrap());
-        let plan = polylogue_query::plan::replay(&object).unwrap();
+        let plan = polylogue_query::plan::rerun(&object).unwrap();
         assert_eq!(plan.query_object().unwrap(), object);
         f.saved_query(&format!("recorded-{n}"), &plan).unwrap();
         let pool = f.reads().unwrap();
@@ -829,7 +829,7 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
             original,
             "original sealed body bytes survive persistence"
         );
-        let restored_plan = polylogue_query::plan::replay(&restored).unwrap();
+        let restored_plan = polylogue_query::plan::rerun(&restored).unwrap();
         let program = crate::query::lower(&restored_plan, &all_columns_options()).unwrap();
         let mut got = reader.query_rows(&program).unwrap();
         for row in &mut got {
@@ -1177,7 +1177,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
         Author, RunId, Timestamp,
         authorship::{Authorship, Channel},
         query_objects::{
-            ExecutionBinding, ExecutionPresentation, QueryRun, QueryRunOutcome, ReplayBinding,
+            ExecutionBinding, ExecutionPresentation, QueryRun, QueryRunOutcome, RerunBinding,
             RunBinding, RunOutcome,
         },
     };
@@ -1226,7 +1226,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
                 accepted_request: Some(
                     serde_json::json!({"id":"accepted-run","operation":"rows","arguments":{"selection":"sessions where since:1d"}}),
                 ),
-                replay: ReplayBinding {
+                replay: RerunBinding {
                     bound_ast: object.query.clone(),
                     source_outputs: object.source_outputs.clone(),
                     definitions: vec![],
@@ -1408,12 +1408,12 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let no_question = reader
+    let no_query = reader
         .prepare_query_selection(&format!("run:{}", object_run.id), &current)
         .err()
         .expect("an original-object read has no question");
-    assert_eq!(no_question.code(), polylogue_model::Code::BadRequest);
-    assert!(no_question.to_string().contains("has no query question"));
+    assert_eq!(no_query.code(), polylogue_model::Code::BadRequest);
+    assert!(no_query.to_string().contains("has no query question"));
     assert_eq!(reader.query_run(&object_run.id).unwrap(), Some(object_run));
 }
 
@@ -1430,7 +1430,7 @@ fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
         let query = record["query"].as_str().unwrap();
         let bytes = record["rows_json"].as_str().unwrap();
         let body: Value = serde_json::from_str(bytes).unwrap();
-        fixture.kept_result(id, query, bytes).unwrap();
+        fixture.saved_result(id, query, bytes).unwrap();
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();
         use sha2::{Digest, Sha256};
@@ -1650,7 +1650,7 @@ fn resolved_result_name_is_disclosed_with_its_immutable_id() {
     let d = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new(d.path()).unwrap();
     let id = "018f0000-0000-7000-8000-000000000021";
-    fixture.kept_result(id,"sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:fixed"}]}"#).unwrap();
+    fixture.saved_result(id,"sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:fixed"}]}"#).unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let opts = all_columns_options();

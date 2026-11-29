@@ -44,7 +44,7 @@ impl Address {
             archive: archive.clone(),
             socket: crate::config::test_runtime(&archive.root)
                 .join("polylogue")
-                .join(crate::runtime_dir::archive_key(&archive.root))
+                .join(crate::runtime_dir::archive_path_hash(&archive.root))
                 .join("daemon.sock"),
         }
     }
@@ -163,7 +163,7 @@ pub(crate) fn connection_deadline(
     request: &command_surface::RunnableRequest,
     parent_deadline_ms: Option<i64>,
 ) -> Option<Duration> {
-    use crate::daemon::handler::Bound;
+    use crate::daemon::handler::ReadTimeLimit;
     let command = crate::commands::command(&request.operation);
     let class = command.map_or(command_surface::LatencyClass::Local, |command| {
         command.latency
@@ -182,7 +182,7 @@ pub(crate) fn connection_deadline(
         // daemon's answer, which reports a read that overran its deadline itself.
         Some(policy) if policy.changes_archive => command_surface::Deadline::None,
         Some(policy)
-            if policy.bound == Bound::CallerOnly
+            if policy.bound == ReadTimeLimit::CallerOnly
                 && request.deadline == command_surface::Deadline::Default =>
         {
             command_surface::Deadline::None
@@ -279,7 +279,7 @@ impl<'a> Exchange<'a> {
         if let Some(hang_up) = self.hang_up {
             hang_up.watch(&socket)?;
         }
-        let outgoing = crate::protocol::wire::Outgoing {
+        let outgoing = crate::protocol::wire::OutgoingRequest {
             request: self.request,
             caller: self.caller.clone(),
             parent_deadline_ms: self.parent_deadline_ms,
@@ -358,7 +358,7 @@ fn refuse_events(_: SseEvent) -> io::Result<bool> {
 
 /// Reads one reply's frames until its answer.
 pub(crate) fn receive(
-    input: &mut impl Receive,
+    input: &mut impl DeadlineRead,
     until: Option<Instant>,
     mut event: impl FnMut(SseEvent) -> io::Result<bool>,
 ) -> io::Result<Option<Answer<Value>>> {
@@ -404,11 +404,11 @@ fn gone() -> Answer<Value> {
 }
 
 /// A reply's input, which bounds each read by the call's deadline.
-pub(crate) trait Receive: Read {
+pub(crate) trait DeadlineRead: Read {
     fn wait_until(&mut self, until: Option<Instant>) -> io::Result<()>;
 }
 
-impl Receive for UnixStream {
+impl DeadlineRead for UnixStream {
     fn wait_until(&mut self, until: Option<Instant>) -> io::Result<()> {
         let Some(until) = until else {
             return self.set_read_timeout(None);
@@ -422,7 +422,7 @@ impl Receive for UnixStream {
 }
 
 #[cfg(test)]
-impl Receive for &[u8] {
+impl DeadlineRead for &[u8] {
     fn wait_until(&mut self, _: Option<Instant>) -> io::Result<()> {
         Ok(())
     }

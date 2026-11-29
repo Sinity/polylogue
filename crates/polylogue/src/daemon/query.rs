@@ -19,7 +19,7 @@ use query_language::cursor::CursorSeal;
 
 /// What a request asks besides the text.
 #[derive(Clone)]
-pub struct Ask<'a> {
+pub struct QueryRequest<'a> {
     pub text: &'a str,
     pub cursor: Option<&'a str>,
     pub page_size: Option<u64>,
@@ -36,7 +36,7 @@ pub struct Ask<'a> {
     pub fields: &'a [String],
 }
 
-impl<'a> Ask<'a> {
+impl<'a> QueryRequest<'a> {
     /// `text` under `context`, from its first page, unranked, without an
     /// explanation and with the unit's default columns.
     pub fn new(
@@ -75,7 +75,7 @@ pub use polylogue_store::selection::NearFn;
 /// Uses the configured provider and warm vectors for every query client.
 pub(crate) fn with_ranking<T>(
     reader: &Reader<'_>,
-    warm: &super::warm::Warm,
+    warm: &super::daemon_cache::DaemonCache,
     config: &crate::config::Config,
     run: impl FnOnce(Option<String>, &NearFn<'_>) -> T,
 ) -> T {
@@ -95,7 +95,7 @@ pub(crate) fn with_ranking<T>(
 /// Classify unavailable semantic rankings without losing read control failures.
 pub(crate) fn ranking_similarity(
     reader: &Reader<'_>,
-    warm: &super::warm::Warm,
+    warm: &super::daemon_cache::DaemonCache,
     provider: &Result<Option<crate::embeddings::Provider>, String>,
     text: &str,
 ) -> polylogue_store::Result<std::sync::Arc<polylogue_store::vectors::Similarity>> {
@@ -135,10 +135,10 @@ pub(crate) fn prefetch_ranking(call: &super::handler::Call<'_>, query: &str) {
         .ok()
         .flatten()?;
         let ranking_identity = Some(crate::embeddings::ranking_key(&reader, Some(&provider))?);
-        let ask = Ask {
+        let ask = QueryRequest {
             embeddings: true,
             ranking_identity,
-            ..Ask::new(query, context)
+            ..QueryRequest::new(query, context)
         };
         let text = ranking_text(&reader, &ask).ok().flatten()?;
         Some((provider, text))
@@ -150,7 +150,7 @@ pub(crate) fn prefetch_ranking(call: &super::handler::Call<'_>, query: &str) {
 
 /// The text a query's semantic ranking asks a vector for, once the query
 /// is prepared and validated as its run prepares it.
-fn ranking_text(reader: &Reader<'_>, ask: &Ask<'_>) -> Result<Option<String>, Failure> {
+fn ranking_text(reader: &Reader<'_>, ask: &QueryRequest<'_>) -> Result<Option<String>, Failure> {
     let opts = execution_options(reader, ask, 0)?;
     let plan = reader.prepare_query_plan(ask.text, &opts)?;
     let program = reader.lower_plan(&plan, &opts)?;
@@ -160,7 +160,7 @@ fn ranking_text(reader: &Reader<'_>, ask: &Ask<'_>) -> Result<Option<String>, Fa
 
 /// Whether a query's rows are archive rows: not groups, a summary, the
 /// matches of a pattern or a measurement.
-pub(crate) fn selects_rows(reader: &Reader<'_>, ask: &Ask<'_>) -> Result<bool, Failure> {
+pub(crate) fn selects_rows(reader: &Reader<'_>, ask: &QueryRequest<'_>) -> Result<bool, Failure> {
     let opts = execution_options(reader, ask, 0)?;
     let plan = reader.prepare_query_plan(ask.text, &opts)?;
     let program = reader.lower_plan(&plan, &opts)?;
@@ -169,7 +169,11 @@ pub(crate) fn selects_rows(reader: &Reader<'_>, ask: &Ask<'_>) -> Result<bool, F
 
 /// Options for the compiler entry points that take text and definitions
 /// separately. Prepared Store queries load their own definitions.
-pub(crate) fn options(reader: &Reader<'_>, ask: &Ask<'_>, seed: u64) -> Result<Options, Failure> {
+pub(crate) fn options(
+    reader: &Reader<'_>,
+    ask: &QueryRequest<'_>,
+    seed: u64,
+) -> Result<Options, Failure> {
     let mut options = execution_options(reader, ask, seed)?;
     let named = reader.selection_definitions(ask.text, &options.origins)?;
     options.saved = named.saved;
@@ -180,7 +184,7 @@ pub(crate) fn options(reader: &Reader<'_>, ask: &Ask<'_>, seed: u64) -> Result<O
 /// Invocation settings for a query whose names are bound by the Store.
 pub(crate) fn execution_options(
     reader: &Reader<'_>,
-    ask: &Ask<'_>,
+    ask: &QueryRequest<'_>,
     seed: u64,
 ) -> Result<Options, Failure> {
     Ok(Options {
@@ -211,10 +215,10 @@ pub(crate) fn execution_options(
 
 /// Runs a query in full for keeping: its rows, and, when it has one
 /// top-level exists or seq and no stages, its match rows too. The values
-/// are what was shown; a kept result is read back, never re-run.
+/// are what was shown; a saved result is read back, never re-run.
 pub(crate) fn save_selected(
     reader: &Reader<'_>,
-    ask: Ask<'_>,
+    ask: QueryRequest<'_>,
     retained: &polylogue_model::user::LineSelection,
     references: Option<&[polylogue_model::Reference]>,
 ) -> Result<Value, Failure> {
@@ -248,7 +252,7 @@ struct SavedRows {
     match_columns: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     matches: Option<Value>,
-    output_metadata: polylogue_model::kept::OutputMetadata,
+    output_metadata: polylogue_model::saved_result::OutputMetadata,
 }
 
 /// Rows a caller already visited, kept as they were shown.
@@ -259,7 +263,7 @@ struct CapturedRows {
 
 fn saved_rows(
     reader: &Reader<'_>,
-    ask: Ask<'_>,
+    ask: QueryRequest<'_>,
     retained: &polylogue_model::user::LineSelection,
     references: Option<&[polylogue_model::Reference]>,
     captured: Option<CapturedRows>,
@@ -286,7 +290,7 @@ fn saved_rows(
         binding.replay.context.random_seed,
         None,
     );
-    let plan = polylogue_query::plan::replay_binding(&binding.replay)?;
+    let plan = polylogue_query::plan::rerun_binding(&binding.replay)?;
     let program = reader.lower_plan(&plan, &opts)?;
     if program.measure.is_some() {
         return save_measure(reader, &ask, &opts, &plan, &program);
@@ -357,8 +361,9 @@ fn saved_rows(
         match_columns = matches_program.columns.clone();
         kept_matches = Some((json!(matches_program.columns), json!(matches)));
     }
-    let output_metadata = polylogue_model::kept::OutputMetadata::captured(schema, match_schema);
-    polylogue_query::Kept {
+    let output_metadata =
+        polylogue_model::saved_result::OutputMetadata::captured(schema, match_schema);
+    polylogue_query::SavedResultSource {
         output_metadata: output_metadata.clone(),
         shape: Some(program.shape),
         row_identity: program.shape == Shape::Rows
@@ -392,7 +397,7 @@ fn saved_rows(
 /// be hydrated later from native identities.
 pub(crate) fn capture_selection(
     reader: &Reader<'_>,
-    ask: &Ask<'_>,
+    ask: &QueryRequest<'_>,
     history: Option<&super::handler::Call<'_>>,
 ) -> Result<
     (
@@ -494,7 +499,7 @@ pub(crate) fn capture_selection(
                 "schema": saved.output_metadata.matches,
             }));
         }
-        Ok(polylogue_reading::execution::Completed {
+        Ok(polylogue_reading::execution::InvocationResult {
             value: (retained, references),
             count,
             exact,
@@ -511,7 +516,7 @@ pub(crate) fn capture_selection(
 /// relation values as Save, with native identities carried outside its columns.
 pub(crate) fn accepted_population(
     reader: &Reader<'_>,
-    ask: Ask<'_>,
+    ask: QueryRequest<'_>,
     selected: &crate::daemon::verbs::Selection,
 ) -> Result<command_surface::Answer<crate::protocol::query::Answer>, Failure> {
     let retained = selected
@@ -542,7 +547,7 @@ pub(crate) fn accepted_population(
         ranked: saved.ranked.unwrap_or(false),
         notes: saved.notes.unwrap_or_default(),
         incomplete: incomplete.clone(),
-        resolved: crate::protocol::query::Resolved {
+        resolved: crate::protocol::query::ResolvedQuery {
             context: context.run_context(),
             times: retained.binding.replay.context.resolved_times.clone(),
             run: retained.run.clone().map(polylogue_model::Reference::Run),
@@ -577,7 +582,7 @@ pub(crate) fn accepted_population(
 /// cursor until its declared paging owner has returned every page.
 fn save_measure(
     reader: &Reader<'_>,
-    ask: &Ask<'_>,
+    ask: &QueryRequest<'_>,
     options: &Options,
     plan: &polylogue_query::plan::Plan,
     program: &Program,
@@ -608,10 +613,10 @@ fn save_measure(
         seal: &seal,
         context,
     };
-    let resolved = crate::protocol::query::Resolved {
+    let resolved = crate::protocol::query::ResolvedQuery {
         context: ask
             .context
-            .replay_clock(program.clock.clone())?
+            .rerun_clock(program.clock.clone())?
             .run_context(),
         times: program.resolved_times.clone(),
         run: None,
@@ -664,11 +669,11 @@ fn save_measure(
             reference: None,
         },
     ];
-    let output_metadata = polylogue_model::kept::OutputMetadata::captured(
-        polylogue_query::Kept::summary_output(&columns),
+    let output_metadata = polylogue_model::saved_result::OutputMetadata::captured(
+        polylogue_query::SavedResultSource::summary_output(&columns),
         None,
     );
-    polylogue_query::Kept {
+    polylogue_query::SavedResultSource {
         output_metadata: output_metadata.clone(),
         shape: Some(Shape::Summary),
         row_identity: false,
@@ -816,7 +821,7 @@ impl PreparedQuery<'_, '_> {
 }
 
 /// Internal query consumers keep their enclosing operation's read phase.
-pub fn run(reader: &Reader<'_>, ask: Ask<'_>) -> Result<QueryAnswer, Failure> {
+pub fn run(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<QueryAnswer, Failure> {
     prepare(reader, ask)?.complete()
 }
 
@@ -837,10 +842,10 @@ fn cursor_failure(mut failure: Failure, text: &str) -> Failure {
 
 fn prepare<'read, 'pool>(
     reader: &'read Reader<'pool>,
-    ask: Ask<'_>,
+    ask: QueryRequest<'_>,
 ) -> Result<PreparedQuery<'read, 'pool>, Failure> {
     prepare_with(reader, ask, None, None, |page| {
-        Ok(polylogue_reading::execution::Completed {
+        Ok(polylogue_reading::execution::InvocationResult {
             value: page,
             count: None,
             exact: false,
@@ -853,25 +858,25 @@ fn prepare<'read, 'pool>(
 /// Execute a public listing; continuations carry its initial execution identity.
 pub(super) fn listing<'read, 'pool, 'daemon, T>(
     reader: &'read Reader<'pool>,
-    ask: Ask<'_>,
+    ask: QueryRequest<'_>,
     call: &super::handler::Call<'daemon>,
     waiting: Option<&mut Option<history::StartedQuery<'daemon>>>,
     finish: impl FnOnce(
         PreparedQuery<'read, 'pool>,
-    ) -> Result<polylogue_reading::execution::Completed<T>, Failure>,
-) -> Result<polylogue_reading::execution::Completed<T>, Failure> {
+    ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure>,
+) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure> {
     prepare_with(reader, ask, Some(call), waiting, finish)
 }
 
 fn prepare_with<'read, 'pool, 'daemon, T>(
     reader: &'read Reader<'pool>,
-    ask: Ask<'_>,
+    ask: QueryRequest<'_>,
     call: Option<&super::handler::Call<'daemon>>,
     waiting: Option<&mut Option<history::StartedQuery<'daemon>>>,
     finish: impl FnOnce(
         PreparedQuery<'read, 'pool>,
-    ) -> Result<polylogue_reading::execution::Completed<T>, Failure>,
-) -> Result<polylogue_reading::execution::Completed<T>, Failure> {
+    ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure>,
+) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure> {
     polylogue_store::read::limit::ReadLimit::set_stage("query preparation");
     let seal = CursorSeal::new(reader.cursor_key()?);
     let position = reader.read_position()?;
@@ -889,13 +894,13 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             &query_language::cursor::SealedCursor::from_wire(cursor),
         )
         .map_err(|failure| cursor_failure(failure.into(), ask.text))?;
-        let (plan, options, count) = history::replay(reader, &authenticated, &ask, &opts)
+        let (plan, options, count) = history::rerun(reader, &authenticated, &ask, &opts)
             .map_err(|failure| cursor_failure(failure, ask.text))?;
         original_count = count;
         opts = options;
         plan
     } else if let Some(run) = waiting_run {
-        let (plan, options) = history::replay_inputs(run, &ask, &opts)?;
+        let (plan, options) = history::rerun_inputs(run, &ask, &opts)?;
         opts = options;
         plan
     } else {
@@ -960,7 +965,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         )?,
     };
     context.versions.extend(operation_versions);
-    let evaluation = ask.context.replay_clock(program.clock.clone())?;
+    let evaluation = ask.context.rerun_clock(program.clock.clone())?;
     let history = call
         .filter(|_| ask.cursor.is_none() && waiting_run.is_none())
         .map(|call| {
@@ -988,7 +993,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             seal: &seal,
             context,
         };
-        let resolved = crate::protocol::query::Resolved {
+        let resolved = crate::protocol::query::ResolvedQuery {
             context: evaluation.run_context(),
             times: program.resolved_times.clone(),
             query: run.as_ref().map(|_| polylogue_model::Reference::Query {
@@ -1051,7 +1056,7 @@ fn answer(
     after: Option<Vec<Value>>,
     paging: &page::Paging<'_>,
     why_asked: bool,
-    resolved: crate::protocol::query::Resolved,
+    resolved: crate::protocol::query::ResolvedQuery,
 ) -> Result<QueryAnswer, Failure> {
     use crate::protocol::query::{Answer, Measure, PagedMeasure, Rows};
     let params = values(&program.params);
@@ -1211,7 +1216,7 @@ fn read_page(
     Ok((page.rows, next))
 }
 
-/// What one read transaction read: the index generation and the
+/// What one read transaction read: the index instance and the
 /// counters, scoped to the current index.
 fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position, Failure> {
     let position = reader.read_position()?;
@@ -1237,7 +1242,7 @@ use polylogue_store::query::execute::{attach, present, snippets, why};
 mod tests;
 
 /// Compile with the same archive settings and calling session as execution.
-pub fn explain(reader: &Reader<'_>, ask: Ask<'_>) -> Result<Value, Failure> {
+pub fn explain(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<Value, Failure> {
     let options = options(reader, &ask, uuid::Uuid::now_v7().as_u128() as u64)?;
     Ok(
         json!({"subject": "query", "explanation": polylogue_store::query::explain::query(ask.text, &options)?}),

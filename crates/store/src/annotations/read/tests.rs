@@ -281,10 +281,10 @@ fn query_annotation_retries_and_replay_keep_the_original_resolved_targets() {
         writer.archive().user(changed_query),
         Err(StoreError::Conflict(_))
     ));
-    let (_replay_dir, _replay_archive, _replay_lock, replay_writer, replay_reads) = setup();
-    replay_writer.archive().user(request).unwrap();
+    let (_replay_dir, _replay_archive, _replay_lock, catch_up_writer, catch_up_reads) = setup();
+    catch_up_writer.archive().user(request).unwrap();
     assert_eq!(
-        replay_reads
+        catch_up_reads
             .reader()
             .unwrap()
             .annotation(&exact)
@@ -311,7 +311,7 @@ fn kept_result_retries_ignore_resolved_rows_and_time_but_preserve_intent() {
     );
     writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: request.clone(),
             scope: None,
             preparation: Some(crate::user_writes::PreparationContext::new(vec![
@@ -371,7 +371,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
     };
     writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: save("first", "sessions"),
             scope: None,
             preparation: Some(context()),
@@ -381,7 +381,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
     let resolved = save("resolved", "messages");
     writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: resolved.clone(),
             scope: None,
             preparation: Some(context()),
@@ -419,7 +419,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
     );
     writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: explicit.clone(),
             scope: None,
             preparation: Some(context()),
@@ -448,7 +448,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
             revision: 2,
             new_revision: true,
         }),
-        saved_rows: polylogue_model::saved_queries::KeptSummary {
+        saved_rows: polylogue_model::saved_queries::SavedResultSummary {
             result: "result:resolved".into(),
             rows: 0,
             at: recorded.at,
@@ -464,7 +464,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
         reads.reader().unwrap().user_request("explicit").unwrap(),
         Some(explicit)
     );
-    let (_dir2, archive2, _lock2, _replay, replay_reads) = setup();
+    let (_dir2, archive2, _lock2, _replay, catch_up_reads) = setup();
     let mut destination = crate::authored_records::test_db::writer(&archive2.paths);
     let tx = destination.transaction().unwrap();
     reads
@@ -481,7 +481,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
         revision: Some("resolved".into()),
     };
     let original = reads.reader().unwrap().annotation(&exact).unwrap().unwrap();
-    let restored = replay_reads
+    let restored = catch_up_reads
         .reader()
         .unwrap()
         .annotation(&exact)
@@ -489,7 +489,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
         .unwrap();
     assert_eq!(restored.fact, original.fact);
     let mut found = false;
-    replay_reads
+    catch_up_reads
         .reader()
         .unwrap()
         .visit_authored(&mut |prepared| {

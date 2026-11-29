@@ -211,7 +211,7 @@ fn path_under_agrees_in_every_read() {
     }
     let pool = crate::ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
-    let index = crate::ScopeIndex::new(r.scope_changes(None).unwrap());
+    let index = crate::SessionsByDirectory::new(r.scope_changes(None).unwrap());
     for (directory, expected) in [
         ("/", vec![0, 1, 2, 3, 4]),
         ("/a/b", vec![1, 2, 3]),

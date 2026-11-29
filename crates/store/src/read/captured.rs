@@ -97,7 +97,7 @@ impl Reader<'_> {
         let mut found: BTreeMap<String, StoredFile> = BTreeMap::new();
         let mut reader = crate::content::Reader::default();
         while let Some(row) = rows.next()? {
-            let piece = crate::content::Piece::of(row, 0)?;
+            let piece = crate::content::ContentPiece::of(row, 0)?;
             let block = crate::ordered_blocks::body(conn, &mut reader, piece, false)?;
             let attachments = block.attachments();
             for a in attachments {

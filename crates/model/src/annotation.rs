@@ -126,7 +126,7 @@ annotation_kinds! {
     Memory => ("memory",Text,MEMORY,None,Required),
     Method => ("method",Method,ONE_PER_NAME,None,Required),
     SavedQuery => ("saved_query",SavedQuery,ONE_PER_NAME,None,Required),
-    Signal => ("signal",Signal,ONE_PER_NAME,None,Required),
+    Signal => ("notice_rule",Signal,ONE_PER_NAME,None,Required),
     Page => ("page",Page,ONE_PER_NAME,None,Required),
     Slot => ("slot",Slot,MANY,OptionalOne,None),
     Member => ("member",Member,MANY,Session,Required),
@@ -422,13 +422,13 @@ fn statement_text(kind: AnnotationKind, value: Option<&Json>) -> Option<&str> {
     }
 }
 
-/// A stored annotation with this archive's write counter, which is never part
+/// A stored annotation with this archive's commit number, which is never part
 /// of the fact's identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Annotation {
     pub fact: AnnotationFact,
-    pub commit_seq: u64,
+    pub commit_number: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -4,7 +4,7 @@
 //! footer.
 use super::bind::{seen_marks, session_read};
 use super::entries::PageEntry;
-use super::{Reading, still_wanted};
+use super::{SessionReading, still_wanted};
 use crate::{Error, ReadRequest, ReadServices};
 use polylogue_model::read::*;
 use polylogue_store::Reader;
@@ -16,7 +16,7 @@ pub(super) fn page(
     services: &impl ReadServices,
     original: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
-    reading: &Reading,
+    reading: &SessionReading,
     opened: Option<PageCursor>,
     key: CursorSeal,
 ) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>), Error> {
@@ -361,7 +361,7 @@ struct Cutting<'a> {
 }
 
 /// What [`fragments`] placed of an entry.
-struct Cut {
+struct EntryPlacement {
     /// Whether any of the entry is on the page.
     placed: bool,
     /// Where the next page continues inside the entry, when it is not
@@ -383,7 +383,7 @@ fn fragments(
     from: Option<ItemPlace>,
     cutting: Cutting<'_>,
     out: &mut Vec<ReadItem>,
-) -> Result<Cut, Error> {
+) -> Result<EntryPlacement, Error> {
     let Cutting {
         target,
         kind,
@@ -508,7 +508,7 @@ fn fragments(
         if total == 0 || !fits(start + 1)? {
             if placed || !force {
                 // Not even one character fits beside what the page holds.
-                return Ok(Cut {
+                return Ok(EntryPlacement {
                     placed,
                     next: Some(place(start)),
                     ended: Some(bound),
@@ -540,14 +540,14 @@ fn fragments(
             } else {
                 bound
             };
-            return Ok(Cut {
+            return Ok(EntryPlacement {
                 placed,
                 next: Some(place(low)),
                 ended: Some(ended),
             });
         }
     }
-    Ok(Cut {
+    Ok(EntryPlacement {
         placed,
         next: None,
         ended: None,

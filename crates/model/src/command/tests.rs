@@ -33,9 +33,9 @@ fn quotes_keep_separators_inside_one_word() {
     assert_eq!(n("python3 -c \"import x; print(1)\""), "python3");
     assert_eq!(n("echo $(date; uptime)"), "echo");
     assert_eq!(
-        effective_stages("echo $(date; uptime) && ls")
+        effective_commands("echo $(date; uptime) && ls")
             .iter()
-            .map(Stage::normalized)
+            .map(PipelineCommand::normalized)
             .collect::<Vec<_>>(),
         ["echo", "ls"]
     );
@@ -78,7 +78,10 @@ fn inline_functions_keep_body_commands() {
         panic!()
     };
     assert_eq!(
-        stages.iter().map(Stage::normalized).collect::<Vec<_>>(),
+        stages
+            .iter()
+            .map(PipelineCommand::normalized)
+            .collect::<Vec<_>>(),
         ["cd", "git status"]
     );
 }
@@ -86,9 +89,9 @@ fn inline_functions_keep_body_commands() {
 #[test]
 fn runners_expose_the_command_they_run() {
     let progs = |line: &str| -> Vec<String> {
-        effective_stages(line)
+        effective_commands(line)
             .iter()
-            .map(Stage::normalized)
+            .map(PipelineCommand::normalized)
             .collect()
     };
     assert_eq!(
@@ -110,9 +113,9 @@ fn redirections_are_not_arguments() {
     assert_eq!(n("git > out.txt log"), "git log");
     assert_eq!(n("2> /dev/null bd update x-1 --claim"), "bd update");
     assert_eq!(n("FOO=1 2> /dev/null git log"), "git log");
-    let heads: Vec<String> = effective_stages("cd /r && git commit -q -F - <<'EOF'\nmsg\nEOF")
+    let heads: Vec<String> = effective_commands("cd /r && git commit -q -F - <<'EOF'\nmsg\nEOF")
         .iter()
-        .map(Stage::normalized)
+        .map(PipelineCommand::normalized)
         .collect();
     assert_eq!(heads, ["cd", "git commit"]);
 }

@@ -72,7 +72,7 @@ fn saved_annotations_replay_facts_and_first_commit() {
     let actual = get(&conn, "first").unwrap().unwrap();
     original = canonical_fact(&original).unwrap();
     assert_eq!(actual.fact, original);
-    assert_eq!(actual.commit_seq, 7);
+    assert_eq!(actual.commit_number, 7);
     let mut changes = Vec::new();
     visit(&conn, Some(6), |record| {
         changes.push(record);
@@ -161,7 +161,7 @@ fn withdrawals_cover_alternate_roots_and_restore_together() {
         method: None,
         machine: "original".into(),
         created_at: Timestamp::from_unix_ms(1).unwrap(),
-        commit_seq: 90,
+        commit_number: 90,
     };
     crate::alternates::apply(
         &conn,

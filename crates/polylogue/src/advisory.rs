@@ -1,7 +1,7 @@
 //! Optional file pointers. Selection uses the annotation query and
 //! delivery history; only uncommitted coordination lives in memory.
-use crate::brief::Prepared;
-use crate::daemon::{query, scope::SharedScopeIndex};
+use crate::brief::PreparedBrief;
+use crate::daemon::{query, scope::SharedSessionsByDirectory};
 use polylogue_model::user::LeftOut;
 use polylogue_model::{Reference, SessionId, Timestamp, annotation::LinkRole};
 use polylogue_store::{Reader, StoreError};
@@ -17,10 +17,10 @@ const COOLDOWN_MS: i64 = 600_000;
 /// is being prepared for. The lock is held only to look and mark, never
 /// while an advisory is prepared, so sessions never wait on each other.
 #[derive(Default)]
-pub struct Cooldowns(Mutex<Advised>);
+pub struct Cooldowns(Mutex<AdvisoryLog>);
 
 #[derive(Default)]
-struct Advised {
+struct AdvisoryLog {
     /// When each session last had an advisory recorded.
     delivered: HashMap<String, i64>,
     /// Sessions with an advisory being prepared now.
@@ -28,7 +28,7 @@ struct Advised {
 }
 
 impl Cooldowns {
-    fn advised(&self) -> MutexGuard<'_, Advised> {
+    fn advised(&self) -> MutexGuard<'_, AdvisoryLog> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -72,8 +72,8 @@ impl Drop for Reservation<'_> {
     }
 }
 
-pub fn empty() -> Prepared {
-    Prepared {
+pub fn empty() -> PreparedBrief {
+    PreparedBrief {
         event: polylogue_model::DeliveryEvent::Advice,
         text: String::new(),
         refs: Vec::new(),
@@ -188,10 +188,10 @@ fn already_given(
     loop {
         let page = query::run(
             reader,
-            query::Ask {
+            query::QueryRequest {
                 cursor: cursor.as_deref(),
                 fields: &["id".into()],
-                ..query::Ask::new(&text, Arc::clone(context))
+                ..query::QueryRequest::new(&text, Arc::clone(context))
             },
         )
         .and_then(|answer| answer.value.into_rows())
@@ -227,14 +227,14 @@ fn already_given(
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
     reader: &Reader<'_>,
-    scope: &SharedScopeIndex,
+    scope: &SharedSessionsByDirectory,
     prompt: &str,
     cwd: &Path,
     session: &SessionId,
     delivery: &str,
     pending: &[Vec<String>],
     context: &Arc<polylogue_reading::operation::Context>,
-) -> Result<Prepared, StoreError> {
+) -> Result<PreparedBrief, StoreError> {
     let tokens = paths(prompt);
     if tokens.is_empty() {
         return Ok(empty());
@@ -245,7 +245,7 @@ pub fn prepare(
     let Some(repos) =
         scope.try_read(|index| index.repos_under(&[cwd.to_string_lossy().into_owned()]))
     else {
-        return Ok(Prepared {
+        return Ok(PreparedBrief {
             left_out: vec![LeftOut {
                 item: "advisories".into(),
                 reason: "scope index could not be read".into(),
@@ -311,7 +311,7 @@ pub fn prepare(
             note.fact.kind.as_str(),
             crate::brief::archive_json(&pointer)
         );
-        return Ok(Prepared {
+        return Ok(PreparedBrief {
             event: polylogue_model::DeliveryEvent::Advice,
             text,
             refs: vec![stored_reference, target.to_string()],

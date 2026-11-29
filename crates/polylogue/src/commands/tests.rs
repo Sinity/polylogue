@@ -139,7 +139,11 @@ fn mcp_offers_one_tool_per_family_over_the_commands_marked_for_it() {
 #[test]
 fn only_daemon_rows_go_over_mcp_and_http() {
     for c in COMMANDS.iter().filter(|c| c.tool.is_some() || c.http) {
-        assert!(!matches!(c.run, Run::Local(_)), "{} runs locally", c.name);
+        assert!(
+            !matches!(c.run, CommandRunner::Local(_)),
+            "{} runs locally",
+            c.name
+        );
     }
     // Every CLI row has one shared input declaration. Only daemon rows
     // expose MCP and HTTP; local rows remain process-owned.

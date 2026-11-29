@@ -30,7 +30,7 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
     let text = "neutral trace text";
     let original = polylogue_testkit::claude_user("u1", "s1", text).into_bytes();
     let mut d = test_daemon::start(text);
-    d.pause_signals();
+    d.pause_notices();
     let first = crate::test_answers::read(read("message:claude-code:u1").answer(&d.daemon));
     let trace = card(&first);
     assert_eq!(
@@ -47,7 +47,7 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
         .chain
         .iter()
         .find_map(|step| match step {
-            ChainStep::InputRecord {
+            TraceStep::InputRecord {
                 input,
                 chain,
                 start,
@@ -59,7 +59,7 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
         })
         .unwrap();
     assert_eq!((start, end), (0, original.len() as u64 - 1));
-    assert!(trace.chain.iter().any(|step|matches!(step,ChainStep::StoredBytes{blob,size,offset:0,blob_offset:0,..} if *blob==BlobHash::of(&original) && *size==original.len() as u64)));
+    assert!(trace.chain.iter().any(|step|matches!(step,TraceStep::StoredBytes{blob,size,offset:0,blob_offset:0,..} if *blob==BlobHash::of(&original) && *size==original.len() as u64)));
     let reader = d.daemon.reads.reader().unwrap();
     assert_eq!(
         reader
@@ -78,7 +78,7 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
             card(&page)
                 .chain
                 .iter()
-                .filter(|step| matches!(step, ChainStep::StoredBytes { .. }))
+                .filter(|step| matches!(step, TraceStep::StoredBytes { .. }))
                 .count(),
             1
         );
@@ -93,7 +93,7 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
         assert!(text.contains("quote origins: not built yet"));
     }
     d.restart();
-    d.pause_signals();
+    d.pause_notices();
     let repeated = crate::test_answers::read(read("message:claude-code:u1").answer(&d.daemon));
     assert_eq!(repeated.document.items, first.document.items);
 }
@@ -144,7 +144,7 @@ fn trace_pages_keep_every_source_after_restart() {
             .count()
             == 9
     });
-    d.pause_signals();
+    d.pause_notices();
     let mut request = read("message:claude-code:u1");
     request.arguments["steps"][0]["budget"] = json!(512);
     let mut page = crate::test_answers::read(request.answer(&d.daemon));
@@ -153,7 +153,7 @@ fn trace_pages_keep_every_source_after_restart() {
         "all source routes need several pages"
     );
     d.restart();
-    d.pause_signals();
+    d.pause_notices();
     let mut combined = String::new();
     let mut pages = 0;
     loop {
@@ -193,7 +193,7 @@ fn trace_pages_keep_every_source_after_restart() {
         trace
             .chain
             .iter()
-            .filter(|step| matches!(step, ChainStep::StoredBytes { .. }))
+            .filter(|step| matches!(step, TraceStep::StoredBytes { .. }))
             .count(),
         9
     );

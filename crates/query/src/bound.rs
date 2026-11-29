@@ -17,29 +17,29 @@ use query_language::{
 };
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Bound {
+pub struct QueryBinding {
     /// The query as the shared binder bound it, read by position for its
     /// source, stages, fields, groups and aggregates.
     pub query: Query,
-    /// What a unit source selects; `None` for a kept result.
+    /// What a unit source selects; `None` for a saved result.
     pub selection: Option<Selection>,
     /// A source condition holding an order condition, read over the
     /// relation the selection's rows form.
     pub source_condition: Option<RelationCondition>,
     /// What each transform needs bound when it is lowered as a relation
     /// stage, by its index.
-    pub stages: Vec<StageBinding>,
+    pub stages: Vec<TransformBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum StageBinding {
+pub enum TransformBinding {
     /// Nothing beyond the transform as written.
     None,
     /// `| where` over a relation.
     Where(Box<RelationCondition>),
     /// The query a combination, join or diff reads, or the query over the
     /// related unit of `| UNIT where …`.
-    Query(Result<Box<Bound>, QueryError>),
+    Query(Result<Box<QueryBinding>, QueryError>),
     /// `| matches`, `| measure` or another unit transform over a relation:
     /// the relation's unit selected by the patterns it carries (each
     /// top-level `exists` or `seq` of the source and later `| where`
@@ -71,7 +71,7 @@ pub enum RelationTest {
         at: TimePoint,
         scope: Option<String>,
         pick: MatchChoice,
-        query: Result<Box<Bound>, QueryError>,
+        query: Result<Box<QueryBinding>, QueryError>,
         /// This order condition exposes its matching row (`match.`) after
         /// the whole condition.
         exposed: bool,
@@ -149,20 +149,20 @@ struct RelationScope<'s> {
 /// The shared binder's scopes and operand types for a whole question, and
 /// where in it each query nested in a condition or a stage sits, so a
 /// nested query is typed from them rather than bound again.
-pub struct QuestionTyping<'t> {
+pub struct QueryTyping<'t> {
     typing: &'t Typing,
-    nested: std::collections::HashMap<Nested, NodePath>,
+    nested: std::collections::HashMap<NestedQueryPlace, NodePath>,
 }
 
 /// A query nested in the question, by the position of the condition or
 /// stage holding it: positions in one text tell its nodes apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Nested {
+pub enum NestedQueryPlace {
     Condition(usize, usize),
     Stage(usize, usize),
 }
 
-impl Nested {
+impl NestedQueryPlace {
     pub fn condition(span: Span) -> Self {
         Self::Condition(span.start, span.end)
     }
@@ -190,7 +190,7 @@ impl TypingAt<'_> {
     }
 }
 
-impl<'t> QuestionTyping<'t> {
+impl<'t> QueryTyping<'t> {
     /// The typing of `query`, which the shared binder bound as `typing`.
     pub fn new(query: &Query, typing: &'t Typing) -> Self {
         let mut nested = std::collections::HashMap::new();
@@ -199,7 +199,7 @@ impl<'t> QuestionTyping<'t> {
     }
 
     /// The typing of the query nested at `at`, if this question holds one.
-    pub fn at(&self, at: Nested) -> Option<TypingAt<'t>> {
+    pub fn at(&self, at: NestedQueryPlace) -> Option<TypingAt<'t>> {
         self.nested.get(&at).map(|base| TypingAt {
             typing: self.typing,
             base: base.clone(),
@@ -212,7 +212,7 @@ impl<'t> QuestionTyping<'t> {
 fn nested_queries(
     query: &Query,
     path: &NodePath,
-    out: &mut std::collections::HashMap<Nested, NodePath>,
+    out: &mut std::collections::HashMap<NestedQueryPlace, NodePath>,
 ) {
     query_language::depth::deeper(|| {
         match &query.source {
@@ -256,7 +256,7 @@ fn nested_queries(
                 | TransformKind::Diff { query } => {
                     let at = at.field("query");
                     nested_queries(query, &at, out);
-                    out.insert(Nested::stage(transform.span), at);
+                    out.insert(NestedQueryPlace::stage(transform.span), at);
                 }
                 _ => {}
             }
@@ -267,7 +267,7 @@ fn nested_queries(
 fn nested_in_condition(
     condition: &Condition,
     path: &NodePath,
-    out: &mut std::collections::HashMap<Nested, NodePath>,
+    out: &mut std::collections::HashMap<NestedQueryPlace, NodePath>,
 ) {
     query_language::depth::deeper(|| {
         let at = path.field("kind");
@@ -283,7 +283,7 @@ fn nested_in_condition(
             ConditionKind::In { query, .. } | ConditionKind::Order { query, .. } => {
                 let at = at.field("query");
                 nested_queries(query, &at, out);
-                out.insert(Nested::condition(condition.span), at);
+                out.insert(NestedQueryPlace::condition(condition.span), at);
             }
             ConditionKind::Exists {
                 condition: Some(inner),
@@ -303,7 +303,7 @@ fn nested_in_condition(
     })
 }
 
-impl Bound {
+impl QueryBinding {
     /// `query` bound to Polylogue's units, fields and stages; `typing` is
     /// the shared binder's scopes and operand types for it, when the shared
     /// binder bound it.
@@ -311,7 +311,7 @@ impl Bound {
         query: Query,
         typing: Option<TypingAt<'_>>,
         binder: &Binder<'_>,
-    ) -> Result<Bound, QueryError> {
+    ) -> Result<QueryBinding, QueryError> {
         let selection = Selection::of(&query, binder)?;
         let typing = typing.as_ref();
         let scope = typing.and_then(TypingAt::query);
@@ -353,14 +353,14 @@ impl Bound {
             } => match_patterns(condition),
             _ => vec![],
         };
-        let mut stages = vec![StageBinding::None; query.transforms.len()];
+        let mut stages = vec![TransformBinding::None; query.transforms.len()];
         for (index, transform) in query.transforms.iter().enumerate() {
             if first.is_none_or(|first| index < first) {
                 continue;
             }
             stages[index] = match &transform.kind {
                 TransformKind::Where { condition } => {
-                    let binding = StageBinding::Where(Box::new(relation_condition(
+                    let binding = TransformBinding::Where(Box::new(relation_condition(
                         condition,
                         &RelationScope {
                             unit,
@@ -382,9 +382,9 @@ impl Bound {
                 }
                 TransformKind::Combine { query, .. }
                 | TransformKind::Join { query, .. }
-                | TransformKind::Diff { query } => StageBinding::Query(
+                | TransformKind::Diff { query } => TransformBinding::Query(
                     binder
-                        .nested_query(query, Nested::stage(transform.span))
+                        .nested_query(query, NestedQueryPlace::stage(transform.span))
                         .map(Box::new),
                 ),
                 TransformKind::Scope {
@@ -401,11 +401,11 @@ impl Bound {
                             transforms: vec![],
                             attach: vec![],
                         };
-                        Bound::of(query, None, binder).map(Box::new)
+                        QueryBinding::of(query, None, binder).map(Box::new)
                     });
                     unit = bind_unit(target).ok();
                     patterns = condition.as_ref().map(match_patterns).unwrap_or_default();
-                    StageBinding::Query(related)
+                    TransformBinding::Query(related)
                 }
                 TransformKind::Fields { .. }
                 | TransformKind::Sort { .. }
@@ -415,10 +415,10 @@ impl Bound {
                 | TransformKind::Distinct
                 | TransformKind::Group { .. }
                 | TransformKind::Aggregate { .. }
-                | TransformKind::AsOf { .. } => StageBinding::None,
+                | TransformKind::AsOf { .. } => TransformBinding::None,
                 _ => {
                     let binding =
-                        StageBinding::UnitRows(unit_rows(unit, &patterns, transform, binder));
+                        TransformBinding::UnitRows(unit_rows(unit, &patterns, transform, binder));
                     if matches!(transform.kind, TransformKind::Matches) {
                         patterns.clear();
                     }
@@ -426,7 +426,7 @@ impl Bound {
                 }
             };
         }
-        Ok(Bound {
+        Ok(QueryBinding {
             query,
             selection,
             source_condition,
@@ -527,7 +527,7 @@ fn relation_condition(
                 scope: order_scope.clone(),
                 pick: pick.clone(),
                 query: binder
-                    .nested_query(query, Nested::condition(condition.span))
+                    .nested_query(query, NestedQueryPlace::condition(condition.span))
                     .map(Box::new),
                 exposed: exposed.is_some_and(|exposed| std::ptr::eq(exposed, condition)),
             },

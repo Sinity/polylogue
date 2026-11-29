@@ -34,10 +34,10 @@ use crate::origin::{RecordedId, Root};
 use crate::parse::{BackgroundUpdate, MessageRow, Output, Parse, Parser};
 use crate::time;
 use crate::{RecordOutcome, Records};
-use items::Completed;
+use items::ItemCompletion;
 use polylogue_model::{
     Block, Event, IdKind, Json, Link, LinkKind, Message, MessageId, NativeId, Origin, Production,
-    PromptKind, QuotaLimit, QuotaReading, QuotaWindow, Role, Session, SessionId, SessionKind,
+    PromptKind, QuotaLimit, QuotaSample, QuotaWindow, Role, Session, SessionId, SessionKind,
     TitleSource, ToolAction, ToolOutcome, Usage,
 };
 use serde::{Deserialize, Serialize};
@@ -136,7 +136,7 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 /// `secondary` window of the limit `limit_id`. A window's reset is epoch
 /// seconds. Relative resets lack the provider observation time needed to
 /// place them: token records can be emitted after draining tools.
-fn quota(q: &Json) -> Option<QuotaReading> {
+fn quota(q: &Json) -> Option<QuotaSample> {
     let limit = q
         .str("limit_id")
         .filter(|s| !s.is_empty())
@@ -165,7 +165,7 @@ fn quota(q: &Json) -> Option<QuotaReading> {
             })
         })
         .collect();
-    let reading = QuotaReading {
+    let reading = QuotaSample {
         plan: q
             .str("plan_type")
             .filter(|s| !s.is_empty())
@@ -176,7 +176,7 @@ fn quota(q: &Json) -> Option<QuotaReading> {
             .map(str::to_owned),
         windows,
     };
-    (reading != QuotaReading::default()).then_some(reading)
+    (reading != QuotaSample::default()).then_some(reading)
 }
 
 /// `codex resume <id>`.
@@ -253,7 +253,7 @@ struct Call {
     answered: bool,
     /// How the harness recorded the command ending, when its
     /// `item_completed` arrived before the output.
-    completed: Option<Completed>,
+    completed: Option<ItemCompletion>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -320,7 +320,7 @@ struct Prompt {
 }
 
 /// One record, unwrapped from its outer record.
-struct Rec<'a> {
+struct CodexRecord<'a> {
     /// `session_meta`, `response_item`, `event_msg`, `turn_context`, ...
     ty: &'a str,
     payload: &'a Json,
@@ -339,13 +339,13 @@ const BARE_ITEMS: &[&str] = &[
     "web_search_call",
 ];
 
-fn unwrap(v: &Json) -> Rec<'_> {
+fn unwrap(v: &Json) -> CodexRecord<'_> {
     let at = v.get("timestamp").and_then(time::rfc3339);
     let ordinal = v.u64("ordinal");
     if let Some(payload) = v.get("payload").filter(|p| p.is_object()).or_else(|| {
         matches!(v.str("type"), Some("retained_context" | "realtime_item")).then_some(v)
     }) {
-        return Rec {
+        return CodexRecord {
             ty: v.str("type").filter(|s| !s.is_empty()).unwrap_or("?"),
             payload,
             // Some writers put the time on the item, not the outer record.
@@ -361,7 +361,7 @@ fn unwrap(v: &Json) -> Rec<'_> {
         None if v.get("id").is_some() => "older_header",
         None => "?",
     };
-    Rec {
+    CodexRecord {
         ty,
         payload: v,
         at,
@@ -1236,7 +1236,7 @@ fn user_text(item: &Json) -> Option<String> {
 fn call_ended(
     session: SessionId,
     call: &str,
-    done: Completed,
+    done: ItemCompletion,
     at: Option<crate::time::SourceTime>,
 ) -> BackgroundUpdate {
     let (result_at, result_at_evidence) = crate::time::parts(at);
