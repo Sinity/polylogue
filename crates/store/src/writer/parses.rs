@@ -663,11 +663,17 @@ const ROWS_PER_INSERT: usize = 100;
 
 /// Inserts `rows` with `head` (`INSERT INTO t(c1,...)`), a statement per
 /// [`ROWS_PER_INSERT`] rows of `width` values each.
-fn insert_rows(tx: &Connection, head: &str, width: usize, rows: &[Vec<Value>]) -> Result<()> {
+fn insert_rows(
+    tx: &Connection,
+    head: &str,
+    width: usize,
+    rows: &[Vec<Value>],
+    tail: &str,
+) -> Result<()> {
     for chunk in rows.chunks(ROWS_PER_INSERT) {
         let row = format!("({})", vec!["?"; width].join(","));
         let sql = format!(
-            "{head} VALUES {}",
+            "{head} VALUES {} {tail}",
             vec![row.as_str(); chunk.len()].join(",")
         );
         tx.prepare_cached(&sql)?
@@ -890,12 +896,14 @@ fn write_new_messages(
              response_key,content_name,content_group,content_start,content_length)",
         20,
         &parses,
+        "",
     )?;
     insert_rows(
         tx,
         "INSERT INTO parse_text(input_pk,chain,document,item,position,text_id)",
         6,
         &texts,
+        "",
     )
 }
 
@@ -1259,6 +1267,19 @@ fn write_documents(
     Ok(())
 }
 
+/// A chain's earlier statement of an event: its value's hash, its fields
+/// and the sources it imported (JSON). Within a step, the step's own earlier
+/// statement of the same ID.
+struct EarlierEvent {
+    hash: Vec<u8>,
+    fields: crate::content::ContentRange,
+    imported: String,
+}
+
+/// Writes a step's events in multi-row inserts. The rows the chain already
+/// holds for the step's event IDs are read in one statement; a repeated ID
+/// within the step is folded in memory to its last statement, compared with
+/// the one before it as the stored row would have been.
 fn write_events(
     tx: &Connection,
     chain: &Chain<'_>,
@@ -1270,7 +1291,36 @@ fn write_events(
         return Ok(());
     }
     let ids = step.event_identities(chain.input, chain.chain)?;
+    let mut earlier: BTreeMap<String, EarlierEvent> = BTreeMap::new();
+    for row in tx
+        .prepare_cached(
+            "SELECT event_id,hash,content_group,content_start,content_length,imported_sources
+             FROM event_parse WHERE input_pk=?1 AND chain=?2
+             AND event_id IN (SELECT value FROM json_each(?3))",
+        )?
+        .query_map(
+            params![chain.input_pk, chain.chain, serde_json::to_string(&ids)?],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    EarlierEvent {
+                        hash: r.get(1)?,
+                        fields: crate::content::ContentRange {
+                            group: r.get(2)?,
+                            start: r.get(3)?,
+                            length: r.get(4)?,
+                        },
+                        imported: r.get(5)?,
+                    },
+                ))
+            },
+        )?
+    {
+        let (id, event) = row?;
+        earlier.insert(id, event);
+    }
     let mut reader = crate::content::Reader::default();
+    let mut rows: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for (i, (event, prepared)) in step
         .output
         .events
@@ -1301,33 +1351,16 @@ fn write_events(
             .unwrap_or_default();
         // A chain stating the same event again with the same value keeps
         // the sources both statements imported.
-        let stored: Option<(Vec<u8>, crate::content::ContentRange, String)> = tx
-            .prepare_cached(
-                "SELECT hash,content_group,content_start,content_length,imported_sources FROM event_parse
-                 WHERE input_pk=?1 AND chain=?2 AND event_id=?3",
-            )?
-            .query_row(params![chain.input_pk, chain.chain, id], |r| {
-                Ok((
-                    r.get(0)?,
-                    crate::content::ContentRange {
-                        group: r.get(1)?,
-                        start: r.get(2)?,
-                        length: r.get(3)?,
-                    },
-                    r.get(4)?,
-                ))
-            })
-            .optional()?;
-        if let Some((stored_hash, stored_fields, stored_imported)) = stored {
-            if stored_fields.group != content.group {
-                touched.released_groups.insert(stored_fields.group);
+        if let Some(before) = earlier.get(id) {
+            if before.fields.group != content.group {
+                touched.released_groups.insert(before.fields.group);
             }
-            if stored_hash == prepared.hash
-                && reader.bytes(tx, stored_fields)?.to_vec() == reader.bytes(tx, fields)?
+            if before.hash == prepared.hash
+                && reader.bytes(tx, before.fields)?.to_vec() == reader.bytes(tx, fields)?
             {
                 original.extend(serde_json::from_str::<
                     Vec<polylogue_model::bundle::StatedSource>,
-                >(&stored_imported)?);
+                >(&before.imported)?);
             }
         }
         original.sort();
@@ -1338,40 +1371,59 @@ fn write_events(
             event.range.or(Some((step.start, step.parsed_upto)))
         };
         let session = event.session.as_ref().map(ToString::to_string);
-        tx.prepare_cached(
-            "INSERT INTO event_parse(input_pk,chain,event_id,session_id,route,position,source_start,source_length,
-                 after_message_id,kind,at,hash,imported_sources,
-                 content_group,content_start,content_length,data_length)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8-?7,?9,?10,?11,?12,?13,?14,?15,?16,?17)
-             ON CONFLICT(input_pk,chain,event_id) DO UPDATE SET session_id=excluded.session_id,route=excluded.route,
-                 position=excluded.position,source_start=excluded.source_start,source_length=excluded.source_length,
-                 after_message_id=excluded.after_message_id,kind=excluded.kind,at=excluded.at,hash=excluded.hash,
-                 imported_sources=excluded.imported_sources,
-                 content_group=excluded.content_group,content_start=excluded.content_start,
-                 content_length=excluded.content_length,data_length=excluded.data_length",
-        )?
-        .execute(params![
-            chain.input_pk,
-            chain.chain,
-            id,
-            session,
-            chain.route.as_str(),
-            seq.unwrap_or(-1),
-            range.map(|r| r.0 as i64),
-            range.map(|r| r.1 as i64),
-            event.after.as_ref().map(ToString::to_string),
-            event.kind,
-            event.at.map(Timestamp::unix_ms),
-            prepared.hash.as_slice(),
-            serde_json::to_string(&original)?,
-            content.group,
-            content.start,
-            prepared.fields_length as i64,
-            prepared.data_length() as i64,
-        ])?;
+        let imported_sources = serde_json::to_string(&original)?;
+        rows.insert(
+            id.clone(),
+            vec![
+                Value::Integer(chain.input_pk),
+                Value::Integer(chain.chain),
+                Value::Text(id.clone()),
+                session.clone().map_or(Value::Null, Value::Text),
+                Value::Text(chain.route.as_str().to_owned()),
+                Value::Integer(seq.unwrap_or(-1)),
+                range.map_or(Value::Null, |r| Value::Integer(r.0 as i64)),
+                range.map_or(Value::Null, |r| Value::Integer(r.1 as i64 - r.0 as i64)),
+                event
+                    .after
+                    .as_ref()
+                    .map_or(Value::Null, |after| Value::Text(after.to_string())),
+                Value::Text(event.kind.clone()),
+                event
+                    .at
+                    .map_or(Value::Null, |at| Value::Integer(Timestamp::unix_ms(at))),
+                Value::Blob(prepared.hash.to_vec()),
+                Value::Text(imported_sources.clone()),
+                Value::Integer(content.group),
+                Value::Integer(content.start),
+                Value::Integer(prepared.fields_length as i64),
+                Value::Integer(prepared.data_length() as i64),
+            ],
+        );
+        earlier.insert(
+            id.clone(),
+            EarlierEvent {
+                hash: prepared.hash.to_vec(),
+                fields,
+                imported: imported_sources,
+            },
+        );
         touched.events.insert((session, id.clone()));
     }
-    Ok(())
+    let rows: Vec<Vec<Value>> = rows.into_values().collect();
+    insert_rows(
+        tx,
+        "INSERT INTO event_parse(input_pk,chain,event_id,session_id,route,position,source_start,source_length,
+             after_message_id,kind,at,hash,imported_sources,
+             content_group,content_start,content_length,data_length)",
+        17,
+        &rows,
+        "ON CONFLICT(input_pk,chain,event_id) DO UPDATE SET session_id=excluded.session_id,route=excluded.route,
+             position=excluded.position,source_start=excluded.source_start,source_length=excluded.source_length,
+             after_message_id=excluded.after_message_id,kind=excluded.kind,at=excluded.at,hash=excluded.hash,
+             imported_sources=excluded.imported_sources,
+             content_group=excluded.content_group,content_start=excluded.content_start,
+             content_length=excluded.content_length,data_length=excluded.data_length",
+    )
 }
 
 fn write_links(
