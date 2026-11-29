@@ -36,7 +36,7 @@ fn selected_prefix_is_portable_without_reading_or_hashing_unknown_suffix() {
         let selected = reader.select_span_source(&span).unwrap().unwrap();
         assert_eq!(
             selected.coverage(),
-            TextCoverage {
+            TextFragmentRange {
                 start: 1,
                 end: 5,
                 total_bytes: None

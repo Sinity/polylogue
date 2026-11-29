@@ -583,7 +583,7 @@ fn a_capture_rewritten_in_place_is_parsed_again_whole() {
     assert_eq!(texts(&w.root), ["one", "two"]);
 }
 
-/// A reading declares one wire shape per record kind and path (docs/archive.md,
+/// A reading declares one field shapes per record kind and path (docs/archive.md,
 /// the wire-shape tables), and every declaration has a kind of its own. A
 /// rollout read in small ranges, with a record nothing reads in an early
 /// range and a response item of a type the parser does not know in a later
@@ -1055,10 +1055,10 @@ fn a_repeated_rate_limit_reading_costs_the_appended_rows() {
         .unwrap()
         .write_all(appended.as_bytes())
         .unwrap();
-    let before = polylogue_store::summary::rows_folded();
+    let before = polylogue_store::summary::rows_summarized();
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    let read = polylogue_store::summary::rows_folded() - before;
+    let read = polylogue_store::summary::rows_summarized() - before;
     assert!(
         read <= 4,
         "the summary worker read {read} rows for an append of two"

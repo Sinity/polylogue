@@ -43,7 +43,7 @@ fn fragment_record() -> TextFragmentRecord {
             record: container.clone(),
             hash: BlobHash::of(b"complete source value"),
         },
-        coverage: TextCoverage {
+        coverage: TextFragmentRange {
             start: 5,
             end: 8,
             total_bytes: Some(20),

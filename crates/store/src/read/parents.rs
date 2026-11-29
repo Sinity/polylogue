@@ -158,7 +158,7 @@ impl<'a> Reader<'a> {
     pub fn parent_parts(
         &self,
         id: &SessionId,
-    ) -> Result<(Vec<polylogue_model::read::Part>, Parents, bool)> {
+    ) -> Result<(Vec<polylogue_model::read::CompositionPart>, Parents, bool)> {
         let Some(pk) = self.session_pk(id)? else {
             return Ok((Vec::new(), Parents { issues: Vec::new() }, false));
         };
@@ -188,7 +188,7 @@ impl<'a> Reader<'a> {
         )?;
         let spans =
             statement.query_map([messages], |row| <(usize, usize, usize)>::try_from(row))?;
-        let mut parts: Vec<polylogue_model::read::Part> = Vec::new();
+        let mut parts: Vec<polylogue_model::read::CompositionPart> = Vec::new();
         for span in spans {
             let (item, start, end) = span?;
             let session = &keys[item].session;
@@ -198,7 +198,7 @@ impl<'a> Reader<'a> {
             {
                 last.end = end;
             } else {
-                parts.push(polylogue_model::read::Part {
+                parts.push(polylogue_model::read::CompositionPart {
                     session: session.clone(),
                     start,
                     end,

@@ -14,13 +14,13 @@ pub mod parse;
 pub mod plan;
 pub mod search;
 pub mod selection;
-pub mod stages;
 pub mod time;
+pub mod transform_spans;
 pub mod units;
 
 pub use compile::{
-    Bindings, ColKind, Column, ColumnReference, Definition, Kept, Options, SavedQuery,
-    SavedQueryBody, Shape, compile,
+    Bindings, ColKind, Column, ColumnReference, Definition, Options, SavedQuery, SavedQueryBody,
+    SavedResultSource, Shape, compile,
 };
 pub use parse::parse;
 pub use time::Clock;

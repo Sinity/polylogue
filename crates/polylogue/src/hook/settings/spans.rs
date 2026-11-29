@@ -5,7 +5,7 @@ use std::io;
 use std::ops::Range;
 
 /// One value of the text and where it lies.
-pub(super) struct Spanned {
+pub(super) struct SpannedValue {
     pub start: usize,
     pub end: usize,
     pub kind: Kind,
@@ -14,13 +14,13 @@ pub(super) struct Spanned {
 pub(super) enum Kind {
     /// Members in written order: the decoded key, where the member starts
     /// (its key) and its value.
-    Object(Vec<(String, usize, Spanned)>),
-    Array(Vec<Spanned>),
+    Object(Vec<(String, usize, SpannedValue)>),
+    Array(Vec<SpannedValue>),
     Scalar,
 }
 
-impl Spanned {
-    pub fn member(&self, key: &str) -> Option<&Spanned> {
+impl SpannedValue {
+    pub fn member(&self, key: &str) -> Option<&SpannedValue> {
         match &self.kind {
             Kind::Object(members) => members
                 .iter()
@@ -30,7 +30,7 @@ impl Spanned {
         }
     }
 
-    pub fn items(&self) -> &[Spanned] {
+    pub fn items(&self) -> &[SpannedValue] {
         match &self.kind {
             Kind::Array(items) => items,
             _ => &[],
@@ -46,7 +46,7 @@ fn malformed(at: usize) -> io::Error {
 }
 
 /// Reads `text`, which a JSON parser has already accepted, into spans.
-pub(super) fn read(text: &str) -> io::Result<Spanned> {
+pub(super) fn read(text: &str) -> io::Result<SpannedValue> {
     let bytes = text.as_bytes();
     let mut at = skip_space(bytes, 0);
     let value = value(text, &mut at)?;
@@ -63,7 +63,7 @@ fn skip_space(bytes: &[u8], mut at: usize) -> usize {
     at
 }
 
-fn value(text: &str, at: &mut usize) -> io::Result<Spanned> {
+fn value(text: &str, at: &mut usize) -> io::Result<SpannedValue> {
     let bytes = text.as_bytes();
     let start = *at;
     match bytes.get(start) {
@@ -93,7 +93,7 @@ fn value(text: &str, at: &mut usize) -> io::Result<Spanned> {
                 members.push((key, key_start, member));
             }
             *at += 1;
-            Ok(Spanned {
+            Ok(SpannedValue {
                 start,
                 end: *at,
                 kind: Kind::Object(members),
@@ -115,7 +115,7 @@ fn value(text: &str, at: &mut usize) -> io::Result<Spanned> {
                 items.push(value(text, at)?);
             }
             *at += 1;
-            Ok(Spanned {
+            Ok(SpannedValue {
                 start,
                 end: *at,
                 kind: Kind::Array(items),
@@ -123,7 +123,7 @@ fn value(text: &str, at: &mut usize) -> io::Result<Spanned> {
         }
         Some(b'"') => {
             string(bytes, at)?;
-            Ok(Spanned {
+            Ok(SpannedValue {
                 start,
                 end: *at,
                 kind: Kind::Scalar,
@@ -139,7 +139,7 @@ fn value(text: &str, at: &mut usize) -> io::Result<Spanned> {
             if *at == start {
                 return Err(malformed(start));
             }
-            Ok(Spanned {
+            Ok(SpannedValue {
                 start,
                 end: *at,
                 kind: Kind::Scalar,
@@ -195,7 +195,7 @@ pub(super) fn apply(text: &str, mut edits: Vec<Edit>) -> String {
 /// and of the separators between them do not change.
 pub(super) fn splice(
     text: &str,
-    container: &Spanned,
+    container: &SpannedValue,
     items: &[Range<usize>],
     removed: &[bool],
     appended: impl Fn(&Layout) -> Vec<String>,

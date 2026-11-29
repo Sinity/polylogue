@@ -48,7 +48,7 @@ pub trait Bytes: Send + Sync {
         Ok(hash)
     }
     /// Stores several blobs with one sync, as [`Bytes::put`] stores one.
-    fn put_all(&self, blobs: Vec<PreparedBlob>) -> Result<Put>;
+    fn put_all(&self, blobs: Vec<PreparedBlob>) -> Result<PutResult>;
     /// Opens a range of a blob's decoded bytes. A blob put a moment ago may
     /// be answered from memory.
     fn open(&self, hash: &BlobHash, range: Range<u64>) -> Result<Box<dyn Read + Send>>;
@@ -60,7 +60,7 @@ pub trait Bytes: Send + Sync {
 
 /// What one [`Bytes::put_all`] stored.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Put {
+pub struct PutResult {
     /// The blobs this put added to the archive, with their decoded sizes;
     /// blobs it found stored are not named.
     pub added: BTreeMap<BlobHash, u64>,
@@ -73,7 +73,7 @@ pub struct Put {
     pub work: crate::ArchiveWriteWork,
 }
 
-impl Put {
+impl PutResult {
     /// Adds this put's figures to a writer's report.
     pub fn report(&self, report: &mut crate::WriteReport) {
         report.segment_syncs += self.syncs;
@@ -85,7 +85,7 @@ impl Put {
 }
 
 /// What a home stored for one group of blobs, before their rows commit.
-struct Stored {
+struct StoredGroup {
     /// One descriptor for each blob, in the order given.
     extents: Vec<hashed_blobs::Extent>,
     /// The segment written and its committed length once these rows commit.
@@ -99,13 +99,13 @@ struct Stored {
 }
 
 /// One kind of place blob bytes are kept, driven by [`PutThread`].
-trait Home: Send + 'static {
+trait ByteStore: Send + 'static {
     /// Stores `blobs` durably, opening each prepared encoding only as it
     /// is copied, so a group of any size holds no descriptor per member.
     /// These are distinct hashes that the put thread found absent.
-    fn store(&mut self, conn: &Connection, blobs: Vec<PreparedBlob>) -> Result<Stored>;
+    fn store(&mut self, conn: &Connection, blobs: Vec<PreparedBlob>) -> Result<StoredGroup>;
     /// The rows of `stored` committed.
-    fn recorded(&mut self, stored: Stored) -> Result<()>;
+    fn recorded(&mut self, stored: StoredGroup) -> Result<()>;
     /// A store or its rows failed: the home starts again from what the
     /// archive records.
     fn reset(&mut self);
@@ -114,7 +114,7 @@ trait Home: Send + 'static {
 /// Blobs put in the last moments, and the decoded bytes of those opened
 /// since, at most [`RECENT_BYTES`] of them.
 #[derive(Default)]
-struct Recent {
+struct RecentBlobs {
     put: VecDeque<BlobHash>,
     blobs: VecDeque<(BlobHash, Arc<[u8]>)>,
     bytes: usize,
@@ -127,7 +127,7 @@ const RECENT_BLOB: u64 = 256 << 10;
 /// The memory recent blobs may take together.
 const RECENT_BYTES: usize = 8 << 20;
 
-impl Recent {
+impl RecentBlobs {
     fn put(&mut self, hash: BlobHash) {
         self.put.push_back(hash);
         while self.put.len() > RECENT_PUTS {
@@ -162,7 +162,7 @@ impl Recent {
 
 struct Request {
     blobs: Vec<PreparedBlob>,
-    reply: Sender<Result<Put>>,
+    reply: Sender<Result<PutResult>>,
 }
 
 /// The thread of one home: it takes every put waiting, stores them with one
@@ -170,17 +170,17 @@ struct Request {
 struct PutThread {
     requests: Mutex<Option<Sender<Request>>>,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
-    recent: Arc<Mutex<Recent>>,
+    recent: Arc<Mutex<RecentBlobs>>,
     root: std::path::PathBuf,
     catalog: crate::blobs::Blobs,
 }
 
 impl PutThread {
-    fn start(archive: &Archive, name: &str, home: impl Home) -> Result<Self> {
+    fn start(archive: &Archive, name: &str, home: impl ByteStore) -> Result<Self> {
         let conn =
             crate::archive::open_archive_writer(archive, crate::source::ArchiveSchema::Inputs)?;
         let (tx, rx) = channel();
-        let recent = Arc::new(Mutex::new(Recent::default()));
+        let recent = Arc::new(Mutex::new(RecentBlobs::default()));
         let thread_recent = Arc::clone(&recent);
         let paths = archive.paths.clone();
         let handle = polylogue_model::spawn_named(name, move || {
@@ -195,9 +195,9 @@ impl PutThread {
         })
     }
 
-    fn put_all(&self, blobs: Vec<PreparedBlob>) -> Result<Put> {
+    fn put_all(&self, blobs: Vec<PreparedBlob>) -> Result<PutResult> {
         if blobs.is_empty() {
-            return Ok(Put::default());
+            return Ok(PutResult::default());
         }
         for blob in &blobs {
             if blob.owner != self.root {
@@ -270,17 +270,18 @@ impl Drop for PutThread {
 
 fn run(
     mut conn: Connection,
-    mut home: impl Home,
+    mut home: impl ByteStore,
     paths: &crate::paths::HomePaths,
     requests: &Receiver<Request>,
-    recent: &Mutex<Recent>,
+    recent: &Mutex<RecentBlobs>,
 ) {
     let _worker = crate::timing::worker();
     while let Ok(first) = requests.recv() {
         let mut waiting = vec![first];
         waiting.extend(requests.try_iter());
-        let _busy = crate::timing::start_stage(crate::timing::Stage::Writer);
-        let answers: Vec<Result<Put>> = match put_group(&mut conn, &mut home, paths, &waiting) {
+        let _busy = crate::timing::start_stage(crate::timing::PassStage::Writer);
+        let answers: Vec<Result<PutResult>> = match put_group(&mut conn, &mut home, paths, &waiting)
+        {
             Ok(answers) => {
                 let mut recent = recent.locked();
                 for answer in &answers {
@@ -292,7 +293,7 @@ fn run(
             }
             Err(error) => {
                 home.reset();
-                let mut answers: Vec<Result<Put>> = (1..waiting.len())
+                let mut answers: Vec<Result<PutResult>> = (1..waiting.len())
                     .map(|_| Err(error.for_group_member()))
                     .collect();
                 answers.insert(0, Err(error));
@@ -317,11 +318,11 @@ fn run(
 /// such blobs writes and syncs nothing.
 fn put_group(
     conn: &mut Connection,
-    home: &mut impl Home,
+    home: &mut impl ByteStore,
     paths: &crate::paths::HomePaths,
     waiting: &[Request],
-) -> Result<Vec<Put>> {
-    let mut answers: Vec<Put> = vec![Put::default(); waiting.len()];
+) -> Result<Vec<PutResult>> {
+    let mut answers: Vec<PutResult> = vec![PutResult::default(); waiting.len()];
     let lookup = Instant::now();
     let mut prepared = Vec::new();
     let mut owners = Vec::new();

@@ -84,7 +84,7 @@ impl BundleEvent {
         let event = crate::events::decode_event(
             conn,
             reader,
-            crate::content::Piece {
+            crate::content::ContentPiece {
                 group: self.content_group.0,
                 start: self.content_start,
                 length: self.content_length,

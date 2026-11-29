@@ -672,7 +672,7 @@ fn cached_counts_follow_the_vector_snapshot() {
     let mut options = options();
     options.fields = vec!["id".into()];
     let mut program = crate::query::compile("messages", &options).unwrap();
-    program.near = Some(crate::query::compile::Near {
+    program.near = Some(crate::query::compile::SemanticMatch {
         text: "synthetic seed".into(),
         text_ranked: false,
     });

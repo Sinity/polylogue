@@ -1,12 +1,12 @@
 //! `resume`: one session's resume command through its own tool, the open
 //! sessions here when there is no selection, or with `--in` its work
 //! continued in a new session of another harness.
-use super::{Given, RowRule, Selection, StepDone, Verb, sessions};
+use super::{LineSubject, RowRule, Selection, StepDone, Verb, sessions};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::acts;
-use crate::protocol::acts::Acted;
+use crate::protocol::acts::ActReply;
 use crate::protocol::line::StepAnswer;
 use crate::protocol::resume;
 use crate::protocol::steps::ResumeStep;
@@ -37,7 +37,7 @@ impl Verb for Resume {
                 call.invocation,
                 &continuation(&step, harness, &session, call),
             )?
-            .map(|continued| StepAnswer::Acted(vec![Acted::Continued(Box::new(continued))]))
+            .map(|continued| StepAnswer::Acted(vec![ActReply::Continued(Box::new(continued))]))
             .into()),
         }
     }
@@ -142,7 +142,7 @@ fn session(
     if step.harness.is_none() && (step.at.is_some() || step.cwd.is_some() || step.stop_source) {
         return Err(Reason::ResumeOptionsNeedIn {}.into());
     }
-    if selection.given == Given::None {
+    if selection.given == LineSubject::None {
         return Ok(None);
     }
     match sessions("resume", selection)?.as_slice() {

@@ -12,7 +12,7 @@
 //! its parser state passes from job to job.
 
 use crate::{EngineError, FileCaptureWork, plan::Plan, read};
-use polylogue_model::{Caused as _, Json, LockExt, spawn_named};
+use polylogue_model::{HasCause as _, Json, LockExt, spawn_named};
 use polylogue_sources::OriginSpec;
 use polylogue_sources::chain_names::SettleError;
 use polylogue_store::parse::ParseSink as _;
@@ -41,7 +41,7 @@ pub struct Job {
     pub input: InputKey,
     pub change: Change,
     pub observation: Option<Observation>,
-    pub(crate) source_read: Option<crate::capture_read::SourceReadContext>,
+    pub(crate) source_read: Option<crate::source_read::SourceReadContext>,
     pub(crate) capture_followup: bool,
     pub(crate) frozen_file: Option<read::FrozenFile>,
     pub continues: bool,
@@ -75,7 +75,7 @@ pub enum Bytes {
     #[default]
     File,
     /// One complete import, stored before parsing begins.
-    Import(Arc<Mutex<read::Imported>>),
+    Import(Arc<Mutex<read::ImportedBlobReader>>),
     /// What the archive stored for the input: its file changed, moved or
     /// went, or the index is being built again.
     Stored(Arc<polylogue_store::blobs::StoredChain>),
@@ -98,7 +98,7 @@ impl Job {
 
 /// What a finished job tells the loop.
 #[derive(Debug)]
-pub struct Done {
+pub struct JobResult {
     /// The committed chain the writer returned, never a guess.
     pub chain: Option<i64>,
     pub path: PathBuf,
@@ -144,8 +144,8 @@ pub(crate) enum Task {
     Export(Box<Plan>),
 }
 
-pub(crate) enum Finished {
-    Range(Box<Done>),
+pub(crate) enum FinishedJob {
+    Range(Box<JobResult>),
     Chain(Box<ChainDone>),
     Captured(Box<crate::compressed::CapturedRollout>),
     Export(Box<ExportDone>),
@@ -170,7 +170,7 @@ pub(crate) struct ChainSettings {
     pub yielding: Arc<std::sync::atomic::AtomicBool>,
 }
 
-pub(crate) struct Cancelled {
+pub(crate) struct CancelledJobs {
     pub ranges: usize,
     pub chains: Vec<(u64, Plan)>,
     pub captures: Vec<crate::compressed::RolloutCapture>,
@@ -215,7 +215,7 @@ struct Queue {
 /// keeps what its last job freed for its next one; handing consecutive jobs
 /// to one worker reuses that memory, where waking the longest-idle worker
 /// would leave a job's worth of freed memory with every worker in turn.
-pub(crate) struct Shared {
+pub(crate) struct PoolShared {
     queue: Mutex<Queue>,
     /// One per worker, so a job wakes the chosen one.
     wake: Vec<Condvar>,
@@ -230,13 +230,13 @@ pub(crate) struct Shared {
 /// kept for the engine's lifetime.
 pub(crate) struct Workers {
     pub pool: Pool,
-    pub done: Receiver<Finished>,
+    pub done: Receiver<FinishedJob>,
     /// The flag a request sets to make the workers yield.
     pub yielding: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub struct Pool {
-    shared: Arc<Shared>,
+    shared: Arc<PoolShared>,
     workers: Vec<JoinHandle<()>>,
     acknowledgments: Option<JoinHandle<()>>,
     /// Wakes submitters waiting for room when the stop request is made.
@@ -250,11 +250,11 @@ impl Pool {
         writer: WriterSender,
         blobs: Arc<polylogue_store::blobs::Blobs>,
         archive: polylogue_store::Archive,
-        done: Sender<Finished>,
+        done: Sender<FinishedJob>,
         chains: ChainSettings,
     ) -> Self {
         let workers = workers.max(1);
-        let shared = Arc::new(Shared {
+        let shared = Arc::new(PoolShared {
             queue: Mutex::new(Queue {
                 live: VecDeque::new(),
                 bulk: VecDeque::new(),
@@ -370,14 +370,14 @@ impl Pool {
     }
 
     /// Takes back tasks no worker has started. Started tasks finish normally.
-    pub(crate) fn cancel_queued(&self) -> Cancelled {
+    pub(crate) fn cancel_queued(&self) -> CancelledJobs {
         let mut guard = self.shared.queue.locked();
         let q = &mut *guard;
         let tasks: Vec<Task> = q.live.drain(..).chain(q.bulk.drain(..)).collect();
         q.in_flight -= tasks.iter().map(Task::bytes).sum::<u64>();
         drop(guard);
         self.shared.room.notify_all();
-        let mut cancelled = Cancelled {
+        let mut cancelled = CancelledJobs {
             ranges: 0,
             chains: Vec::new(),
             captures: Vec::new(),
@@ -413,10 +413,10 @@ impl Drop for Pool {
 /// What a worker has finished and not yet handed to the writer: at most the
 /// file it just parsed, handed over before its next task.
 struct Group {
-    waiting: Vec<(Option<PreparedBatch>, Done, u64)>,
+    waiting: Vec<(Option<PreparedBatch>, JobResult, u64)>,
 }
 
-impl Shared {
+impl PoolShared {
     /// Wakes submitters waiting for room so they see a stop request. Taking
     /// the queue lock first means a submitter that checked the request
     /// before it was made is already waiting.
@@ -427,7 +427,7 @@ impl Shared {
 }
 
 /// Gives `bytes` back to the in-flight budget and wakes waiting submitters.
-fn release(shared: &Shared, bytes: u64) {
+fn release(shared: &PoolShared, bytes: u64) {
     if bytes == 0 {
         return;
     }
@@ -438,11 +438,11 @@ fn release(shared: &Shared, bytes: u64) {
 #[allow(clippy::too_many_arguments)]
 fn work(
     me: usize,
-    shared: &Arc<Shared>,
+    shared: &Arc<PoolShared>,
     writer: &WriterSender,
     store: &Arc<polylogue_store::blobs::Blobs>,
     archive: &polylogue_store::Archive,
-    acknowledge: &Sender<Pending>,
+    acknowledge: &Sender<PendingJob>,
     chains: &ChainSettings,
 ) {
     let _worker = polylogue_store::timing::worker();
@@ -537,7 +537,7 @@ fn work(
                 captured.capture.worker_queue_seconds =
                     started.duration_since(queued).as_secs_f64();
                 if acknowledge
-                    .send(Pending::Captured(Box::new(captured)))
+                    .send(PendingJob::Captured(Box::new(captured)))
                     .is_err()
                 {
                     return;
@@ -554,7 +554,7 @@ fn work(
                 })
                 .unwrap_or_else(|panic| Err(polylogue_model::ChainFailure::from(panic).into()));
                 if acknowledge
-                    .send(Pending::Export(Box::new(ExportDone { plan, outcome })))
+                    .send(PendingJob::Export(Box::new(ExportDone { plan, outcome })))
                     .is_err()
                 {
                     return;
@@ -596,14 +596,15 @@ fn work(
                     let Some((reading, committed)) = reading else {
                         return Ok(None);
                     };
-                    polylogue_store::timing::time(polylogue_store::timing::Stage::Store, || {
-                        Box::new(reading).end()
-                    })?;
+                    polylogue_store::timing::time(
+                        polylogue_store::timing::PassStage::Store,
+                        || Box::new(reading).end(),
+                    )?;
                     Ok(Some(committed))
                 });
                 drop(charge);
                 let sent = acknowledge
-                    .send(Pending::Chain {
+                    .send(PendingJob::Chain {
                         id,
                         plan,
                         reply,
@@ -660,7 +661,7 @@ impl Queue {
     }
 }
 
-enum Pending {
+enum PendingJob {
     Group(PendingGroup),
     Captured(Box<crate::compressed::CapturedRollout>),
     Export(Box<ExportDone>),
@@ -677,28 +678,28 @@ struct PendingGroup {
     results: polylogue_store::Result<
         Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>,
     >,
-    waiting: Vec<Done>,
+    waiting: Vec<JobResult>,
     queued: Vec<bool>,
 }
 
-fn acknowledge_groups(pending: Receiver<Pending>, done: Sender<Finished>) {
+fn acknowledge_groups(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) {
     for pending in pending {
         let mut group = match pending {
-            Pending::Group(group) => group,
-            Pending::Captured(mut captured) => {
+            PendingJob::Group(group) => group,
+            PendingJob::Captured(mut captured) => {
                 captured.answered();
-                if done.send(Finished::Captured(captured)).is_err() {
+                if done.send(FinishedJob::Captured(captured)).is_err() {
                     return;
                 }
                 continue;
             }
-            Pending::Export(exported) => {
-                if done.send(Finished::Export(exported)).is_err() {
+            PendingJob::Export(exported) => {
+                if done.send(FinishedJob::Export(exported)).is_err() {
                     return;
                 }
                 continue;
             }
-            Pending::Chain {
+            PendingJob::Chain {
                 id,
                 plan,
                 reply,
@@ -718,7 +719,7 @@ fn acknowledge_groups(pending: Receiver<Pending>, done: Sender<Finished>) {
                             .transpose()
                     });
                 if done
-                    .send(Finished::Chain(Box::new(ChainDone {
+                    .send(FinishedJob::Chain(Box::new(ChainDone {
                         id,
                         plan: *plan,
                         written,
@@ -792,7 +793,7 @@ fn acknowledge_groups(pending: Receiver<Pending>, done: Sender<Finished>) {
             if result.native_file && queued {
                 result.capture.write_ack_seconds = write_ack_seconds;
             }
-            if done.send(Finished::Range(Box::new(result))).is_err() {
+            if done.send(FinishedJob::Range(Box::new(result))).is_err() {
                 return;
             }
         }
@@ -818,9 +819,9 @@ pub(crate) fn hand_over(
 /// A job's bytes count against the pool until the writer has stored them.
 fn flush(
     group: &mut Group,
-    shared: &Arc<Shared>,
+    shared: &Arc<PoolShared>,
     writer: &WriterSender,
-    acknowledge: &Sender<Pending>,
+    acknowledge: &Sender<PendingJob>,
 ) -> bool {
     if group.waiting.is_empty() {
         return true;
@@ -845,7 +846,7 @@ fn flush(
     let results = hand_over(writer, batches);
     let waiting = waiting.into_iter().map(|(_, result, _)| result).collect();
     acknowledge
-        .send(Pending::Group(PendingGroup {
+        .send(PendingJob::Group(PendingGroup {
             queued_at,
             results,
             waiting,
@@ -856,7 +857,7 @@ fn flush(
 
 /// Answers once a replacement's transaction committed, with the messages
 /// it wrote.
-type Committed = Receiver<polylogue_store::Result<u64>>;
+type ReplacementCommitted = Receiver<polylogue_store::Result<u64>>;
 
 /// Parses a stored chain end to end into a reading staged for one
 /// replacement transaction. Decoded bytes stay with the reading, counted
@@ -866,10 +867,10 @@ fn run_chain(
     archive: &Archive,
     blobs: &Arc<polylogue_store::blobs::Blobs>,
     settings: &ChainSettings,
-    shared: &Arc<Shared>,
+    shared: &Arc<PoolShared>,
     writer: &WriterSender,
     bytes_read: &mut u64,
-) -> Result<Option<(Replacement, Committed)>, EngineError> {
+) -> Result<Option<(Replacement, ReplacementCommitted)>, EngineError> {
     let polylogue_store::Change::Reparse { chain } = plan.change else {
         return Err(EngineError::internal("a replacement needs a stored chain"));
     };
@@ -920,7 +921,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
             .reader()?
             .stored_chain(&plan.input.id, chain, length)?;
         plan.source = if decoded {
-            Bytes::Import(Arc::new(Mutex::new(read::Imported::from_chain(
+            Bytes::Import(Arc::new(Mutex::new(read::ImportedBlobReader::from_chain(
                 stored,
                 Arc::clone(blobs),
             ))))
@@ -954,7 +955,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
                 PreparedBatch { batch, files },
                 std::slice::from_ref(&step),
             )?;
-            polylogue_store::timing::time(polylogue_store::timing::Stage::Store, || {
+            polylogue_store::timing::time(polylogue_store::timing::PassStage::Store, || {
                 sink.part(step)
             })?;
             Ok(cursor)
@@ -1012,7 +1013,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
             let steps = std::mem::take(&mut batch.batch.parse);
             keep(sink, batch, &steps)?;
             for step in steps {
-                polylogue_store::timing::time(polylogue_store::timing::Stage::Store, || {
+                polylogue_store::timing::time(polylogue_store::timing::PassStage::Store, || {
                     sink.part(step)
                 })?;
             }
@@ -1022,7 +1023,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
     Ok(true)
 }
 
-fn keep_decoded(reading: &mut Replacement, shared: &Arc<Shared>, mut batch: PreparedBatch) {
+fn keep_decoded(reading: &mut Replacement, shared: &Arc<PoolShared>, mut batch: PreparedBatch) {
     if !batch.batch.blobs.is_empty() {
         // Decoded payloads are files; only their batch and chunk descriptors stay in memory.
         let bytes = (std::mem::size_of::<PreparedBatch>()
@@ -1048,7 +1049,7 @@ fn keep_decoded(reading: &mut Replacement, shared: &Arc<Shared>, mut batch: Prep
 /// A job whose chain's bytes cannot be read: the failure is its error, and
 /// its one step records it as the chain's parse state.
 fn failed(
-    out: &mut Done,
+    out: &mut JobResult,
     job: &Job,
     prepare: bool,
     failure: polylogue_model::ChainFailure,
@@ -1076,8 +1077,8 @@ fn native_range(
     expected: Option<polylogue_store::FileFacts>,
     archive: &Archive,
     store: &Arc<polylogue_store::blobs::Blobs>,
-    done: &mut Done,
-) -> Result<(Vec<u8>, polylogue_store::capture_read::FileSnapshot), EngineError> {
+    done: &mut JobResult,
+) -> Result<(Vec<u8>, polylogue_store::source_read::FileSnapshot), EngineError> {
     if let Some(file) = &job.frozen_file {
         return Ok((file.read(job.start, job.end)?, file.observed.clone()));
     }
@@ -1135,10 +1136,10 @@ pub(crate) fn run(
     store: &Arc<polylogue_store::blobs::Blobs>,
     prepare: bool,
     names: Option<&mut crate::chain_names::Names>,
-) -> (Option<PreparedBatch>, Done) {
+) -> (Option<PreparedBatch>, JobResult) {
     let stop = archive.stop();
-    use polylogue_store::timing::{Stage, add, time};
-    let mut out = Done {
+    use polylogue_store::timing::{PassStage, add, time};
+    let mut out = JobResult {
         chain: None,
         path: job.path.clone(),
         start: job.start,
@@ -1185,7 +1186,7 @@ pub(crate) fn run(
         )),
     };
     let elapsed = started.elapsed();
-    add(Stage::Read, elapsed);
+    add(PassStage::Read, elapsed);
     if out.native_file {
         out.capture.range_read_seconds =
             (elapsed.as_secs_f64() - out.capture.prefix_seconds).max(0.0);
@@ -1210,7 +1211,7 @@ pub(crate) fn run(
         && !job.input.route.is_imported()
         && crate::plan::whole(job.origin, &job.path);
     let new_blob = match job.store_from {
-        Some(from) => match time(Stage::Store, || {
+        Some(from) => match time(PassStage::Store, || {
             let new = &bytes[(from - job.start) as usize..];
             if rewritten_whole {
                 archive.prepare_chunked(new)
@@ -1236,7 +1237,7 @@ pub(crate) fn run(
         .as_ref()
         .zip(job.source_read.as_ref())
         .map(|(blob, context)| {
-            let range = polylogue_store::capture_read::RawRange {
+            let range = polylogue_store::source_read::RawRange {
                 start: job.store_from.expect("new body has a source interval"),
                 end: job.store_from.expect("new body has a source interval") + blob.size,
             };
@@ -1246,8 +1247,8 @@ pub(crate) fn run(
                     blob.hash,
                     job.input.clone(),
                     observed.clone(),
-                    polylogue_store::capture_read::RawStreamRole::ProviderBytes,
-                    polylogue_store::capture_read::RawRange {
+                    polylogue_store::source_read::RawStreamRole::ProviderBytes,
+                    polylogue_store::source_read::RawRange {
                         // The earlier prefix belongs to its confirmed input;
                         // this file snapshot holds the newly read tail.
                         start: match job.change {
@@ -1323,7 +1324,7 @@ pub(crate) fn run(
                 let steps =
                     parser.steps(out.parser_state.as_ref(), &bytes, job.start, job.finished);
                 let elapsed = started.elapsed();
-                add(Stage::Parse, elapsed);
+                add(PassStage::Parse, elapsed);
                 if out.native_file {
                     out.capture.parse_seconds += elapsed.as_secs_f64();
                 }
@@ -1355,7 +1356,7 @@ pub(crate) fn run(
                             continue;
                         }
                         for blob in std::mem::take(&mut step.output.blobs) {
-                            match time(Stage::Store, || archive.prepare_blob(&blob.bytes)) {
+                            match time(PassStage::Store, || archive.prepare_blob(&blob.bytes)) {
                                 Ok((p, file)) => {
                                     if p.hash != blob.hash || p.size != blob.size {
                                         return failed(
@@ -1436,7 +1437,7 @@ pub(crate) fn run(
                         if prepare {
                             p.prepare();
                         }
-                        add(Stage::Store, packed.elapsed());
+                        add(PassStage::Store, packed.elapsed());
                         parsed.push(p);
                     }
                     if let Some(last) = parsed.last_mut() {
@@ -1455,7 +1456,7 @@ pub(crate) fn run(
         .unwrap_or_else(|| {
             out.parsed_upto = job.end;
             out.parser_state = None;
-            if !crate::has_reading(job.origin)
+            if !crate::has_parse(job.origin)
                 || job.origin.support != polylogue_sources::Support::NoParser
             {
                 return Vec::new();

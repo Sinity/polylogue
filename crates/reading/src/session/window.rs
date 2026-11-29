@@ -1,6 +1,6 @@
 //! Message-count windows over the composed reading. Use stored entry counts
 //! to find the boundary without reading the bodies in the omitted middle.
-use super::compose::{Composed, Runs};
+use super::compose::{ComposedSession, Runs};
 use crate::{Error, ReadRequest, ReadStart};
 use polylogue_model::{SessionId, read::*};
 use polylogue_store::Reader;
@@ -13,7 +13,7 @@ pub(super) struct Omission {
 
 pub(super) fn apply(
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     runs: &mut Runs,
     request: &mut ReadRequest,
     session: &SessionId,

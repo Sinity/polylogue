@@ -249,16 +249,16 @@ pub fn tool_side_file(path: &Path) -> Option<SideFile> {
 /// A file of the `claude-code-side` origin, its kind and session named by
 /// the reader's own rule for where it lies ([`crate::claude_code::side`]).
 pub fn claude_code_side_file(path: &Path) -> Option<SideFile> {
-    use crate::claude_code::side::Side;
-    let (kind, session) = match Side::from_path(path)? {
-        Side::Todos { session, .. } => (SideKind::TodoList, Some(session)),
-        Side::Task { session } => (SideKind::Task, Some(session)),
-        Side::Meta { session, .. } => (SideKind::AgentMetadata, session),
-        Side::JobState | Side::JobTimeline => (SideKind::BackgroundJob, None),
-        Side::FileSnapshot { session, .. } => (SideKind::FileHistory, Some(session)),
-        Side::ToolResult { session, .. } => (SideKind::ToolOutput, Some(session)),
-        Side::Plan => (SideKind::Plan, None),
-        Side::Memory => (SideKind::Memory, None),
+    use crate::claude_code::side::SideFileKind;
+    let (kind, session) = match SideFileKind::from_path(path)? {
+        SideFileKind::Todos { session, .. } => (SideKind::TodoList, Some(session)),
+        SideFileKind::Task { session } => (SideKind::Task, Some(session)),
+        SideFileKind::Meta { session, .. } => (SideKind::AgentMetadata, session),
+        SideFileKind::JobState | SideFileKind::JobTimeline => (SideKind::BackgroundJob, None),
+        SideFileKind::FileSnapshot { session, .. } => (SideKind::FileHistory, Some(session)),
+        SideFileKind::ToolResult { session, .. } => (SideKind::ToolOutput, Some(session)),
+        SideFileKind::Plan => (SideKind::Plan, None),
+        SideFileKind::Memory => (SideKind::Memory, None),
     };
     Some(SideFile {
         tool: crate::claude_code::ORIGIN,

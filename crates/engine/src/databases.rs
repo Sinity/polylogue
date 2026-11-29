@@ -11,10 +11,10 @@ pub(super) struct DatabaseInput {
     pub path: PathBuf,
     pub input: InputKey,
     pub observation: Observation,
-    pub source_read: crate::capture_read::SourceReadContext,
+    pub source_read: crate::source_read::SourceReadContext,
 }
 #[derive(Default)]
-pub(super) struct Completed {
+pub(super) struct DatabaseCaptureResult {
     pub finished: bool,
     pub errors: Vec<polylogue_model::Failure>,
     pub changed: bool,
@@ -23,7 +23,7 @@ pub(super) struct Completed {
 }
 struct Worker {
     thread: JoinHandle<()>,
-    result: Receiver<(DatabaseReader, Completed)>,
+    result: Receiver<(DatabaseReader, DatabaseCaptureResult)>,
     progress: Receiver<()>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     bytes: Arc<std::sync::atomic::AtomicU64>,
@@ -64,7 +64,7 @@ impl Databases {
         let captured = Arc::clone(&bytes);
         let thread = polylogue_model::spawn_named("polylogue-databases", move || {
             let _worker = polylogue_store::timing::worker();
-            let mut completed = Completed::default();
+            let mut completed = DatabaseCaptureResult::default();
             let mut pending = Vec::new();
             for source in &inputs {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -185,9 +185,9 @@ impl Databases {
         });
         Ok(())
     }
-    pub fn completed(&mut self, wait: bool) -> Completed {
+    pub fn completed(&mut self, wait: bool) -> DatabaseCaptureResult {
         let Some(worker) = &self.worker else {
-            return Completed::default();
+            return DatabaseCaptureResult::default();
         };
         let changed = worker.progress.try_recv().is_ok();
         let result = if wait {
@@ -201,22 +201,22 @@ impl Databases {
                 let worker = self.worker.take().expect("active worker");
                 let _ = worker.thread.join();
                 self.reader = Some((reader, worker.scope));
-                Completed {
+                DatabaseCaptureResult {
                     finished: true,
                     changed: changed || completed.changed,
                     bytes_stored,
                     ..completed
                 }
             }
-            Err(TryRecvError::Empty) => Completed {
+            Err(TryRecvError::Empty) => DatabaseCaptureResult {
                 changed,
                 bytes_stored,
-                ..Completed::default()
+                ..DatabaseCaptureResult::default()
             },
             Err(TryRecvError::Disconnected) => {
                 let worker = self.worker.take().expect("active worker");
                 let _ = worker.thread.join();
-                Completed {
+                DatabaseCaptureResult {
                     finished: true,
                     errors: vec![polylogue_model::Failure::bug(
                         "tool databases",
@@ -224,7 +224,7 @@ impl Databases {
                     )],
                     changed: true,
                     bytes_stored,
-                    ..Completed::default()
+                    ..DatabaseCaptureResult::default()
                 }
             }
         }
@@ -289,14 +289,14 @@ impl<'a> InputWriter<'a> {
             (None, Vec::new())
         } else {
             let (blob, file) =
-                polylogue_store::timing::time(polylogue_store::timing::Stage::Store, || {
+                polylogue_store::timing::time(polylogue_store::timing::PassStage::Store, || {
                     self.archive.prepare_blob(&bytes)
                 })?;
             (Some(blob), file.into_iter().collect())
         };
         let source_read = new_blob.as_ref().map(|blob| {
             self.source.source_read.finish(
-                polylogue_store::capture_read::RawRange {
+                polylogue_store::source_read::RawRange {
                     start: self.length - size,
                     end: self.length,
                 },
@@ -327,7 +327,7 @@ impl<'a> InputWriter<'a> {
     }
     fn enqueue_staged(
         &mut self,
-        snapshot: Option<polylogue_store::capture_read::DatabaseSnapshotToken>,
+        snapshot: Option<polylogue_store::source_read::DatabaseSnapshotToken>,
     ) -> Result<(), DatabaseError> {
         if self.staged.is_empty() {
             return Ok(());
@@ -342,18 +342,18 @@ impl<'a> InputWriter<'a> {
                 .map(|source_read| source_read.range.start)
         });
         if let Some(start) = start {
-            let window = polylogue_store::capture_read::RawRange {
+            let window = polylogue_store::source_read::RawRange {
                 start,
                 end: self.length,
             };
             for part in &mut self.staged {
                 if let Some(source_read) = &mut part.batch.capture_read {
-                    source_read.generation =
-                        Some(polylogue_store::capture_read::ObservedState::Database {
-                            stream: polylogue_store::capture_read::RawStream {
+                    source_read.file_state =
+                        Some(polylogue_store::source_read::SourceFileState::Database {
+                            stream: polylogue_store::source_read::RawStream {
                                 source: source_read.source.clone(),
                                 input: part.batch.input.clone(),
-                                role: polylogue_store::capture_read::RawStreamRole::DatabaseDump,
+                                role: polylogue_store::source_read::RawStreamRole::DatabaseDump,
                             },
                             snapshot: snapshot.clone(),
                             window,
@@ -437,7 +437,7 @@ impl Engine {
 
     pub(super) fn capture_databases(
         &mut self,
-        found: &[collect::Found],
+        found: &[collect::FoundFile],
         force: bool,
         pass: &mut Pass,
     ) -> Result<(bool, bool), EngineError> {
@@ -503,7 +503,7 @@ impl Engine {
                 let source_read = self.source_read_context(
                     &path,
                     origin.name,
-                    polylogue_store::capture_read::ReadRoute::NativeCapture,
+                    polylogue_store::source_read::ReadRoute::NativeCapture,
                 );
                 databases.push(databases::DatabaseInput {
                     input: InputKey {

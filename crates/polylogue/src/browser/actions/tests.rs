@@ -26,7 +26,7 @@ fn a_request_is_checked_and_shaped_into_an_action_row() {
     other.provider = "grok".into();
     assert_eq!(
         new_action("k", &other, vec![], false).unwrap_err(),
-        Refused(polylogue_model::Code::UnsupportedProvider)
+        ChatActionRefusal(polylogue_model::Code::UnsupportedProvider)
     );
     // The page keeps its selected model, but an effort is chosen in the
     // model's menu.
@@ -36,7 +36,7 @@ fn a_request_is_checked_and_shaped_into_an_action_row() {
     unnamed.effort = Some("Standard".into());
     assert_eq!(
         new_action("k", &unnamed, vec![], false).unwrap_err(),
-        Refused(polylogue_model::Code::ModelRequired)
+        ChatActionRefusal(polylogue_model::Code::ModelRequired)
     );
 
     let file = ChatFile {
@@ -53,7 +53,7 @@ fn a_request_is_checked_and_shaped_into_an_action_row() {
             false
         )
         .unwrap_err(),
-        Refused(polylogue_model::Code::AttachmentNameNotABasename)
+        ChatActionRefusal(polylogue_model::Code::AttachmentNameNotABasename)
     );
     let file = ChatFile {
         name: "notes.txt".into(),

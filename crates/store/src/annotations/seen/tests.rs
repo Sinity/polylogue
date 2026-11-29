@@ -167,7 +167,7 @@ fn seen_marks_can_move_to_the_current_generation_without_changing_archive_positi
         .unwrap();
     let before_reset = pool.reader().unwrap().read_position().unwrap();
     drop(pool);
-    archive.archive.advance_generation_for_test().unwrap();
+    archive.archive.advance_index_instance_for_test().unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let new_position = pool.reader().unwrap().read_position().unwrap();
     assert_ne!(new_position.index_instance, before_reset.index_instance);
@@ -194,7 +194,7 @@ fn seen_marks_can_move_to_the_current_generation_without_changing_archive_positi
     assert!(matches!(
         archive.writer.archive().user(request("seen-stale", old)),
         Err(StoreError::Refused(
-            polylogue_model::Reason::SeenFromAnotherGeneration {}
+            polylogue_model::Reason::SeenFromAnotherIndexInstance {}
         ))
     ));
     assert!(

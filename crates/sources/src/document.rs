@@ -354,8 +354,8 @@ impl<'de> serde::Deserialize<'de> for TopLevel {
                 Ok(Default::default())
             }
         }
-        struct Top;
-        impl<'de> Visitor<'de> for Top {
+        struct ShapeVisitor;
+        impl<'de> Visitor<'de> for ShapeVisitor {
             type Value = Shape;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("a JSON value")
@@ -422,8 +422,8 @@ impl<'de> serde::Deserialize<'de> for TopLevel {
         }
         impl<'de> serde::Deserialize<'de> for Member {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct Of;
-                impl<'de> Visitor<'de> for Of {
+                struct MemberVisitor;
+                impl<'de> Visitor<'de> for MemberVisitor {
                     type Value = Member;
                     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                         f.write_str("a JSON value")
@@ -459,7 +459,7 @@ impl<'de> serde::Deserialize<'de> for TopLevel {
                         Ok(Member::of(Kind::Other))
                     }
                 }
-                d.deserialize_any(Of)
+                d.deserialize_any(MemberVisitor)
             }
         }
         impl Member {
@@ -524,7 +524,7 @@ impl<'de> serde::Deserialize<'de> for TopLevel {
                 d.deserialize_any(Keys).map(FirstElement)
             }
         }
-        d.deserialize_any(Top).map(TopLevel)
+        d.deserialize_any(ShapeVisitor).map(TopLevel)
     }
 }
 
@@ -533,8 +533,8 @@ struct ValueKind(Kind);
 impl<'de> serde::Deserialize<'de> for ValueKind {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
-        struct Of;
-        impl<'de> Visitor<'de> for Of {
+        struct MemberVisitor;
+        impl<'de> Visitor<'de> for MemberVisitor {
             type Value = Kind;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("a JSON value")
@@ -566,7 +566,7 @@ impl<'de> serde::Deserialize<'de> for ValueKind {
                 Ok(Kind::Other)
             }
         }
-        d.deserialize_any(Of).map(ValueKind)
+        d.deserialize_any(MemberVisitor).map(ValueKind)
     }
 }
 

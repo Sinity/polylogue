@@ -1,5 +1,5 @@
 //! Session readings over transcript lines. A reading is composed once
-//! ([`Reading::open`]): its parts, its binding to the accepted start, the
+//! ([`SessionReading::open`]): its parts, its binding to the accepted start, the
 //! entries the view shows, its header and the lines that open it. Two
 //! drivers lay out its entries through the same steps: a page
 //! ([`cut::page`]) reads the entries its budget holds and puts the
@@ -26,7 +26,7 @@ mod entries;
 mod lay_out;
 mod range;
 mod window;
-use compose::Composed;
+use compose::ComposedSession;
 use entries::ShownEntries;
 
 /// What a session read covers.
@@ -169,7 +169,7 @@ pub(super) fn header(
 
 /// A session reading composed from one pinned reader, before any of its
 /// entries is laid out.
-pub(super) struct Reading {
+pub(super) struct SessionReading {
     /// The request as accepted: its seen marks bound to every physical owner.
     request: ReadRequest,
     /// An explicit start in the prefix makes that prefix part of the layout.
@@ -178,7 +178,7 @@ pub(super) struct Reading {
     /// its message, else the accepted request.
     continuation: ReadRequest,
     scope: Scope,
-    composed: Composed,
+    composed: ComposedSession,
     runs: compose::Runs,
     header: ReadHeader,
     /// The lines that open the reading, before its first entry.
@@ -193,7 +193,7 @@ struct PositionedItem {
     item: ReadItem,
 }
 
-impl Reading {
+impl SessionReading {
     /// Compose, bind to the accepted start, choose the shown runs, and
     /// prepare the header and lead lines. `opened` is the verified cursor
     /// of a continuation page.
@@ -417,7 +417,7 @@ impl Reading {
 /// view hides that block. Choosing the place before paging shows it once.
 fn selected_item(
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     runs: &compose::Runs,
     options: &ReadOptions,
     source: &Source,
@@ -486,7 +486,7 @@ pub(super) fn page(
             Ok::<_, Error>(opened)
         })
         .transpose()?;
-    let reading = Reading::open(reader, request, operation, scope, opened.as_ref())?;
+    let reading = SessionReading::open(reader, request, operation, scope, opened.as_ref())?;
     cut::page(reader, services, request, operation, &reading, opened, key)
 }
 
@@ -502,7 +502,7 @@ pub(super) fn stream(
     snapshot: polylogue_model::bundle::ReadSnapshot,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
-    let reading = Reading::open(reader, request, operation, scope, None)?;
+    let reading = SessionReading::open(reader, request, operation, scope, None)?;
     let shown = reading.shown(reader)?;
     let check = || still_wanted(reader);
     let mut header = reading.header.clone();

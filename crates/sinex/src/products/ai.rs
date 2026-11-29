@@ -249,5 +249,5 @@ fn rename_schema_field(schema: &mut serde_json::Value, from: &str, to: &str) {
 pub(super) struct ToolFields<'a> {
     #[serde(flatten)]
     pub call: &'a super::ToolCall,
-    pub context: crate::attribution::Facts,
+    pub context: crate::attribution::AttributionFacts,
 }

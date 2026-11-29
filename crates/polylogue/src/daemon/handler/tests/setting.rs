@@ -33,7 +33,7 @@ fn set_key_reads_declaration_choices_without_changing_write_or_scope_policy() {
     for arguments in [
         json!({"key":"browser.actions","machine":"other-host"}),
         json!({"key":"not-a-declared-setting"}),
-        json!({"key":"signal.interrupts_per_hour","machine":""}),
+        json!({"key":"notice.interrupts_per_hour","machine":""}),
     ] {
         let answer = crate::test_daemon::Call::new("set", arguments).answer(&daemon.daemon);
         let failure = answer.failure().unwrap();

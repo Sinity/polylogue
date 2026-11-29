@@ -56,14 +56,14 @@ fn an_unreadable_marker_refuses_to_start() {
 }
 
 /// The writer's failed sync reaches the daemon as a worker failure, which
-/// stops it; the failure names the register's log.
+/// stops it; the failure names the archive's log.
 #[test]
 fn a_failed_register_sync_stops_the_daemon_and_names_the_log() {
     use polylogue_model::user::UserWrite;
     let daemon = crate::test_daemon::start("synthetic");
     let mut events = daemon.worker_events();
     polylogue_store::fault::arm(
-        "write.register_sync",
+        "write.archive_sync",
         "",
         polylogue_store::fault::Action::Fail,
         0,

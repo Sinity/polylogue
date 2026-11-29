@@ -191,7 +191,7 @@ pub struct SavedQueryHeader {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedQueryItem {
     Revision(crate::saved_queries::SavedRevision),
-    Kept(crate::saved_queries::KeptSummary),
+    Kept(crate::saved_queries::SavedResultSummary),
     Watch {
         reference: Option<String>,
     },
@@ -539,7 +539,7 @@ pub struct ReadFooter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimator: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub coverage: Vec<Coverage>,
+    pub coverage: Vec<OmissionCount>,
     #[serde(default)]
     pub referenced_by: Vec<ReferencedBy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -593,7 +593,7 @@ impl std::fmt::Display for PageEnd {
 /// Individual omitted references remain ordinary streamed Omission items.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Coverage {
+pub struct OmissionCount {
     pub target: TargetKind,
     pub view: View,
     pub omitted: u64,

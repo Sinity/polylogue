@@ -111,7 +111,7 @@ pub struct Thread {
     /// The thread's name.
     pub name: String,
     /// What it is doing, outermost first; empty while it is idle.
-    pub doing: Vec<Work>,
+    pub doing: Vec<ThreadActivity>,
     /// Seconds since it last made progress; none while it is idle.
     pub seconds_since_progress: Option<f64>,
     /// The SQL statements it is running, longest first.
@@ -123,7 +123,7 @@ pub struct Thread {
 /// One thing a thread is doing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Work {
+pub struct ThreadActivity {
     pub what: String,
     /// What it is done to or for: an operation, a build step, an input.
     pub subject: Option<String>,
@@ -169,23 +169,23 @@ struct State {
     /// virtual machine steps: the index writer's record of its transactions
     /// reads them before and after each one ([`writer_statements`]).
     writer_statements: WriterStatements,
-    doing: Vec<Entry>,
+    doing: Vec<ActivityEntry>,
     next_entry: u64,
     last_progress: Instant,
-    statements: Vec<Running>,
+    statements: Vec<RunningStatement>,
     /// Text buffers of ended statements, reused so a statement's start
     /// copies its SQL without allocating.
     spare: Vec<String>,
 }
 
-struct Entry {
+struct ActivityEntry {
     id: u64,
     what: &'static str,
     subject: Option<Cow<'static, str>>,
     since: Instant,
 }
 
-struct Running {
+struct RunningStatement {
     /// The address of the statement's SQL text, which SQLite keeps for the
     /// statement's life: it tells two statements with the same text apart.
     key: usize,
@@ -267,12 +267,12 @@ fn register() -> Arc<Record> {
 
 /// Something the current thread is doing, until dropped.
 #[must_use = "the entry ends when the guard is dropped"]
-pub struct Doing {
+pub struct ActivityGuard {
     record: Arc<Record>,
     id: u64,
 }
 
-impl Drop for Doing {
+impl Drop for ActivityGuard {
     fn drop(&mut self) {
         self.record
             .state
@@ -283,22 +283,26 @@ impl Drop for Doing {
 }
 
 /// Records that the current thread is doing `what`.
-pub fn doing(what: &'static str) -> Doing {
+pub fn doing(what: &'static str) -> ActivityGuard {
     begin(what, None, None)
 }
 
 /// Records that the current thread is doing `what` to or for `subject`.
-pub fn doing_on(what: &'static str, subject: impl Into<Cow<'static, str>>) -> Doing {
+pub fn doing_on(what: &'static str, subject: impl Into<Cow<'static, str>>) -> ActivityGuard {
     begin(what, Some(subject.into()), None)
 }
 
 /// Records that the current thread is doing `what`, which began at `since`
 /// (a step that continues across several of the thread's turns).
-pub fn doing_since(what: &'static str, since: Instant) -> Doing {
+pub fn doing_since(what: &'static str, since: Instant) -> ActivityGuard {
     begin(what, None, Some(since))
 }
 
-fn begin(what: &'static str, subject: Option<Cow<'static, str>>, since: Option<Instant>) -> Doing {
+fn begin(
+    what: &'static str,
+    subject: Option<Cow<'static, str>>,
+    since: Option<Instant>,
+) -> ActivityGuard {
     let record = RECORD.with(Arc::clone);
     let id = {
         let mut state = record.state.locked();
@@ -306,7 +310,7 @@ fn begin(what: &'static str, subject: Option<Cow<'static, str>>, since: Option<I
         state.next_entry += 1;
         let now = Instant::now();
         state.last_progress = now;
-        state.doing.push(Entry {
+        state.doing.push(ActivityEntry {
             id,
             what,
             subject,
@@ -314,7 +318,7 @@ fn begin(what: &'static str, subject: Option<Cow<'static, str>>, since: Option<I
         });
         id
     };
-    Doing { record, id }
+    ActivityGuard { record, id }
 }
 
 /// Records that the current thread made progress in what it is doing.
@@ -366,7 +370,7 @@ pub fn threads(statements_over: Duration) -> Vec<Thread> {
             let doing = state
                 .doing
                 .iter()
-                .map(|entry| Work {
+                .map(|entry| ThreadActivity {
                     what: entry.what.to_owned(),
                     subject: entry.subject.as_ref().map(|subject| subject.to_string()),
                     seconds: seconds(entry.since),
@@ -477,7 +481,7 @@ fn trace_statement<const CONNECTION: usize>(
                 let mut text = state.spare.pop().unwrap_or_default();
                 text.clear();
                 text.push_str(&sql);
-                state.statements.push(Running {
+                state.statements.push(RunningStatement {
                     key,
                     connection: Connection::NAMES[CONNECTION],
                     sql: text,

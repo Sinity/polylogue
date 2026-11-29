@@ -2,8 +2,8 @@
 
 use super::delivered_activity;
 use polylogue_testkit::File;
-use polylogue_testkit::activity::{Activity, Body, ChangeHow, Part};
-use polylogue_testkit::schedule::{Schedule, Step};
+use polylogue_testkit::activity::{Activity, ActivityPart, Body, ChangeHow};
+use polylogue_testkit::schedule::{Schedule, ScheduleStep};
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +51,7 @@ fn cases(activity: &Activity, files: &[File], schedule: &Schedule) -> BTreeSet<&
                             .map(|e| &e.body)
                         && records.last().is_some_and(|r| {
                             r.parts.iter().any(|p| {
-                                matches!(p, Part::Call { id, .. } if results.iter().any(|res| &res.call == id))
+                                matches!(p, ActivityPart::Call { id, .. } if results.iter().any(|res| &res.call == id))
                             })
                         })
                     {
@@ -66,8 +66,8 @@ fn cases(activity: &Activity, files: &[File], schedule: &Schedule) -> BTreeSet<&
                     .iter()
                     .flat_map(|r| &r.parts)
                     .filter_map(|p| match p {
-                        Part::Text(t) | Part::Thinking(t) => Some(t.as_str()),
-                        Part::Call { .. } => None,
+                        ActivityPart::Text(t) | ActivityPart::Thinking(t) => Some(t.as_str()),
+                        ActivityPart::Call { .. } => None,
                     })
                     .collect(),
                 _ => Vec::new(),
@@ -96,7 +96,7 @@ fn cases(activity: &Activity, files: &[File], schedule: &Schedule) -> BTreeSet<&
     }
     for step in &schedule.steps {
         match *step {
-            Step::Write { file, end } => {
+            ScheduleStep::Write { file, end } => {
                 let bytes = &files[file].bytes;
                 if end > 0 && end < bytes.len() && bytes[end - 1] != b'\n' {
                     found.insert("a cut inside a line");
@@ -105,13 +105,13 @@ fn cases(activity: &Activity, files: &[File], schedule: &Schedule) -> BTreeSet<&
                     }
                 }
             }
-            Step::Restart => {
+            ScheduleStep::Restart => {
                 found.insert("a restart between steps");
             }
-            Step::Rebuild => {
+            ScheduleStep::Rebuild => {
                 found.insert("a rebuild between steps");
             }
-            Step::Store => {}
+            ScheduleStep::Store => {}
         }
     }
     found

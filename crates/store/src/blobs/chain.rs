@@ -42,8 +42,9 @@ impl ChainSource {
 impl StoredChain {
     /// The chain's first `length` bytes, read from `source` as it is now.
     pub fn load(source: &ChainSource, input: &str, chain: i64, length: u64) -> Result<Self> {
-        let conn =
-            crate::timing::time(crate::timing::Stage::BlobCatalog, || extents::open(source))?;
+        let conn = crate::timing::time(crate::timing::PassStage::BlobCatalog, || {
+            extents::open(source)
+        })?;
         Self::load_on(&conn, source, input, chain, 0..length)
     }
 

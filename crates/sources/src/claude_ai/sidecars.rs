@@ -9,7 +9,7 @@ use crate::document::Sink;
 use crate::export::{self, ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{Output, Parse, Step};
+use crate::parse::{Output, Parse, ParseStep};
 use crate::{RecordOutcome, Records};
 use polylogue_model::JsonExt;
 use polylogue_model::{
@@ -55,7 +55,7 @@ pub(super) fn open(path: &Path) -> Option<Parse> {
     })))
 }
 
-struct Item {
+struct SidecarItem {
     document: Option<Document>,
     parent: u64,
     suffix: String,
@@ -72,7 +72,7 @@ struct Metadata {
 }
 struct Sidecars {
     shape: Shape,
-    items: Vec<Item>,
+    items: Vec<SidecarItem>,
     metadata: Vec<Metadata>,
     at: usize,
 }
@@ -183,7 +183,7 @@ impl Sidecars {
         sink: &mut dyn ItemSink,
         range: Range<u64>,
         raw: &RawValue,
-        item: Item,
+        item: SidecarItem,
     ) -> Result<(), String> {
         let order = (self.items.len() as u64).to_be_bytes().to_vec();
         sink.push(range, order, None, raw.get().as_bytes())?;
@@ -246,7 +246,7 @@ impl Sidecars {
                             sink,
                             range,
                             raw,
-                            Item {
+                            SidecarItem {
                                 document: None,
                                 parent,
                                 suffix: String::new(),
@@ -294,7 +294,7 @@ impl Sidecars {
             sink,
             range,
             raw,
-            Item {
+            SidecarItem {
                 document: Some(doc),
                 parent,
                 suffix,
@@ -417,7 +417,7 @@ impl ExportParser for Sidecars {
             ..stats
         })
     }
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<Step>, String> {
+    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
         let mut records = Records::default();
         for metadata in std::mem::take(&mut self.metadata) {
             records.fields(
@@ -436,7 +436,7 @@ impl ExportParser for Sidecars {
                     .map_or(RecordOutcome::Used, RecordOutcome::skipped),
             );
         }
-        Ok(Some(Step {
+        Ok(Some(ParseStep {
             output: Output::default(),
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,

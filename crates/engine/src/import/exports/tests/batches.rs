@@ -113,7 +113,7 @@ fn a_stopped_export_resumes_after_its_last_committed_batch() {
     );
     assert_eq!(w.count("SELECT parsed_length AS n FROM parse_state"), 0);
     let (mut e, _lock) = engine(&w, chunk);
-    polylogue_store::fixture::older_reading(&e.archive, "chatgpt").unwrap();
+    polylogue_store::fixture::older_parse(&e.archive, "chatgpt").unwrap();
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(all_texts(&w), all_texts(&whole));

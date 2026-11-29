@@ -222,7 +222,7 @@ fn changes_continue_from_a_feed_position() {
 
 #[test]
 fn deliveries_take_their_outcome_from_the_latest_event() {
-    let p = c("deliveries where sender:signal | sort by at desc");
+    let p = c("deliveries where sender:notice | sort by at desc");
     let sql = statements(&p);
     // The outcome is the latest event's, not a column of the delivery.
     assert!(
@@ -285,7 +285,7 @@ fn change_selections_are_output_arrays_not_scalar_operands() {
     ] {
         assert!(compile_err(text).contains("selection array"), "{text}");
     }
-    let generations = c("feed where after:generation:1:2:3:4 | limit 1").change_generations;
+    let generations = c("feed where after:generation:1:2:3:4 | limit 1").index_instance_changes;
     assert!(!generations.is_empty());
     assert!(
         generations
@@ -432,7 +432,7 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
     let mut options = opts(&[]);
     options.kept.insert(
         "docs".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -463,7 +463,7 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
         .unwrap();
     options.kept.insert(
         "plain".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -478,7 +478,7 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
     );
     options.kept.insert(
         "group".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -562,7 +562,7 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
     let columns = c("sessions").columns;
     options.kept.insert(
         id.into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -587,7 +587,7 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
     ));
     options.kept.insert(
         "simple".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -626,7 +626,7 @@ fn saved_kept_source_records_its_resolved_definition() {
     let mut options = opts(&[]);
     options.kept.insert(
         "example".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,

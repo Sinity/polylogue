@@ -17,10 +17,10 @@ pub struct Daemon {
     pub(crate) requests: Requests,
     pub(crate) callers: crate::hook::open_calls::OpenCalls,
 
-    pub(crate) warm: crate::daemon::warm::Warm,
+    pub(crate) warm: crate::daemon::daemon_cache::DaemonCache,
     /// Sessions by working directory, kept current by the refresh worker
     /// ([`crate::daemon::scope`]).
-    pub(crate) scope: crate::daemon::scope::SharedScopeIndex,
+    pub(crate) scope: crate::daemon::scope::SharedSessionsByDirectory,
     /// What `status` reads from the index, kept current by the same worker.
     pub(crate) status_snapshot: super::status::StatusSnapshot,
     pub(crate) live_spool: crate::live_events::SharedStatus,
@@ -29,7 +29,7 @@ pub struct Daemon {
     /// archive files' writers, parsed rows the index writer.
     pub(crate) writes: WriterSender,
     /// Live-session acts: the mailbox, resumed runs and hosted sessions.
-    pub(crate) acts: crate::live_acts::Acts,
+    pub(crate) acts: crate::live_acts::LiveActs,
     pub(super) loop_tx: Mutex<crossbeam_channel::Sender<LoopMsg>>,
     pub(crate) status: Arc<SharedLoopStatus>,
     pub(super) captures_sources: bool,
@@ -59,17 +59,17 @@ pub(crate) struct Requests {
 }
 
 /// One request counted as running until dropped.
-pub(crate) struct Running<'a>(&'a Requests);
+pub(crate) struct RunningRequest<'a>(&'a Requests);
 
 impl Requests {
     /// Counts a request in, or refuses it while the daemon stops.
-    pub(crate) fn enter(&self) -> Result<Running<'_>, Failure> {
+    pub(crate) fn enter(&self) -> Result<RunningRequest<'_>, Failure> {
         let mut running = self.running.locked();
         if self.stopping.load(Ordering::Acquire) {
             return Err(super::shutting_down());
         }
         *running += 1;
-        Ok(Running(self))
+        Ok(RunningRequest(self))
     }
 
     /// Refuses requests from now on, and starts the stop's one deadline.
@@ -107,7 +107,7 @@ impl Requests {
     }
 }
 
-impl Drop for Running<'_> {
+impl Drop for RunningRequest<'_> {
     fn drop(&mut self) {
         *self.0.running.locked() -= 1;
         self.0.ended.notify_all();
@@ -179,7 +179,7 @@ impl Daemon {
         reader: &polylogue_store::Reader<'_>,
     ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
         let loop_status = self.status.get();
-        let contracts = polylogue_engine::reading_contracts();
+        let contracts = polylogue_engine::parser_contracts();
         let missing = reader.missing_during_catch_up(&contracts)?;
         let mut missing = self.missing_at(missing, &loop_status);
         super::status::with_time_left(&mut missing, &polylogue_store::activity::stages());

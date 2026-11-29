@@ -22,7 +22,7 @@ fn a_failure_is_logged_when_it_starts_and_when_it_clears_not_while_it_lasts() {
     let mut log = FailureLog::default();
     let a: HashSet<PathBuf> = [PathBuf::from("/home/op/a.jsonl")].into();
     let b: HashSet<PathBuf> = [PathBuf::from("/home/op/b.jsonl")].into();
-    let looked = |files, walked| Looked {
+    let looked = |files, walked| PassScope {
         files,
         walked,
         completed: true,
@@ -66,7 +66,7 @@ fn a_failed_turn_is_an_error_until_a_turn_completes() {
     for _ in 0..3 {
         log.pass_ended(
             std::slice::from_ref(&turn),
-            Looked {
+            PassScope {
                 files: &none,
                 walked: false,
                 completed: false,
@@ -75,7 +75,7 @@ fn a_failed_turn_is_an_error_until_a_turn_completes() {
     }
     log.pass_ended(
         &[],
-        Looked {
+        PassScope {
             files: &none,
             walked: false,
             completed: true,
@@ -101,7 +101,7 @@ fn a_file_error_stays_until_the_file_is_read_without_the_error() {
     let failure = unreadable("permission denied");
     log.pass_ended(
         std::slice::from_ref(&failure),
-        Looked {
+        PassScope {
             files: &file,
             walked: false,
             completed: true,
@@ -110,7 +110,7 @@ fn a_file_error_stays_until_the_file_is_read_without_the_error() {
     for _ in 0..3 {
         log.pass_ended(
             &[],
-            Looked {
+            PassScope {
                 files: &none,
                 walked: true,
                 completed: true,
@@ -120,7 +120,7 @@ fn a_file_error_stays_until_the_file_is_read_without_the_error() {
     }
     log.pass_ended(
         &[],
-        Looked {
+        PassScope {
             files: &file,
             walked: false,
             completed: true,

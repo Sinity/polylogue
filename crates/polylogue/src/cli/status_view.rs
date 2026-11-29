@@ -6,7 +6,7 @@
 //! Color marks the state (green current, yellow working or worth a look, red
 //! failed), puts the stage running in bold and dims what is context. The
 //! plain style has the same layout without color, with ASCII bars.
-use crate::protocol::status::{Answer, Notices, Running};
+use crate::protocol::status::{Answer, Notices, RunningSessions};
 use command_surface::TextStyle;
 use polylogue_model::missing::{Missing, MissingKind, stages, time_left};
 use polylogue_render::short_duration;
@@ -682,7 +682,7 @@ fn running(status: &Answer, view: &View<'_>) -> Vec<String> {
         return Vec::new();
     };
     match running {
-        Running::Measured { sessions, .. } if !sessions.is_empty() => {
+        RunningSessions::Measured { sessions, .. } if !sessions.is_empty() => {
             let mut lines = vec![running.line(view.now_ms)];
             for session in sessions {
                 use polylogue_model::live::LiveState;
@@ -729,8 +729,10 @@ fn running(status: &Answer, view: &View<'_>) -> Vec<String> {
             }
             lines
         }
-        Running::Unavailable { error } => vec![view.error(&format!("unavailable: {error}"))],
-        Running::Measured { .. } => Vec::new(),
+        RunningSessions::Unavailable { error } => {
+            vec![view.error(&format!("unavailable: {error}"))]
+        }
+        RunningSessions::Measured { .. } => Vec::new(),
     }
 }
 
@@ -757,14 +759,14 @@ fn notices(status: &Answer, view: &View<'_>) -> Vec<String> {
 
 /// The signal rules in force, the ones refused and the signals held.
 fn rules(status: &Answer, view: &View<'_>) -> Vec<String> {
-    use crate::protocol::status::Signals;
+    use crate::protocol::status::NoticeRules;
     let (rules, unusable, held) = match &status.signals {
-        Some(Signals::Observed {
+        Some(NoticeRules::Observed {
             rules,
             unusable,
             held,
         }) => (rules.as_slice(), unusable.as_slice(), held.as_slice()),
-        Some(Signals::Held { held }) => (&[][..], &[][..], held.as_slice()),
+        Some(NoticeRules::Held { held }) => (&[][..], &[][..], held.as_slice()),
         None => return Vec::new(),
     };
     let mut lines: Vec<String> = rules
@@ -866,10 +868,10 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
             );
         }
     }
-    for coverage in &store.capture_coverage {
+    for coverage in &store.file_walks {
         // The machine is named only where the archive holds several walks.
         let walked = format!("walked {}", view.time(coverage.observed_at.unix_ms()));
-        lines.push(view.dim(&if store.capture_coverage.len() > 1 {
+        lines.push(view.dim(&if store.file_walks.len() > 1 {
             format!("{walked} on {}", clean(&coverage.machine))
         } else {
             walked

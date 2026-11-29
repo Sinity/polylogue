@@ -281,7 +281,7 @@ fn import_provider_is_act_access() {
 #[test]
 fn mcp_and_cli_print_the_same_step_text() {
     use crate::protocol::line::{StepAnswer, StepOutcome, StepReport, StepsAnswer};
-    use polylogue_model::saved_queries::KeptSummary;
+    use polylogue_model::saved_queries::SavedResultSummary;
     use polylogue_model::user::{AssertQueryOutcome, SaveReport, SavedPart};
     let at = polylogue_model::Timestamp::from_unix_ms(1_767_225_600_000).unwrap();
     let done = |verb: &str, reply: StepAnswer| StepReport {
@@ -322,7 +322,7 @@ fn mcp_and_cli_print_the_same_step_text() {
                         revision: 1,
                         new_revision: true,
                     }),
-                    saved_rows: KeptSummary {
+                    saved_rows: SavedResultSummary {
                         result: "result:kept-1".into(),
                         rows: 3,
                         at,

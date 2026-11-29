@@ -145,7 +145,7 @@ fn number(v: &Json) -> Option<u64> {
 
 /// A value and the instant it began.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Since<T> {
+pub struct ValueSince<T> {
     pub value: T,
     pub since: i64,
 }
@@ -208,10 +208,10 @@ pub struct LiveFacts {
     pub ended_at: Option<i64>,
     /// The turn's activity from hook events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hook_activity: Option<Since<Activity>>,
+    pub hook_activity: Option<ValueSince<Activity>>,
     /// What the hook events say the session waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hook_waiting_on: Option<Since<WaitingOn>>,
+    pub hook_waiting_on: Option<ValueSince<WaitingOn>>,
     /// The harness registry's latest word, which outranks hook inference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_status: Option<HarnessStatus>,
@@ -222,7 +222,7 @@ pub struct LiveFacts {
     pub pending_request: Option<PendingRequest>,
     /// A stall the events state (rate limit, API error).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stall: Option<Since<Stall>>,
+    pub stall: Option<ValueSince<Stall>>,
     /// Messages hosted for this session that wait behind its running turn.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub queued: u32,
@@ -370,7 +370,7 @@ fn stop_failure(data: &Json) -> Stall {
 impl LiveFacts {
     fn set_activity(&mut self, activity: Activity, at: i64) {
         if self.hook_activity.map(|a| a.value) != Some(activity) {
-            self.hook_activity = Some(Since {
+            self.hook_activity = Some(ValueSince {
                 value: activity,
                 since: at,
             });
@@ -379,7 +379,7 @@ impl LiveFacts {
 
     fn set_waiting(&mut self, on: WaitingOn, at: i64) {
         if self.hook_waiting_on.map(|w| w.value) != Some(on) {
-            self.hook_waiting_on = Some(Since {
+            self.hook_waiting_on = Some(ValueSince {
                 value: on,
                 since: at,
             });
@@ -488,7 +488,7 @@ impl LiveFacts {
             }
             "stop_failure" => {
                 self.stop(at);
-                self.stall = Some(Since {
+                self.stall = Some(ValueSince {
                     value: stop_failure(data),
                     since: at,
                 });

@@ -22,8 +22,8 @@ fn drive(revisions: &[(&str, &str)]) -> FakeDrive {
     drive
 }
 
-fn revision(id: &str) -> Accepted {
-    Accepted {
+fn revision(id: &str) -> DriveRevision {
+    DriveRevision {
         revision: id.to_owned(),
         modified: None,
     }

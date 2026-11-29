@@ -309,12 +309,12 @@ impl Verification {
 /// Waits for foreground work and stops on cancellation. Its argument ends
 /// any chain read transaction the check holds; it runs only when the wait
 /// will block, so reads that need not wait keep their transaction.
-pub type Pace<'a> = dyn FnMut(&dyn Fn()) -> Result<()> + 'a;
+pub type PaceFn<'a> = dyn FnMut(&dyn Fn()) -> Result<()> + 'a;
 
 /// The check of the index alone: SQLite's `quick_check` of `index/index.db`
 /// and its full-text files, reading no stored byte. The archive files and
 /// segments are left out; `status --verify --index` runs it.
-pub fn verify_index(pool: &ReadPool, pace: &mut Pace<'_>) -> Result<Verification> {
+pub fn verify_index(pool: &ReadPool, pace: &mut PaceFn<'_>) -> Result<Verification> {
     let mut found = Verification::default();
     let started = Instant::now();
     pace(&|| ())?;
@@ -332,7 +332,7 @@ pub fn verify(
     pool: &ReadPool,
     blobs: &Arc<crate::blobs::Blobs>,
     manifest: Option<&mut dyn Write>,
-    pace: &mut Pace<'_>,
+    pace: &mut PaceFn<'_>,
 ) -> Result<Verification> {
     let mut found = Verification::default();
     let rows_started = Instant::now();
@@ -565,7 +565,7 @@ fn blob_bytes(
     root: &Path,
     last_blob: Option<i64>,
     found: &mut Verification,
-    pace: &mut Pace<'_>,
+    pace: &mut PaceFn<'_>,
 ) -> Result<()> {
     let _checking = crate::activity::doing("checking archive blobs");
     let segments = hashed_blobs::Reader::new(root);
@@ -659,7 +659,7 @@ fn write_manifest(
     blobs: &Arc<crate::blobs::Blobs>,
     out: &mut dyn Write,
     found: &mut Verification,
-    pace: &mut Pace<'_>,
+    pace: &mut PaceFn<'_>,
 ) -> Result<ManifestSummary> {
     let _hashing = crate::activity::doing("hashing archive revisions");
     let mut summary = ManifestSummary::default();
@@ -700,7 +700,7 @@ fn input_revisions(
     input: &str,
     summary: &mut ManifestSummary,
     found: &mut Verification,
-    pace: &mut Pace<'_>,
+    pace: &mut PaceFn<'_>,
 ) -> Result<Vec<(i64, u64, String)>> {
     // Each chain's revisions, shortest first, and its extents checked
     // under one read; the bytes are read after the reader is released, each
@@ -770,7 +770,7 @@ fn hash_prefixes(
     stored: &crate::blobs::StoredChain,
     blobs: &Arc<crate::blobs::Blobs>,
     members: &[(i64, u64)],
-    pace: &mut Pace<'_>,
+    pace: &mut PaceFn<'_>,
 ) -> Result<(Vec<String>, u64, Option<StoreError>)> {
     let mut reader = stored.reader(Arc::clone(blobs));
     let mut digest = blake3::Hasher::new();

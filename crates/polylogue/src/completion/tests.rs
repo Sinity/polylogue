@@ -2,7 +2,7 @@ use super::*;
 use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
 
 /// A synthetic archive: one session with a title, a repository, a working
-/// directory and a model, a saved query and a kept result.
+/// directory and a model, a saved query and a saved result.
 fn populated(root: &std::path::Path) -> Fixture {
     let mut fixture = Fixture::new(root).unwrap();
     let session = fixture
@@ -38,7 +38,7 @@ fn populated(root: &std::path::Path) -> Fixture {
     .unwrap();
     fixture.saved_query("by-action", &plan).unwrap();
     fixture
-        .kept_result(
+        .saved_result(
             "kept-id",
             "sessions",
             r#"{"unit":"sessions","columns":[],"rows":[]}"#,
@@ -365,10 +365,10 @@ fn completion_handler_answers_from_the_daemons_reader() {
         .map(|candidate| candidate["value"].as_str().unwrap())
         .collect();
     assert_eq!(values, ["error"]);
-    daemon.set("signal.interrupts_per_hour", "2000");
+    daemon.set("notice.interrupts_per_hour", "2000");
     let response = crate::test_daemon::Call::new(
         "internal complete",
-        serde_json::json!({"text": "", "setting": true, "key": "signal.interrupts_per_hour"}),
+        serde_json::json!({"text": "", "setting": true, "key": "notice.interrupts_per_hour"}),
     )
     .answer(&daemon.daemon);
     let values = response.value().cloned().unwrap();

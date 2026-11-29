@@ -11,7 +11,7 @@ use rusqlite::Connection;
 /// through lineage links: what a link written, removed or retyped, or a
 /// session added, removed or turned to or from a stub, can change. The code
 /// that makes the change calls it in the change's transaction.
-pub(crate) fn mark_due(conn: &Connection, id: &str) -> Result<()> {
+pub(crate) fn mark_pending(conn: &Connection, id: &str) -> Result<()> {
     conn.prepare_cached(&format!(
         "INSERT INTO summary_pending(session_pk,from_order,lineage)
          WITH RECURSIVE affected(id) AS (

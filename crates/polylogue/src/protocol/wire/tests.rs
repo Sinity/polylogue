@@ -4,13 +4,13 @@ fn parent_deadline_surrounds_the_unchanged_request() {
     let request: command_surface::RunnableRequest = serde_json::from_value(serde_json::json!({
         "operation":"brief", "arguments":{"cwd":"/synthetic"}, "request_id":"bounded-prepare", "deadline":null, "budget_tokens":200
     })).unwrap();
-    let wire = serde_json::to_string(&Outgoing {
+    let wire = serde_json::to_string(&OutgoingRequest {
         request: &request,
         caller: CallerEvidence::default(),
         parent_deadline_ms: Some(123),
     })
     .unwrap();
-    let Incoming {
+    let IncomingRequest {
         request: accepted,
         parent_deadline_ms: parent,
         ..
@@ -31,7 +31,7 @@ fn bare_request_needs_no_caller_details() {
         fresh: false,
         format: Default::default(),
     };
-    let Incoming {
+    let IncomingRequest {
         request: accepted,
         caller,
         parent_deadline_ms,

@@ -106,7 +106,7 @@ fn message_annotations_include_original_spans_once_and_keep_current_user_facts()
         1,
         2,
     );
-    d.pause_signals();
+    d.pause_notices();
     let message = "message:claude-code:u1";
     let span = "span:message:claude-code:u1#c=0-6";
     let block_span = "span:block:claude-code:u1#0#c=7-13";
@@ -197,7 +197,7 @@ fn message_annotations_include_original_spans_once_and_keep_current_user_facts()
         [json!("neighbor note")]
     );
     d.restart();
-    d.pause_signals();
+    d.pause_notices();
     assert_eq!(
         annotations(&read(&d.daemon, message, false), "claude-code:u1"),
         shown
@@ -234,7 +234,7 @@ fn historical_call(
 fn ordinary_session_reads_keep_message_and_span_revisions_at_two_positions() {
     for view in [View::Transcript, View::Context] {
         let mut d = test_daemon::start("neutral target text");
-        d.pause_signals();
+        d.pause_notices();
         let target = "session:claude-code:s1";
         let message = "message:claude-code:u1";
         let span = "span:block:claude-code:u1#0#c=0-6";
@@ -340,7 +340,7 @@ fn ordinary_session_reads_keep_message_and_span_revisions_at_two_positions() {
             );
         }
         d.restart();
-        d.pause_signals();
+        d.pause_notices();
         for (call, expected) in [(original_call, original_notes), (edited_call, edited_notes)] {
             let page = crate::test_answers::read(call.answer(&d.daemon));
             assert_eq!(annotations(&page, "claude-code:u1"), expected);
@@ -351,7 +351,7 @@ fn ordinary_session_reads_keep_message_and_span_revisions_at_two_positions() {
 #[test]
 fn historical_session_continuations_keep_the_position_after_new_revisions_and_restart() {
     let mut d = test_daemon::start("neutral target text");
-    d.pause_signals();
+    d.pause_notices();
     write(
         &d.daemon,
         "paged-note",
@@ -369,7 +369,7 @@ fn historical_session_continuations_keep_the_position_after_new_revisions_and_re
         .expect("the small page continues");
     let _ = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:paged-note","steps":[{"verb":"edit","text":"a later paged note"}]})).answer(&d.daemon));
     d.restart();
-    d.pause_signals();
+    d.pause_notices();
     let mut next = Some(resume);
     let mut seen = std::collections::BTreeSet::new();
     let mut items = first.document.items;
@@ -442,7 +442,7 @@ fn a_selected_message_with_an_opaque_numeric_id_is_its_context_anchor() {
         2,
         2,
     );
-    d.pause_signals();
+    d.pause_notices();
     for message in ["claude-code:2:3", "claude-code:02:03"] {
         // The selection names the message; a numeric ID that also reads as
         // a position stays a message reference.
@@ -503,7 +503,7 @@ fn ordinary_session_annotation_times_keep_old_new_withdrawn_and_expired_versions
             )
             .unwrap(),
         );
-        d.pause_signals();
+        d.pause_notices();
         let first = time("2026-11-21T08:00:00Z");
         let second = time("2026-11-21T09:00:00Z");
         let withdrawn = time("2026-11-21T10:00:00Z");
@@ -561,7 +561,7 @@ fn ordinary_session_annotation_times_keep_old_new_withdrawn_and_expired_versions
         for restart in [false, true] {
             if restart {
                 d.restart();
-                d.pause_signals();
+                d.pause_notices();
             }
             for (at, expected) in &cases {
                 let call = historical_call(target, at, 100000, view);
@@ -673,7 +673,7 @@ fn session_annotation_time_continuations_freeze_relative_time_through_edit_and_r
             jiff::Timestamp::from_millisecond(read_clock.load(Ordering::SeqCst)).unwrap()
         }),
     );
-    d.pause_signals();
+    d.pause_notices();
     write_at(
         &d.daemon,
         "time-page",
@@ -692,7 +692,7 @@ fn session_annotation_time_continuations_freeze_relative_time_through_edit_and_r
     let _ = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:time-page","steps":[{"verb":"edit","text":"a later timed note"}]})).answer(&d.daemon));
     clock.store(time("2026-11-22T12:00:00Z").unix_ms(), Ordering::SeqCst);
     d.restart();
-    d.pause_signals();
+    d.pause_notices();
     let mut next = Some(resume);
     let mut previous = None;
     let mut seen = std::collections::BTreeSet::new();
@@ -775,7 +775,7 @@ fn historical_context_pages_bind_the_message_and_cutoff_through_append_and_reope
             2,
         );
         let path = d.home.join(".claude/projects/-p/s1.jsonl");
-        d.pause_signals();
+        d.pause_notices();
         write_at(
             &d.daemon,
             "context-note",
@@ -866,7 +866,7 @@ fn historical_context_pages_bind_the_message_and_cutoff_through_append_and_reope
         d.wait_for(|status| {
             status["store"]["messages"] == 3 && status["store"]["search_pending"] == 0
         });
-        d.pause_signals();
+        d.pause_notices();
         let mut next = Some(resume);
         let mut previous = None;
         let mut items = first.document.items;
@@ -1099,7 +1099,7 @@ fn context_stream_stops_on_scope_reset_and_cancellation_before_source_frames() {
     }
     for scope_reset in [false, true] {
         let mut d = test_daemon::start("neutral context text");
-        d.pause_signals();
+        d.pause_notices();
         let actor = polylogue_model::authorship::Authorship {
             author: polylogue_model::Author::Operator,
             via: polylogue_model::authorship::Channel::Cli,
@@ -1115,7 +1115,7 @@ fn context_stream_stops_on_scope_reset_and_cancellation_before_source_frames() {
             bytes: vec![],
             action: Some(Box::new(move || {
                 if scope_reset {
-                    archive.advance_generation_for_test().unwrap();
+                    archive.advance_index_instance_for_test().unwrap();
                 } else {
                     cancellation.cancel();
                 }

@@ -10,13 +10,13 @@
 //! stated. Work figures come first, then times; times are compared only
 //! when every run was quiet (nothing else used the machine, by the rule in
 //! `daemon::quiet`).
-use super::results::{self, Kind, Recorded};
+use super::results::{self, BenchResults, Kind};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
 /// The runs at `path`: one results file, or every `*.json` in a directory
 /// in name order.
-pub fn load_set(path: &Path) -> Result<Vec<Recorded>, String> {
+pub fn load_set(path: &Path) -> Result<Vec<BenchResults>, String> {
     if path.is_file() {
         return Ok(vec![results::read(path)?]);
     }
@@ -73,7 +73,7 @@ pub fn median_interval(sorted: &[f64]) -> Option<(f64, f64, f64)> {
     Some((sorted[k - 1], sorted[n - k], 1.0 - 2.0 * cdf(k - 1)))
 }
 
-fn same(a: &[Recorded], b: &[Recorded]) -> Result<(), String> {
+fn same(a: &[BenchResults], b: &[BenchResults]) -> Result<(), String> {
     let first = &a[0];
     for run in a.iter().chain(b) {
         if run.workload != first.workload {
@@ -103,7 +103,7 @@ fn same(a: &[Recorded], b: &[Recorded]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn compare(a: &[Recorded], b: &[Recorded]) -> Result<Value, String> {
+pub fn compare(a: &[BenchResults], b: &[BenchResults]) -> Result<Value, String> {
     if a.is_empty() || b.is_empty() {
         return Err("each side needs at least one run".into());
     }
@@ -125,8 +125,9 @@ pub fn compare(a: &[Recorded], b: &[Recorded]) -> Result<Value, String> {
     let figures: Vec<Value> = names
         .iter()
         .map(|(kind, name)| {
-            let values =
-                |side: &[Recorded]| side.iter().map(|r| r.figures.get(name)).collect::<Vec<_>>();
+            let values = |side: &[BenchResults]| {
+                side.iter().map(|r| r.figures.get(name)).collect::<Vec<_>>()
+            };
             let (va, vb) = (values(a), values(b));
             let mut ma: Vec<f64> = va.iter().flatten().copied().collect();
             let mut mb: Vec<f64> = vb.iter().flatten().copied().collect();

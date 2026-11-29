@@ -207,7 +207,7 @@ fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_replayi
         assert!((progress.state == polylogue_model::chain::ChainState::Unparsed));
         let rows = reader.query("SELECT count(*) AS n FROM parse_state p JOIN input_key i ON i.pk=p.input_pk WHERE i.id=?1", &[polylogue_store::read::SqlValue::Text(input)]).unwrap();
         assert_eq!(rows[0]["n"], 0);
-        let contracts = crate::reading_contracts();
+        let contracts = crate::parser_contracts();
         let missing = reader.missing(&contracts).unwrap();
         assert!(
             missing.iter().all(|item| item.origin.is_none()),
@@ -224,10 +224,10 @@ fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_replayi
 
 #[test]
 fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versions() {
-    use polylogue_store::ReadingContract;
+    use polylogue_store::ParserContract;
     let home = ClaudeHome::new();
     let (engine, _lock) = crate::import::tests::engine(&home, 1024);
-    let contracts = crate::reading_contracts();
+    let contracts = crate::parser_contracts();
     let report = engine
         .reads
         .reader()
@@ -241,21 +241,21 @@ fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versi
     for name in ["pi", "tool-context"] {
         assert!(matches!(
             contracts.iter().find(|contract| contract.origin() == name),
-            Some(ReadingContract::RawOnly { .. })
+            Some(ParserContract::RawOnly { .. })
         ));
     }
     for name in ["llm", "tool-database"] {
         // The shared modules and the row-dump format, in declared order.
         let expected = "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,crate::row_dump::VERSION=1";
         assert!(
-            matches!(contracts.iter().find(|contract| contract.origin()==name), Some(ReadingContract::Expected { version, .. }) if version == expected)
+            matches!(contracts.iter().find(|contract| contract.origin()==name), Some(ParserContract::Expected { version, .. }) if version == expected)
         );
     }
     assert!(matches!(
         contracts
             .iter()
             .find(|contract| contract.origin() == "export-file"),
-        Some(ReadingContract::Kept { .. })
+        Some(ParserContract::Kept { .. })
     ));
 }
 
@@ -575,7 +575,7 @@ fn an_append_continues_an_earlier_response_and_resolves_its_alias() {
             Ok(())
         })
         .unwrap();
-    polylogue_store::fixture::older_reading(&engine.archive, "claude-code").unwrap();
+    polylogue_store::fixture::older_parse(&engine.archive, "claude-code").unwrap();
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let reader = engine.reads.reader().unwrap();

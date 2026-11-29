@@ -10,7 +10,7 @@ fn catalog_refuses_unknown_blank_and_primary_owned_values() {
         Err(Error::Blank(_))
     ));
     assert!(matches!(
-        current("signal.interrupts_per_hour", None, SettingMode::Primary),
+        current("notice.interrupts_per_hour", None, SettingMode::Primary),
         Err(Error::SinexOwned(_))
     ));
     assert!(matches!(
@@ -59,7 +59,7 @@ fn typed_values_refuse_invalid_minutes_counts_and_plans() {
             "civil minutes from 0 through 1439",
         ),
         (
-            "signal.interrupts_per_hour",
+            "notice.interrupts_per_hour",
             "-1",
             "a nonnegative whole interrupt count",
         ),
@@ -132,7 +132,7 @@ fn setting_conflict_picks_no_default_and_spares_other_keys() {
         reference("annotation:setting@right"),
     ];
     let snapshot = Snapshot::new([
-        Current {
+        SettingValue {
             key: "browser.actions".into(),
             kind: Kind::Boolean,
             default: Some(Value::Boolean(false)),
@@ -141,7 +141,7 @@ fn setting_conflict_picks_no_default_and_spares_other_keys() {
             authored: None,
             conflicts: conflict.clone(),
         },
-        Current {
+        SettingValue {
             key: "reading.alternates".into(),
             kind: Kind::Alternates,
             default: Some(Value::Alternates(vec![])),

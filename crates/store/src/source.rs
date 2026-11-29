@@ -166,14 +166,14 @@ pub(crate) fn parse_format_from(observations: &str, input: &str, own: &str) -> S
 /// unknown only when it already holds inputs.
 pub(crate) fn snapshot(
     conn: &Connection,
-    source: &crate::capture_read::SourceSelector,
-) -> Result<crate::capture_read::SourceSnapshot> {
-    use crate::capture_read::SourceStatus;
+    source: &crate::source_read::SourceSelector,
+) -> Result<crate::source_read::SourceSnapshot> {
+    use crate::source_read::SourceStatus;
     let (mut status, confirmed) = confirmed::confirmed_source(conn, source)?;
     if commit_position(conn)?.is_none() && status == SourceStatus::Ready {
         status = SourceStatus::MissingEvidence;
     }
-    Ok(crate::capture_read::SourceSnapshot { status, confirmed })
+    Ok(crate::source_read::SourceSnapshot { status, confirmed })
 }
 
 /// The inputs file's commit number, or 0 when it holds no input yet; none
@@ -271,12 +271,12 @@ pub(crate) fn committed_through(
 /// The commit and location that captured a chain's prefix through `through`:
 /// the input's latest observation committed with or before its last byte.
 /// An append at an unchanged location records none of its own.
-pub(crate) fn reading_commit(
+pub(crate) fn parse_commit(
     conn: &Connection,
     input: &str,
     chain: i64,
     through: u64,
-) -> Result<crate::wire_shapes::ReadingCommit> {
+) -> Result<crate::wire_shapes::ParseCommit> {
     let sequence = committed_through(conn, input, chain, through)?
         .ok_or_else(|| StoreError::internal("a reading has no committed source prefix"))?;
     let sequence = i64::try_from(sequence).map_err(|_| {
@@ -292,7 +292,7 @@ pub(crate) fn reading_commit(
         .optional()?;
     let (observation, observed_at_ms) =
         observation.map_or((None, None), |(id, time)| (Some(id), Some(time)));
-    Ok(crate::wire_shapes::ReadingCommit {
+    Ok(crate::wire_shapes::ParseCommit {
         sequence,
         id: None,
         observation,

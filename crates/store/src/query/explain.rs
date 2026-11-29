@@ -8,7 +8,7 @@ pub struct Explanation {
     pub parsed: ast::Query,
     pub units: Vec<ast::Unit>,
     /// The ranking in effect: none, relevance, similarity or fused, or
-    /// replaced by a later stage; `None` for a kept result's rows.
+    /// replaced by a later stage; `None` for a saved result's rows.
     pub order: Option<polylogue_query::selection::Order>,
     pub program: crate::query::Program,
 }

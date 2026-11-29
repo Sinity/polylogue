@@ -11,7 +11,8 @@ mod helpers;
 pub use helpers::{JsonExt, LockExt, hex, spawn_named, unhex, unpoisoned};
 pub mod cause;
 pub use cause::{
-    Cause, Caused, ChainFailure, ChainFailureKind, Failure, Panicked, caught, install_panic_hook,
+    CaughtPanic, Cause, ChainFailure, ChainFailureKind, Failure, HasCause, caught,
+    install_panic_hook,
 };
 pub mod failure;
 pub use failure::{Code, Names, Reason};
@@ -37,9 +38,9 @@ mod document;
 mod event;
 mod id;
 pub mod injection;
-pub mod kept;
 pub mod live;
 pub mod markdown;
+pub mod saved_result;
 pub use injection::{HookContextEmission, ParsedHookField};
 mod message;
 pub mod money;
@@ -55,7 +56,7 @@ pub use reference::{
 };
 pub mod read;
 mod route;
-pub use route::{Completion, FieldGroup, Route};
+pub use route::{FieldGroup, FinishState, Route};
 mod alternate;
 mod session;
 pub mod settings;
@@ -96,7 +97,7 @@ pub use time::{
 };
 pub mod text;
 pub use price::{Catalog, LongContext, Multiplier, Price, Rate};
-pub use quota::{FIVE_HOUR_MINUTES, QuotaLimit, QuotaReading, QuotaWindow, WEEK_MINUTES};
+pub use quota::{FIVE_HOUR_MINUTES, QuotaLimit, QuotaSample, QuotaWindow, WEEK_MINUTES};
 pub use usage::Usage;
 
 /// Opaque JSON kept exactly as the source wrote it. Numbers are lossless
@@ -121,4 +122,4 @@ string_schema!(
     Origin, SessionId, MessageId, DocumentId, BlobHash, RunId, Reference, Author
 );
 
-pub mod signal;
+pub mod notice;

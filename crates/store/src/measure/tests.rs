@@ -1,6 +1,6 @@
 use super::{Selection, quota, survival, tool_calls, usage};
 use crate::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
-use polylogue_model::{QuotaLimit, QuotaReading, QuotaWindow, Usage, money::Amount};
+use polylogue_model::{QuotaLimit, QuotaSample, QuotaWindow, Usage, money::Amount};
 use serde_json::json;
 use std::borrow::Cow;
 
@@ -35,7 +35,7 @@ fn reading(
     resets_at: i64,
     status: Option<&str>,
 ) -> serde_json::Value {
-    serde_json::to_value(QuotaReading {
+    serde_json::to_value(QuotaSample {
         windows: vec![QuotaWindow {
             limit: QuotaLimit {
                 limit: limit.to_owned().into(),
@@ -46,7 +46,7 @@ fn reading(
             resets_at: polylogue_model::Timestamp::from_unix_ms(resets_at),
             status: status.map(str::to_owned),
         }],
-        ..QuotaReading::default()
+        ..QuotaSample::default()
     })
     .unwrap()
 }
@@ -423,7 +423,7 @@ fn a_stale_reading_is_counted_and_never_shown() {
     let r = pool.reader().unwrap();
     let o = quota::quota(&r, T0 + 3 * hour + 1, KNOWN).unwrap();
     let tool = o.tools.iter().find(|t| t.tool == "codex").unwrap();
-    assert_eq!(tool.stale_readings, 1);
+    assert_eq!(tool.stale_parses, 1);
     assert_eq!(tool.windows[0].used_percent, Some(20.0));
 }
 

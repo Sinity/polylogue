@@ -2,7 +2,7 @@ use super::*;
 
 type Start = fn(&Archive) -> Result<Arc<dyn Bytes>>;
 
-/// The byte home, started on an archive.
+/// The byte store, started on an archive.
 fn homes() -> [(&'static str, Start); 1] {
     [("segments", |archive| {
         Ok(Arc::new(Segments::start(archive)?))
@@ -131,7 +131,7 @@ fn puts_waiting_together_share_one_sync() {
                     .unwrap()
             })
             .collect();
-        let puts: Vec<Put> = std::thread::scope(|scope| {
+        let puts: Vec<PutResult> = std::thread::scope(|scope| {
             let handles: Vec<_> = files
                 .into_iter()
                 .map(|file| {

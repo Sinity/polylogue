@@ -2,17 +2,17 @@
 use super::*;
 use polylogue_model::batch::{ExportCursor, ExportDelivery, ExportDeliverySource};
 use polylogue_model::{BlobHash, Output, RecordCounts};
-use polylogue_sources::chain_names::{Formed, NoEarlierRows, settle};
+use polylogue_sources::chain_names::{ChainNames, NoEarlierRows, settle};
 use polylogue_sources::export::{self, ExportParser, ExportState};
 use polylogue_store::{ParsePart, export_items::ExportItems};
 
-struct Counted<F, R> {
+struct CountingReader<F, R> {
     open: F,
     reader: std::io::BufReader<R>,
     count: u64,
     position: u64,
 }
-impl<F: FnMut() -> R, R: std::io::Read> Counted<F, R> {
+impl<F: FnMut() -> R, R: std::io::Read> CountingReader<F, R> {
     fn new(mut open: F) -> Self {
         Self {
             reader: std::io::BufReader::new(open()),
@@ -22,7 +22,7 @@ impl<F: FnMut() -> R, R: std::io::Read> Counted<F, R> {
         }
     }
 }
-impl<F, R: std::io::Read> std::io::Read for Counted<F, R> {
+impl<F, R: std::io::Read> std::io::Read for CountingReader<F, R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let n = self.reader.read(out)?;
         self.count += n as u64;
@@ -30,7 +30,7 @@ impl<F, R: std::io::Read> std::io::Read for Counted<F, R> {
         Ok(n)
     }
 }
-impl<F, R: std::io::Read> std::io::BufRead for Counted<F, R> {
+impl<F, R: std::io::Read> std::io::BufRead for CountingReader<F, R> {
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
         std::io::BufRead::fill_buf(&mut self.reader)
     }
@@ -40,7 +40,7 @@ impl<F, R: std::io::Read> std::io::BufRead for Counted<F, R> {
         self.position += n as u64;
     }
 }
-impl<F: FnMut() -> R, R: std::io::Read> export::Input for Counted<F, R> {
+impl<F: FnMut() -> R, R: std::io::Read> export::Input for CountingReader<F, R> {
     fn rewind(&mut self) -> std::io::Result<()> {
         self.reader = std::io::BufReader::new((self.open)());
         self.position = 0;
@@ -207,7 +207,7 @@ fn store_export(
     let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
     batch.capture_read = plan.source_read.take().map(|context| {
         context.finish(
-            polylogue_store::capture_read::RawRange {
+            polylogue_store::source_read::RawRange {
                 start: plan.stored_upto,
                 end: plan.size,
             },
@@ -344,7 +344,7 @@ impl Engine {
         let context = self.source_read_context(
             &plan.path,
             plan.origin.name,
-            polylogue_store::capture_read::ReadRoute::NativeCapture,
+            polylogue_store::source_read::ReadRoute::NativeCapture,
         );
         let mut file = match &plan.frozen_file {
             Some(snapshot) => snapshot.open()?,
@@ -369,7 +369,7 @@ impl Engine {
             .into());
         }
         let source_read = context.finish(
-            polylogue_store::capture_read::RawRange {
+            polylogue_store::source_read::RawRange {
                 start: plan.stored_upto,
                 end: plan.size,
             },
@@ -422,7 +422,7 @@ impl Engine {
         ) {
             pool::Bytes::Stored(Arc::new(chain))
         } else {
-            pool::Bytes::Import(Arc::new(Mutex::new(read::Imported::from_chain(
+            pool::Bytes::Import(Arc::new(Mutex::new(read::ImportedBlobReader::from_chain(
                 chain,
                 Arc::clone(&self.blobs),
             ))))
@@ -575,7 +575,7 @@ pub(crate) fn parse_export_from<R: std::io::Read>(
     mut emit: impl FnMut(ExportStep) -> Result<Option<ExportCursor>, EngineError>,
 ) -> Result<ExportRead, EngineError> {
     let mut scratch = ExportItems::new()?;
-    let mut reader = Counted::new(open);
+    let mut reader = CountingReader::new(open);
     let scanned = parser.scan(source.id, &mut reader, &mut ItemWriter(&mut scratch));
     let refusal = match scanned {
         Err(export::ScanError::Malformed(error)) => Some(error.to_string()),
@@ -628,7 +628,7 @@ pub(crate) fn parse_export_from<R: std::io::Read>(
     let mut previous_prefix = ExportDelivery::seed();
     // An export is read whole in one run, so the rows its earlier items
     // settled are all the chain's earlier rows.
-    let mut names = Formed::new(NoEarlierRows);
+    let mut names = ChainNames::new(NoEarlierRows);
     if let Some(mut step) = parser
         .begin(
             source.size,

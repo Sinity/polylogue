@@ -3,7 +3,7 @@ use crate::export::ScanError;
 use polylogue_model::{DocumentAuthorship, DocumentPurpose};
 use serde_json::json;
 
-fn parse_bound(parser: &mut Parse, input: &str, bytes: &[u8]) -> crate::parse::Step {
+fn parse_bound(parser: &mut Parse, input: &str, bytes: &[u8]) -> crate::parse::ParseStep {
     crate::export::fixture::parse_input(parser, input, bytes).unwrap()
 }
 

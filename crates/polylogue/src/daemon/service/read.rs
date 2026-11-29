@@ -5,7 +5,7 @@ use super::Daemon;
 use command_surface::{Deadline, RunnableRequest};
 use polylogue_model::read::*;
 use polylogue_reading::{
-    AttachmentPlace, Compile, Error, ReadRequest, ReadServices, operation::Context,
+    AttachmentPlace, CompileInput, Error, ReadRequest, ReadServices, operation::Context,
 };
 use polylogue_store::{Reader, WriterSender};
 use std::sync::Arc;
@@ -25,14 +25,14 @@ impl ReadServices for Daemon {
         reader: &Reader<'_>,
         operation: &Arc<Context>,
         target: &str,
-        run: impl FnOnce(Compile<'_>) -> Result<T, Error>,
+        run: impl FnOnce(CompileInput<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         crate::daemon::query::with_ranking(
             reader,
             &self.warm,
             &self.config,
             |ranking_identity, near| {
-                let ask = crate::daemon::query::Ask::new(target, Arc::clone(operation))
+                let ask = crate::daemon::query::QueryRequest::new(target, Arc::clone(operation))
                     .ranked(ranking_identity.clone(), near);
                 let options = crate::daemon::query::execution_options(
                     reader,
@@ -40,7 +40,7 @@ impl ReadServices for Daemon {
                     polylogue_reading::seed(target),
                 )
                 .map_err(|failure| Error::Operation(failure.error))?;
-                run(Compile {
+                run(CompileInput {
                     options,
                     ranking_identity,
                     near,

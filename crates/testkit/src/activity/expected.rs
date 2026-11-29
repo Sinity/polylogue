@@ -19,7 +19,7 @@
 //! - A copy without a stop reason is a response still in progress, and the
 //!   finished original is shown.
 
-use super::{Activity, Body, Part};
+use super::{Activity, ActivityPart, Body};
 use crate::view::{BlockView, LinkView, MessageView, SessionView, View};
 use polylogue_model::{CallOutcome, LinkKind, Role, SessionKind};
 use std::collections::BTreeMap;
@@ -127,9 +127,9 @@ fn blocks(body: &Body, results: &BTreeMap<&str, bool>) -> Vec<BlockView> {
             .iter()
             .flat_map(|record| &record.parts)
             .map(|part| match part {
-                Part::Text(text) => BlockView::Text(text.clone()),
-                Part::Thinking(text) => BlockView::Thinking(text.clone()),
-                Part::Call { id, command } => BlockView::Call {
+                ActivityPart::Text(text) => BlockView::Text(text.clone()),
+                ActivityPart::Thinking(text) => BlockView::Thinking(text.clone()),
+                ActivityPart::Call { id, command } => BlockView::Call {
                     id: id.clone(),
                     tool: "Bash".into(),
                     command: Some(command.clone()),

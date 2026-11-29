@@ -1,7 +1,7 @@
 //! The archive writers: one thread per archive file, each with the one
 //! connection that writes it (docs/architecture.md, Durability; WRITERS.md).
 //! The capture writer commits captured inputs whose bytes are put to
-//! `inputs.db` (the byte home records their blob rows itself,
+//! `inputs.db` (the byte store records their blob rows itself,
 //! [`crate::bytes`]); the authored writer commits user requests, deliveries
 //! and the other acts, and restored records, to `authored.db`; the query
 //! writer commits query objects, runs and their outcomes to `queries.db`.
@@ -46,10 +46,10 @@ mod restore;
 mod saved;
 mod scoped;
 mod user_queue;
-pub use after::{ArchiveRow, Followed};
+pub use after::{ArchiveRow, FollowedRows};
 pub use dispatch::ParentLifetime;
 #[cfg(any(test, feature = "fixture"))]
-pub use dispatch::{DispatchPause, DispatchPhase};
+pub use dispatch::{DispatchPause, DispatchStage};
 pub use query_objects::HistorySlot;
 
 /// The commit numbers of the archive files: every row carries the number of
@@ -148,7 +148,7 @@ pub enum Outcome {
 }
 
 /// A user request and what the writer checks before committing it.
-pub struct UserSubmission {
+pub struct CheckedRequest {
     pub request: UserRequest,
     /// The pinned read that selected the request.
     pub scope: Option<crate::ReadScopeToken>,
@@ -158,7 +158,7 @@ pub struct UserSubmission {
     pub parent: Option<Arc<ParentLifetime>>,
 }
 
-impl From<UserRequest> for UserSubmission {
+impl From<UserRequest> for CheckedRequest {
     fn from(request: UserRequest) -> Self {
         Self {
             request,
@@ -169,12 +169,12 @@ impl From<UserRequest> for UserSubmission {
     }
 }
 
-type Written = Result<Committed<crate::user_writes::WriteResult>>;
+type WriteOutcome = Result<Committed<crate::user_writes::WriteResult>>;
 
 /// A message on the authored writer's queue (user requests) or the query
 /// writer's queue (the rest).
 enum UserMsg {
-    Request(Box<UserSubmission>, SyncSender<Written>),
+    Request(Box<CheckedRequest>, SyncSender<WriteOutcome>),
     QueryObject(
         Box<polylogue_model::query_objects::QueryObject>,
         Option<Arc<ParentLifetime>>,
@@ -224,7 +224,7 @@ enum Signal {
     Stop,
 }
 
-struct Shared {
+struct WriterShared {
     capture: Mutex<Option<SyncSender<Capture>>>,
     /// Wakes the authored writer; the senders of restored records use it too.
     authored: Mutex<Option<SyncSender<Signal>>>,
@@ -244,7 +244,7 @@ struct Shared {
 
 /// A clonable handle to the archive writers.
 #[derive(Clone)]
-pub struct ArchiveSender(Arc<Shared>);
+pub struct ArchiveSender(Arc<WriterShared>);
 
 /// The archive writers' threads. Dropping it stops them after the writes
 /// already accepted are committed.
@@ -292,7 +292,7 @@ impl ArchiveWriter {
         let (capture_tx, capture_rx) = sync_channel(CAPTURE_QUEUE);
         let (authored_tx, authored_rx) = sync_channel(USER_QUEUE);
         let (queries_tx, queries_rx) = sync_channel(USER_QUEUE);
-        let shared = Arc::new(Shared {
+        let shared = Arc::new(WriterShared {
             capture: Mutex::new(Some(capture_tx)),
             authored: Mutex::new(Some(authored_tx)),
             queries: Mutex::new(Some(queries_tx)),
@@ -306,7 +306,7 @@ impl ArchiveWriter {
             #[cfg(any(test, feature = "fixture"))]
             dispatch: Default::default(),
         });
-        let inner = |conn, schema| Inner {
+        let inner = |conn, schema| WriterThread {
             conn,
             schema,
             shared: Arc::clone(&shared),
@@ -457,15 +457,15 @@ impl ArchiveSender {
     }
 
     /// Writes one user request once its request ID, and waits for its
-    /// commit. Waiting for room in the queue ends at `limit`'s deadline or
+    /// commit. WaitingGroup for room in the queue ends at `limit`'s deadline or
     /// cancellation; once the request is in the queue it is committed, and
     /// this waits for that whatever the limit says. A request ID committed
     /// before answers with the first commit's outcome and writes nothing.
     pub fn submit(
         &self,
-        submission: impl Into<UserSubmission>,
+        submission: impl Into<CheckedRequest>,
         limit: Option<&crate::read::limit::ReadLimit>,
-    ) -> Written {
+    ) -> WriteOutcome {
         let slot = self.0.users.reserve(limit)?;
         let (reply, wait) = sync_channel(1);
         slot.push(UserMsg::Request(Box::new(submission.into()), reply))?;
@@ -474,14 +474,14 @@ impl ArchiveSender {
     }
 
     /// [`Self::submit`] with no limit, answering only the outcome.
-    pub fn user(&self, submission: impl Into<UserSubmission>) -> Result<UserOutcome> {
+    pub fn user(&self, submission: impl Into<CheckedRequest>) -> Result<UserOutcome> {
         self.submit(submission, None)
             .map(|committed| committed.outcome.outcome)
     }
 
     /// Queues a user request without waiting for its commit or for room. A
-    /// full queue hands the complete submission back as [`Queued::Full`].
-    pub fn try_submit(&self, submission: impl Into<UserSubmission>) -> Result<Queued> {
+    /// full queue hands the complete submission back as [`SubmitOutcome::Full`].
+    pub fn try_submit(&self, submission: impl Into<CheckedRequest>) -> Result<SubmitOutcome> {
         let (reply, wait) = sync_channel(1);
         match self
             .0
@@ -490,9 +490,9 @@ impl ArchiveSender {
         {
             Ok(()) => {
                 self.wake(Queue::Authored);
-                Ok(Queued::Committing(wait))
+                Ok(SubmitOutcome::Committing(wait))
             }
-            Err(Some(UserMsg::Request(submission, _))) => Ok(Queued::Full(submission)),
+            Err(Some(UserMsg::Request(submission, _))) => Ok(SubmitOutcome::Full(submission)),
             Err(_) => Err(StoreError::WriterGone),
         }
     }
@@ -503,8 +503,8 @@ impl ArchiveSender {
     /// commit, whose outcome the receiver gets.
     pub fn accept_delivery(
         &self,
-        submission: impl Into<UserSubmission>,
-    ) -> Result<Receiver<Written>> {
+        submission: impl Into<CheckedRequest>,
+    ) -> Result<Receiver<WriteOutcome>> {
         let submission = submission.into();
         if !is_delivery(&submission.request.write) {
             return Err(StoreError::Invalid(
@@ -590,11 +590,11 @@ impl ArchiveSender {
 }
 
 /// Where [`ArchiveSender::try_submit`] left a request.
-pub enum Queued {
+pub enum SubmitOutcome {
     /// In the queue; the receiver gets its outcome once committed.
-    Committing(Receiver<Written>),
+    Committing(Receiver<WriteOutcome>),
     /// The queue was full: the complete submission, handed back.
-    Full(Box<UserSubmission>),
+    Full(Box<CheckedRequest>),
 }
 
 fn is_delivery(write: &UserWrite) -> bool {
@@ -606,14 +606,14 @@ fn is_delivery(write: &UserWrite) -> bool {
 
 /// One writer thread: its connection, with its archive file attached as
 /// `schema`.
-struct Inner {
+struct WriterThread {
     conn: Connection,
     schema: ArchiveSchema,
-    shared: Arc<Shared>,
+    shared: Arc<WriterShared>,
     stop: crate::cancellation::Cancellation,
 }
 
-impl Drop for Inner {
+impl Drop for WriterThread {
     fn drop(&mut self) {
         match self.schema {
             ArchiveSchema::Authored => self.shared.users.disconnect(),
@@ -623,15 +623,15 @@ impl Drop for Inner {
     }
 }
 
-type Waiting = (Box<Group>, Option<Reply>);
+type WaitingGroup = (Box<Group>, Option<Reply>);
 
-impl Inner {
+impl WriterThread {
     /// The capture writer's loop: every group waiting commits together.
     fn run_capture(&mut self, rx: &Receiver<Capture>) {
         let _worker = crate::timing::worker();
         let mut idle = crate::archive::Idle::default();
         while let Some(first) = idle.receive(rx, || self.restart_full_log(0)) {
-            let _busy = crate::timing::start_stage(crate::timing::Stage::Writer);
+            let _busy = crate::timing::start_stage(crate::timing::PassStage::Writer);
             let _doing = crate::activity::doing("writing captured inputs");
             let mut stopping = false;
             let mut groups = Vec::new();
@@ -660,7 +660,7 @@ impl Inner {
         let _worker = crate::timing::worker();
         let mut idle = crate::archive::Idle::default();
         while let Some(signal) = idle.receive(rx, || self.restart_full_log(0)) {
-            let _busy = crate::timing::start_stage(crate::timing::Stage::Writer);
+            let _busy = crate::timing::start_stage(crate::timing::PassStage::Writer);
             let _doing = crate::activity::doing(match queue {
                 Queue::Authored => "writing authored records",
                 Queue::Queries => "writing query records",
@@ -682,8 +682,8 @@ impl Inner {
 
     /// Commits the capture groups that were waiting together: independent
     /// groups share one transaction, retried one group at a time if it fails.
-    fn commit_groups(&mut self, groups: Vec<Waiting>) {
-        let (together, alone): (Vec<Waiting>, Vec<Waiting>) = groups
+    fn commit_groups(&mut self, groups: Vec<WaitingGroup>) {
+        let (together, alone): (Vec<WaitingGroup>, Vec<WaitingGroup>) = groups
             .into_iter()
             .partition(|(group, _)| matches!(**group, Group::Captured { atomic: false, .. }));
         if together.len() > 1 {
@@ -730,7 +730,7 @@ impl Inner {
         self.commit_alone(alone);
     }
 
-    fn commit_alone(&mut self, groups: Vec<Waiting>) {
+    fn commit_alone(&mut self, groups: Vec<WaitingGroup>) {
         for (group, reply) in groups {
             let inputs = match &*group {
                 Group::Captured { batches, .. } => batches
@@ -781,7 +781,7 @@ impl Inner {
         Ok(*self.shared.followed.locked())
     }
 
-    /// An immediate transaction on the writer's connection: the byte home
+    /// An immediate transaction on the writer's connection: the byte store
     /// writes blob rows on a connection of its own, so a transaction that
     /// reads before it writes takes the write lock first.
     fn begin(&self) -> Result<rusqlite::Transaction<'_>> {
@@ -802,7 +802,7 @@ impl Inner {
         &self,
         tx: rusqlite::Transaction<'_>,
         number: i64,
-        what: crate::completion::Committed,
+        what: crate::completion::CommittedParts,
     ) -> Result<Position> {
         crate::write_lock::commit(tx, &self.shared.location.paths, self.schema)?;
         let position = {
@@ -836,7 +836,7 @@ impl Inner {
             };
             match message {
                 UserMsg::Request(submission, reply) => {
-                    let UserSubmission {
+                    let CheckedRequest {
                         request,
                         scope,
                         preparation,
@@ -941,7 +941,7 @@ impl Inner {
         request: &UserRequest,
         scope: Option<&crate::ReadScopeToken>,
         preparation: Option<&crate::user_writes::PreparationContext>,
-    ) -> Written {
+    ) -> WriteOutcome {
         let location = self.shared.location.clone();
         crate::fault::check("write.user", &request.id)?;
         scoped::require_current(&location, scope)?;
@@ -988,7 +988,7 @@ impl Inner {
                 outcome,
             });
         }
-        let position = self.commit(tx, number, crate::completion::Committed::AUTHORED)?;
+        let position = self.commit(tx, number, crate::completion::CommittedParts::AUTHORED)?;
         Ok(Committed { position, outcome })
     }
 

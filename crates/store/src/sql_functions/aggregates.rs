@@ -101,7 +101,7 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
     })?;
     // A kept money value is stored as exact
     // dollars (JSON text) and read back without passing through a float.
-    conn.create_scalar_function("pl_kept_money", 1, FLAGS, |ctx| {
+    conn.create_scalar_function("pl_saved_money", 1, FLAGS, |ctx| {
         let text: Option<String> = ctx.get(0)?;
         match text.as_deref() {
             None | Some("null") => Ok(None),
@@ -122,7 +122,7 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
                 .and_then(|q| i64::try_from(q).ok())
         }))
     })?;
-    conn.create_scalar_function("pl_kept_time", 1, FLAGS, |ctx| {
+    conn.create_scalar_function("pl_saved_time", 1, FLAGS, |ctx| {
         let value = match ctx.get_raw(0) {
             ValueRef::Null => return Ok(None),
             ValueRef::Integer(value) => return Ok(Some(value)),
@@ -143,7 +143,7 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
         }
         Ok(Some(milliseconds))
     })?;
-    conn.create_scalar_function("pl_kept_identity", 3, FLAGS, |ctx| {
+    conn.create_scalar_function("pl_saved_identity", 3, FLAGS, |ctx| {
         let keys: Option<String> = ctx.get(0)?;
         let keys =
             keys.ok_or_else(|| function_error("the kept row has no captured row identity"))?;
@@ -199,14 +199,14 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
             _ => return Err(function_error("len takes text or a list")),
         }))
     })?;
-    conn.create_aggregate_function("pl_covered", 2, FLAGS, Covered)?;
+    conn.create_aggregate_function("pl_union_length", 2, FLAGS, UnionLength)?;
     conn.create_aggregate_function("pl_correlation", 2, FLAGS, Correlation)?;
     conn.create_aggregate_function("pl_histogram", 2, FLAGS, Histogram)?;
     Ok(())
 }
 
-struct Covered;
-impl Aggregate<Vec<(f64, f64)>, Option<f64>> for Covered {
+struct UnionLength;
+impl Aggregate<Vec<(f64, f64)>, Option<f64>> for UnionLength {
     fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<Vec<(f64, f64)>> {
         Ok(Vec::new())
     }

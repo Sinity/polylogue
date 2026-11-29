@@ -35,7 +35,7 @@ row! {
 row! {
     /// A reading of a document: its input, byte range and version, and
     /// whether it is the shown one.
-    struct DocumentReading {
+    struct DocumentParse {
         input: String,
         chain: i64,
         source_start: i64,
@@ -164,7 +164,7 @@ impl DocumentRead<'_, '_> {
     pub fn sources(&self) -> Result<Vec<DocumentSource>> {
         let conn = self.reader.conn()?;
         let mut out = Vec::new();
-        for reading in conn.all(&DocumentReading::OF_DOCUMENT, [self.pk])? {
+        for reading in conn.all(&DocumentParse::OF_DOCUMENT, [self.pk])? {
             let locations = conn
                 .all(&InputLocation::OF_INPUT, [&reading.input])?
                 .into_iter()
@@ -288,6 +288,6 @@ fn visit_blocks_selected_from(
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<DocumentHead>();
-    check.row::<DocumentReading>();
+    check.row::<DocumentParse>();
     check.row::<InputLocation>();
 }

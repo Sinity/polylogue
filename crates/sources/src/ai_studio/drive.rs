@@ -423,7 +423,7 @@ impl Drive {
             )?;
             let revision = self.keep_revision(
                 id,
-                Some(Accepted {
+                Some(DriveRevision {
                     revision: next.id.clone(),
                     modified: Some(next.modified.clone()),
                 }),
@@ -515,7 +515,7 @@ impl Drive {
     fn keep_revision(
         &self,
         id: &str,
-        revision: Option<Accepted>,
+        revision: Option<DriveRevision>,
         bytes: &[u8],
     ) -> Result<PendingRevision, DriveError> {
         self.prompt_path(id)?;
@@ -523,7 +523,7 @@ impl Drive {
         std::fs::create_dir_all(&directory)?;
         std::fs::File::open(&self.spool)?.sync_all()?;
         let name = match &revision {
-            Some(Accepted {
+            Some(DriveRevision {
                 revision,
                 modified: Some(modified),
             }) => format!(
@@ -532,7 +532,7 @@ impl Drive {
                 polylogue_model::hex(revision.as_bytes()),
                 polylogue_model::hex(modified.as_bytes())
             ),
-            Some(Accepted {
+            Some(DriveRevision {
                 revision,
                 modified: None,
             }) => format!(
@@ -587,7 +587,7 @@ impl Drive {
                 let mut parts = stem.split('-');
                 let file = decode(parts.next()?)?;
                 let revision = match (parts.next(), parts.next()) {
-                    (Some(revision), modified) => Some(Accepted {
+                    (Some(revision), modified) => Some(DriveRevision {
                         revision: decode(revision)?,
                         modified: match modified {
                             Some(modified) => Some(decode(modified)?),
@@ -728,7 +728,7 @@ impl Cursor {
         self.accepted.get(file).map(String::as_str)
     }
 
-    fn accept(&mut self, file: String, accepted: Accepted) {
+    fn accept(&mut self, file: String, accepted: DriveRevision) {
         match accepted.modified {
             Some(modified) => self.modified.insert(file.clone(), modified),
             None => self.modified.remove(&file),
@@ -762,14 +762,14 @@ impl Cursor {
 
 /// A Drive revision of one prompt and its `modifiedTime`, when known.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Accepted {
+struct DriveRevision {
     revision: String,
     modified: Option<String>,
 }
 
 struct PendingRevision {
     file: String,
-    revision: Option<Accepted>,
+    revision: Option<DriveRevision>,
     body: PathBuf,
 }
 

@@ -28,7 +28,7 @@ impl<'a> Compiler<'a> {
     /// enclosing selection ranks by: a query ranks by one.
     pub(super) fn other_query(
         &mut self,
-        bound: &Bound,
+        bound: &QueryBinding,
         at: usize,
         similar: Option<&str>,
     ) -> Result<Program, QueryError> {
@@ -38,7 +38,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Another query's program, its parameters continuing this query's.
-    fn lower_other(&mut self, bound: &Bound) -> Result<Program, QueryError> {
+    fn lower_other(&mut self, bound: &QueryBinding) -> Result<Program, QueryError> {
         if let Some(child) = bound.query.attach.first() {
             return Err(QueryError::Invalid {
                 message: "a query in parentheses gives rows to compare, not attached rows".into(),
@@ -47,7 +47,7 @@ impl<'a> Compiler<'a> {
         }
         let mut inner = self.nested(self.text);
         inner.params = std::mem::take(&mut self.params);
-        let mut program = inner.program(bound, Reading::whole())?;
+        let mut program = inner.program(bound, RowPurpose::whole())?;
         self.params = std::mem::take(&mut program.params);
         Ok(program)
     }
@@ -92,7 +92,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn combined_rows(
         &mut self,
         query: &Query,
-        bound: &Result<Box<Bound>, QueryError>,
+        bound: &Result<Box<QueryBinding>, QueryError>,
         unit: Unit,
         at: usize,
     ) -> Result<Program, QueryError> {
@@ -143,10 +143,10 @@ impl<'a> Compiler<'a> {
     pub(super) fn member_of(
         &mut self,
         field: &str,
-        query: &Bound,
+        query: &QueryBinding,
         scope: &RowContext,
         span: Span,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
         // The filter and its `--why` clause hold the same query: it is
         // lowered once, over the parameters it was given then, and its

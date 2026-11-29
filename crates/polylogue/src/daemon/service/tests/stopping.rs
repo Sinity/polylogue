@@ -376,7 +376,7 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
                 refs.contains(&json!("session:claude-code:claude-new"))
                     && refs.contains(&json!("session:codex:codex-new"))
             }) {
-                let coverage: crate::brief::ArchiveCoverage =
+                let coverage: crate::brief::BriefArchiveScope =
                     serde_json::from_value(brief["coverage"].clone()).unwrap();
                 assert_eq!(coverage.position.index_instance, position.index_instance);
                 assert!(coverage.position.index >= position.index);
@@ -468,7 +468,7 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
     fault::clear();
 }
 
-fn due_derivations(root: &std::path::Path) -> i64 {
+fn pending_summaries(root: &std::path::Path) -> i64 {
     rusqlite::Connection::open(root.join("index/index.db"))
         .unwrap()
         .query_row("SELECT count(*) FROM summary_pending", [], |row| row.get(0))
@@ -495,11 +495,11 @@ fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
         }
     });
     daemon.stop().unwrap();
-    assert_eq!(due_derivations(&root), 1, "the dropped wave stays due");
+    assert_eq!(pending_summaries(&root), 1, "the dropped wave stays due");
 
     let mut resumed = crate::test_daemon::start_runtime(&root, daemon.config.clone()).unwrap();
     let until = Instant::now() + Duration::from_secs(30);
-    while due_derivations(&root) != 0 {
+    while pending_summaries(&root) != 0 {
         assert!(Instant::now() < until, "restart did not derive the session");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -697,7 +697,7 @@ fn status_reports_a_source_walk_and_the_finished_pass() {
     }
     assert_eq!(
         reader
-            .status(&polylogue_engine::reading_contracts())
+            .status(&polylogue_engine::parser_contracts())
             .unwrap()
             .search_pending,
         0

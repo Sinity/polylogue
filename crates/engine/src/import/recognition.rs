@@ -3,7 +3,7 @@
 //! structure, so field order and a long first value do not matter.
 use super::*;
 use polylogue_sources::document::{Head, Shape, read_head, rewind_past_byte_order_mark};
-use polylogue_sources::origin::Alone;
+use polylogue_sources::origin::StandaloneRule;
 
 /// A refusal's structures tried that no single origin declares.
 const BUNDLE: &str = "Polylogue bundle";
@@ -19,7 +19,9 @@ pub(super) fn structures() -> Vec<String> {
             ORIGINS
                 .iter()
                 .filter_map(|origin| match origin.import.alone {
-                    Alone::Structure(name) | Alone::LayoutOrRecordedId(name) => Some(name),
+                    StandaloneRule::Structure(name) | StandaloneRule::LayoutOrRecordedId(name) => {
+                        Some(name)
+                    }
                     _ => None,
                 }),
         )
@@ -57,7 +59,7 @@ pub(super) fn declared(
     // A declared structure wherever it lies; then a tool's file outside its
     // root, by its preserved layout.
     let mut structure = ORIGINS.iter().find(|o| {
-        matches!(o.import.alone, Alone::Structure(_))
+        matches!(o.import.alone, StandaloneRule::Structure(_))
             && o.importable()
             && (o.recognize)(path, &head)
     });
@@ -65,7 +67,9 @@ pub(super) fn declared(
         if structure.is_some() {
             break;
         }
-        if matches!(origin.import.alone, Alone::LayoutOrRecordedId(_)) && origin.importable() {
+        if matches!(origin.import.alone, StandaloneRule::LayoutOrRecordedId(_))
+            && origin.importable()
+        {
             rewind_past_byte_order_mark(file)?;
             if origin.states_its_id(path, &mut std::io::BufReader::new(&mut *file))? {
                 structure = Some(origin);
@@ -77,8 +81,10 @@ pub(super) fn declared(
     // (`.codex/history.jsonl`) names that tool before a bare location match.
     let layout = |rooted: bool| {
         ORIGINS.iter().find(|o| {
-            matches!(o.import.alone, Alone::Layout | Alone::LayoutOrRecordedId(_))
-                && o.importable()
+            matches!(
+                o.import.alone,
+                StandaloneRule::Layout | StandaloneRule::LayoutOrRecordedId(_)
+            ) && o.importable()
                 && o.locations.iter().any(|p| {
                     if rooted {
                         !o.root.default.is_empty()

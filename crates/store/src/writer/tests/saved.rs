@@ -77,7 +77,7 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
     archive
         .writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: batch.clone(),
             scope: None,
             preparation: Some(context()),
@@ -110,7 +110,7 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
     archive
         .writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: save("changed-alpha", "alpha", "messages"),
             scope: None,
             preparation: Some(context()),
@@ -143,7 +143,7 @@ fn invalid_saved_batch_acks_no_objects_and_sends_no_assertions() {
         archive
             .writer
             .archive()
-            .user(crate::writer::UserSubmission {
+            .user(crate::writer::CheckedRequest {
                 request: request(
                     "invalid-batch",
                     UserWrite::Assert {
@@ -184,7 +184,7 @@ fn missing_preparation_context_refuses_new_writes_only() {
     archive
         .writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: original.clone(),
             scope: None,
             preparation: Some(context()),
@@ -216,7 +216,7 @@ fn saved_figure_keeps_its_denominator_as_a_separate_question() {
         archive
             .writer
             .archive()
-            .user(crate::writer::UserSubmission {
+            .user(crate::writer::CheckedRequest {
                 request: missing,
                 scope: None,
                 preparation: Some(context()),
@@ -229,7 +229,7 @@ fn saved_figure_keeps_its_denominator_as_a_separate_question() {
     archive
         .writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: request(
                 "figure",
                 UserWrite::Save(Box::new(polylogue_model::user::Save {
@@ -285,7 +285,7 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
         archive
             .writer
             .archive()
-            .user(crate::writer::UserSubmission {
+            .user(crate::writer::CheckedRequest {
                 request,
                 scope: None,
                 preparation: Some(context()),
@@ -325,7 +325,7 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
         archive
             .writer
             .archive()
-            .user(crate::writer::UserSubmission {
+            .user(crate::writer::CheckedRequest {
                 request,
                 scope: None,
                 preparation: Some(context()),

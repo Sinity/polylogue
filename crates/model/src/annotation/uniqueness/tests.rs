@@ -155,7 +155,7 @@ fn memory_scope_and_setting_target_host_are_part_of_the_slot() {
     );
     let setting = input(
         AnnotationKind::Setting,
-        Some("signal.interrupts_per_hour"),
+        Some("notice.interrupts_per_hour"),
         serde_json::json!({"value":{"type":"interrupt_budget","value":4}}),
         &[],
     );
@@ -170,7 +170,7 @@ fn memory_scope_and_setting_target_host_are_part_of_the_slot() {
     };
     value = values::Value::Setting(Box::new(
         raw.resolve(
-            "signal.interrupts_per_hour",
+            "notice.interrupts_per_hour",
             "first-host",
             crate::settings::SettingMode::Standalone,
         )
@@ -195,7 +195,7 @@ fn memory_scope_and_setting_target_host_are_part_of_the_slot() {
             parts: vec![
                 (
                     "key".into(),
-                    SlotValue::One("signal.interrupts_per_hour".into()),
+                    SlotValue::One("notice.interrupts_per_hour".into()),
                 ),
                 ("machine".into(), SlotValue::One(machine.into())),
             ],

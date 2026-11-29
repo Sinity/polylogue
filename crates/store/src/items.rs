@@ -121,7 +121,7 @@ pub(crate) fn read_entries(
          WHERE i.session_pk = ?1 AND i.position >= ?2 AND i.position < ?3 ORDER BY i.position{order}"
     ))?;
     let mut rows = statement.query(params![session_pk, range.start, range.end])?;
-    let mut run = Run::new(conn, session_pk);
+    let mut run = ItemRun::new(conn, session_pk);
     while run.rows.len() < limit
         && let Some(row) = rows.next()?
     {
@@ -160,7 +160,7 @@ struct KeptRow {
 /// first row: the nearest unit start at or before it in the run, or, for
 /// the entries before the run's first unit start, the one the index holds
 /// before the run.
-struct Run<'c> {
+struct ItemRun<'c> {
     conn: &'c Connection,
     session_pk: i64,
     /// Every unit start the run passed, by place: a message's first row,
@@ -169,7 +169,7 @@ struct Run<'c> {
     rows: Vec<KeptRow>,
 }
 
-impl<'c> Run<'c> {
+impl<'c> ItemRun<'c> {
     fn new(conn: &'c Connection, session_pk: i64) -> Self {
         Self {
             conn,
@@ -445,8 +445,8 @@ impl Reader<'_> {
         let table = table.name();
         let conn = self.conn()?;
         // input pk, input ID, then the record's chain, start and end.
-        type Located = (i64, String, Option<i64>, Option<i64>, Option<i64>);
-        let found: Option<Located> = conn
+        type LocatedRow = (i64, String, Option<i64>, Option<i64>, Option<i64>);
+        let found: Option<LocatedRow> = conn
             .query_row(
                 &format!(
                     "SELECT x.input_pk, i.id, x.source_chain, x.source_start, x.source_start + x.source_length
@@ -780,7 +780,7 @@ impl Reader<'_> {
             let row = rows.next()?.ok_or_else(|| {
                 StoreError::stored_data(format!("transcript call line {seq} is not stored"))
             })?;
-            let mut run = Run::new(conn, session_pk);
+            let mut run = ItemRun::new(conn, session_pk);
             run.visit(row, &|_| true)?;
             drop(rows);
             out.extend(run.finish()?);

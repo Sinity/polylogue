@@ -58,7 +58,7 @@ fn apply(
     let request = invocation.request(user_writes::new_request_id(), write);
     let result = writes
         .archive()
-        .user(polylogue_store::writer::UserSubmission {
+        .user(polylogue_store::writer::CheckedRequest {
             request,
             scope: None,
             preparation: None,
@@ -99,7 +99,9 @@ pub(super) fn chat_then_view(
             })),
             Err(error) => unreadable_request(&error).answer(),
         },
-        Ok(None) => browser_refusal(actions::Refused(polylogue_model::Code::UnknownChatAction)),
+        Ok(None) => browser_refusal(actions::ChatActionRefusal(
+            polylogue_model::Code::UnknownChatAction,
+        )),
         Err(e) => store_error(&e),
     }
 }
@@ -128,7 +130,9 @@ fn import_job_then_view(
                 job: Some(Box::new(import_job::view(&job, invocation.at.unix_ms()))),
             },
         )),
-        Ok(None) => browser_refusal(actions::Refused(polylogue_model::Code::UnknownImportJob)),
+        Ok(None) => browser_refusal(actions::ChatActionRefusal(
+            polylogue_model::Code::UnknownImportJob,
+        )),
         Err(e) => store_error(&e),
     }
 }

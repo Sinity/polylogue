@@ -63,7 +63,7 @@ impl Blobs {
     }
 
     pub fn extent(&self, hash: &hashed_blobs::Hash) -> Result<hashed_blobs::Extent> {
-        let _timing = crate::timing::start_stage(crate::timing::Stage::BlobCatalog);
+        let _timing = crate::timing::start_stage(crate::timing::PassStage::BlobCatalog);
         let mut slot = self
             .connection
             .lock()

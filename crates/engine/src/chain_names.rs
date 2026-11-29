@@ -3,12 +3,12 @@
 //! run, in front of the chain's committed rows when the run continues the
 //! committed reading.
 use polylogue_model::{MessageId, MessageRow, SessionId};
-use polylogue_sources::chain_names::{EarlierRows, Formed};
+use polylogue_sources::chain_names::{ChainNames, EarlierRows};
 use polylogue_store::chain_names::ChainRows;
 
-pub(crate) struct Committed(Option<ChainRows>);
+pub(crate) struct CommittedChainRows(Option<ChainRows>);
 
-pub(crate) type Names = Formed<Committed>;
+pub(crate) type Names = ChainNames<CommittedChainRows>;
 
 /// The names for a run over `chain` of `input` that starts at `start`.
 /// `None` when the run starts past the first byte but the chain's committed
@@ -21,18 +21,18 @@ pub(crate) fn open(
     start: u64,
 ) -> polylogue_store::Result<Option<Names>> {
     if start == 0 {
-        return Ok(Some(Formed::new(Committed(None))));
+        return Ok(Some(ChainNames::new(CommittedChainRows(None))));
     }
     let Some(chain) = chain else {
         return Ok(None);
     };
     Ok(
         ChainRows::open(archive, input, chain, parse_version, start)?
-            .map(|rows| Formed::new(Committed(Some(rows)))),
+            .map(|rows| ChainNames::new(CommittedChainRows(Some(rows)))),
     )
 }
 
-impl EarlierRows for Committed {
+impl EarlierRows for CommittedChainRows {
     type Error = polylogue_store::StoreError;
 
     fn response(
