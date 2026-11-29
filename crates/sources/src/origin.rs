@@ -470,7 +470,8 @@ pub type AdvanceCollector = fn(&CollectorPaths<'_>, &CollectorAcceptance<'_>) ->
 /// Configured directories a collector reads from and writes to.
 pub struct CollectorPaths<'a> {
     pub home: &'a Path,
-    pub archive: &'a Path,
+    /// Polylogue's state directory (`$XDG_STATE_HOME/polylogue`).
+    pub state: &'a Path,
     pub spool: &'a Path,
 }
 

@@ -631,7 +631,7 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
 
 pub(crate) fn run_lines(
     query_id: Option<&polylogue_model::Reference>,
-    read_position: &polylogue_model::ChangePosition,
+    read_position: &polylogue_model::ReadPosition,
     author: &polylogue_model::Author,
     count: Option<u64>,
     exact: Option<bool>,

@@ -2575,7 +2575,6 @@ fn authored_selection_keeps_the_stored_request_and_coverage() {
             outcome: UserOutcome {
                 id: "synthetic.0".into(),
                 repeat: false,
-                pending: false,
             },
             effect: AuthoredEffect {
                 annotations: facts,
@@ -3923,7 +3922,7 @@ fn markdown_escapes_only_heading_markers() {
 
 #[test]
 fn run_card_renders_zero_pending_and_unrecorded_counts_truthfully() {
-    use polylogue_model::{Author, ChangePosition, query_objects::RunOutcome};
+    use polylogue_model::{Author, ReadPosition, query_objects::RunOutcome};
     for (count, exact, outcome, wanted_count, wanted_outcome) in [
         (
             Some(0),
@@ -3955,10 +3954,12 @@ fn run_card_renders_zero_pending_and_unrecorded_counts_truthfully() {
             kind: ItemKind::Card {
                 card: Box::new(Card::Run {
                     query_id: None,
-                    read_position: ChangePosition {
+                    read_position: ReadPosition {
                         index_instance: "synthetic".into(),
                         index: 3,
-                        archive: 7,
+                        inputs: 7,
+                        authored: 2,
+                        queries: 1,
                     },
                     author: Author::Operator,
                     count,
@@ -3973,7 +3974,7 @@ fn run_card_renders_zero_pending_and_unrecorded_counts_truthfully() {
                 format!(
                     concat!(
                         "session:test:session\nsession:test:session · transcript\n\nRun\n",
-                        "Query: not applicable (object read)\nRead position: synthetic:3:7\nAuthor: operator\n",
+                        "Query: not applicable (object read)\nRead position: synthetic:3:7:2:1\nAuthor: operator\n",
                         "{}\n{}\n"
                     ),
                     wanted_count, wanted_outcome
@@ -3984,7 +3985,7 @@ fn run_card_renders_zero_pending_and_unrecorded_counts_truthfully() {
                 format!(
                     concat!(
                         "# session:test:session\nsession:test:session · transcript\n\nRun\n",
-                        "Query: not applicable (object read)\nRead position: synthetic:3:7\nAuthor: operator\n",
+                        "Query: not applicable (object read)\nRead position: synthetic:3:7:2:1\nAuthor: operator\n",
                         "{}\n{}\n"
                     ),
                     wanted_count, wanted_outcome
@@ -3998,7 +3999,7 @@ fn run_card_renders_zero_pending_and_unrecorded_counts_truthfully() {
                         "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
                         "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"run:018f0000-0000-7000-8000-000000000001\">",
                         "<section class=\"read-card\"><p>Run</p><p>Query: not applicable (object read)</p>",
-                        "<p>Read position: synthetic:3:7</p><p>Author: operator</p><p>{}</p><p>{}</p>",
+                        "<p>Read position: synthetic:3:7:2:1</p><p>Author: operator</p><p>{}</p><p>{}</p>",
                         "</section></section></article>"
                     ),
                     wanted_count, wanted_outcome

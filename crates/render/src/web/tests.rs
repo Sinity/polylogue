@@ -1,7 +1,7 @@
 use super::*;
 use command_surface::{FailureKind, JsonSchema, OperationDeclarations, OperationSpec, ToolFamily};
 use polylogue_model::missing::MissingKind;
-use polylogue_model::{ChangePosition, Timestamp, read::*};
+use polylogue_model::{ReadPosition, Timestamp, read::*};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -41,10 +41,12 @@ fn page() -> ReadPage {
             incomplete: Vec::new(),
             query: format!("query:{}", "a".repeat(64)),
             ran_at: Timestamp::from_unix_ms(0).unwrap(),
-            read_position: ChangePosition {
+            read_position: ReadPosition {
                 index_instance: "synthetic".into(),
                 index: 4,
-                archive: 7,
+                inputs: 7,
+                authored: 2,
+                queries: 1,
             },
             missing: vec![Missing::counted(MissingKind::SearchText, 3, false)],
         },

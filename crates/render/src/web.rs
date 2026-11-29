@@ -47,7 +47,9 @@ pub fn read(
         details class="read-position" { summary { "Recorded read position" } dl {
             dt { "Generation" } dd { (&page.snapshot.read_position.index_instance) }
             dt { "Index" } dd { (page.snapshot.read_position.index) }
-            dt { "Archive" } dd { (page.snapshot.read_position.archive) }
+            dt { "Inputs" } dd { (page.snapshot.read_position.inputs) }
+            dt { "Authored" } dd { (page.snapshot.read_position.authored) }
+            dt { "Queries" } dd { (page.snapshot.read_position.queries) }
             dt { "Ran at" } dd { (page.snapshot.ran_at) }
             dt { "Up to date" } dd { (!polylogue_model::missing::degrades(&page.snapshot.missing)) }
         } }

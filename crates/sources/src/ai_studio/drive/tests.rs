@@ -501,7 +501,7 @@ fn a_token_beside_the_archive_does_not_authorize_the_collector_or_advance_pendin
     .body;
     let paths = crate::origin::CollectorPaths {
         home: dir.path(),
-        archive: &archive,
+        state: &state,
         spool: &spool,
     };
     let messages = (COLLECTOR.sync)(&paths, &std::sync::atomic::AtomicBool::new(false));
@@ -529,7 +529,7 @@ fn invalid_present_credentials_are_reported_instead_of_treated_as_unauthorized()
     assert!(!needs_authorization(&state));
     let paths = crate::origin::CollectorPaths {
         home: dir.path(),
-        archive: dir.path(),
+        state: &state,
         spool: &spool,
     };
     let errors = (COLLECTOR.sync)(&paths, &std::sync::atomic::AtomicBool::new(false));

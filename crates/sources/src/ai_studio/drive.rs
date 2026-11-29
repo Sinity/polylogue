@@ -35,11 +35,6 @@ pub fn needs_authorization(state: &Path) -> bool {
     std::fs::symlink_metadata(token_path(state))
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
-/// The state directory of the origin's spool (`<state>/drive/ai-studio`,
-/// [`super::LOCATIONS`]).
-fn state_of(spool: &Path) -> &Path {
-    spool.parent().and_then(Path::parent).unwrap_or(spool)
-}
 pub const SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 const FOLDER: &str = "Google AI Studio";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
@@ -812,7 +807,7 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), DriveError> {
 pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
     background: false,
     advance: Some(|paths, accepted| {
-        let state = state_of(paths.spool);
+        let state = paths.state;
         if !token_path(state).is_file() {
             return Ok(());
         }
@@ -825,7 +820,7 @@ pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
         .map_err(|e| e.to_string())
     }),
     sync: |paths, _stop| {
-        let state = state_of(paths.spool);
+        let state = paths.state;
         if needs_authorization(state) {
             return Vec::new();
         }
