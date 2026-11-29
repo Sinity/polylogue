@@ -3,6 +3,7 @@ mod answers;
 mod start;
 mod state;
 mod status;
+pub(crate) mod time_left;
 mod wait;
 
 use crate::daemon::Failure;

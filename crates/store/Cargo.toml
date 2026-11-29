@@ -11,6 +11,7 @@ crossbeam-channel.workspace = true
 query-language.workspace = true
 schemars.workspace = true
 libc.workspace = true
+rustix.workspace = true
 polylogue-model.workspace = true
 polylogue-query.workspace = true
 # Side-file kinds and their sessions, from each origin's path rules (writer/capture.rs).

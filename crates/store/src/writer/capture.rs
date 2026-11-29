@@ -3,8 +3,11 @@
 //! revision, extent and observation rows commit in the archive
 //! ([`crate::archive::writer`]), and only then are their parsed rows handed
 //! to the index writer, as parses of stored bytes. The first two steps run
-//! on the calling thread; puts waiting together share one sync and groups
-//! waiting together share one archive commit.
+//! on the capture thread: a group handed over returns at once, and the
+//! groups waiting together, up to [`CAPTURE_BYTES`] of new bytes, share one
+//! segment sync and one archive commit. An atomic group is stored alone; a
+//! merged group that fails is stored again group by group, so one bad group
+//! costs only itself.
 use super::*;
 use crate::archive::writer::agreement::Agreement;
 use crate::archive::writer::{Group, Outcome};
@@ -168,14 +171,183 @@ impl WriterSender {
         }
         let atomic = is_atomic_capture_group(&group);
         let replay = group.iter().all(|item| caught_up_input(&item.batch));
-        let stored = match self.store_rows(&mut group, atomic) {
-            Ok(stored) => stored,
-            Err(StoreError::WriterGone) => return Err(StoreError::WriterGone),
-            Err(error) => {
-                let _ = reply.send(errors(group.len(), error));
-                return Ok(wait);
+        self.0.capture.hand(CaptureJob {
+            group,
+            atomic,
+            replay,
+            reply,
+        })?;
+        Ok(wait)
+    }
+}
+
+/// A group handed to the capture thread, with who waits for it.
+pub(super) struct CaptureJob {
+    group: Vec<PreparedBatch>,
+    atomic: bool,
+    replay: bool,
+    reply: SyncSender<Vec<Result<Committed>>>,
+}
+
+impl CaptureJob {
+    /// The decoded size of the bytes the group puts.
+    fn new_bytes(&self) -> u64 {
+        self.group
+            .iter()
+            .flat_map(|item| &item.files)
+            .map(PreparedBytes::len)
+            .sum()
+    }
+}
+
+/// New bytes of the groups one capture commit takes together at most.
+pub(super) const CAPTURE_BYTES: u64 = 64 << 20;
+
+/// The capture thread's queue and how many groups it still holds.
+#[derive(Default)]
+pub(super) struct CaptureQueue {
+    sender: Mutex<Option<std::sync::mpsc::Sender<CaptureJob>>>,
+    held: Mutex<usize>,
+    handed_on: std::sync::Condvar,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl CaptureQueue {
+    pub(super) fn start(queue: &WriterQueue) -> Result<()> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        *queue.capture.sender.locked() = Some(sender);
+        let writer = WriterSender(queue.clone());
+        let thread = polylogue_model::spawn_named("polylogue-capture", move || {
+            writer.capture_loop(&receiver);
+        })?;
+        *queue.capture.thread.locked() = Some(thread);
+        Ok(())
+    }
+
+    fn hand(&self, job: CaptureJob) -> Result<()> {
+        let sender = self.sender.locked();
+        let sender = sender.as_ref().ok_or(StoreError::WriterGone)?;
+        *self.held.locked() += 1;
+        sender.send(job).map_err(|failed| {
+            *self.held.locked() -= 1;
+            drop(failed);
+            StoreError::WriterGone
+        })
+    }
+
+    fn done(&self, count: usize) {
+        let mut held = self.held.locked();
+        *held -= count;
+        if *held == 0 {
+            self.handed_on.notify_all();
+        }
+    }
+
+    /// Waits until every group handed over so far has gone on to the index
+    /// writer (or failed).
+    pub(super) fn wait_handed_on(&self) {
+        let mut held = self.held.locked();
+        while *held > 0 {
+            held = polylogue_model::unpoisoned(self.handed_on.wait(held));
+        }
+    }
+
+    /// Ends the thread after the groups it holds; later groups are refused.
+    pub(super) fn stop(&self) {
+        drop(self.sender.locked().take());
+        if let Some(thread) = self.thread.locked().take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl WriterSender {
+    fn capture_loop(&self, receiver: &std::sync::mpsc::Receiver<CaptureJob>) {
+        let mut next = None;
+        loop {
+            let first = match next.take() {
+                Some(job) => job,
+                None => match receiver.recv() {
+                    Ok(job) => job,
+                    Err(_) => return,
+                },
+            };
+            let mut jobs = vec![first];
+            if !jobs[0].atomic {
+                let mut bytes = jobs[0].new_bytes();
+                // Every group waiting now, never waiting for more.
+                while bytes < CAPTURE_BYTES {
+                    match receiver.try_recv() {
+                        Ok(job) if !job.atomic => {
+                            bytes += job.new_bytes();
+                            jobs.push(job);
+                        }
+                        Ok(job) => {
+                            next = Some(job);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
-        };
+            let count = jobs.len();
+            self.store_jobs(jobs);
+            self.0.capture.done(count);
+        }
+    }
+
+    /// Stores the groups together, then hands each one's parsed rows on. A
+    /// failure of the groups together stores each again on its own.
+    fn store_jobs(&self, mut jobs: Vec<CaptureJob>) {
+        if jobs.len() == 1 {
+            let job = jobs.pop().expect("one job");
+            self.store_job(job);
+            return;
+        }
+        let mut merged: Vec<PreparedBatch> = jobs
+            .iter()
+            .flat_map(|job| job.group.iter())
+            .map(|item| PreparedBatch {
+                batch: item.batch.archive_rows(),
+                files: item.files.clone(),
+            })
+            .collect();
+        match self.store_rows(&mut merged, false) {
+            Ok(stored) => {
+                let mut stored = stored.into_iter();
+                for job in jobs {
+                    let stored: Vec<StoredInput> = stored.by_ref().take(job.group.len()).collect();
+                    self.hand_on(job, stored);
+                }
+            }
+            Err(_) => {
+                for job in jobs {
+                    self.store_job(job);
+                }
+            }
+        }
+    }
+
+    fn store_job(&self, mut job: CaptureJob) {
+        match self.store_rows(&mut job.group, job.atomic) {
+            Ok(stored) => self.hand_on(job, stored),
+            // A writer that is gone drops the reply: the caller is told the
+            // writer is gone, not that its group failed.
+            Err(StoreError::WriterGone) => {}
+            Err(error) => {
+                let _ = job.reply.send(errors(job.group.len(), error));
+            }
+        }
+    }
+
+    /// Hands a stored group's parsed rows to the index writer.
+    fn hand_on(&self, job: CaptureJob, stored: Vec<StoredInput>) {
+        let CaptureJob {
+            group,
+            atomic,
+            replay,
+            reply,
+        } = job;
         let mut parsed = Vec::new();
         let mut positions = Vec::new();
         for (position, (item, stored)) in group.into_iter().zip(&stored).enumerate() {
@@ -188,19 +360,17 @@ impl WriterSender {
         // A group without parsed rows is answered once the index has taken
         // in what its commit changed (the progress of the chains it stored),
         // as one with parsed rows is once they commit.
-        self.0
-            .send(IndexWriterMessage::Batch(ParsedGroup {
-                batches: parsed,
-                atomic,
-                replay,
-                reply: Reply::Stored {
-                    stored,
-                    positions,
-                    reply,
-                },
-            }))
-            .map_err(|_| StoreError::WriterGone)?;
-        Ok(wait)
+        // A writer gone drops the reply: its receiver reports it gone.
+        let _ = self.0.send(IndexWriterMessage::Batch(ParsedGroup {
+            batches: parsed,
+            atomic,
+            replay,
+            reply: Reply::Stored {
+                stored,
+                positions,
+                reply,
+            },
+        }));
     }
 
     /// Puts the group's files and commits its archive rows.
