@@ -1002,7 +1002,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
-            alone: StandaloneRule::No,
+            alone: StandaloneRule::Structure("Aider chat histories"),
             member: Some(Member {
                 package: Package::AiderPair,
                 is: |_, name, _| name == crate::aider::HISTORY || name == crate::aider::COMPANION,

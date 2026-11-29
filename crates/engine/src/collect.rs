@@ -305,11 +305,14 @@ pub(crate) fn database_path(config: &Config, path: &Path) -> Option<PathBuf> {
         .filter(|o| o.capture.is_row_dump())
         .find_map(|origin| {
             let relative = db.strip_prefix(config.root(origin.root)).ok()?;
-            origin
-                .locations
-                .iter()
-                .any(|pattern| ends_in(relative, pattern))
-                .then(|| db.clone())
+            // The origin's other files at its locations (Hermes' JSON
+            // trajectories beside its database) are no database.
+            (origin.is_row_dump(&db)
+                && origin
+                    .locations
+                    .iter()
+                    .any(|pattern| ends_in(relative, pattern)))
+            .then(|| db.clone())
         })
 }
 

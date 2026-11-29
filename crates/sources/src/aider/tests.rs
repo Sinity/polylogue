@@ -87,3 +87,23 @@ fn aider_ids_come_from_content() {
     assert_ne!(second[4], second[2]);
     assert!(second[3].ends_with("-1") && second[1].ends_with("-0"));
 }
+/// Either file of the pair is recognized on its own, as an import of the
+/// two files by name hands them over one at a time.
+#[test]
+fn each_history_file_is_recognized_on_its_own() {
+    let recognized = |name: &str, head: &[u8]| {
+        recognize(
+            &Path::new("/home/op/notes").join(name),
+            &crate::document::Head::new(head),
+        )
+    };
+    assert!(recognized(HISTORY, b"TO LLM 2026-01-01T10:00:00\n"));
+    assert!(recognized(
+        COMPANION,
+        b"\n# aider chat started at 2026-01-01"
+    ));
+    assert!(recognized(COMPANION, b"# aider chat started at 2026-01-01"));
+    assert!(!recognized(HISTORY, b"# aider chat started"));
+    assert!(!recognized(COMPANION, b"# notes"));
+    assert!(!recognized("history.md", b"# aider chat started"));
+}

@@ -17,9 +17,19 @@ pub const ORIGIN: &str = "aider";
 pub const HISTORY: &str = ".aider.llm.history";
 pub const COMPANION: &str = ".aider.chat.history.md";
 
+/// The LLM log by its name and first request line, the companion Markdown
+/// by its name and the line Aider starts every chat with; either is read on
+/// its own, since the log names its session by its first request.
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
     let head = head.bytes;
-    path.file_name().is_some_and(|name| name == HISTORY) && head.starts_with(b"TO LLM ")
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(HISTORY) => head.starts_with(b"TO LLM "),
+        Some(COMPANION) => head
+            .strip_prefix(b"\n")
+            .unwrap_or(head)
+            .starts_with(b"# aider chat started"),
+        _ => false,
+    }
 }
 pub fn open(path: &Path) -> Option<Parse> {
     match path.file_name()?.to_str()? {

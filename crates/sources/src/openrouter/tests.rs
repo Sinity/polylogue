@@ -221,3 +221,70 @@ fn the_message_map_is_declared_as_the_object_it_is() {
         "{shape:?}"
     );
 }
+
+/// A newer room export lists each message's parts as items held in the
+/// room's `items` map: their text and reasoning are the message's blocks,
+/// in the listed order, and every declared item field is accounted.
+#[test]
+fn listed_items_are_the_message_text_and_reasoning() {
+    let bytes = serde_json::to_vec(&json!({
+        "version": "orpg.3.0", "title": "Nix help",
+        "characters": {"char-1": {"id": "char-1", "model": "openrouter/horizon-beta"}},
+        "messages": {
+            "msg-1-aaa": {"id": "msg-1-aaa", "type": "user", "characterId": "USER",
+                          "contentType": "text", "context": "main-chat",
+                          "createdAt": "2026-11-21T10:00:00.000Z", "updatedAt": "2026-11-21T10:00:00.000Z",
+                          "isRetrying": false, "isEdited": false, "isCollapsed": false,
+                          "items": [{"id": "item-1", "type": "message"}]},
+            "msg-2-bbb": {"id": "msg-2-bbb", "type": "assistant", "characterId": "char-1",
+                          "contentType": "text", "context": "main-chat",
+                          "createdAt": "2026-11-21T10:01:00.000Z", "updatedAt": "2026-11-21T10:01:00.000Z",
+                          "isRetrying": false, "isEdited": false, "isCollapsed": false,
+                          "isGenerating": false,
+                          "items": [{"id": "item-2", "type": "reasoning"},
+                                    {"id": "item-3", "type": "message"}]}
+        },
+        "items": {
+            "item-1": {"id": "item-1", "messageId": "msg-1-aaa",
+                       "data": {"type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": "Pin nixpkgs?"}]}},
+            "item-2": {"id": "item-2", "messageId": "msg-2-bbb",
+                       "data": {"type": "reasoning", "id": "rs_1", "status": "completed", "summary": [],
+                                "content": [{"type": "reasoning_text", "text": "a lock file pins it"}]}},
+            "item-3": {"id": "item-3", "messageId": "msg-2-bbb",
+                       "data": {"type": "message", "role": "assistant", "id": "msg_1", "status": "completed",
+                                "content": [{"type": "output_text", "text": "Use flakes.",
+                                             "annotations": [], "logprobs": []}]}}
+        },
+        "artifacts": {}, "artifactFiles": {}, "artifactVersions": {}, "artifactFileContents": {}
+    }))
+    .unwrap();
+    let step = parse(&bytes);
+    assert_eq!(step.output.sessions.len(), 1);
+    assert_eq!(step.output.sessions[0].id.native().as_str(), "msg-1-aaa");
+    let [user, reply] = &step.output.messages[..] else {
+        panic!("{:?}", step.output.messages);
+    };
+    assert_eq!(user.message.text(), "Pin nixpkgs?");
+    assert!(matches!(
+        &reply.message.blocks[..],
+        [Block::Thinking { text: Some(thinking), .. }, Block::Text { text }]
+            if thinking == "a lock file pins it" && text == "Use flakes."
+    ));
+    // Only the fields declared excluded are reported unread under `items`.
+    let excluded = [
+        "messageId",
+        "data.role",
+        "data.id",
+        "data.status",
+        "data.summary",
+        "annotations",
+        "logprobs",
+    ];
+    for path in step.counts.unread_fields.keys() {
+        assert!(
+            !path.contains("items") || excluded.iter().any(|field| path.ends_with(field)),
+            "{path} is read but reported unread"
+        );
+    }
+}

@@ -145,6 +145,19 @@ fn database_sidecars_name_the_database_for_its_capture_scheduler() {
         database_path(&config, &home.path().join(".codex/sessions/rollout.jsonl")),
         None
     );
+    // Hermes declares its JSON trajectories and observer files at the same
+    // origin as its databases; they are no database.
+    let hermes = home.path().join(".hermes");
+    assert_eq!(
+        database_path(&config, &hermes.join("verification_evidence.db-wal")),
+        Some(hermes.join("verification_evidence.db"))
+    );
+    for file in [
+        "observability/nemo-relay/atif/run.json",
+        "observability/nemo-relay/atof/run.jsonl",
+    ] {
+        assert_eq!(database_path(&config, &hermes.join(file)), None, "{file}");
+    }
 }
 
 fn config(home: &Path) -> Config {

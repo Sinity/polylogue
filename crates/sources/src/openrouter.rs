@@ -4,6 +4,9 @@
 //!
 //! The export has no conversation ID. Its first message in declared order
 //! names the session. Matching message IDs unite repeated room exports.
+//!
+//! Newer exports keep a message's text and reasoning out of the message: it
+//! lists item IDs, and the room's `items` map holds each item's parts.
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
@@ -55,6 +58,9 @@ pub struct OpenRouter {
     metadata: Option<Json>,
     session: Option<polylogue_model::SessionId>,
     characters: Json,
+    /// The room's message parts by item ID, in exports that keep a message's
+    /// text and reasoning as items it lists (`items`) rather than inline.
+    items: Json,
 }
 
 static DOCUMENT_FIELDS: Fields = Fields::new(
@@ -81,9 +87,44 @@ static DOCUMENT_FIELDS: Fields = Fields::new(
             "artifactFileContents",
             Rule::Kept("artifact panes, kept as an event"),
         ),
+        // Message parts by item ID; each message lists its own.
+        ("items", Rule::Read(T::Object)),
+        ("items.*.id", Rule::Read(T::String)),
+        (
+            "items.*.messageId",
+            Rule::Excluded("the message listing the item names it"),
+        ),
+        ("items.*.data.type", Rule::Read(T::String)),
+        (
+            "items.*.data.role",
+            Rule::Excluded("the message's type gives the role"),
+        ),
+        (
+            "items.*.data.id",
+            Rule::Excluded("the provider's response item ID"),
+        ),
+        (
+            "items.*.data.status",
+            Rule::Excluded("the generation's state in the page"),
+        ),
+        (
+            "items.*.data.summary",
+            Rule::Excluded("a reasoning summary, empty where the reasoning text is given"),
+        ),
+        ("items.*.data.content[].type", Rule::Read(T::String)),
+        ("items.*.data.content[].text", Rule::Read(T::String)),
+        ("items.*.data.content[].refusal", Rule::Read(T::String)),
+        (
+            "items.*.data.content[].annotations",
+            Rule::Excluded("output annotations, not read yet"),
+        ),
+        (
+            "items.*.data.content[].logprobs",
+            Rule::Excluded("token log probabilities, not read"),
+        ),
     ],
 )
-.shape(&["characters"], &[]);
+.shape(&["characters", "items"], &[]);
 
 static MESSAGE_FIELDS: Fields = Fields::new(
     "message",
@@ -93,6 +134,9 @@ static MESSAGE_FIELDS: Fields = Fields::new(
         ("id", Rule::Read(T::String)),
         ("type", Rule::Read(T::String)),
         ("content", Rule::Read(T::StringOrArray)),
+        ("items", Rule::Read(T::Array)),
+        ("items[].id", Rule::Read(T::String)),
+        ("items[].type", Rule::Read(T::String)),
         ("contentType", Rule::Read(T::String)),
         ("characterId", Rule::Read(T::String)),
         ("parentMessageId", Rule::Read(T::String)),
@@ -199,7 +243,7 @@ impl ExportParser for OpenRouter {
             .unwrap_or("?")
             .to_owned();
         sink.records.fields(&kind, m, &MESSAGE_FIELDS);
-        match message(sid, m, &self.characters, sink) {
+        match message(sid, m, &self.characters, &self.items, sink) {
             Ok(message) => {
                 sink.push_message(polylogue_model::IdKind::Native, message);
                 sink.records.record(&kind, &RecordOutcome::Used);
@@ -237,6 +281,7 @@ impl OpenRouter {
         sink.records.record("room", &RecordOutcome::Used);
 
         self.characters = doc.get("characters").cloned().unwrap_or(Json::Null);
+        self.items = doc.get("items").cloned().unwrap_or(Json::Null);
         sink.out.events.push({
             let (at, time_accuracy) = crate::time::parts(None);
             Event {
@@ -332,10 +377,48 @@ fn room_order(at: Option<polylogue_model::Timestamp>, id: Option<&str>, key: &st
     order
 }
 
+/// The blocks of the items a message lists: its text parts (a refusal is
+/// the reply's text) and its reasoning, in the listed order.
+fn item_blocks(m: &Json, items: &Json) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    for listed in m.array("items").into_iter().flatten() {
+        let Some(data) = listed
+            .str("id")
+            .and_then(|id| items.get(id))
+            .and_then(|item| item.get("data"))
+        else {
+            continue;
+        };
+        for part in data.array("content").into_iter().flatten() {
+            let text = match part.str("type") {
+                Some("input_text" | "output_text" | "reasoning_text") => part.str("text"),
+                Some("refusal") => part.str("refusal"),
+                _ => None,
+            };
+            let Some(text) = text.filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            blocks.push(if data.str("type") == Some("reasoning") {
+                Block::Thinking {
+                    text: Some(text.to_owned()),
+                    signature: None,
+                    redacted: false,
+                }
+            } else {
+                Block::Text {
+                    text: text.to_owned(),
+                }
+            });
+        }
+    }
+    blocks
+}
+
 fn message(
     sid: &polylogue_model::SessionId,
     m: &Json,
     characters: &Json,
+    items: &Json,
     sink: &mut Sink<'_>,
 ) -> Result<Message, RecordOutcome> {
     let role = match m.str("type").filter(|s| !s.is_empty()) {
@@ -363,7 +446,7 @@ fn message(
     } else {
         AttachmentDirection::Output
     };
-    let mut blocks = Vec::new();
+    let mut blocks = item_blocks(m, items);
     if let Some(text) = text_of(m.get("content")) {
         blocks.push(Block::Text { text });
     }
