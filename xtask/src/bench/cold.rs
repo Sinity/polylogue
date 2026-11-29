@@ -752,13 +752,16 @@ pub fn search_word(title: &str) -> Option<String> {
         .map(str::to_lowercase)
 }
 
+/// One timed read: its kind, its seconds and its exit code.
+type ReadTiming = (&'static str, f64, Option<i32>);
+
 /// Reads at a fixed rate: a listing, a read of its first session, a search
 /// for a word from that session's title, in turn.
 fn read_load(
     client: Client,
     per_minute: u32,
     stop: Arc<AtomicBool>,
-    timings: Arc<Mutex<Vec<(&'static str, f64, Option<i32>)>>>,
+    timings: Arc<Mutex<Vec<ReadTiming>>>,
 ) {
     let interval = Duration::from_secs_f64(60.0 / f64::from(per_minute));
     let mut session: Option<(String, Option<String>)> = None;
@@ -795,11 +798,9 @@ fn read_load(
                     .as_ref()
                     .and_then(daemon::rows)
                     .and_then(|rows| rows.first())
+                    && let Some(id) = row["id"].as_str()
                 {
-                    if let Some(id) = row["id"].as_str() {
-                        session =
-                            Some((id.to_owned(), row["title"].as_str().and_then(search_word)));
-                    }
+                    session = Some((id.to_owned(), row["title"].as_str().and_then(search_word)));
                 }
                 ("list", reply)
             }
@@ -816,7 +817,7 @@ fn read_load(
 }
 
 /// Read latency figures by class: p50, p95 and largest.
-pub fn read_figures(figures: &mut Figures, timings: &[(&'static str, f64, Option<i32>)]) -> Value {
+pub fn read_figures(figures: &mut Figures, timings: &[ReadTiming]) -> Value {
     let mut by_class: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     let mut failed: BTreeMap<&str, usize> = BTreeMap::new();
     for (class, seconds, code) in timings {
@@ -975,11 +976,7 @@ pub fn run(
             });
             regain = None;
         }
-        if pending
-            .front()
-            .is_some_and(|at| at.reached(seconds, &status, sample.bytes))
-        {
-            let at = pending.pop_front().expect("a pending stop");
+        if let Some(at) = pending.pop_front_if(|at| at.reached(seconds, &status, sample.bytes)) {
             signal(pid, libc::SIGKILL);
             unit.wait_exited(Duration::from_secs(60));
             unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());

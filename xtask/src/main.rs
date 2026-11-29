@@ -91,7 +91,7 @@ enum Cli {
     PruneBuild,
     /// Representative measurements of the shipped binary: population
     /// inventory, nested samples, workloads, paired comparison, profiles.
-    Bench(bench::Bench),
+    Bench(Box<bench::Bench>),
     /// Build against a local checkout of polylogue-sinex-common instead of
     /// the commit Cargo.lock pins.
     LinkCommon {
@@ -464,7 +464,7 @@ fn main() -> ExitCode {
             })
         }),
         Cli::Run(options) => exit_code(development::execute(options)),
-        Cli::Bench(command) => bench::execute(command),
+        Cli::Bench(command) => bench::execute(*command),
         Cli::LinkCommon { checkout } => exit_code(common_link::link(checkout)),
         Cli::UnlinkCommon => exit_code(common_link::unlink()),
         Cli::ExtensionProviders => exit_code(extension_providers()),
