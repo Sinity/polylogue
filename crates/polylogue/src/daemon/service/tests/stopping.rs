@@ -236,9 +236,9 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
             .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
             .unwrap();
     };
-    let claude = |name: &str, modified, text: &str| {
+    let claude = |name: &str, session: &str, modified, text: &str| {
         let mut record: serde_json::Value =
-            serde_json::from_str(&polylogue_testkit::claude_user(name, name, text)).unwrap();
+            serde_json::from_str(&polylogue_testkit::claude_user(name, session, text)).unwrap();
         record["cwd"] = json!(cwd);
         write_at(
             &project.join(format!("{name}.jsonl")),
@@ -250,7 +250,7 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
         ("claude-new", 4, "recent needle".to_owned()),
         ("claude-old", 3, "older text ".repeat(512)),
     ] {
-        claude(name, modified, &text);
+        claude(name, name, modified, &text);
     }
     for (name, modified) in [("gemini-new", 2), ("gemini-old", 1)] {
         let file = format!(
@@ -269,7 +269,10 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
         let message = json!({"type":"response_item","payload":{
             "type":"message","role":"user","content":[{"type":"input_text","text":"rollout text"}]
         }});
-        let metadata = json!({"type":"session_meta","payload":{"id":name,"cwd":cwd}});
+        let mut metadata = json!({"type":"session_meta","payload":{"id":name,"cwd":cwd}});
+        if name == "codex-new" {
+            metadata["payload"]["forked_from_id"] = json!("codex-old");
+        }
         let bytes = format!("{metadata}\n{message}\n");
         let packed = zstd::stream::encode_all(bytes.as_bytes(), 1).unwrap();
         write_at(
@@ -306,6 +309,14 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
         let id = SessionId::parse(id).unwrap();
         assert_eq!(reader.messages(&id, false).unwrap().len(), shown, "{id}");
     }
+    let codex_new = SessionId::parse("codex:codex-new").unwrap();
+    assert!(
+        reader
+            .lineage_root(&codex_new)
+            .unwrap()
+            .unwrap()
+            .root_pending
+    );
     let position = reader.change_position().unwrap();
     drop(reader);
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -367,9 +378,11 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
         std::thread::yield_now();
     }
 
-    claude("claude-late", 5, "late recent needle");
+    claude("claude-late", "claude-new", 5, "late recent needle");
     fault::release();
     let deadline = Instant::now() + Duration::from_secs(30);
+    let claude_new = SessionId::parse("claude-code:claude-new").unwrap();
+    let codex_old = SessionId::parse("codex:codex-old").unwrap();
     loop {
         let reader = runtime.daemon.reads.reader().unwrap();
         assert_eq!(
@@ -377,7 +390,6 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
             position.index_instance
         );
         if [
-            "claude-code:claude-late",
             "claude-code:claude-old",
             "gemini-cli:gemini-old",
             "codex:codex-old",
@@ -388,7 +400,16 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
                 .messages(&SessionId::parse(id).unwrap(), false)
                 .unwrap()
                 .is_empty()
-        }) {
+        }) && reader
+            .messages(&claude_new, false)
+            .unwrap()
+            .iter()
+            .any(|message| message.text() == "late recent needle")
+        {
+            assert_eq!(reader.messages(&claude_new, false).unwrap().len(), 2);
+            let lineage = reader.lineage_root(&codex_new).unwrap().unwrap();
+            assert_eq!(lineage.root.as_ref(), Some(&codex_old));
+            assert!(!lineage.root_pending);
             break;
         }
         assert!(

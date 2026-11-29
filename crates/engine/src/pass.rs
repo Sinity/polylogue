@@ -2316,6 +2316,8 @@ impl Engine {
         }
         let mut pooled = Vec::new();
         let mut replacements = Vec::new();
+        let mut summarized_origins =
+            (recent_first && self.recent_replay_pending).then(HashSet::new);
         let mut plans: std::collections::VecDeque<Plan> = plans.into();
         while let Some(plan) = plans.pop_front() {
             if self.archive.stop().is_cancelled() || self.poll_request() {
@@ -2375,16 +2377,24 @@ impl Engine {
                     &later,
                     pass,
                     recent_first,
+                    &mut summarized_origins,
                 )?;
                 if self.yielding() {
                     return Ok(());
                 }
-                self.read_export(plan, parser, pass)?;
+                self.read_export(plan, parser, pass, &mut summarized_origins)?;
             } else {
                 pooled.push(plan);
             }
         }
-        self.execute_pool(pooled, replacements, &[], pass)?;
+        self.execute_pool_with_captures(
+            pooled,
+            replacements,
+            &[],
+            pass,
+            false,
+            &mut summarized_origins,
+        )?;
         if self.archive.stop().is_cancelled() {
             return Err(EngineError::Stopped);
         }
@@ -2398,6 +2408,7 @@ impl Engine {
         mut plan: Plan,
         mut parser: Box<dyn ExportParser>,
         pass: &mut Pass,
+        summarized_origins: &mut Option<HashSet<&'static str>>,
     ) -> Result<(), EngineError> {
         let _doing = activity::doing_on("reading an export", plan.path.display().to_string());
         if !self.load_stored(&mut plan)? {
@@ -2406,7 +2417,7 @@ impl Engine {
         let result = polylogue_model::caught(|| self.execute_export(&mut plan, &mut *parser, pass))
             .unwrap_or_else(|panic| Err(polylogue_model::ChainFailure::from(panic).into()));
         match result {
-            Ok(()) => {}
+            Ok(()) => self.summarize_first_capture(summarized_origins, plan.origin.name)?,
             // A stop is no failure of the export: its committed
             // deliveries stay and the next parse continues after them.
             Err(EngineError::Stopped) => return Err(EngineError::Stopped),
@@ -2417,6 +2428,22 @@ impl Engine {
             Err(error) => self.chain_failed(&mut plan, "parse", error, pass),
         }
         self.finish_plan(plan);
+        Ok(())
+    }
+
+    /// Let the first committed reading of each discovered origin advance
+    /// listings and directory context while the remaining files are read.
+    fn summarize_first_capture(
+        &self,
+        summarized_origins: &mut Option<HashSet<&'static str>>,
+        origin: &'static str,
+    ) -> Result<(), EngineError> {
+        if summarized_origins
+            .as_mut()
+            .is_some_and(|origins| origins.insert(origin))
+        {
+            self.writer.derive_committed_summaries()?;
+        }
         Ok(())
     }
 
@@ -2431,7 +2458,7 @@ impl Engine {
         later: &[&Path],
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
-        self.execute_pool_with_captures(plans, chains, later, pass, false)
+        self.execute_pool_with_captures(plans, chains, later, pass, false, &mut None)
     }
 
     fn execute_pool_with_captures(
@@ -2441,6 +2468,7 @@ impl Engine {
         later: &[&Path],
         pass: &mut Pass,
         early_export: bool,
+        summarized_origins: &mut Option<HashSet<&'static str>>,
     ) -> Result<(), EngineError> {
         if plans.is_empty() && chains.is_empty() && self.rollout_captures.is_empty() {
             return Ok(());
@@ -2769,7 +2797,12 @@ impl Engine {
                     pool::Finished::Chain(done) => {
                         active_chains.remove(&done.id);
                         pass.bytes_read += done.bytes_read;
+                        let committed = matches!(&done.written, Ok(Some(_)));
+                        let origin = done.plan.origin.name;
                         self.finish_chain(done.plan, done.written, pass);
+                        if committed {
+                            self.summarize_first_capture(summarized_origins, origin)?;
+                        }
                         continue;
                     }
                     pool::Finished::Captured(captured) => {
@@ -2852,6 +2885,8 @@ impl Engine {
                     None => {}
                 }
                 let parsed = has_reading(plan.origin);
+                let committed = parsed && d.error.is_none() && d.parsed_upto > plan.parse_pos;
+                let origin = plan.origin.name;
                 if parsed {
                     self.archive
                         .advance_build_bytes(d.parsed_upto.saturating_sub(plan.parse_pos));
@@ -2862,6 +2897,9 @@ impl Engine {
                 } else {
                     // The next part of the same input keeps its place.
                     waiting.push_front(plan);
+                }
+                if committed {
+                    self.summarize_first_capture(summarized_origins, origin)?;
                 }
             }
             drop(pool);
@@ -2880,7 +2918,7 @@ impl Engine {
                 if self.archive.stop().is_cancelled() || self.yielding() {
                     break;
                 }
-                self.read_export(plan, parser, pass)?;
+                self.read_export(plan, parser, pass, summarized_origins)?;
             }
             Ok(())
         })();

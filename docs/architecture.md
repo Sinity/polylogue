@@ -382,7 +382,9 @@ times, with file modification times as a fallback. An origin with no
 known time still gets a turn. This priority is
 about observed inputs and does not claim that a date range of sessions is
 complete. The daemon starts deriving the recent readings before its
-ordinary traversal catches up the remaining chains. A date-filtered
+ordinary traversal catches up the remaining chains. The first committed
+reading from each origin's newly discovered files also queues summaries
+while discovery's remaining files are being parsed. A date-filtered
 listing can include those readings once their own activity times commit.
 A restart resumes at the committed parser positions. A daemon with a
 usable index can keep serving it during a private bulk rebuild.
