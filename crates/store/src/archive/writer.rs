@@ -76,6 +76,23 @@ pub struct Position {
 }
 
 impl Position {
+    /// Whether an index at `self` shows every commit of `other` it takes
+    /// in: inputs.db's and authored.db's (it never takes in queries.db).
+    /// The derived order compares the parts one after another, which is
+    /// not this.
+    pub fn index_covers(&self, other: &Self) -> bool {
+        self.inputs >= other.inputs && self.authored >= other.authored
+    }
+
+    /// The later commit of each file.
+    pub fn latest(self, other: Self) -> Self {
+        Self {
+            inputs: self.inputs.max(other.inputs),
+            authored: self.authored.max(other.authored),
+            queries: self.queries.max(other.queries),
+        }
+    }
+
     /// This position with `schema`'s commit number set to `number`.
     pub(crate) fn with(mut self, schema: ArchiveSchema, number: u64) -> Self {
         match schema {

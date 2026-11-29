@@ -21,8 +21,7 @@ const LABEL: usize = 11;
 const BAR: usize = 30;
 /// Log records the view shows; `--log` prints every kept one.
 const RECENT: usize = 5;
-/// Seconds without progress after which a busy thread or stage says so.
-const PROGRESS_SHOWN_AFTER: f64 = 10.;
+use crate::protocol::status::PROGRESS_SHOWN_AFTER;
 /// Seconds without progress after which a stage's estimate gives way to
 /// "no progress for": ten samples' worth.
 const ESTIMATE_DROPPED_AFTER: f64 = 100.;

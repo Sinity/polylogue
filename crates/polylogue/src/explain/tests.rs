@@ -124,9 +124,6 @@ fn query_explanation_uses_archive_definitions_session_and_day_without_writes() {
     let crate::protocol::line::StepAnswer::Saved(kept) = kept else {
         panic!("expected kept result")
     };
-    // The index takes in the saves' authored commits on its own; the
-    // position compared is the one after that.
-    w.wait_for(|_| true);
     let position = w.daemon.reads.reader().unwrap().read_position().unwrap();
     for expression in [
         "tool_calls where outcome:error | group by session | count".to_owned(),
@@ -172,9 +169,13 @@ fn query_explanation_uses_archive_definitions_session_and_day_without_writes() {
             assert_eq!(explanation["units"], json!(["sessions", "tool_calls"]));
         }
     }
+    // No archive file gained a commit. The index's own counter is left
+    // out: its background work (the saves taken in, summaries, search)
+    // commits whenever it runs.
+    let after = w.daemon.reads.reader().unwrap().read_position().unwrap();
     assert_eq!(
-        w.daemon.reads.reader().unwrap().read_position().unwrap(),
-        position
+        (after.inputs, after.authored, after.queries),
+        (position.inputs, position.authored, position.queries)
     );
     let none = crate::test_answers::ok(explain(None).answer(&w.daemon));
     assert_eq!(none["reply"]["form"], "none");

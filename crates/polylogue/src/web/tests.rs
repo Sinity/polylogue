@@ -521,7 +521,9 @@ fn search_renders_the_cli_answer_with_session_links() {
             html_elements(&page, "<mark>", "</mark>"),
             ["<mark>parser</mark>"]
         );
-        assert_copy_command(&page, "polylogue parser");
+        // The search page asks for match reasons, and the command repeats
+        // its request.
+        assert_copy_command(&page, "polylogue --why -- parser");
         // A query error shows its message with the failure status.
         let req = authed(get("/search?q=repo%3A%28"))
             .body(Body::empty())

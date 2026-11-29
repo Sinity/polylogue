@@ -245,8 +245,14 @@ fn status_carries_the_recent_log_and_log_returns_every_kept_record() {
             .unwrap()
             .recent_log
     };
+    // By default the warnings and errors only; progress lines are stages.
     let recent = status(serde_json::json!({}));
-    assert_eq!(recent.len(), crate::protocol::status::RECENT_LOG);
+    assert!(
+        recent
+            .iter()
+            .all(|record| record.priority != polylogue_store::log::Priority::Info),
+        "{recent:?}"
+    );
     let last = recent.last().unwrap();
     assert_eq!(
         (last.priority, last.text.as_str()),
@@ -255,6 +261,8 @@ fn status_carries_the_recent_log_and_log_returns_every_kept_record() {
             "synthetic degraded reading"
         )
     );
+    let detailed = status(serde_json::json!({"details": true}));
+    assert_eq!(detailed.len(), crate::protocol::status::RECENT_LOG);
     let whole = status(serde_json::json!({"log": true}));
     assert!(whole.len() > crate::protocol::status::RECENT_LOG);
     let progress: Vec<&str> = whole

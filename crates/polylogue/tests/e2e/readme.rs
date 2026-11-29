@@ -158,13 +158,15 @@ fn readme_examples_run_against_morrow() {
     assert_eq!(status["store"]["sessions"], 6);
     assert_eq!(status["store"]["sessions_physical"], 8);
 
-    // The orientation screen counts the eight sessions FACTS.md lists, six
+    // The status view counts the eight sessions FACTS.md lists, six
     // of them logical sessions, and the messages they count, 12 + 18 + 6 +
     // 11 + 13 + 10 + 6 + 4 = 80 (#7's abandoned branch of 2 is stored but off
     // the active path).
     let orientation = terminal.run(&env, &examples[2]);
     assert!(
-        orientation.contains("ARCHIVE    6 sessions (8 physical)   80 messages"),
+        orientation.contains(
+            "ARCHIVE    6 sessions (8 counting subagents and resumes on their own) · 80 messages"
+        ),
         "{orientation}"
     );
 

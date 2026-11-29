@@ -354,6 +354,9 @@ fn web_edits_and_judgments_keep_earlier_revisions() {
             &f,
             crate::test_daemon::Call::new("rows", json!({"selection":"annotation:agent-1@agent-new-1","steps":[{"verb":"withdraw","reason":"closed"}]})).id("withdraw-agent"),
         );
+        // The next query is another request; it reads once the index has
+        // taken in the withdrawal.
+        f.daemon.wait_for(|_| true);
         assert_eq!(
             query(&f, "annotations where agent:true judged:unknown").await["count"],
             0

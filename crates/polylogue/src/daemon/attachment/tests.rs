@@ -156,10 +156,9 @@ fn receiving_member_cursors_keep_their_input_selection_and_original_wire_shape()
         cursor = page.next;
         if let Some(cursor) = &cursor {
             let wire: serde_json::Value = seal(&daemon).open(SEAL_DOMAIN, cursor).unwrap();
-            assert_eq!(wire["input"], input);
-            assert!(
-                wire.get("source").is_none(),
-                "old receiving cursors need no inline type field"
+            assert_eq!(
+                wire["source"],
+                serde_json::json!({"kind": "input", "input": input})
             );
             if actual.len() == 3 {
                 let refused = read(

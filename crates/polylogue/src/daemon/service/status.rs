@@ -336,7 +336,7 @@ fn compose(
             && snapshot.commits_read >= d.writes.commits_made();
     }
     status.missing = missing;
-    capture_note(d, finish(status, whole_log, problems))
+    capture_note(d, finish(status, whole_log, details, problems))
 }
 
 /// The archive's figures, files, sessions and notices from the snapshot.
@@ -435,6 +435,7 @@ fn fill_from_snapshot(
 fn finish(
     mut status: crate::protocol::status::Answer,
     whole_log: bool,
+    details: bool,
     mut problems: Vec<String>,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
     status.threads = polylogue_store::activity::threads(crate::protocol::status::STATEMENTS_AFTER);
@@ -447,6 +448,20 @@ fn finish(
             .iter()
             .filter_map(|thread| thread.worker.as_ref()?.problem(&thread.name)),
     );
+    // Without --details only the threads worth a look: a long statement, no
+    // progress for a while, or a worker's problem.
+    if !details {
+        status.threads.retain(|thread| {
+            !thread.statements.is_empty()
+                || thread
+                    .seconds_since_progress
+                    .is_some_and(|since| since >= crate::protocol::status::PROGRESS_SHOWN_AFTER)
+                || thread
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.problem(&thread.name).is_some())
+        });
+    }
     let (gaps, notes) = polylogue_model::missing::sentences(&status.missing);
     problems.extend(gaps);
     let mut answer = if problems.is_empty() {

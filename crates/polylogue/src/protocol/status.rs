@@ -40,6 +40,9 @@ pub struct Arguments {
 /// How many log records an ordinary status answer carries.
 pub const RECENT_LOG: usize = 20;
 
+/// Seconds without progress after which a busy thread or stage says so.
+pub const PROGRESS_SHOWN_AFTER: f64 = 10.;
+
 /// How long a SQL statement runs before status lists it.
 pub const STATEMENTS_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 

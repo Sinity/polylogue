@@ -167,15 +167,16 @@ class ClientTests(unittest.TestCase):
         while True:
             page = read_page(answer)
             # Every executed page writes its own run, which records when it
-            # ran and the archive position its run row advanced; everything
-            # else continues the first page's question and index read
-            # position (docs/query.md, Runs and Paging).
+            # ran and the archive files' commits its run rows advanced;
+            # everything else continues the first page's question and index
+            # read position (docs/query.md, Runs and Paging).
             ran = dict(page["snapshot"])
             first = dict(snapshot)
             self.assertIsInstance(ran.pop("ran_at"), str)
             first.pop("ran_at")
             ran["read_position"], first["read_position"] = dict(ran["read_position"]), dict(first["read_position"])
-            self.assertGreaterEqual(ran["read_position"].pop("archive"), first["read_position"].pop("archive"))
+            for part in ("inputs", "authored", "queries"):
+                self.assertGreaterEqual(ran["read_position"].pop(part), first["read_position"].pop(part))
             self.assertEqual(ran, first)
             for read_item in page["document"]["items"]:
                 item = read_item["kind"]

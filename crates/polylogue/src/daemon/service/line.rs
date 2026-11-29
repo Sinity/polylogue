@@ -798,7 +798,10 @@ fn execute_steps(
                     undo,
                     position,
                 } = done;
-                after_write = after_write.max(position);
+                after_write = match (after_write, position) {
+                    (Some(before), Some(now)) => Some(before.latest(now)),
+                    (before, now) => before.or(now),
+                };
                 envelope.notes.extend(answer.envelope.notes);
                 if !answer.envelope.next.is_empty() {
                     envelope.next = answer.envelope.next;

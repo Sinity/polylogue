@@ -107,6 +107,9 @@ fn a_failed_register_sync_stops_the_daemon_and_names_the_log() {
         });
     assert_eq!(stopped, "the register failed a disk sync");
     let failure = polylogue_store::storage_failure::recorded().unwrap();
-    assert!(failure.path.ends_with("archive.db-wal"), "{failure}");
+    assert!(
+        failure.path.ends_with("archive/authored.db-wal"),
+        "{failure}"
+    );
     polylogue_store::fault::clear();
 }

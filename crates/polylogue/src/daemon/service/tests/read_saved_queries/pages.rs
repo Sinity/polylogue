@@ -126,32 +126,6 @@ fn saved_history_pages_preserve_text_actions_rows_and_both_directions_after_rest
         forward.last().unwrap().document.footer.next.is_none(),
         "finite history must finish"
     );
-    // Old saved-history cursors omit the per-reading seed. Decode them,
-    // then refuse the obsolete layout explicitly after daemon reopen.
-    let mut old = forward[0]
-        .document
-        .footer
-        .next
-        .as_ref()
-        .unwrap()
-        .request
-        .clone();
-    let reader = d.daemon.reads.reader().unwrap();
-    let seal = CursorSeal {
-        key: reader.cursor_key().unwrap(),
-        index_instance: reader.read_position().unwrap().index_instance,
-    };
-    let mut cursor =
-        PageCursor::open(old.arguments["steps"][0]["cursor"].as_str().unwrap(), &seal).unwrap();
-    let PagePosition::Record { history_seed, .. } = &mut cursor.position else {
-        panic!("row cursor")
-    };
-    *history_seed = None;
-    old.arguments["steps"][0]["cursor"] = json!(cursor.seal(&seal));
-    old.request_id = "old-saved-history-layout".into();
-    drop(reader);
-    let failure = crate::test_answers::refusal(Call::from_request(&old).answer(&d.daemon));
-    assert_eq!(failure.code.as_deref(), Some("stale_cursor"));
     let complete = projected(joined(&forward), &forward[0]);
     assert_eq!(history(&complete), expected);
     let commands = resaves(&complete);

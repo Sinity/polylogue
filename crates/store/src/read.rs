@@ -709,12 +709,12 @@ impl ReadPool {
         limit: &limit::ReadLimit,
     ) -> Result<Reader<'_>> {
         loop {
-            if writer.followed_position() < position {
+            if !writer.followed_position().index_covers(&position) {
                 limit::ReadLimit::set_stage("waiting for the index");
                 writer.followed(position, Some(limit))?;
             }
             let mut reader = self.checkout(lane, limit)?;
-            if crate::index::file::index_position(reader.conn()?)? >= position {
+            if crate::index::file::index_position(reader.conn()?)?.index_covers(&position) {
                 reader.after = Some((writer.clone(), position));
                 return Ok(reader);
             }
@@ -1220,7 +1220,7 @@ impl Reader<'_> {
             return Err(error.into());
         }
         if let Some((writer, position)) = &self.after
-            && crate::index::file::index_position(conn)? < *position
+            && !crate::index::file::index_position(conn)?.index_covers(position)
         {
             conn.execute_batch("ROLLBACK; BEGIN")?;
             drop(_shared);
