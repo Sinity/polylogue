@@ -64,3 +64,104 @@ fn a_session_group_recomputed_after_a_rule_change_equals_its_first_fill() {
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(sessions(&w), before);
 }
+
+/// Every row of `table`, each as its JSON text, sorted.
+fn rows(w: &ClaudeHome, table: &str) -> Vec<String> {
+    let mut rows: Vec<String> = w
+        .read(|reader| reader.query(&format!("SELECT * FROM {table}"), &[]))
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    rows.sort();
+    rows
+}
+
+const PARSE_TABLES: [&str; 5] = [
+    "repository",
+    "import_member",
+    "import_change",
+    "import_asset_metadata",
+    "import_asset_sidecar",
+];
+
+/// The `parse` group holds what parsing derives beside sessions: repository
+/// lookups and the import tables an export's members and sidecars fill.
+/// Recreated after a rule change, the loop refills it (every chain parsed
+/// again, every import observation scanned again) to the rows it had.
+#[test]
+fn a_parse_group_recomputed_after_a_rule_change_equals_its_first_fill() {
+    let w = ClaudeHome::new();
+    let lookups = w
+        .config(64 << 20)
+        .spool_dir(polylogue_sources::repo_lookup::ORIGIN);
+    fs::create_dir_all(&lookups).unwrap();
+    fs::write(
+        lookups.join("0123456789abcdef.json"),
+        serde_json::json!({
+            "path": "/synthetic/repository",
+            "remote": "https://example.invalid/repository.git",
+            "root_commits": ["0".repeat(40)],
+            "read_at": "2026-11-29T00:00:00Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let export = w.dir.path().join("account");
+    fs::create_dir_all(&export).unwrap();
+    fs::write(
+        export.join("conversations.json"),
+        serde_json::json!([{
+            "id": "asset-session", "title": "Attachment example", "current_node": "node",
+            "mapping": {"node": {"id": "node", "parent": null, "children": [], "message": {
+                "id": "asset-message", "author": {"role": "user"}, "create_time": 1_700_000_000,
+                "content": {"content_type": "multimodal_text", "parts": [{
+                    "content_type": "image_asset_pointer",
+                    "asset_pointer": "file-service://file-Native"
+                }]},
+                "metadata": {}
+            }}}
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(export.join("file-Native.dat"), b"attachment bytes").unwrap();
+    fs::write(
+        export.join("conversation_asset_file_names.json"),
+        br#"{"file-Native.dat":"native-name.png"}"#,
+    )
+    .unwrap();
+    {
+        let (mut engine, _lock) = w.engine(64 << 20);
+        let report = engine.import(std::slice::from_ref(&export)).unwrap();
+        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        let pass = engine.run_pass().unwrap();
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    }
+    let before = PARSE_TABLES.map(|table| rows(&w, table));
+    for (table, rows) in PARSE_TABLES.iter().zip(&before) {
+        assert!(!rows.is_empty(), "{table} has no rows to compare");
+    }
+    {
+        let index = rusqlite::Connection::open(w.index_db()).unwrap();
+        let stored: String = index
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'group_versions'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut versions: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        let rule = versions["parse"]["rule"].as_u64().unwrap();
+        versions["parse"]["rule"] = serde_json::json!(rule + 1);
+        index
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'group_versions'",
+                [versions.to_string()],
+            )
+            .unwrap();
+    }
+    let (mut engine, _lock) = w.engine(64 << 20);
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    assert_eq!(PARSE_TABLES.map(|table| rows(&w, table)), before);
+}

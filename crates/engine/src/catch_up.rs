@@ -117,6 +117,7 @@ impl Engine {
                 return Ok(false);
             }
             let sweep = self.catch_up.running.as_ref().expect("a sweep runs");
+            let sweep_versions = sweep.versions.clone();
             let page = self.reads.reader()?.pending_chains(
                 &sweep.versions,
                 sweep.after.as_ref(),
@@ -130,7 +131,24 @@ impl Engine {
                 .and_then(|chain| chain.observed_at)
                 .and_then(polylogue_model::Timestamp::from_unix_ms);
             stage.add(page.chains.len() as u64);
-            self.reparse_chains(page.chains, pass)?;
+            // The page names the chains the sweep's bound admits; each is
+            // planned from its state now. A chain the live path read further
+            // meanwhile is planned from there, or not at all once it is
+            // parsed, so catch-up never replaces a newer reading with a
+            // shorter one.
+            let chains = {
+                let reader = self.reads.reader()?;
+                let mut chains = Vec::with_capacity(page.chains.len());
+                for chain in page.chains {
+                    chains.extend(reader.pending_chain(
+                        &chain.input,
+                        chain.chain,
+                        &sweep_versions,
+                    )?);
+                }
+                chains
+            };
+            self.reparse_chains(chains, pass)?;
             if let Some(reached) = reached {
                 stage.reached(reached);
             }

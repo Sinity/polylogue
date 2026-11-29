@@ -93,8 +93,6 @@ const IN_POOL_PER_WORKER: usize = 64;
 /// Live work gets the first turn. Give eligible older work one turn per burst.
 pub(super) const LIVE_BURST: usize = 8;
 /// Reconcile sources at a lower rate in case the watcher silently missed an event.
-/// How often the idle loop checks whether the summary worker has finished.
-const SUMMARY_POLL: Duration = Duration::from_millis(20);
 const SOURCE_RECONCILE_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// The export parser that reads `plan`'s input item by item, when its
@@ -719,7 +717,22 @@ impl Engine {
         let mut changed_inputs = (changed_plans.len() + self.rollout_captures.len()) as u64;
         if !changed_plans.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading changed files");
+            let changed_paths: Vec<PathBuf> =
+                changed_plans.iter().map(|plan| plan.path.clone()).collect();
             self.execute_plans(changed_plans, &mut pass)?;
+            // A changed file whose new bytes were stored with its chain
+            // still behind (a chain catch-up had not parsed yet) is read now,
+            // from its stored bytes, ahead of catch-up.
+            let mut behind = Vec::new();
+            for path in changed_paths {
+                if let Some(mut plan) = self.stored_plan(&path)? {
+                    plan.priority = Priority::Live;
+                    behind.push(plan);
+                }
+            }
+            if !behind.is_empty() {
+                self.execute_plans(behind, &mut pass)?;
+            }
         }
         if self.yielding() {
             seen.extend(fresh.into_iter().chain(found).map(|file| file.path));
@@ -2821,28 +2834,39 @@ impl Engine {
             }
             // While only the summary worker is busy, the loop serves requests
             // and turns idle as soon as the summaries are done, without
-            // running turns or waiting a whole `live_every`.
+            // running turns or waiting a whole `live_every`. Each summary
+            // wave the worker writes is an index commit; the subscription
+            // turns it into a wake-up in this inbox, after which the loop
+            // asks the writer what is still pending.
             let mut early = None;
-            if !pending {
-                let mut summarizing = summarizing;
+            if !pending && summarizing {
+                let wake = self.wake.clone().expect("the running loop's inbox");
+                let _commits = self.writer.completion_commits_with_wake(
+                    polylogue_store::completion::Committed::CONTENT,
+                    move || {
+                        let _ = wake.try_send(LoopMsg::Changed);
+                    },
+                );
+                let mut summarizing = self.writer.summaries_pending().unwrap_or(0) > 0;
                 while summarizing {
-                    match self
-                        .requests
-                        .as_mut()
-                        .expect("running inbox")
-                        .recv_timeout(SUMMARY_POLL)
-                    {
-                        Err(RecvTimeoutError::Timeout) => {
-                            summarizing = self.writer.summaries_pending().unwrap_or(0) > 0;
-                            if !summarizing {
-                                busy(false);
+                    match self.requests.as_mut().expect("running inbox").recv() {
+                        // A commit, or the watcher: a watched change ends
+                        // the wait and the next turn takes it.
+                        Ok(LoopMsg::Changed) => {
+                            if self.watcher.as_ref().is_some_and(watch::Roots::has_changes) {
+                                early = Some(Err(RecvTimeoutError::Timeout));
+                                break;
                             }
+                            summarizing = self.writer.summaries_pending().unwrap_or(0) > 0;
                         }
                         other => {
                             early = Some(other);
                             break;
                         }
                     }
+                }
+                if !summarizing {
+                    busy(false);
                 }
             }
             let requests = self.requests.as_mut().expect("running inbox");
