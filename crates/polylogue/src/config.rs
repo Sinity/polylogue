@@ -631,6 +631,7 @@ impl Startup {
             tool_dirs.insert(variable.to_string(), dir);
         }
         let notices = NoticeDeployment::read(&base.join("notices.toml"))?;
+        install_prices(&base.join("prices.toml"));
         let notification_bus_address = process
             .environment
             .text("DBUS_SESSION_BUS_ADDRESS")?
@@ -814,6 +815,43 @@ pub(crate) fn mode_refusal(path: &Path) -> Option<crate::daemon::service::ModeRe
         path: path.into(),
         problem,
     })
+}
+
+/// The user's price overrides in `prices.toml` (`docs/measures.md`, The
+/// price catalog): `[models.NAME]` tables with a catalog row's rates, each
+/// replacing the built-in row of that model or adding one. No file is no
+/// override.
+pub(crate) fn price_overrides(path: &Path) -> Result<Option<polylogue_model::Catalog>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Overrides {
+        models: BTreeMap<String, polylogue_model::price::Price>,
+    }
+    let text = optional_file(path).map_err(|error| error.to_string())?;
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let overrides = toml::from_str::<Overrides>(&text)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(Some(
+        polylogue_model::Catalog::builtin().with_overrides(overrides.models),
+    ))
+}
+
+/// Prices this process's costs with the built-in table and the overrides in
+/// `path`. A malformed file is refused with its line and field, and the
+/// built-in table stays in force.
+fn install_prices(path: &Path) {
+    let installed = price_overrides(path).and_then(|catalog| match catalog {
+        Some(catalog) => polylogue_model::Catalog::install(catalog),
+        None => Ok(()),
+    });
+    if let Err(error) = installed {
+        polylogue_store::log!(
+            warning,
+            "price overrides refused, built-in prices stay in force: {error}"
+        );
+    }
 }
 
 #[cfg(test)]

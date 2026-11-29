@@ -121,3 +121,44 @@ fn codex_counts_usage_and_keeps_recorded_text() {
     );
     assert_eq!(std::fs::read_to_string(source).unwrap(), original);
 }
+
+/// `prices.toml` beside the configuration replaces the built-in row of its
+/// model (`docs/measures.md`, The price catalog): the recorded reports of
+/// 10 + 2 and 20 + 3 tokens cost 1 USD per million input and 2 USD per
+/// million output tokens, 14 000 + 26 000 nano-USD.
+#[test]
+fn a_price_override_file_prices_the_daemons_costs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let archive = dir.path().join("archive");
+    let config = dir.path().join("config");
+    let sessions = home.join(".codex/sessions/2026/10/23");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        sessions.join(format!("rollout-synthetic-{THREAD}.jsonl")),
+        polylogue_testkit::codex::observations(THREAD),
+    )
+    .unwrap();
+    std::fs::create_dir_all(config.join("polylogue")).unwrap();
+    std::fs::write(
+        config.join("polylogue/prices.toml"),
+        "[models.\"gpt-6.1-sol\"]\ninput = 1\noutput = 2\n",
+    )
+    .unwrap();
+    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let _daemon = start_daemon(&env);
+    let status = wait_caught_up(&env);
+    assert_eq!(status["store"]["sessions"], 1);
+    let out = cli(&env, &["--json", "sessions | measure usage"]);
+    assert!(out.status.success(), "{out:?}");
+    let answer = listing(json(&out));
+    let data = &answer["data"];
+    assert_eq!(data["recorded_usage"]["known_api_cost"]["nusd"], 40_000);
+    assert!(
+        data["price_catalog"]
+            .as_str()
+            .unwrap()
+            .ends_with("with overrides"),
+        "{data}"
+    );
+}

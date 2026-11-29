@@ -249,3 +249,32 @@ fn one_hour_writes_without_the_write_total_are_unknown() {
     u.cache_write_1h = Some(2);
     assert_eq!(c.cost_nusd(Some("claude-opus-5-5"), &u), None);
 }
+
+#[test]
+fn an_override_replaces_its_models_row_and_adds_new_models() {
+    let rows: BTreeMap<String, Price> = serde_json::from_value(serde_json::json!({
+        "claude-opus-4-1": {"input": 1, "output": 2},
+        "local-model": {"input": 0.5, "output": 0}
+    }))
+    .unwrap();
+    let c = Catalog::builtin().with_overrides(rows);
+    // 1 USD per million tokens is 1 000 nano-USD a token.
+    assert_eq!(
+        c.cost_nusd(Some("claude-opus-4-1"), &usage(1_000, None, None, 1_000)),
+        Some(3_000_000)
+    );
+    assert_eq!(
+        c.cost_nusd(Some("local-model"), &usage(2_000, None, None, 7)),
+        Some(1_000_000)
+    );
+    // Rows the overrides do not name keep their built-in prices.
+    assert_eq!(
+        c.price("claude-sonnet-4-5"),
+        Catalog::builtin().price("claude-sonnet-4-5")
+    );
+    assert_ne!(c, *Catalog::builtin());
+    assert_eq!(
+        Catalog::builtin().with_overrides(BTreeMap::new()),
+        *Catalog::builtin()
+    );
+}

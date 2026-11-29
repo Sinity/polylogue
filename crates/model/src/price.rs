@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+static ACTIVE: OnceLock<Catalog> = OnceLock::new();
+
 /// A list price, written in the catalog as USD per million tokens and held
 /// exactly as integer pico-USD per token (`0.01875` USD/M is 18 750 pico-USD
 /// per token). A rate that pico-USD cannot hold exactly is refused.
@@ -165,7 +167,7 @@ impl Price {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Catalog {
     /// A label shown beside the catalog's content hash. The hash, not this
     /// label, decides when stored costs are recomputed.
@@ -180,6 +182,42 @@ impl Catalog {
         CATALOG.get_or_init(|| {
             serde_json::from_str(include_str!("prices.json")).expect("prices.json is valid")
         })
+    }
+
+    /// The catalog this process prices with: the one [`Catalog::install`]
+    /// set, else the built-in table. It is fixed at its first use, so every
+    /// cost a process computes and every summary version it records come
+    /// from one catalog.
+    pub fn active() -> &'static Catalog {
+        ACTIVE.get_or_init(|| Catalog::builtin().clone())
+    }
+
+    /// Makes `catalog` this process's [`Catalog::active`] one. Refused once
+    /// a cost has been computed with another catalog.
+    pub fn install(catalog: Catalog) -> Result<(), String> {
+        let mut wanted = Some(catalog);
+        let active = ACTIVE.get_or_init(|| wanted.take().expect("taken once"));
+        match wanted {
+            None => Ok(()),
+            Some(wanted) if wanted == *active => Ok(()),
+            Some(_) => Err(format!(
+                "prices were already in use under catalog {:?}",
+                active.version
+            )),
+        }
+    }
+
+    /// This catalog with the user's override rows: each replaces the row of
+    /// the same model name or adds one. The result's content hash, and so
+    /// its summaries' versions, differ from this catalog's whenever a row
+    /// changes.
+    pub fn with_overrides(&self, rows: BTreeMap<String, Price>) -> Catalog {
+        let mut catalog = self.clone();
+        if !rows.is_empty() {
+            catalog.version = format!("{} with overrides", self.version);
+        }
+        catalog.models.extend(rows);
+        catalog
     }
 
     /// The price for a model as a tool names it. Tools add vendor prefixes,
