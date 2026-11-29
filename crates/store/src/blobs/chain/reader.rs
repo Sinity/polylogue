@@ -1,13 +1,13 @@
 use super::*;
 use std::io::{Read, Seek, SeekFrom};
 
-pub struct ChainReader<S = crate::blobs::Blobs> {
+pub struct ChainReader {
     cursor: Cursor,
     chain: StoredChain,
-    store: Arc<S>,
+    store: Arc<Blobs>,
 }
-impl<S: super::super::PlainBlobs> ChainReader<S> {
-    pub(super) fn new(chain: StoredChain, store: Arc<S>) -> Self {
+impl ChainReader {
+    pub(super) fn new(chain: StoredChain, store: Arc<Blobs>) -> Self {
         let cursor = Cursor::forward(chain.length);
         Self {
             chain,
@@ -15,15 +15,14 @@ impl<S: super::super::PlainBlobs> ChainReader<S> {
             cursor,
         }
     }
-}
-impl<S> ChainReader<S> {
+
     /// Ends the chain's read transaction before a wait; see
     /// [`StoredChain::release`].
     pub fn release(&self) {
         self.chain.release();
     }
 }
-impl<S: super::super::PlainBlobs> Read for ChainReader<S> {
+impl Read for ChainReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         self.cursor
             .read(out, self.chain.extents.as_deref(), self.store.as_ref())
@@ -54,7 +53,7 @@ impl Cursor {
         &mut self,
         out: &mut [u8],
         extents: Option<&ExtentList>,
-        store: &impl super::super::PlainBlobs,
+        store: &Blobs,
     ) -> Result<usize> {
         let read = self.read_open(out, extents, store);
         if (read.is_err() || self.position == self.end)
@@ -68,7 +67,7 @@ impl Cursor {
         &mut self,
         out: &mut [u8],
         extents: Option<&ExtentList>,
-        store: &impl super::super::PlainBlobs,
+        store: &Blobs,
     ) -> Result<usize> {
         // A read under a request or a stop request returns at least every
         // 64 KiB to check it.
@@ -82,7 +81,8 @@ impl Cursor {
             let extent = extents
                 .or_stored("stored byte range missing")?
                 .select(self.position)?;
-            let mut reader = store.open_plain(&hashed_blobs::Hash(extent.hash.0), extent.size)?;
+            let mut reader =
+                store.read_plain_extent(extent.storage, &extent.hash, extent.size, || Ok(()))?;
             reader.seek(SeekFrom::Start(
                 extent.blob_offset + self.position - extent.offset,
             ))?;

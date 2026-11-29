@@ -1780,8 +1780,7 @@ impl Reader<'_> {
         chain: i64,
         length: u64,
     ) -> Result<crate::blobs::StoredChain> {
-        self.check_bytes_present(input, chain, 0..length)?;
-        crate::blobs::StoredChain::load(&self.chain_source(), input, chain, length)
+        self.stored_chain_range(input, chain, 0..length)
     }
 
     /// Puts back the values a reading of `input`'s chain `chain` left in the
@@ -1837,6 +1836,24 @@ impl Reader<'_> {
         Ok(())
     }
 
+    fn stored_chain_range(
+        &self,
+        input: &str,
+        chain: i64,
+        range: std::ops::Range<u64>,
+    ) -> Result<crate::blobs::StoredChain> {
+        let conn = self.conn()?;
+        crate::staging::require_range(conn, "source_", input, chain, range.clone())?;
+        crate::blobs::StoredChain::load_on(
+            conn,
+            "source_",
+            &self.chain_source(),
+            input,
+            chain,
+            range,
+        )
+    }
+
     /// Reads only the extents a range covers, with their integrity checks.
     pub fn stored_range(
         &self,
@@ -1846,8 +1863,7 @@ impl Reader<'_> {
         end: u64,
         store: &crate::blobs::Blobs,
     ) -> Result<Vec<u8>> {
-        self.check_bytes_present(input, chain, start..end)?;
-        crate::blobs::StoredChain::load_range(&self.chain_source(), input, chain, start, end)?
+        self.stored_chain_range(input, chain, start..end)?
             .read_range(store, start, end)
     }
 
@@ -1932,7 +1948,7 @@ impl Reader<'_> {
     pub fn attachment_reader(
         &self,
         asset: &crate::assets::AssetMatch,
-    ) -> Result<crate::blobs::ChainReader<crate::blobs::Blobs>> {
+    ) -> Result<crate::blobs::ChainReader> {
         let chain = if asset.size == 0 {
             self.attachment_range(asset, 0..0)?;
             crate::blobs::StoredChain::default()
