@@ -473,6 +473,13 @@ pub static COMMANDS: &[Command] = &[
         ..CLI
     },
     Command {
+        name: "dev discover",
+        examples: &["polylogue dev discover /home/op --json"],
+        help: "List every file the daemon's discovery finds with ROOT as home, newest first, without an archive or daemon",
+        run: configured_local::<local::arguments::Discover>(local::discover),
+        ..CLI
+    },
+    Command {
         name: "demo",
         examples: &["polylogue demo /home/op/morrow-demo"],
         help: "Prepare a separate Morrow archive and walk through search, tool outcomes, parents, costs and notes",

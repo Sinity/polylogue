@@ -2,7 +2,7 @@
 use super::{Ask, Failure, Options, Program};
 use crate::daemon::handler::Call;
 use polylogue_model::{
-    ChangePosition, RunId,
+    ReadPosition, RunId,
     query_objects::{ExecutionBinding, ExecutionPresentation, QueryObject, QueryRun, RunBinding},
 };
 use polylogue_reading::execution::{self, Completed};
@@ -49,7 +49,7 @@ impl<'a> RecordedQuery<'a> {
         plan: &polylogue_query::plan::Plan,
         program: &Program,
         context: &CursorContext,
-        read_position: ChangePosition,
+        read_position: ReadPosition,
     ) -> Result<Self, Failure> {
         let query_options = polylogue_store::query::execute::options_snapshot(
             options,
@@ -84,7 +84,7 @@ impl<'a> RecordedQuery<'a> {
         ask: &Ask<'_>,
         object: QueryObject,
         binding: ExecutionBinding,
-        read_position: ChangePosition,
+        read_position: ReadPosition,
     ) -> Self {
         let run = QueryRun {
             id: polylogue_reading::operation::new_run_id(),

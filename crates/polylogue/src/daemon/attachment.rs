@@ -98,7 +98,7 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
     let seal = match (|| {
         Ok::<_, polylogue_store::StoreError>(CursorSeal {
             key: reader.cursor_key()?,
-            index_instance: reader.change_position()?.index_instance,
+            index_instance: reader.read_position()?.index_instance,
         })
     })() {
         Ok(seal) => seal,

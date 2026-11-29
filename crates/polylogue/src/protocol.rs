@@ -81,7 +81,7 @@ pub mod import {
 
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     pub struct Status {
-        pub position: polylogue_model::ChangePosition,
+        pub position: polylogue_model::ReadPosition,
         pub inputs: Vec<InputStatus>,
     }
 
@@ -293,18 +293,13 @@ pub fn kind(code: polylogue_model::Code) -> FailureKind {
         Code::Ambiguous => FailureKind::Ambiguous,
         Code::StaleCursor => FailureKind::StaleCursor,
         Code::NotBuilt => FailureKind::NotBuilt,
-        Code::NotYetAvailable
-        | Code::IndexBuilding
-        | Code::PrimaryContextMissing
-        | Code::PrimaryContextPending
-        | Code::PrimaryContextStale => FailureKind::NotYetAvailable,
+        Code::NotYetAvailable | Code::IndexBuilding => FailureKind::NotYetAvailable,
         Code::ModelCallsOff
         | Code::Refused
         | Code::OperatorRequired
         | Code::EmbeddingsOff
         | Code::Confirm
-        | Code::Rejected
-        | Code::PrimaryContextRefused => FailureKind::Refused,
+        | Code::Rejected => FailureKind::Refused,
         Code::NotFound
         | Code::UnknownChatAction
         | Code::UnknownChatActionAttachment
@@ -339,10 +334,7 @@ pub fn kind(code: polylogue_model::Code) -> FailureKind {
         | Code::BlobCorrupt
         | Code::Store
         | Code::Import
-        | Code::Embed
-        | Code::SinexUnavailable
-        | Code::PrimaryContextUnavailable
-        | Code::PrimaryContextInvalid => FailureKind::Io,
+        | Code::Embed => FailureKind::Io,
     }
 }
 

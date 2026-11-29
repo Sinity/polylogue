@@ -160,7 +160,7 @@ fn select(
         &ask,
         prepared.query_object()?,
         binding,
-        reader.change_position()?,
+        reader.read_position()?,
     )
     .record(execute)
 }

@@ -1,6 +1,6 @@
 //! The shared authenticated continuation binds one question to its read context.
 use super::{Failure, Options, Program};
-use polylogue_model::ChangePosition;
+use polylogue_model::ReadPosition;
 use query_language::cursor::{
     Continuation, CursorContext, CursorSeal, OrderPosition, SealedCursor,
 };
@@ -79,7 +79,7 @@ fn invalid(message: &str) -> Failure {
 /// The read positions a cursor records: the index instance, the index file and
 /// the counters the read saw.
 pub(crate) fn read_positions(
-    position: &ChangePosition,
+    position: &ReadPosition,
     index_file: (u64, u64),
 ) -> BTreeMap<String, String> {
     BTreeMap::from([
@@ -89,7 +89,9 @@ pub(crate) fn read_positions(
             format!("{}:{}", index_file.0, index_file.1),
         ),
         ("index".into(), position.index.to_string()),
-        ("archive".into(), position.archive.to_string()),
+        ("inputs".into(), position.inputs.to_string()),
+        ("authored".into(), position.authored.to_string()),
+        ("queries".into(), position.queries.to_string()),
     ])
 }
 
@@ -97,7 +99,7 @@ pub(crate) fn read_positions(
 /// ones: same index instance and index file, counters not ahead.
 pub(crate) fn read_positions_unchanged<C>(
     context: &CursorContext<C>,
-    position: &ChangePosition,
+    position: &ReadPosition,
     index_file: (u64, u64),
 ) -> bool {
     let at_most = |key: &str, bound: i64| {
@@ -111,7 +113,9 @@ pub(crate) fn read_positions_unchanged<C>(
         && context.read_positions.get("index_file")
             == Some(&format!("{}:{}", index_file.0, index_file.1))
         && at_most("index", position.index)
-        && at_most("archive", position.archive)
+        && at_most("inputs", position.inputs)
+        && at_most("authored", position.authored)
+        && at_most("queries", position.queries)
 }
 
 /// The caller supplies the secret from its current reader; it never enters a
@@ -125,7 +129,7 @@ pub(super) fn open(
     text: &str,
     seal: &CursorSeal,
     question: QuestionId,
-    position: &ChangePosition,
+    position: &ReadPosition,
     index_file: (u64, u64),
     options: &Options,
 ) -> Result<Continuation, Failure> {
@@ -187,7 +191,7 @@ fn definitions(program: &Program) -> Result<String, Failure> {
 
 pub(super) fn context(
     question: QuestionId,
-    position: &ChangePosition,
+    position: &ReadPosition,
     index_file: (u64, u64),
     options: &Options,
     program: &Program,

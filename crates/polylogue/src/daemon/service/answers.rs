@@ -87,9 +87,6 @@ pub(crate) fn import_answer(
     }
     match &report.readable {
         polylogue_engine::Readable::Now => {}
-        polylogue_engine::Readable::AfterBuild { build } => {
-            missing.push(format!("stored, not yet readable: {build}"));
-        }
         polylogue_engine::Readable::Incomplete { pending, failed } => {
             missing.extend(
                 pending
@@ -243,9 +240,11 @@ pub(crate) fn context(
             provider.as_ref().ok().and_then(Option::as_ref),
         );
         let position = reader
-            .change_position()
+            .read_position()
             .map_err(|e| Box::new(store_error(&e)))?;
-        let prepared_position = position.archive;
+        // The next brief's delta is the notes written after this one, and
+        // notes are counted by authored.db's commits.
+        let prepared_position = position.authored;
         let coverage = matches!(ask, Ask::SessionStart { .. })
             .then(|| {
                 d.missing(&reader)
@@ -613,7 +612,7 @@ pub(crate) fn query_targets_in(
             id: polylogue_reading::operation::new_run_id(),
             query_id: Some(selection.question_id()),
             at: operation.ran_at,
-            read_position: reader.change_position()?,
+            read_position: reader.read_position()?,
             machine: operation.machine.clone(),
             authorship: operation.authorship.clone(),
             binding: RunBinding::Original {

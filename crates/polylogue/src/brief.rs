@@ -157,7 +157,7 @@ pub struct BriefReply {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ArchiveCoverage {
-    pub position: polylogue_model::ChangePosition,
+    pub position: polylogue_model::ReadPosition,
     /// What the archive had not caught up on when the brief was made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<polylogue_model::missing::Missing>,

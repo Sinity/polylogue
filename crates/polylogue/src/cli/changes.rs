@@ -2,8 +2,8 @@
 //! preceding line has been validated and written, then stdout is flushed.
 use super::fail;
 use crate::daemon::query::feed::Line;
-use polylogue_model::ChangePosition;
 use polylogue_model::JsonExt as _;
+use polylogue_model::ReadPosition;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -139,7 +139,7 @@ fn consume(
                         "the change feed omitted its header",
                     ));
                 };
-                let target = ChangePosition::parse(&position).ok_or_else(|| {
+                let target = ReadPosition::parse(&position).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "the completed change position is invalid",
@@ -157,11 +157,13 @@ fn consume(
                 if !replacement
                     && previous
                         .as_ref()
-                        .and_then(|p| ChangePosition::parse(p))
+                        .and_then(|p| ReadPosition::parse(p))
                         .is_some_and(|p| {
                             p.index_instance != target.index_instance
                                 || p.index > target.index
-                                || p.archive > target.archive
+                                || p.inputs > target.inputs
+                                || p.authored > target.authored
+                                || p.queries > target.queries
                         })
                 {
                     return Err(io::Error::new(

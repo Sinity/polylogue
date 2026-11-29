@@ -32,6 +32,13 @@ pub struct SchemaDiff {
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Discover {
+    /// The directory to walk as if it were the home directory
+    #[schemars(extend("argument_form" = "positional"))]
+    pub root: String,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Tour {
     /// A new directory for the example home, archive and transcript
     #[schemars(extend("argument_form" = "positional"))]

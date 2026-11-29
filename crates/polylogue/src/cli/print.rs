@@ -500,14 +500,7 @@ pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
             }
             let mut out = String::new();
             for (paths, label) in [
-                (
-                    &report.imported,
-                    match report.readable {
-                        polylogue_engine::Readable::Now => "stored",
-                        polylogue_engine::Readable::AfterBuild { .. } => "stored, not yet readable",
-                        polylogue_engine::Readable::Incomplete { .. } => "stored",
-                    },
-                ),
+                (&report.imported, "stored"),
                 (&report.already_stored, "already stored"),
             ] {
                 for path in paths {

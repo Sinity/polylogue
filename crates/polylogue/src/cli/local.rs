@@ -223,6 +223,79 @@ pub fn browser_host(
     )
 }
 
+/// `dev discover ROOT`: every file the daemon's discovery walk finds with
+/// ROOT as home, newest first, one line each (one JSON object with
+/// `--json`). It opens no archive and needs no daemon.
+pub fn discover(
+    _: &Command,
+    v: &command_surface::ParsedCommand,
+    startup: &crate::config::Startup,
+    json: bool,
+) -> ExitCode {
+    use std::io::Write as _;
+    let output = startup.client.output;
+    let arguments: arguments::Discover = match serde_json::from_value(v.request.arguments.clone()) {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            return fail(
+                output,
+                json,
+                polylogue_model::Code::BadRequest,
+                &error.to_string(),
+            );
+        }
+    };
+    let root = match std::path::Path::new(&arguments.root).canonicalize() {
+        Ok(root) => root,
+        Err(error) => {
+            return fail(
+                output,
+                json,
+                polylogue_model::Code::Io,
+                &format!("{}: {error}", arguments.root),
+            );
+        }
+    };
+    let engine = &startup.engine;
+    let config = match polylogue_engine::Config::new(
+        root,
+        std::collections::BTreeMap::new(),
+        engine.machine.clone(),
+        engine.host.clone(),
+        1,
+        engine.clock.clone(),
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            return fail(
+                output,
+                json,
+                polylogue_model::Code::BadRequest,
+                &error.to_string(),
+            );
+        }
+    };
+    let mut out = std::io::stdout().lock();
+    for file in polylogue_engine::collect::discover(&config) {
+        let line = if json {
+            serde_json::to_string(&file).expect("a discovered file serializes")
+        } else {
+            let kind = serde_json::to_value(file.kind).expect("a file kind serializes");
+            format!(
+                "{}\t{}\t{}\t{}",
+                kind.as_str().unwrap_or_default(),
+                file.origin,
+                file.bytes,
+                file.path.display()
+            )
+        };
+        if writeln!(out, "{line}").is_err() {
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// Install harness hooks, browser or shell integration, or Drive authorization.
 pub fn install(
     _: &Command,

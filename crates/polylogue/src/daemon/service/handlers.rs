@@ -63,7 +63,7 @@ impl Operation for ImportStatus {
             return Err(Failure::bad_request("name at least one imported input"));
         }
         let reader = call.reader()?;
-        let position = reader.change_position()?;
+        let position = reader.read_position()?;
         let input_names = arguments
             .inputs
             .iter()
@@ -184,6 +184,14 @@ impl Operation for Status {
         if arguments.manifest.is_some() && !arguments.verify {
             return Err(Failure::bad_request("--manifest requires --verify"));
         }
+        if arguments.index && !arguments.verify {
+            return Err(Failure::bad_request("--index requires --verify"));
+        }
+        if arguments.index && arguments.manifest.is_some() {
+            return Err(Failure::bad_request(
+                "--manifest lists stored revisions and cannot be combined with --index",
+            ));
+        }
         if arguments.line && status_is_deep(arguments) {
             return Err(Failure::bad_request(
                 "--line cannot be combined with --verify or --vectors",
@@ -251,7 +259,7 @@ impl Operation for Status {
                         .map_err(|error| error.to_string())
                 })
         });
-        let mut status = match &arguments.wait {
+        let status = match &arguments.wait {
             Some(wait) => {
                 let wait = super::line::listing_wait(wait, call.caller.channel())?;
                 status::wait(call, wait, arguments.after_changes, || {
@@ -265,24 +273,15 @@ impl Operation for Status {
             }
             None => status::answer(call.daemon, vectors, arguments.log, arguments.details),
         };
-        if arguments.verify
-            && status
-                .value()
-                .is_some_and(|status| status.store.is_none() && status.index_build.is_some())
-        {
-            status
-                .envelope
-                .notes
-                .push("archive verification awaits a readable index".into());
-            return Ok(status);
-        }
         if !arguments.verify || status.value().is_none() {
             return Ok(status);
         }
-        Ok(status::with_verification(
-            status,
-            super::super::verify::run(call.daemon, manifest.as_deref()),
-        ))
+        let checked = if arguments.index {
+            super::super::verify::run_index(call.daemon)
+        } else {
+            super::super::verify::run(call.daemon, manifest.as_deref())
+        };
+        Ok(status::with_verification(status, checked))
     }
 }
 

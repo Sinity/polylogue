@@ -433,7 +433,7 @@ pub(crate) fn capture_selection(
                 ask,
                 prepared.query_object()?,
                 binding.clone(),
-                reader.change_position()?,
+                reader.read_position()?,
             ))
         })
         .transpose()?;
@@ -592,7 +592,7 @@ fn save_measure(
         .what
         .clone();
     let (definition, _) = super::measure::find_checked(&what)?;
-    let position = reader.change_position()?;
+    let position = reader.read_position()?;
     let index = reader.index_identity()?;
     let seal = CursorSeal::new(reader.cursor_key()?);
     let context = page::context(
@@ -874,7 +874,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
 ) -> Result<polylogue_reading::execution::Completed<T>, Failure> {
     polylogue_store::read::limit::ReadLimit::set_stage("query preparation");
     let seal = CursorSeal::new(reader.cursor_key()?);
-    let position = reader.change_position()?;
+    let position = reader.read_position()?;
     let index_file = reader.index_identity()?;
     let mut opts = execution_options(reader, &ask, 0)?;
     let mut original_count = None;
@@ -1214,7 +1214,7 @@ fn read_page(
 /// What one read transaction read: the index generation and the
 /// counters, scoped to the current index.
 fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position, Failure> {
-    let position = reader.change_position()?;
+    let position = reader.read_position()?;
     let counter = |value: i64| {
         u64::try_from(value)
             .map_err(|_| Failure::new(polylogue_model::Code::Store, "a change counter is negative"))
@@ -1222,7 +1222,9 @@ fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position
     Ok(crate::protocol::query::Position {
         cursor: position.to_string(),
         index: counter(position.index)?,
-        archive: counter(position.archive)?,
+        inputs: counter(position.inputs)?,
+        authored: counter(position.authored)?,
+        queries: counter(position.queries)?,
         index_instance: position.index_instance,
     })
 }

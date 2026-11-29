@@ -37,7 +37,7 @@ impl Operation for Changes {
             &context.clock,
             output,
         )?;
-        let position = reader.change_position()?.to_string();
+        let position = reader.read_position()?.to_string();
         drop(reader);
         std::io::copy(&mut batch, &mut call.events()).map_err(Failure::io)?;
         Ok(Answer::ok(position))

@@ -861,7 +861,7 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
         lines.push(parts.join(" · "));
         if view.details {
             lines.extend(
-                pass.stages.iter().map(|(stage, seconds)| {
+                pass.phases.iter().map(|(stage, seconds)| {
                     view.dim(&format!("  {} s {stage}", decimal(*seconds)))
                 }),
             );
@@ -961,7 +961,7 @@ fn collected_by(root: &std::path::Path, pattern: &str) -> Option<&'static str> {
         .chain(
             polylogue_sources::locations::TOOLS
                 .iter()
-                .filter(|tool| tool.locations.contains(&pattern))
+                .filter(|tool| tool.locations.iter().any(|l| l.pattern == pattern))
                 .map(|tool| (tool.name, tool.root.default)),
         )
         .collect();
@@ -1163,6 +1163,24 @@ pub(crate) fn line(status: &Answer, problems: &[String], now_ms: i64) -> String 
     );
     parts.retain(|part| !part.is_empty());
     parts.join(" · ")
+}
+
+/// The headline's words while work runs or a problem stands, `None` when
+/// up to date: what the daemon's service status line carries.
+pub(crate) fn headline(status: &Answer, problems: &[String], now_ms: i64) -> Option<String> {
+    let problems = problems_only(status, problems);
+    let view = View {
+        style: TextStyle::Plain,
+        width: usize::MAX,
+        now_ms,
+        zone: &jiff::tz::TimeZone::UTC,
+        whole_log: false,
+        details: false,
+    };
+    match Headline::of(status, &problems, &view) {
+        Headline::UpToDate(_) => None,
+        headline => Some(headline.words(false)),
+    }
 }
 
 /// A window's length as a status bar names it: `5h`, `7d`, `90m`.

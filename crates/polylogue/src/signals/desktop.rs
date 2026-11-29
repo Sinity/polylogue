@@ -66,9 +66,7 @@ pub(super) async fn run(d: Arc<Daemon>, stop: CancellationToken) -> Result<(), H
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = Arc::clone(&done);
     let (changed, mut changes) = mpsc::channel(1);
-    let archive = d.archive.clone();
     let bridge = tokio::task::spawn_blocking(move || {
-        let mut building = archive.index_build().is_some();
         while !stopped.load(std::sync::atomic::Ordering::Acquire) {
             let Ok(committed) = commits.recv() else {
                 break;
@@ -81,11 +79,7 @@ pub(super) async fn run(d: Arc<Daemon>, stop: CancellationToken) -> Result<(), H
             // content, but every rule is held until all its dependencies are confirmed
             // (`signals::definition`), so while none runs, a commit of content
             // or of a read's run record changes nothing a tick reads.
-            // Installing a built index is a content commit, but it is the
-            // first commit after which a tick can read anything.
-            let installed = building && archive.index_build().is_none();
-            building = archive.index_build().is_some();
-            if !committed.authored && !installed {
+            if !committed.authored {
                 continue;
             }
             let forwarded = changed.try_send(());

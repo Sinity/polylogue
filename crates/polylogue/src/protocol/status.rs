@@ -17,12 +17,15 @@ pub struct Arguments {
     /// Check the stored bytes against their hashes (CLI only)
     #[serde(default)]
     pub verify: bool,
+    /// With --verify, check only the index and its full-text files
+    #[serde(default)]
+    pub index: bool,
     /// Write the checked revisions to this manifest
     pub manifest: Option<PathBuf>,
     /// Every log record the daemon keeps (200), not only the last 20
     #[serde(default)]
     pub log: bool,
-    /// Include per-pattern capture counts, unread fields and rebuild measurements
+    /// Include per-pattern capture counts, unread fields, readers and every thread
     #[serde(default)]
     pub details: bool,
     /// Redraw the view every 2 seconds until interrupted (CLI on a color terminal only)
@@ -81,8 +84,7 @@ pub struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<Store>,
     /// Which index files exist and what they mean: the installed index
-    /// (`none`, `current` or `unusable` with why) and the rebuild (`no`,
-    /// `writing` with its reason, or `ready`), with a failed install's error.
+    /// (`none`, `current` or `unusable` with why).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<polylogue_store::archive::index_build::IndexStatus>,
     /// Why the snapshot holds no archive totals.
@@ -368,9 +370,9 @@ pub struct Store {
     pub summaries_due: u64,
     /// The latest confirmed full discovery walk from each source machine.
     pub capture_coverage: Vec<Coverage>,
-    /// Why this index replaced the one before it, as its rebuild recorded.
+    /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_rebuild: Option<polylogue_store::index::file::IndexRebuild>,
+    pub index_start: Option<polylogue_store::index::file::IndexStart>,
 }
 
 /// The last scan on one machine.
@@ -469,7 +471,7 @@ impl Store {
                     }
                 })
                 .collect(),
-            index_rebuild: store.index_rebuild,
+            index_start: store.index_start,
         }
     }
 }

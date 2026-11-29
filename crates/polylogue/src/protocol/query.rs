@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 pub struct Position {
     pub index_instance: String,
     pub index: u64,
-    pub archive: u64,
+    pub inputs: u64,
+    pub authored: u64,
+    pub queries: u64,
     pub cursor: String,
 }
 
@@ -81,15 +83,6 @@ impl Answer {
             Self::Rows(rows) => rows.count = count,
             Self::PagedMeasure(measure) => measure.count = count,
             Self::Measure(_) => {}
-        }
-    }
-
-    /// The index position the answer was read at.
-    pub fn read_position_mut(&mut self) -> &mut Position {
-        match self {
-            Self::Rows(rows) => &mut rows.read_position,
-            Self::PagedMeasure(measure) => &mut measure.read_position,
-            Self::Measure(measure) => &mut measure.read_position,
         }
     }
 }

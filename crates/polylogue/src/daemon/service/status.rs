@@ -101,16 +101,14 @@ impl StatusSnapshot {
             Latest::Read(previous) => previous.files.clone().ok(),
             Latest::NotRead(_) => None,
         };
-        if let Some(writes) = d.writes.as_ref() {
-            if let Ok(files) = &snapshot.files
-                && previous.as_ref() != Some(files)
-            {
-                writes.record_file_census(files.clone());
-            }
-            let runs = polylogue_store::activity::take_finished_runs();
-            if !runs.is_empty() {
-                writes.record_stage_runs(runs);
-            }
+        if let Ok(files) = &snapshot.files
+            && previous.as_ref() != Some(files)
+        {
+            d.writes.record_file_census(files.clone());
+        }
+        let runs = polylogue_store::activity::take_finished_runs();
+        if !runs.is_empty() {
+            d.writes.record_stage_runs(runs);
         }
         if let Ok(runs) = reader.stage_runs() {
             polylogue_store::activity::set_earlier_runs(runs);
@@ -295,12 +293,6 @@ fn compose(
         }
     }
     let index = d.archive.index_status().ok();
-    if let Some(failure) = index
-        .as_ref()
-        .and_then(|index| index.install_failure.as_ref())
-    {
-        problems.push(format!("{}: {}", failure.subject, failure.message));
-    }
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
     }
@@ -340,7 +332,7 @@ fn compose(
         fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
         status.caught_up = !status.loop_status.busy
             && !polylogue_model::missing::degrades(&missing)
-            && snapshot.commits_read >= d.writes.as_ref().map_or(0, |writes| writes.commits_made());
+            && snapshot.commits_read >= d.writes.commits_made();
     }
     status.missing = missing;
     capture_note(d, finish(status, whole_log, problems))
@@ -463,6 +455,18 @@ fn finish(
     answer
 }
 
+/// The status headline while the daemon has work running, `None` when it is
+/// up to date: what the service manager's `STATUS=Serving;` line carries
+/// (docs/operations.md, Stages).
+pub(crate) fn headline(d: &Daemon) -> Option<String> {
+    let answer = answer(d, None, false, false);
+    let problems = match &answer.outcome {
+        command_surface::Outcome::Degraded { missing, .. } => missing.clone(),
+        _ => Vec::new(),
+    };
+    crate::cli::status_view::headline(answer.value()?, &problems, d.clock.now_ms())
+}
+
 /// Answers with `answer` once the status it composes has caught up after
 /// `after` changes (any, without it), or when `wait` has passed, within
 /// the request's own limit. Each look follows a change to what status
@@ -526,26 +530,25 @@ fn capture_note(
     d: &Daemon,
     mut answer: command_surface::Answer<crate::protocol::status::Answer>,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
-    if polylogue_sources::ai_studio::drive::needs_authorization(&d.archive.root) {
+    if polylogue_sources::ai_studio::drive::needs_authorization(&d.state_dir) {
         answer.envelope.notes.push("AI Studio through Drive is not authorized; run `polylogue install drive` to collect it".into());
     }
     answer
 }
 
 fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {
-    let delivery_outcomes = d.writes.as_ref().map_or(0, |writes| {
-        writes
-            .archive()
-            .pending_deliveries()
-            .iter()
-            .filter(|request| {
-                matches!(
-                    request.write,
-                    polylogue_model::user::UserWrite::DeliveryEvent { .. }
-                )
-            })
-            .count() as u64
-    });
+    let delivery_outcomes = d
+        .writes
+        .archive()
+        .pending_deliveries()
+        .iter()
+        .filter(|request| {
+            matches!(
+                request.write,
+                polylogue_model::user::UserWrite::DeliveryEvent { .. }
+            )
+        })
+        .count() as u64;
     let spool = d.live_spool.locked().summary();
     let (live_event_lines, spool_error) = (spool.lines, spool.error);
     crate::protocol::status::PendingWrites {

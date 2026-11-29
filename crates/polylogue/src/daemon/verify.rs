@@ -52,6 +52,27 @@ pub(super) fn run(
             })
         }
     };
+    answer(found)
+}
+
+/// `polylogue status --verify --index`: the check of the index and its
+/// full-text files alone, at idle priority, reading no stored byte.
+pub(super) fn run_index(d: &Daemon) -> Answer<polylogue_store::verify::Verification> {
+    let _turn = {
+        let _waiting = polylogue_store::activity::doing("waiting to check the index");
+        match d.idle_gate.background() {
+            Ok(turn) => turn,
+            Err(e) => return store_error(&e),
+        }
+    };
+    let mut pace = |release: &dyn Fn()| d.idle_gate.idle_releasing(release);
+    answer(polylogue_store::verify::verify_index(&d.reads, &mut pace))
+}
+
+/// The check's answer: degraded by each problem it found.
+fn answer(
+    found: polylogue_store::Result<polylogue_store::verify::Verification>,
+) -> Answer<polylogue_store::verify::Verification> {
     match found {
         Ok(found) if found.problems.is_empty() => Answer::ok(found),
         Ok(found) => {
