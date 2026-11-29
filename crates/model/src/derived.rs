@@ -112,7 +112,7 @@ pub const SESSION_COUNTS: Construct = Construct {
     ],
     unit: "messages; prompts; words; tool calls; compactions",
     denominator: Some("one physical session"),
-    unknown: "Behind count fields compute current rows and aggregates report pending; a recorded empty session has zero counts",
+    unknown: "While a session's counts are pending, count fields compute current rows and aggregates report pending; a recorded empty session has zero counts",
     parameters: &[],
     validity: Validity::Exact,
     tests: &[

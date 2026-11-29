@@ -1,4 +1,4 @@
-//! The shared authenticated continuation binds one question to its read context.
+//! The shared authenticated continuation binds one query to its read context.
 use super::{Failure, Options, Program};
 use polylogue_model::ReadPosition;
 use query_language::cursor::{
@@ -119,7 +119,7 @@ pub(crate) fn read_positions_unchanged<C>(
 }
 
 /// The caller supplies the secret from its current reader; it never enters a
-/// request, answer, public Debug value, question identity or execution log.
+/// request, answer, public Debug value, query identity or execution log.
 pub(super) struct Paging<'a> {
     pub seal: &'a CursorSeal,
     pub context: CursorContext,
@@ -128,7 +128,7 @@ pub(super) struct Paging<'a> {
 pub(super) fn open(
     text: &str,
     seal: &CursorSeal,
-    question: QuestionId,
+    query_id: QuestionId,
     position: &ReadPosition,
     index_file: (u64, u64),
     options: &Options,
@@ -137,7 +137,7 @@ pub(super) fn open(
         seal,
         &position.index_instance,
         &SealedCursor::from_wire(text),
-        question,
+        query_id,
         |name| {
             if name == options.clock.day.zone_name() {
                 Ok(options.clock.day.zone().clone())
@@ -190,7 +190,7 @@ fn definitions(program: &Program) -> Result<String, Failure> {
 }
 
 pub(super) fn context(
-    question: QuestionId,
+    query_id: QuestionId,
     position: &ReadPosition,
     index_file: (u64, u64),
     options: &Options,
@@ -210,7 +210,7 @@ pub(super) fn context(
         );
     }
     let mut context = CursorContext {
-        question,
+        question: query_id,
         clock: options.clock.clone(),
         resolved_times: program.resolved_times.clone(),
         random_seed: seed,

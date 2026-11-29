@@ -8,8 +8,8 @@ use polylogue_model::{
 use rusqlite::params;
 
 row! {
-    /// An injection field a reading of a message version declared, on the
-    /// block at `source_block_position`, and that reading's layout.
+    /// An injection field a parse of a message version declared, on the
+    /// block at `source_block_position`, and that parse's layout.
     struct DeclaredField {
         source_block_position: String,
         field: Json<StatedHookField>,

@@ -459,7 +459,7 @@ pub struct OriginSpec {
     pub name: &'static str,
     pub support: Support,
     pub arrival: Arrival,
-    /// Which route its readings of a conversation are, for the route
+    /// Which route its parses of a conversation are, for the route
     /// precedence that composes a message seen through several routes
     /// (docs/sessions.md).
     pub route: Route,
@@ -487,7 +487,7 @@ pub struct OriginSpec {
     pub bare_uuid_ids: bool,
     /// When the tool runs under a subscription quota: the limits it always
     /// has, whether or not a response reported them (others come with the
-    /// readings its parser stores).
+    /// parses its parser stores).
     pub quota: Option<&'static [QuotaLimit]>,
     /// The web chat whose conversation pages hold this origin's sessions.
     pub web: Option<WebChat>,

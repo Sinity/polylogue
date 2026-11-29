@@ -189,7 +189,7 @@ impl<'a> Compiler<'a> {
         self,
         bound: &QueryBinding,
         preset: Option<MatchRel>,
-        reading: RowPurpose,
+        purpose: RowPurpose,
     ) -> Result<Program, QueryError> {
         let query = &bound.query;
         let Some(selection) = &bound.selection else {
@@ -197,9 +197,9 @@ impl<'a> Compiler<'a> {
         };
         let Some(first) = selection.relations_from else {
             let stages = &query.transforms[selection.stages_from..];
-            return self.unit_rows_program_with(selection, stages, preset, reading);
+            return self.unit_rows_program_with(selection, stages, preset, purpose);
         };
-        if reading.answer
+        if purpose.answer
             && selection.stages_from == first
             && !selection.written.iter().any(contains_order)
             && super::search::recent_sort(selection.unit, &query.transforms[first..])
@@ -208,17 +208,17 @@ impl<'a> Compiler<'a> {
                 selection,
                 &query.transforms[first..],
                 preset,
-                reading,
+                purpose,
             );
         }
         let mut compiler = self.nested(self.text);
         let unit_stages = &query.transforms[selection.stages_from.min(first)..first];
         // The stages read the selection's rows whole.
-        let reading = RowPurpose {
+        let purpose = RowPurpose {
             answer: false,
-            ..reading
+            ..purpose
         };
-        let mut program = self.unit_rows_program_with(selection, unit_stages, preset, reading)?;
+        let mut program = self.unit_rows_program_with(selection, unit_stages, preset, purpose)?;
         compiler.params = std::mem::take(&mut program.params);
         compiler.similar_text = program.near.clone();
         let relation = Relation::new(program);

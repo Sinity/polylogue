@@ -2,7 +2,7 @@ use super::*;
 #[test]
 fn row_number_ranges_and_hits_resolve() {
     let shown = ShownRows {
-        question: "clock".into(),
+        selection: "clock".into(),
         shown_at: 0,
         rows: vec![
             Row {
@@ -80,7 +80,7 @@ fn row_selection_words_are_recognised() {
 #[test]
 fn all_of_an_empty_list_is_refused() {
     let shown = ShownRows {
-        question: "clock".into(),
+        selection: "clock".into(),
         shown_at: 0,
         rows: vec![],
     };
@@ -95,7 +95,7 @@ fn failed_row_write_leaves_no_stale_listing() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("rows-pts-3");
     let listing = |reference: &str| ShownRows {
-        question: "clock".into(),
+        selection: "clock".into(),
         shown_at: 0,
         rows: vec![Row {
             reference: reference.into(),
@@ -128,7 +128,7 @@ fn at_completes_the_rows_of_the_last_list_with_their_titles() {
         title: title.map(str::to_owned),
     };
     let shown = ShownRows {
-        question: "repo:sinex since:7d".into(),
+        selection: "repo:sinex since:7d".into(),
         shown_at: 0,
         rows: vec![
             row("session:codex:a", Some("Back off on 429")),
@@ -148,7 +148,7 @@ fn at_completes_the_rows_of_the_last_list_with_their_titles() {
     );
     assert_eq!(offered(&shown, "@2").len(), 1);
     let empty = ShownRows {
-        question: "nothing".into(),
+        selection: "nothing".into(),
         shown_at: 0,
         rows: vec![],
     };

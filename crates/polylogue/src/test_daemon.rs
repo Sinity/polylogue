@@ -222,7 +222,7 @@ impl TestDaemon {
         }
     }
 
-    /// Waits until the signals worker's first evaluation has committed its
+    /// Waits until the notices worker's first evaluation has committed its
     /// checkpoint to archive.db, and the daemon has caught up after it. That
     /// commit is asynchronous to the parse, so without this a test's first
     /// two calls could see different archive positions. The commit counts as

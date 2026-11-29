@@ -292,13 +292,13 @@ fn annotation_checks_rubric_and_pass_before_storing() {
         None,
     );
     write_one(&conn, "rubric", rubric, 1);
-    let pass = statement(
-        AnnotationKind::Pass,
+    let rubric_run = statement(
+        AnnotationKind::RubricRun,
         None,
         json!({"rubric":"annotation:rubric@rubric","population":null,"counts":{}}),
         None,
     );
-    write_one(&conn, "pass", pass, 2);
+    write_one(&conn, "pass", rubric_run, 2);
     let mut annotation = statement(
         AnnotationKind::RubricValue,
         Some("grade"),

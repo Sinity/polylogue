@@ -773,7 +773,7 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
         assert_eq!(progress.state.parsed_to(), first.len() as u64);
         assert!(
             (progress.state != polylogue_model::chain::ChainState::Unparsed),
-            "the valid prefix keeps its reading"
+            "the valid prefix keeps its parse"
         );
         assert_eq!(
             reader

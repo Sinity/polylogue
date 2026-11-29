@@ -18,7 +18,7 @@ struct PassProgress {
     /// The pass's record in `status.work` and its running part.
     pass_stage: activity::StageHandle,
     stage: activity::StageHandle,
-    phases: Vec<(&'static str, Duration)>,
+    stages: Vec<(&'static str, Duration)>,
 }
 
 impl PassProgress {
@@ -31,7 +31,7 @@ impl PassProgress {
             doing: activity::doing(phase),
             stage: pass_stage.child(phase),
             pass_stage,
-            phases: Vec::new(),
+            stages: Vec::new(),
         }
     }
 
@@ -47,25 +47,25 @@ impl PassProgress {
     fn record(&mut self, now: Instant) {
         let elapsed = now.duration_since(self.began);
         if let Some((_, total)) = self
-            .phases
+            .stages
             .iter_mut()
             .find(|(phase, _)| *phase == self.phase)
         {
             *total += elapsed;
         } else {
-            self.phases.push((self.phase, elapsed));
+            self.stages.push((self.phase, elapsed));
         }
         self.began = now;
     }
 
     fn finish(mut self, pass: &mut Pass) {
         self.record(Instant::now());
-        pass.phases = self
-            .phases
+        pass.stages = self
+            .stages
             .into_iter()
             .map(|(phase, elapsed)| (phase.into(), elapsed.as_millis() as f64 / 1000.0))
             .collect();
-        pass.seconds = pass.phases.iter().map(|(_, seconds)| seconds).sum();
+        pass.seconds = pass.stages.iter().map(|(_, seconds)| seconds).sum();
     }
 }
 
@@ -216,7 +216,7 @@ impl Engine {
                 pass.sessions_derived,
                 pass.capture_pending,
                 pass.errors.len(),
-                pass.phases,
+                pass.stages,
             ));
         }
         if slow_archive_write(work) {
@@ -281,7 +281,7 @@ impl Engine {
 
     /// Fails `plan` with `error`. Only a failure of the chain's own bytes is
     /// recorded as its parse state, standing until they change; any other
-    /// leaves the chain due, to be read again.
+    /// leaves the chain pending, to be read again.
     pub(crate) fn chain_failed(
         &mut self,
         plan: &mut Plan,
@@ -723,15 +723,15 @@ impl Engine {
             // A changed file whose new bytes were stored with its chain
             // still behind (a chain catch-up had not parsed yet) is read now,
             // from its stored bytes, ahead of catch-up.
-            let mut behind = Vec::new();
+            let mut pending = Vec::new();
             for path in changed_paths {
                 if let Some(mut plan) = self.stored_plan(&path)? {
                     plan.priority = Priority::Live;
-                    behind.push(plan);
+                    pending.push(plan);
                 }
             }
-            if !behind.is_empty() {
-                self.execute_plans(behind, &mut pass)?;
+            if !pending.is_empty() {
+                self.execute_plans(pending, &mut pass)?;
             }
         }
         if self.yielding() {
@@ -1439,7 +1439,7 @@ impl Engine {
 
     pub(crate) fn reparse_chains(
         &mut self,
-        behind: Vec<polylogue_store::read::PendingChain>,
+        pending: Vec<polylogue_store::read::PendingChain>,
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
         let mut replacements = Vec::new();
@@ -1449,7 +1449,7 @@ impl Engine {
             .iter()
             .map(|(path, st)| (st.input_id.clone(), path.clone()))
             .collect();
-        for c in behind {
+        for c in pending {
             if self.poll_request() {
                 break;
             }
@@ -2001,7 +2001,7 @@ impl Engine {
             let mut exporting: HashSet<PathBuf> = HashSet::new();
             // Rollout captures on workers, by path, with the input each names.
             let mut capturing: HashMap<PathBuf, String> = HashMap::new();
-            // The reading-order turn of each capture on a worker: its
+            // The parse-order turn of each capture on a worker: its
             // reading takes that turn once the capture is stored, so later
             // turns wait for it (`Plan::turn`).
             let mut capture_turns: HashMap<PathBuf, usize> = HashMap::new();
@@ -2356,7 +2356,7 @@ impl Engine {
                                 continue;
                             }
                         };
-                        // Its bytes are durable: its reading goes next, in
+                        // Its bytes are durable: its parse goes next, in
                         // place of any older plan of the same input, and
                         // takes the capture's turn.
                         let mut plan = plan;
@@ -2389,7 +2389,7 @@ impl Engine {
                 if d.write_failed && d.content_refused {
                     // Reading this range again is refused again: the chain stops
                     // at its cursor, failed with the writer's reason, until the
-                    // bytes or the reading change.
+                    // bytes or the parse change.
                     if let Some(chain) = d.chain {
                         plan.parser_chain = Some(chain);
                         if d.end > plan.stored_upto {
@@ -3137,7 +3137,7 @@ fn refused_input(input: &str, reason: &str) -> polylogue_model::Failure {
 }
 
 /// The earliest reading-order turn of bulk work not yet handed to the pool,
-/// counting a capture on a worker as its reading still to come.
+/// counting a capture on a worker as its parse still to come.
 fn first_turn(
     waiting: &std::collections::VecDeque<Plan>,
     exports: &std::collections::VecDeque<Plan>,

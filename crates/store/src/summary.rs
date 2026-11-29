@@ -2,7 +2,7 @@
 //! one of its rows, each a declared, versioned summary computed from the
 //! session's assembled rows (docs/measures.md, convergence).
 //!
-//! The code that assembles a session's rows marks it due in the same
+//! The code that assembles a session's rows marks it pending in the same
 //! transaction (`summary_due`, [`mark`]), with the earliest row key its
 //! changes reached; a summary whose version moved marks every session. The
 //! summary worker takes the due sessions, a bounded number per round, and
@@ -23,7 +23,7 @@
 //! only applies the resulting [`Write`]s ([`apply`]), and only while the
 //! session's [`Token`] is the one its inputs were read under, so a value
 //! computed from rows that changed meanwhile is never stored and the
-//! session stays due. The installed writer applies computed values, and
+//! session stays pending. The installed writer applies computed values, and
 //! no value is kept by adding and subtracting what a change contributed.
 //!
 //! A row summary (a message's cost, a shell call's normalized command) is
@@ -227,7 +227,7 @@ pub(crate) fn is_current(conn: &Connection, name: &str, pk: i64) -> Result<bool>
     )
 }
 
-/// Marks `session_pk` due from `from`, the earliest row key a change
+/// Marks `session_pk` pending from `from`, the earliest row key a change
 /// reached ([`Key::past_every_row`] when none did), at `observed_at`, the
 /// activity time of the newest chain whose change marked it: a mark already
 /// there keeps the earlier key and the later activity time, and the summary
@@ -300,7 +300,7 @@ pub(crate) fn invalidate_marks(
     Ok(())
 }
 
-/// Marks every session due from the start for the convergence tests.
+/// Marks every session pending from the start for the convergence tests.
 #[cfg(test)]
 pub(crate) fn mark_every_session(conn: &Connection) -> Result<()> {
     conn.execute(
@@ -334,7 +334,7 @@ pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Res
     )
 }
 
-/// One summary pass: the resolved declarations, and the sessions due taken
+/// One summary pass: the resolved declarations, and the sessions pending taken
 /// a round at a time.
 pub(crate) struct Pass<'a> {
     catalog: &'a Catalog,
@@ -356,7 +356,7 @@ fn versions(catalog: &Catalog) -> Result<Vec<String>> {
     ALL.iter().map(|d| d.version.resolve(catalog)).collect()
 }
 
-/// Marks every session due for a shipped summary whose version moved since
+/// Marks every session pending for a shipped summary whose version moved since
 /// the last pass: the writer's part of starting a pass.
 pub(crate) fn mark_moved_versions(index: &mut Connection) -> Result<()> {
     Pass::start(index, Catalog::builtin()).map(drop)
@@ -375,7 +375,7 @@ impl Pass<'static> {
 
 impl<'a> Pass<'a> {
     /// Resolves every version before writing any rows, and marks every
-    /// session due for a summary whose version moved since the last pass.
+    /// session pending for a summary whose version moved since the last pass.
     fn start(index: &mut Connection, catalog: &'a Catalog) -> Result<Self> {
         let versions = if std::ptr::eq(catalog, Catalog::builtin()) {
             builtin_versions()?.to_vec()
@@ -408,7 +408,7 @@ impl<'a> Pass<'a> {
                  ON CONFLICT(session_pk) DO NOTHING",
                 [],
             )?;
-            // The insert reports only new marks. The whole population is due
+            // The insert reports only new marks. The whole population is pending
             // under the new rules, including already marked sessions.
             let sessions: u64 = tx.scalar("SELECT count(*) FROM session", [])?;
             crate::meta_set(&tx, "summary_versions", serde_json::to_string(&current)?)?;
@@ -424,7 +424,7 @@ impl<'a> Pass<'a> {
                     .join(", ");
                 crate::log!(
                     info,
-                    "summaries: rule changes ({changes}) made {sessions} sessions due ({queued} newly queued) in {seconds:.3}s"
+                    "summaries: rule changes ({changes}) made {sessions} sessions pending ({queued} newly queued) in {seconds:.3}s"
                 );
             }
         }
@@ -434,7 +434,7 @@ impl<'a> Pass<'a> {
     /// Computes rounds of due sessions until none is left below the last
     /// round, reading through `read` and writing each wave through `write`;
     /// returns the sessions done. Sessions are taken newest activity first,
-    /// once each, so one whose rows change while it is computed stays due
+    /// once each, so one whose rows change while it is computed stays pending
     /// for the next pass instead of being retried here.
     /// Sessions readers wait for (`asked`) are computed before the next
     /// session of a round. A session waiting for a chain still being parsed
@@ -485,18 +485,16 @@ impl<'a> Pass<'a> {
     ) -> Result<()> {
         let mut positions = std::collections::HashMap::new();
         let mut sessions: Vec<(polylogue_model::SessionId, Vec<ask::SummaryRequest>)> = Vec::new();
-        for question in asked {
-            let position = positions
-                .entry(question.session.clone())
-                .or_insert_with(|| {
-                    let position = sessions.len();
-                    sessions.push((question.session.clone(), Vec::new()));
-                    position
-                });
-            sessions[*position].1.push(question);
+        for request in asked {
+            let position = positions.entry(request.session.clone()).or_insert_with(|| {
+                let position = sessions.len();
+                sessions.push((request.session.clone(), Vec::new()));
+                position
+            });
+            sessions[*position].1.push(request);
         }
         let mut first_error = None;
-        for (session, questions) in sessions {
+        for (session, requests) in sessions {
             let result: Result<bool> = (|| {
                 let pk: Option<i64> = read.scalar_optional(
                     "SELECT s.pk FROM session s JOIN summary_pending d ON d.session_pk=s.pk WHERE s.id=?1",
@@ -514,9 +512,9 @@ impl<'a> Pass<'a> {
                 }
                 Ok(pk.is_some())
             })();
-            for question in questions {
-                question.answer(match &result {
-                    Ok(due) => Ok(*due),
+            for request in requests {
+                request.answer(match &result {
+                    Ok(pending) => Ok(*pending),
                     Err(StoreError::WriterGone) => Err(StoreError::WriterGone),
                     Err(e) => Err(StoreError::Failed(polylogue_model::Failure::new(
                         "summary", e,
@@ -561,8 +559,8 @@ impl<'a> Pass<'a> {
             return Ok(None);
         };
         progress.below = (at, last);
-        let due = page.into_iter().map(|(pk, _)| pk).collect();
-        self.compute(read, write, due, stopping, asked, &mut progress.whole)
+        let pending = page.into_iter().map(|(pk, _)| pk).collect();
+        self.compute(read, write, pending, stopping, asked, &mut progress.whole)
             .map(Some)
     }
 
@@ -571,7 +569,7 @@ impl<'a> Pass<'a> {
         &self,
         read: &Connection,
         write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
-        due: Vec<i64>,
+        pending: Vec<i64>,
         stopping: &dyn Fn() -> bool,
         asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
         whole: &mut FromStartCount,
@@ -581,14 +579,14 @@ impl<'a> Pass<'a> {
         let mut first = Vec::new();
         // Sessions gone since they were marked: their marks are cleared.
         let mut second = Vec::new();
-        for pk in due {
+        for pk in pending {
             if stopping() {
                 return Err(crate::StoreError::WriterGone);
             }
             self.answer_asked(read, write, stopping, asked)?;
             let tx = self.snapshot(read)?;
             let snapshot = tx.as_deref().unwrap_or(read);
-            let Some((token, due)) = Token::read(snapshot, pk)? else {
+            let Some((token, pending)) = Token::read(snapshot, pk)? else {
                 continue;
             };
             if token.changed.is_none() {
@@ -603,7 +601,7 @@ impl<'a> Pass<'a> {
                 continue;
             }
             let doing = crate::activity::doing_on("summarizing", session_id(snapshot, pk)?);
-            let (stale, folds_moved, lines_moved) = self.stale(snapshot, pk, &due)?;
+            let (stale, folds_moved, lines_moved) = self.stale(snapshot, pk, &pending)?;
             let mut output = Output::default();
             let mut computed = Vec::new();
             for &i in &stale {
@@ -618,7 +616,7 @@ impl<'a> Pass<'a> {
             let mut from = if folds_moved {
                 Key::start()
             } else {
-                due.from.clone()
+                pending.from.clone()
             };
             if !from.is_start() && (!output.duplicates.is_empty() || !output.active_path.is_empty())
             {
@@ -674,10 +672,10 @@ impl<'a> Pass<'a> {
                     }
                 }
             }
-            let restart = (from < due.from).then(|| from.clone());
+            let restart = (from < pending.from).then(|| from.clone());
             drop(tx);
             drop(doing);
-            taken.push((pk, token, stale, (due.from, from), lines_moved, true));
+            taken.push((pk, token, stale, (pending.from, from), lines_moved, true));
             first.push(SessionWrite {
                 pk,
                 token,
@@ -710,7 +708,7 @@ impl<'a> Pass<'a> {
             let tx = self.snapshot(read)?;
             let snapshot = tx.as_deref().unwrap_or(read);
             if Token::read(snapshot, *pk)?.map(|(t, _)| t) != Some(*token) {
-                // Its rows changed since its first wave: it stays due.
+                // Its rows changed since its first wave: it stays pending.
                 continue;
             }
             let id = session_id(snapshot, *pk)?;
@@ -731,7 +729,7 @@ impl<'a> Pass<'a> {
             if run.read >= ordered::EVERY || lines.read >= ordered::EVERY {
                 crate::log!(
                     info,
-                    "summaries of {id}: due from {}, folds start at {}; folds {}, {} of {} rows \
+                    "summaries of {id}: pending from {}, folds start at {}; folds {}, {} of {} rows \
                      read; lines from line {} of {}, {} units read",
                     marked.row(),
                     from.row(),
@@ -804,7 +802,7 @@ impl<'a> Pass<'a> {
         &self,
         read: &Connection,
         pk: i64,
-        due: &SummaryPending,
+        pending: &SummaryPending,
     ) -> Result<(Vec<usize>, bool, bool)> {
         let mut stored = std::collections::HashMap::new();
         let mut statement =
@@ -825,11 +823,11 @@ impl<'a> Pass<'a> {
                         Kind::Marks {
                             when: SummaryTrigger::WholeSession,
                             ..
-                        } => due.from.is_start(),
+                        } => pending.from.is_start(),
                         Kind::Marks {
                             when: SummaryTrigger::Lineage,
                             ..
-                        } => due.lineage,
+                        } => pending.lineage,
                         Kind::OrderedSummary | Kind::AfterFolds | Kind::Lines => true,
                     }
             })
@@ -864,7 +862,7 @@ struct Progress {
     whole: FromStartCount,
 }
 
-/// Why a session is due (`summary_pending`).
+/// Why a session is pending (`summary_pending`).
 struct SummaryPending {
     from: Key,
     lineage: bool,
@@ -881,10 +879,10 @@ pub(crate) struct Token {
 }
 
 impl Token {
-    /// The session's token now, with why it is due; `None` when it is not
+    /// The session's token now, with why it is pending; `None` when it is not
     /// due.
     fn read(conn: &Connection, pk: i64) -> Result<Option<(Self, SummaryPending)>> {
-        let due = conn
+        let pending = conn
             .prepare_cached(
                 "SELECT marked, from_order, lineage FROM summary_pending WHERE session_pk = ?1",
             )?
@@ -898,14 +896,14 @@ impl Token {
                 ))
             })
             .optional()?;
-        let Some((marked, due)) = due else {
+        let Some((marked, pending)) = pending else {
             return Ok(None);
         };
         let changed = conn
             .prepare_cached("SELECT commit_number FROM session WHERE pk = ?1")?
             .query_row([pk], |r| r.get(0))
             .optional()?;
-        Ok(Some((Self { changed, marked }, due)))
+        Ok(Some((Self { changed, marked }, pending)))
     }
 }
 

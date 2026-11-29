@@ -319,7 +319,7 @@ fn boundary_suppliedness_and_unassociated_usage_survive_row_codecs() {
         let row = RowPacker::new().unwrap().pack_json(&message).unwrap();
         assert_eq!(unpack_json::<Message>(&row).unwrap(), message);
     }
-    let reading = polylogue_model::UsageReport {
+    let report = polylogue_model::UsageReport {
         report_id: "synthetic-reading".into(),
         usage: polylogue_model::Usage {
             input: Some(0),
@@ -342,7 +342,7 @@ fn boundary_suppliedness_and_unassociated_usage_survive_row_codecs() {
         at: None,
         after: None,
         range: Some((1, 2)),
-        data: serde_json::to_value(&reading).unwrap(),
+        data: serde_json::to_value(&report).unwrap(),
     };
     let mut packer = crate::content::Packer::default();
     let mut stated = event.clone();
@@ -352,7 +352,7 @@ fn boundary_suppliedness_and_unassociated_usage_survive_row_codecs() {
     let (fields, data) = piece.split_at(prepared.fields_length as usize);
     assert_eq!(
         read_json::<polylogue_model::UsageReport>(data).unwrap(),
-        reading
+        report
     );
     let mut fields: Event = read_json(fields).unwrap();
     fields.data = event.data.clone();

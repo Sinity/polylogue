@@ -240,7 +240,7 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
         let root = dir.path().join("archive");
         let mut runtime = crate::test_daemon::start_runtime(&root, config).unwrap();
         let mut server = Server::start(Arc::clone(&runtime.daemon)).unwrap();
-        let mut reading = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
+        let mut connection = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
         let request = command_surface::Request {
             operation: "dev sql".into(),
             arguments: serde_json::json!({"statement":"WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000000000) SELECT count(*) FROM n"}),
@@ -251,7 +251,7 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
             fresh: false,
             format: Default::default(),
         };
-        writeln!(reading, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+        writeln!(connection, "{}", serde_json::to_string(&request).unwrap()).unwrap();
         eventually("the read took its reader", || {
             runtime.daemon.reads.checked_out() == 1
         });
@@ -283,10 +283,10 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
         writeln!(writing, "{}", serde_json::to_string(&outgoing).unwrap()).unwrap();
         pause.wait().unwrap();
         runtime.stop_accepting();
-        reading
+        connection
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let read = next_answer(&mut BufReader::new(reading));
+        let read = next_answer(&mut BufReader::new(connection));
         assert_eq!(
             read.failure().and_then(|failure| failure.code.as_deref()),
             Some("shutting_down"),

@@ -124,7 +124,7 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
                 // it (docs/archive.md, evolution); readers see only the text.
                 "(SELECT g.body FROM content_group g WHERE g.id=t.group_id) AS group_id".to_owned()
             } else if name == "content_group" {
-                // Likewise where a reading's content lies: its bytes are
+                // Likewise where a parse's content lies: its bytes are
                 // compared.
                 "(SELECT g.body FROM content_group g WHERE g.id=t.content_group) AS content_group"
                     .to_owned()
@@ -243,7 +243,7 @@ fn natural_key(table: &str, column: &str) -> Option<String> {
         _ => return None,
     })
 }
-/// Fields of a reading's wire-shape record that note the ranges it was read
+/// Fields of a parse's wire-shape record that note the ranges it was read
 /// in: the occurrences of its first and latest read ranges (each a range and
 /// the revision it was taken at) and the latest range's bounds and hash,
 /// which let a range read again be recognized. A copied reading carries the
@@ -255,7 +255,7 @@ const READ_RANGES: &[&str] = &["first", "last", "last_start", "last_end", "last_
 
 /// A parser checkpoint as JSON text, without the position its last read
 /// range started at (the base of the parser context changes it carries),
-/// which is where the chain's reading last stopped and went on, not what it
+/// which is where the chain's parse last stopped and went on, not what it
 /// read.
 fn resume_without_read_range(value: rusqlite::types::Value) -> rusqlite::types::Value {
     let rusqlite::types::Value::Blob(compressed) = &value else {
@@ -282,7 +282,7 @@ const CREATED_WITH_THE_INDEX: &[&str] = &[
 ];
 
 /// A rebuild reads identical line inputs once and retains the older
-/// chain's independent reading and source evidence (docs/archive.md, readings).
+/// chain's independent reading and source evidence (docs/archive.md, parses).
 #[test]
 fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
     fault::clear();

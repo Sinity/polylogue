@@ -282,7 +282,7 @@ pub struct Config {
     pub http: HttpConfig,
     pub identity: Identity,
     pub requests: polylogue_model::user::RequestMetadata,
-    pub signals: NoticeDeployment,
+    pub notices: NoticeDeployment,
     pub notification_bus_address: Option<String>,
     pub embedding_credentials: crate::embeddings::Credentials,
     standalone_day: Option<DaySetting>,
@@ -310,7 +310,7 @@ impl Config {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             token: None,
         };
-        config.signals = NoticeDeployment::default();
+        config.notices = NoticeDeployment::default();
         config.notification_bus_address = None;
         config.embedding_credentials = crate::embeddings::Credentials::new(None);
         Ok(Arc::new(config))
@@ -630,7 +630,7 @@ impl Startup {
             let dir = setting.resolve(&client.paths.home, &tool_dirs, tool_setting);
             tool_dirs.insert(variable.to_string(), dir);
         }
-        let signals = NoticeDeployment::read(&base.join("notices.toml"))?;
+        let notices = NoticeDeployment::read(&base.join("notices.toml"))?;
         let notification_bus_address = process
             .environment
             .text("DBUS_SESSION_BUS_ADDRESS")?
@@ -654,7 +654,7 @@ impl Startup {
                 process.clock.clone(),
             ),
             identity,
-            signals,
+            notices,
             notification_bus_address,
             embedding_credentials: crate::embeddings::Credentials::new(
                 process
@@ -729,7 +729,7 @@ impl Config {
                 engine.machine.clone(),
                 engine.clock.clone(),
             ),
-            signals: NoticeDeployment::default(),
+            notices: NoticeDeployment::default(),
             notification_bus_address: None,
             embedding_credentials: crate::embeddings::Credentials::new(None),
             standalone_day: Some(

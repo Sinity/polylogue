@@ -40,10 +40,10 @@ fn identical_rollouts_cannot_distinguish_one_response_from_a_retry() {
         count(6, counters(10, 2), counters(10, 2)),
     ];
     let step = run(&rollout(), &mut ParserState::default(), &jsonl(&trace), 0).unwrap();
-    let readings = readings(&step);
-    assert_eq!(readings.len(), 1);
-    assert_eq!(readings[0].measured_completion, Some(true));
-    assert_eq!(readings[0].response, None);
+    let reports = reports(&step);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].measured_completion, Some(true));
+    assert_eq!(reports[0].response, None);
     let messages = final_messages(&[step]);
     for id in ["rA", "rB", "cB"] {
         let m = messages
@@ -67,7 +67,7 @@ fn tools_or_absent_items_do_not_drop_usage_or_poison_the_next_delta() {
         count(7, counters(30, 5), counters(20, 3)),
     ];
     let step = run(&rollout(), &mut ParserState::default(), &jsonl(&trace), 0).unwrap();
-    let r = readings(&step);
+    let r = reports(&step);
     assert_eq!(r.len(), 2);
     assert!(
         r.iter()
@@ -97,7 +97,7 @@ fn repeated_rate_only_recomputed_and_full_context_reports_are_not_completions() 
     trace.push(count(7, context.clone(), context));
     trace.push(count(8, counters(0, 0), counters(0, 0)));
     let step = run(&rollout(), &mut ParserState::default(), &jsonl(&trace), 0).unwrap();
-    let r = readings(&step);
+    let r = reports(&step);
     assert_eq!(
         r.iter()
             .filter(|r| r.measured_completion == Some(true))
@@ -117,7 +117,7 @@ fn repeated_rate_only_recomputed_and_full_context_reports_are_not_completions() 
             .clone(),
     )
     .unwrap();
-    assert_eq!(q.reading.windows[0].resets_at, None);
+    assert_eq!(q.sample.windows[0].resets_at, None);
     assert_eq!(q.measured_at, None);
 }
 
@@ -134,7 +134,7 @@ fn malformed_and_partial_reports_keep_numeric_suppliedness_without_saturation() 
         count(4, counters(30, 5), counters(20, 3)),
     ];
     let step = run(&rollout(), &mut ParserState::default(), &jsonl(&trace), 0).unwrap();
-    let r = readings(&step);
+    let r = reports(&step);
     assert_eq!(r.len(), 3);
     assert_eq!(r[1].input_including_cache, Some(7));
     assert_eq!(r[1].usage.input, None);
@@ -160,7 +160,7 @@ fn unreported_reasoning_keeps_output_and_leaves_reasoning_unknown() {
         ),
     ];
     let step = run(&rollout(), &mut ParserState::default(), &jsonl(&trace), 0).unwrap();
-    let r = readings(&step);
+    let r = reports(&step);
     assert_eq!(r.len(), 2);
     assert_eq!(r[0].usage.output, Some(6));
     assert_eq!(r[0].usage.reasoning, None);
@@ -200,7 +200,7 @@ fn observation_state_survives_every_eof_restart() {
         count(6, counters(20, 4), counters(10, 2)),
     ]);
     let whole = run(&rollout(), &mut ParserState::default(), &trace, 0).unwrap();
-    let expected = readings(&whole);
+    let expected = reports(&whole);
     for cut in 0..=trace.len() {
         let mut parser_state = ParserState::default();
         let first = run(&rollout(), &mut parser_state, &trace[..cut], 0).unwrap();
@@ -214,8 +214,8 @@ fn observation_state_survives_every_eof_restart() {
             used as u64,
         )
         .unwrap();
-        let mut got = readings(&first);
-        got.extend(readings(&second));
+        let mut got = reports(&first);
+        got.extend(reports(&second));
         assert_eq!(got, expected, "split {cut}");
     }
 }
@@ -243,11 +243,8 @@ fn copied_token_records_keep_their_parent_scope_and_original_observation_identit
     )
     .unwrap();
     let child = run(&rollout(), &mut ParserState::default(), &jsonl(&child), 0).unwrap();
-    assert_eq!(
-        readings(&parent)[0].report_id,
-        readings(&child)[0].report_id
-    );
-    assert_eq!(readings(&child)[0].response, None);
+    assert_eq!(reports(&parent)[0].report_id, reports(&child)[0].report_id);
+    assert_eq!(reports(&child)[0].response, None);
     for scope in [PARENT, THREAD] {
         assert!(
             child
@@ -316,7 +313,7 @@ fn regressive_counter_reports_cannot_recharge_an_old_delta_or_prove_a_new_counte
         count(6, counters(50, 8), counters(20, 3)),
     ];
     let step = run(&rollout(), &mut ParserState::default(), &jsonl(&trace), 0).unwrap();
-    let r = readings(&step);
+    let r = reports(&step);
     assert_eq!(
         r.iter()
             .filter(|r| r.measured_completion == Some(true))
@@ -360,8 +357,8 @@ fn copied_usage_with_unknown_origin_is_not_charged_to_the_child() {
         count(4, counters(30, 5), counters(20, 3)),
     ];
     let step = run(&rollout(), &mut ParserState::default(), &jsonl(&trace), 0).unwrap();
-    assert_eq!(readings(&step).len(), 1);
-    assert_eq!(readings(&step)[0].usage.input, Some(20));
+    assert_eq!(reports(&step).len(), 1);
+    assert_eq!(reports(&step)[0].usage.input, Some(20));
     assert!(
         step.output
             .events

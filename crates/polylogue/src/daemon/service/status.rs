@@ -130,7 +130,7 @@ impl StatusSnapshot {
                 snapshot.files.as_ref().ok(),
                 store.map(|store| store.messages),
                 polylogue_store::writer::record().messages,
-                store.map(|store| store.summaries_due),
+                store.map(|store| store.summaries_pending),
                 store.map(|store| (store.search_pending, store.search_pending_is_minimum)),
                 &polylogue_store::activity::stages(),
                 Some(&progress),
@@ -181,7 +181,7 @@ pub(super) fn answer(
     whole_log: bool,
     details: bool,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
-    use crate::protocol::status::AnswersFrom;
+    use crate::protocol::status::FiguresFrom;
     // Counted first, so a change while the answer is composed counts after it.
     let changes = d.status.changes();
     let parts = StatusParts {
@@ -193,14 +193,14 @@ pub(super) fn answer(
     match d.status_snapshot.latest() {
         LatestSnapshot::Read(snapshot) => compose(
             d,
-            AnswersFrom::Snapshot {
+            FiguresFrom::Snapshot {
                 read_at: snapshot.read_at,
             },
             Some(snapshot.as_ref()),
             parts,
         ),
         LatestSnapshot::NotRead(since) => {
-            compose(d, AnswersFrom::NotReadYet { since }, None, parts)
+            compose(d, FiguresFrom::NotReadYet { since }, None, parts)
         }
     }
 }
@@ -229,7 +229,7 @@ pub(crate) fn with_time_left(
             MissingKind::FilesNotRead
             | MissingKind::FilesReadAgain
             | MissingKind::NewLinesNotRead
-            | MissingKind::IndexBuilding => Some(WorkKind::Reading),
+            | MissingKind::IndexBuilding => Some(WorkKind::Parsing),
             MissingKind::SessionDetails => Some(WorkKind::SessionDetails),
             MissingKind::SearchText => Some(WorkKind::Search),
             MissingKind::SessionsRebuilt | MissingKind::LiveStates => Some(WorkKind::Recompute),
@@ -284,10 +284,10 @@ fn file_problems(files: &polylogue_store::read::FileCounts) -> Vec<String> {
         let are = if count.count == 1 { "is" } else { "are" };
         match count.state {
             FileState::Refused => problems.push(format!(
-                "{n} {origin} {files} could not be read: {their} content does not match the {origin} format; {they} read again when the file or the {origin} reader changes"
+                "{n} {origin} {files} could not be parsed: {their} content does not match the {origin} format; {they} parsed again when the file or the {origin} reader changes"
             )),
             FileState::Failed => problems.push(format!(
-                "{n} {origin} {files} could not be read: the {origin} reader failed on {them}; {they} read again when the file or the reader changes"
+                "{n} {origin} {files} could not be parsed: the {origin} reader failed on {them}; {they} parsed again when the file or the reader changes"
             )),
             FileState::UnknownOrigin => problems.push(format!(
                 "{n} stored {files} {are} of an origin this version does not know ({origin}); a newer Polylogue stored them"
@@ -304,7 +304,7 @@ fn file_problems(files: &polylogue_store::read::FileCounts) -> Vec<String> {
 /// its work, has no archive figures, and is degraded.
 fn compose(
     d: &Daemon,
-    figures_from: crate::protocol::status::AnswersFrom,
+    figures_from: crate::protocol::status::FiguresFrom,
     snapshot: Option<&Snapshot>,
     parts: StatusParts,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
@@ -316,10 +316,10 @@ fn compose(
     } = parts;
     let now = d.clock.now_ms();
     let loop_status = loop_status(d, details);
-    let signals = d.signals.locked().clone();
-    let (signals, signals_error) = match serde_json::from_value(signals) {
-        Ok(signals) => (signals, None),
-        Err(problem) => (None, Some(format!("signals: {problem}"))),
+    let notice_rules = d.notice_rules.locked().clone();
+    let (notice_rules, notice_rules_error) = match serde_json::from_value(notice_rules) {
+        Ok(notice_rules) => (notice_rules, None),
+        Err(problem) => (None, Some(format!("notice rules: {problem}"))),
     };
     let (vectors, vectors_error) = split(vectors);
     let work = shown_work(polylogue_store::activity::stages(), details);
@@ -342,7 +342,7 @@ fn compose(
             .iter()
             .map(|path| format!("{}: cannot be read", path.display())),
     );
-    problems.extend(signals_error);
+    problems.extend(notice_rules_error);
     problems.extend(figures_from.words().map(str::to_owned));
     for stage in &work {
         if let Some(seconds) = stage.seconds_without_progress(now)
@@ -391,10 +391,10 @@ fn compose(
         pending_writes: pending_writes(d),
         session_starts_without_context: None,
         loop_status,
-        signals,
+        notice_rules,
         notices: None,
         running: None,
-        warm: d.warm.summary(d.scope.is_loaded()),
+        cache: d.warm.summary(d.scope.is_loaded()),
         recent_log: recent_log(whole_log, details),
         threads: Vec::new(),
         slow_statements: Vec::new(),

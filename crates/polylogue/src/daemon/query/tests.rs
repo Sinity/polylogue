@@ -704,12 +704,12 @@ fn unrelated_query_steps_flat_with_500_kept() {
 #[test]
 fn kept_results_read_back_as_they_were_kept() {
     let mut w = morrow();
-    let kept_of = |w: &TestArchive, text: &str| {
+    let saved_result_of = |w: &TestArchive, text: &str| {
         let pool = w.fx.reads().unwrap();
         let r = pool.reader().unwrap();
         save_rows(&r, ask(text)).unwrap()
     };
-    let kept = kept_of(
+    let kept = saved_result_of(
         &w,
         "sessions where exists tool_calls(action:shell AND outcome:error)",
     );
@@ -736,7 +736,7 @@ fn kept_results_read_back_as_they_were_kept() {
     assert_eq!(err.code(), "invalid_query");
     let err = run_q(&w, ask("result:nope")).unwrap_err();
     assert_eq!(err.code(), "not_found");
-    assert_eq!(err.message, "no kept result named nope");
+    assert_eq!(err.message, "no saved result named nope");
 }
 
 #[test]
@@ -1083,7 +1083,7 @@ fn pages_continue_with_a_cursor_and_keep_their_now() {
         let mut a = ask("kind:*");
         a.page_size = Some(3);
         a.cursor = Some(&c);
-        // A later request still answers the first one's question.
+        // A later request still answers the first one's query.
         std::sync::Arc::make_mut(&mut a.context).clock.now = a
             .context
             .clock
@@ -1309,7 +1309,7 @@ fn empty_catalogs_remain_valid_and_unknown_result_names_are_not_found() {
         .unwrap_err();
     assert!(
         matches!(missing, polylogue_store::selection::SelectionError::Store(
-        polylogue_store::StoreError::Selection {code: polylogue_model::Code::NotFound, ref message}) if message == "no kept result named none")
+        polylogue_store::StoreError::Selection {code: polylogue_model::Code::NotFound, ref message}) if message == "no saved result named none")
     );
     assert_eq!(run(&reader, ask("sessions")).unwrap()["count"], 0);
 }

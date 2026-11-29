@@ -14,10 +14,10 @@ impl WriterSender {
         input: InputKey,
         chain: i64,
         length: u64,
-        reading: Replacement,
+        parse: Replacement,
     ) -> Result<u64> {
         let (reply, wait) = sync_channel(1);
-        self.send_chain(input, chain, length, reading, reply)?;
+        self.send_chain(input, chain, length, parse, reply)?;
         wait.recv().map_err(|_| StoreError::WriterGone)?
     }
 }
@@ -155,22 +155,22 @@ impl TestArchive {
             .store_group(vec![crate::staging::PreparedBatch { batch, files }])?
             .into_iter()
             .next()
-            .expect("one source reading")
+            .expect("one source parse")
             .map(|committed| committed.stored)
     }
 
     /// Separate storing the bytes from queued parsing when a test observes asynchronous work.
-    fn commit_source(&self, mut reading: Batch, bytes: &[u8]) -> Result<Batch> {
-        let mut bytes_only = reading.clone();
+    fn commit_source(&self, mut parse: Batch, bytes: &[u8]) -> Result<Batch> {
+        let mut bytes_only = parse.clone();
         bytes_only.parse.clear();
         let prepared = self.archive.prepare_bytes(bytes)?;
         let stored = self.writer.store_bytes(prepared, bytes_only)?;
-        reading.change = Change::Reparse {
+        parse.change = Change::Reparse {
             chain: stored.chain,
         };
-        reading.observation = None;
-        reading.continues = false;
-        Ok(reading)
+        parse.observation = None;
+        parse.continues = false;
+        Ok(parse)
     }
 }
 
@@ -1439,8 +1439,8 @@ fn a_user_write_goes_ahead_of_queued_batches() {
     inside.recv().unwrap();
     // The source bytes already exist; parsed batches fill the queue behind it
     // (it has room for them, so each send returns once queued).
-    for reading in queued_batches {
-        sender.send(reading).unwrap();
+    for parse in queued_batches {
+        sender.send(parse).unwrap();
     }
     let crate::writer::SubmitOutcome::Committing(user) = sender
         .archive()
@@ -1614,7 +1614,7 @@ fn a_refused_reading_in_a_group_of_independent_inputs_costs_only_itself() {
         ("refused-group-input", "refused", "refused body", b'a'),
         ("accepted-group-input", "accepted", "accepted body", b'b'),
     ] {
-        let mut reading = batch(
+        let mut parse = batch(
             input,
             Route::Live,
             0,
@@ -1631,9 +1631,9 @@ fn a_refused_reading_in_a_group_of_independent_inputs_costs_only_itself() {
             &[session],
         );
         let (blob, file) = w.archive.prepare_blob(&[byte; 100]).unwrap();
-        reading.new_blob = Some(blob);
+        parse.new_blob = Some(blob);
         group.push(crate::staging::PreparedBatch {
-            batch: reading,
+            batch: parse,
             files: file.into_iter().collect(),
         });
     }

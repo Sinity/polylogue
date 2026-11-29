@@ -111,7 +111,7 @@ fn stop_during_a_pass_keeps_committed_rows() {
 }
 
 /// The daemon can read a committed part of a populated archive while
-/// other recorded chains are due, and retains that part across a stop.
+/// other recorded chains are pending, and retains that part across a stop.
 #[test]
 fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
     use crate::test_daemon;
@@ -489,7 +489,7 @@ fn pending_summaries(root: &std::path::Path) -> i64 {
 }
 
 /// A stop while the derive thread holds a computed wave drops that wave:
-/// the session stays due, and the next start derives it.
+/// the session stays pending, and the next start derives it.
 #[test]
 fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
     let mut daemon = crate::test_daemon::start_with_workers("before derivation", 1);
@@ -508,7 +508,11 @@ fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
         }
     });
     daemon.stop().unwrap();
-    assert_eq!(pending_summaries(&root), 1, "the dropped wave stays due");
+    assert_eq!(
+        pending_summaries(&root),
+        1,
+        "the dropped wave stays pending"
+    );
 
     let mut resumed = crate::test_daemon::start_runtime(&root, daemon.config.clone()).unwrap();
     let until = Instant::now() + Duration::from_secs(30);
@@ -724,13 +728,13 @@ fn status_reports_a_source_walk_and_the_finished_pass() {
     let rows = hits.value().unwrap()["reply"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{hits:?}");
     assert!(
-        pass.phases
+        pass.stages
             .iter()
             .any(|(phase, _)| phase == "finding source files")
     );
     assert_eq!(
         pass.seconds,
-        pass.phases.iter().map(|(_, seconds)| seconds).sum::<f64>()
+        pass.stages.iter().map(|(_, seconds)| seconds).sum::<f64>()
     );
     drop(release_on_stop);
     runtime.shutdown().unwrap();

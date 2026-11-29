@@ -50,7 +50,7 @@ pub(super) fn next(previous: &ChainState, step: &ParsePart, length: u64) -> Resu
 
 /// Refuses a step that continues the chain's parse from anywhere but where
 /// the stored parse ends: it was planned from an earlier state, and the
-/// chain stays due from the stored one. A step from the first byte replaces
+/// chain stays pending from the stored one. A step from the first byte replaces
 /// the parse.
 pub(super) fn check_start(
     input: &str,

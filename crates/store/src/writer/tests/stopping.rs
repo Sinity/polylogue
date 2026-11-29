@@ -1,7 +1,7 @@
 use super::*;
 
 /// A rebuild can spend minutes applying a single reading. Stopping may discard
-/// that uncommitted reading, while its source and previous reading stay usable.
+/// that uncommitted reading, while its source and previous parse stay usable.
 #[cfg(feature = "faults")]
 #[test]
 fn stopping_stored_byte_replay_rolls_back_the_index() {
@@ -97,10 +97,10 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                     .all(|result| matches!(result, Err(StoreError::Stopped))),
                 _ => {
                     let mut b = b;
-                    let mut reading = Replacement::new().unwrap();
-                    reading.push(&mut b.parse[0]).unwrap();
+                    let mut replacement = Replacement::new().unwrap();
+                    replacement.push(&mut b.parse[0]).unwrap();
                     matches!(
-                        sender.replace_chain(b.input, 1, b.length, reading),
+                        sender.replace_chain(b.input, 1, b.length, replacement),
                         Err(StoreError::Stopped)
                     )
                 }

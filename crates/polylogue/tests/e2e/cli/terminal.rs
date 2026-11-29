@@ -141,11 +141,11 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
     assert!(imported.status.success(), "{imported:?}");
     wait_status(&env, |status| status["store"]["search_pending"] == 0);
     let status = wait_status(&env, |status| {
-        status["signals"]["rules"]
+        status["notice_rules"]["rules"]
             .as_array()
             .is_some_and(|rules| rules.iter().any(|rule| rule["name"] == HOSTILE))
     });
-    assert_eq!(status["signals"]["rules"][0]["name"], HOSTILE);
+    assert_eq!(status["notice_rules"]["rules"][0]["name"], HOSTILE);
     for args in [
         vec!["session:claude-code:hostile", "read"],
         vec![

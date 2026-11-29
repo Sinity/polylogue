@@ -137,11 +137,11 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
         item.delivery.unwrap().prefix_hash,
     );
     apply_step(&mut conn, 2, &complete).unwrap();
-    let reading: ChainParse = serde_json::from_str(&state(&conn)).unwrap();
-    assert_eq!(reading.status(), ParseStatus::Complete);
-    assert_eq!(reading.parsed_to, 2);
+    let chain_parse: ChainParse = serde_json::from_str(&state(&conn)).unwrap();
+    assert_eq!(chain_parse.status(), ParseStatus::Complete);
+    assert_eq!(chain_parse.parsed_to, 2);
     assert!(matches!(
-        reading.last.covered,
+        chain_parse.last.covered,
         ReadRange::Export {
             source: ExportDeliverySource::Complete { item_count: 1, .. }
         }
@@ -185,7 +185,7 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
     item.delivery = None;
     assert_rejected(
         apply_step(&mut conn, 2, &item),
-        "an export reading cannot switch to byte ranges",
+        "an export parse cannot switch to byte ranges",
     );
 }
 
@@ -211,10 +211,14 @@ fn unreadable_header_keeps_diagnostics_without_a_cursor_and_new_length_can_resta
         .unwrap();
     apply_step(&mut conn, 1, &refused).unwrap();
     let original = state(&conn);
-    let reading: ChainParse = serde_json::from_str(&original).unwrap();
-    assert!(reading.refused_export && reading.export_cursor.is_none() && !reading.reached_end);
-    assert_eq!(reading.status(), ParseStatus::Unreadable);
-    assert_eq!(reading.parsed_to, 0);
+    let chain_parse: ChainParse = serde_json::from_str(&original).unwrap();
+    assert!(
+        chain_parse.refused_export
+            && chain_parse.export_cursor.is_none()
+            && !chain_parse.reached_end
+    );
+    assert_eq!(chain_parse.status(), ParseStatus::Unreadable);
+    assert_eq!(chain_parse.parsed_to, 0);
     conn.execute_batch("INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting) VALUES(1,1,'crate::export::VERSION=2','parsed',0,0);").unwrap();
     let report = read(&conn, Scope::current(Some("fixture"))).unwrap();
     assert_eq!(report.coverage.len(), 1);
@@ -248,8 +252,8 @@ fn unreadable_header_keeps_diagnostics_without_a_cursor_and_new_length_can_resta
         header.delivery.unwrap().prefix_hash,
     );
     apply_step(&mut conn, 2, &complete).unwrap();
-    let reading: ChainParse = serde_json::from_str(&state(&conn)).unwrap();
-    assert_eq!(reading.status(), ParseStatus::Complete);
+    let chain_parse: ChainParse = serde_json::from_str(&state(&conn)).unwrap();
+    assert_eq!(chain_parse.status(), ParseStatus::Complete);
 }
 
 #[test]

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// The names of the stages that end each kind of missing work, as status,
 /// the log and the stage record spell them.
 pub mod stages {
-    pub const READING: &str = "reading stored files";
+    pub const PARSING: &str = "parsing stored files";
     pub const SESSION_DETAILS: &str = "computing titles, counts and transcript lines";
     pub const SEARCH: &str = "filling search";
     pub const SESSIONS_AGAIN: &str = "putting sessions together again";
@@ -107,7 +107,7 @@ impl Missing {
         use MissingKind::*;
         Some(match self.kind {
             FoldersBeingChecked => stages::CHECKING,
-            FilesNotRead | FilesReadAgain | NewLinesNotRead | IndexBuilding => stages::READING,
+            FilesNotRead | FilesReadAgain | NewLinesNotRead | IndexBuilding => stages::PARSING,
             SessionsRebuilt => stages::SESSIONS_AGAIN,
             SessionDetails => stages::SESSION_DETAILS,
             SearchText => stages::SEARCH,
@@ -139,21 +139,21 @@ impl Missing {
                 "watched folders are still being checked for new files since the start; files not reached yet are not in this reply{left}"
             ),
             FilesNotRead => format!(
-                "{} {is} stored but not read yet; {they} being read now, newest first{left}",
+                "{} {is} stored but not parsed yet; {they} being parsed now, newest first{left}",
                 files()
             ),
             FilesReadAgain => format!(
-                "{} {is} being read again by the updated {} reader; until then {show} what the earlier reader found{left}",
+                "{} {is} being parsed again by the updated {} reader; until then {show} what the earlier reader found{left}",
                 files(),
                 self.origin.as_deref().unwrap_or("origin's")
             ),
             NewLinesNotRead => format!(
-                "{} {has} new lines not read yet; {}",
+                "{} {has} new lines not parsed yet; {}",
                 files(),
                 if left.is_empty() {
-                    format!("{they} read within seconds")
+                    format!("{they} parsed within seconds")
                 } else {
-                    format!("{they} being read{left}")
+                    format!("{they} being parsed{left}")
                 }
             ),
             CountFromPreviousRun => "the file counts are from before the restart; this run's count is still being made".to_owned(),

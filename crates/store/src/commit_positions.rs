@@ -52,7 +52,7 @@ impl Reader<'_> {
         self.greatest_commit("SELECT r.commit_number FROM session s JOIN session_name x ON x.session_pk=s.pk JOIN session_parse r ON r.session_id=x.stated_id WHERE s.id=?1 UNION ALL SELECT commit_number FROM shared_prefix WHERE child_id=?1", [id.to_string()])
     }
 
-    /// Commit position of the selected document reading, independent of cache changes.
+    /// Commit position of the selected document parse, independent of cache changes.
     pub fn document_commit(&self, id: &DocumentId) -> Result<Option<u64>> {
         let Some(source) = self
             .conn()?
@@ -60,7 +60,7 @@ impl Reader<'_> {
         else {
             return Ok(None);
         };
-        // A document reading has a byte range: its commit is the archive's.
+        // A document parse has a byte range: its commit is the archive's.
         crate::source::committed_through(
             self.conn()?,
             &source.input,

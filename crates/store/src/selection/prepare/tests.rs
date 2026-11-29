@@ -90,7 +90,7 @@ fn accepting_preparation_uses_original_rows() {
         None,
     )
     .unwrap();
-    assert_eq!(by_hash.definitions()[0].question_id, unnamed.id);
+    assert_eq!(by_hash.definitions()[0].query_id, unnamed.id);
     let restored = polylogue_query::plan::rerun(&unnamed).unwrap();
     assert_eq!(
         by_hash.expanded_query().query(),
@@ -128,18 +128,18 @@ fn accepting_preparation_uses_original_rows() {
         .saved;
     assert_eq!(loaded["focus"][0].hash, object.id);
     assert_eq!(loaded["focus"][0].denominator, Some(object.id));
-    assert_eq!(prepared.definitions()[0].question_id, object.id);
+    assert_eq!(prepared.definitions()[0].query_id, object.id);
     let plain = prepare_query_plan_on(original, original, "sessions", &supplied, None).unwrap();
     let mut options = super::super::tests::options();
     options.origins = supplied.origins;
     assert_eq!(
-        plain.question_id(),
+        plain.query_id(),
         reader
             .prepare_query_plan("sessions", &options)
             .unwrap()
-            .question_id()
+            .query_id()
     );
-    // Preparation keeps `self` in the question; each execution binds it, and
+    // Preparation keeps `self` in the query; each execution binds it, and
     // one without a calling session is refused when it is compiled.
     let own = prepare_query_plan_on(original, &tx, "self", &Bindings::default(), None).unwrap();
     assert!(own.text().contains("self"), "{}", own.text());
@@ -158,7 +158,7 @@ fn accepting_preparation_uses_original_rows() {
             "new-pending",
             "new",
             "sessions where repo:new",
-            new_plan.question_id(),
+            new_plan.query_id(),
         )],
         2,
     )
@@ -166,11 +166,11 @@ fn accepting_preparation_uses_original_rows() {
     let mut provisional = ProvisionalQueries::default();
     provisional.record(&new_plan).unwrap();
     assert_eq!(
-        provisional.object(new_plan.question_id()).unwrap().id,
-        new_plan.question_id()
+        provisional.object(new_plan.query_id()).unwrap().id,
+        new_plan.query_id()
     );
     assert!(provisional.object(QuestionId([0; 32])).is_none());
-    let by_hash = format!("query:{}", new_plan.question_id());
+    let by_hash = format!("query:{}", new_plan.query_id());
     let from_prepared = prepare_query_plan_on(
         original,
         &tx,
@@ -179,10 +179,7 @@ fn accepting_preparation_uses_original_rows() {
         Some(&provisional),
     )
     .unwrap();
-    assert_eq!(
-        from_prepared.definitions()[0].question_id,
-        new_plan.question_id()
-    );
+    assert_eq!(from_prepared.definitions()[0].query_id, new_plan.query_id());
     assert_eq!(
         prepare_query_plan_on(original, &tx, &by_hash, &Bindings::default(), None)
             .unwrap_err()
@@ -197,10 +194,7 @@ fn accepting_preparation_uses_original_rows() {
         Some(&provisional),
     )
     .unwrap();
-    assert_eq!(
-        prepared.definitions()[0].question_id,
-        new_plan.question_id()
-    );
+    assert_eq!(prepared.definitions()[0].query_id, new_plan.query_id());
     assert_eq!(provisional.objects().count(), 1);
     assert_eq!(
         prepare_query_plan_on(original, &tx, "query:new", &Bindings::default(), None)
@@ -241,12 +235,8 @@ fn hash_prefix_resolves() {
     let by_hash = prepare(&format!("query:{full}")).unwrap();
     for length in [8, 12, 20, 63] {
         let by_prefix = prepare(&format!("query:{}", &full[..length])).unwrap();
-        assert_eq!(
-            by_prefix.definitions()[0].question_id,
-            object.id,
-            "{length}"
-        );
-        assert_eq!(by_prefix.question_id(), by_hash.question_id(), "{length}");
+        assert_eq!(by_prefix.definitions()[0].query_id, object.id, "{length}");
+        assert_eq!(by_prefix.query_id(), by_hash.query_id(), "{length}");
     }
     // Shorter than 8 characters is not a hash (docs/saved-queries.md: a
     // unique prefix of at least eight hex characters), so it is read as a
@@ -257,7 +247,7 @@ fn hash_prefix_resolves() {
             .code(),
         polylogue_model::Code::NotFound
     );
-    // A prefix no saved question starts with is unavailable.
+    // A prefix no saved query starts with is unavailable.
     let other = if full.starts_with('0') { "1" } else { "0" };
     assert_eq!(
         prepare(&format!("query:{other}{}", &full[1..12]))
@@ -343,7 +333,7 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
             .find(|used| used.name == spelling)
             .unwrap();
         assert_eq!(used.revision, id);
-        assert_eq!(used.question_id, hash);
+        assert_eq!(used.query_id, hash);
     }
     assert_eq!(
         reader
@@ -354,7 +344,7 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
     );
 }
 
-/// Two prepared questions sharing a prefix are ambiguous, as stored ones are
+/// Two prepared queries sharing a prefix are ambiguous, as stored ones are
 /// (docs/references.md, hash prefixes).
 #[test]
 fn provisional_prefix_shared_by_two_questions_is_ambiguous() {
@@ -363,13 +353,13 @@ fn provisional_prefix_shared_by_two_questions_is_ambiguous() {
             .unwrap();
     let mut provisional = ProvisionalQueries::default();
     provisional.record(&plan).unwrap();
-    let prefix = plan.question_id().to_string()[..12].to_owned();
+    let prefix = plan.query_id().to_string()[..12].to_owned();
     assert_eq!(
         provisional.by_prefix(&prefix).unwrap(),
-        Some(plan.question_id())
+        Some(plan.query_id())
     );
     assert_eq!(provisional.by_prefix("ffffffffffff").unwrap(), None);
-    let twin = provisional.object(plan.question_id()).unwrap().clone();
+    let twin = provisional.object(plan.query_id()).unwrap().clone();
     provisional.objects.insert("twin".into(), twin);
     assert_eq!(
         provisional.by_prefix(&prefix).unwrap_err().kind(),

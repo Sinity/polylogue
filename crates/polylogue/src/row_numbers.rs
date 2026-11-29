@@ -61,14 +61,14 @@ fn offered(shown: &ShownRows, prefix: &str) -> Vec<(String, String)> {
         })
         .collect();
     if !shown.rows.is_empty() {
-        candidates.push(("@all".into(), format!("every row of '{}'", shown.question)));
+        candidates.push(("@all".into(), format!("every row of '{}'", shown.selection)));
     }
     candidates.retain(|(value, _)| value.starts_with(prefix));
     candidates
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ShownRows {
-    pub question: String,
+    pub selection: String,
     pub shown_at: i64,
     pub rows: Vec<Row>,
 }

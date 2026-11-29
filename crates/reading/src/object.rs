@@ -163,11 +163,11 @@ fn execute<T>(
                             data: serde_json::to_value(&record).map_err(Error::internal)?,
                         }
                     } else {
-                        if let Some(question) = record.run.query_id
-                            && reader.query_object(&question.to_string())?.is_some()
+                        if let Some(query_id) = record.run.query_id
+                            && reader.query_object(&query_id.to_string())?.is_some()
                         {
                             let query = Reference::Query {
-                                key: question.to_string(),
+                                key: query_id.to_string(),
                                 parameters: vec![],
                             };
                             footer.next = Some(ReadyCall {
@@ -180,8 +180,8 @@ fn execute<T>(
                         }
                         ItemKind::Card {
                             card: Box::new(Card::Run {
-                                query_id: record.run.query_id.map(|question| Reference::Query {
-                                    key: question.to_string(),
+                                query_id: record.run.query_id.map(|query_id| Reference::Query {
+                                    key: query_id.to_string(),
                                     parameters: vec![],
                                 }),
                                 read_position: record.run.read_position.clone(),

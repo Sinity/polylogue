@@ -513,7 +513,7 @@ impl Walk<'_, '_, '_, '_> {
 fn presentation(selection: &PreparedSelection<'_>, values: &serde_json::Value) -> ReadRecord {
     ReadRecord::Presentation {
         parts: vec![ReadPart::Item(ReadItem {
-            source: Source::record(format!("query:{}", selection.question_id())),
+            source: Source::record(format!("query:{}", selection.query_id())),
             kind: ItemKind::Card {
                 card: Box::new(Card::Fields {
                     title: "Query result".into(),

@@ -169,7 +169,7 @@ fn listings_and_read_pages_name_an_unparsed_file() {
                 "{path}: {details}"
             );
             assert!(
-                details.contains("<li>1 claude-code file is stored but not read yet; it is being read now, newest first</li>"),
+                details.contains("<li>1 claude-code file is stored but not parsed yet; it is being parsed now, newest first</li>"),
                 "{path}: {details}"
             );
         }

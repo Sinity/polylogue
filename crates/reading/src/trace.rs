@@ -114,7 +114,7 @@ pub(super) fn page(
                 snapshot,
                 header,
                 ReadFraming::Query {
-                    query_id: compiled.selection.question_id(),
+                    query_id: compiled.selection.query_id(),
                 },
                 digest,
                 None,

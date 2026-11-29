@@ -35,7 +35,7 @@ pub struct Page {
 pub enum Selection {
     Query(String),
     Ambiguous {
-        question: String,
+        selection: String,
         candidates: Vec<Candidate>,
     },
 }
@@ -79,7 +79,7 @@ pub trait Source: Send + Sync + 'static {
     fn preview(&self, request: PreviewRequest) -> impl Future<Output = Result<String>> + Send;
     fn act(&self, action: Action, references: &[String]) -> Result<()>;
     /// Replaces the terminal's row list, in displayed order, with its question.
-    fn shown(&self, question: &str, rows: &[Candidate]) -> Result<()>;
+    fn shown(&self, selection: &str, rows: &[Candidate]) -> Result<()>;
 }
 
 #[derive(Clone, Debug)]
@@ -343,7 +343,7 @@ impl Overview {
 }
 
 struct State {
-    question: String,
+    selection: String,
     ambiguous: Option<Vec<Candidate>>,
     mode: Mode,
     fuzzy: String,
@@ -361,14 +361,14 @@ struct State {
 impl State {
     /// The picker opens on a loaded page, read at `cursor`.
     fn new(
-        question: String,
+        selection: String,
         ambiguous: Option<Vec<Candidate>>,
         cursor: Option<String>,
         page: Page,
     ) -> Self {
         Self {
-            query: question.clone(),
-            question,
+            query: selection.clone(),
+            selection,
             ambiguous,
             mode: Mode::Fuzzy,
             fuzzy: String::new(),
@@ -397,7 +397,7 @@ impl State {
     /// The selection text the current mode asks for.
     fn selection(&self) -> &str {
         match self.mode {
-            Mode::Fuzzy => &self.question,
+            Mode::Fuzzy => &self.selection,
             Mode::Query => &self.query,
         }
     }
@@ -529,16 +529,16 @@ fn run<S: Source>(source: Arc<S>, options: Options, screen: &mut Screen) -> Resu
         .enable_all()
         .build()
         .map_err(Failure::io)?;
-    let (question, ambiguous) = match options.selection.clone() {
-        Selection::Query(question) => (question, None),
+    let (selection, ambiguous) = match options.selection.clone() {
+        Selection::Query(selection) => (selection, None),
         Selection::Ambiguous {
-            question,
+            selection,
             candidates,
-        } => (question, Some(candidates)),
+        } => (selection, Some(candidates)),
     };
     // No terminal mode is changed until the cardinality is known.
     let mut request = PageRequest {
-        selection: question.clone(),
+        selection: selection.clone(),
         cursor: None,
         fuzzy: Some(String::new()),
     };
@@ -584,7 +584,7 @@ fn run<S: Source>(source: Arc<S>, options: Options, screen: &mut Screen) -> Resu
         failure.error = failure.error.with_candidates(candidates);
         return Err(failure);
     }
-    let mut state = State::new(question, ambiguous, request.cursor, page);
+    let mut state = State::new(selection, ambiguous, request.cursor, page);
     screen.enter()?;
     let result = interact(source.clone(), &options, screen, &runtime, &mut state);
     let restored = screen.leave();
@@ -816,7 +816,7 @@ fn draw(
             *top = *highlighted + 1 - row_lines;
         }
     }
-    let question = state.selection();
+    let selection = state.selection();
     let (shown, highlighted, top, count, message): (&[Candidate], _, _, _, &str) = match &state.page
     {
         CurrentPage::Loaded {
@@ -828,11 +828,11 @@ fn draw(
                 &page.rows[(*top).min(page.rows.len())..(*top + row_lines).min(page.rows.len())];
             // Only a loaded page replaces the terminal's row list.
             let remembered = (
-                question.to_owned(),
+                selection.to_owned(),
                 shown.iter().map(|row| row.reference.clone()).collect(),
             );
             if remembered != state.shown {
-                source.shown(question, shown)?;
+                source.shown(selection, shown)?;
                 state.shown = remembered;
             }
             let count = page
@@ -851,7 +851,7 @@ fn draw(
     };
     let mut lines = vec![format!(
         "{} › {} [{}] → {}",
-        screen::safe_line(&state.question),
+        screen::safe_line(&state.selection),
         screen::safe_line(state.text()),
         if state.mode == Mode::Fuzzy {
             "fuzzy"

@@ -1,4 +1,4 @@
-//! Normalized readings whose source does not identify an owning response.
+//! Normalized samples whose source does not identify an owning response.
 //! The enclosing Event time is when the record was emitted, not necessarily
 //! when the provider measured usage or quota.
 use crate::{MessageId, QuotaSample, Timestamp, Usage};
@@ -29,6 +29,6 @@ pub struct UsageReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaReport {
     pub report_id: String,
-    pub reading: QuotaSample,
+    pub sample: QuotaSample,
     pub measured_at: Option<Timestamp>,
 }

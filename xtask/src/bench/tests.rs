@@ -759,7 +759,7 @@ fn status(caught_up: bool, parsing: &str, search: &str, derivation: &str, pendin
         "pid": 9, "caught_up": caught_up, "changes": 3,
         "index": {"installed": {"position": {"inputs": 5, "authored": 0, "queries": 0}}},
         "missing": missing,
-        "store": {"search_pending": pending, "summaries_due": 0, "stored_bytes": 600, "messages": 40},
+        "store": {"search_pending": pending, "summaries_pending": 0, "stored_bytes": 600, "messages": 40},
         "threads": [{"doing": [{"what": "answering a request"}]}],
     })
 }
@@ -1321,15 +1321,11 @@ fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
     assert_eq!(check["first_number_seconds"], 10.0);
     assert_eq!(check["polls"], 5);
     assert!(cold::time_left_check(&observations, None).is_null());
-    let mut renamed = status(true, "complete", "complete", "complete", 0);
-    renamed["store"]
-        .as_object_mut()
-        .unwrap()
-        .remove("summaries_due");
-    renamed["store"]["summaries_pending"] = json!(3);
+    let mut pending = status(true, "complete", "complete", "complete", 0);
+    pending["store"]["summaries_pending"] = json!(3);
     assert!(
         !cold::Judged {
-            status: &renamed,
+            status: &pending,
             walked: true
         }
         .summarized()

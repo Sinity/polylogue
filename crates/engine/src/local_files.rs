@@ -92,8 +92,8 @@ impl Engine {
             .reads
             .reader()
             .and_then(|reader| reader.stored_chain(&plan.input.id, chain, plan.size))?;
-        // Only the records this reading parses are looked at: an append's
-        // records, or every record when the reading starts again.
+        // Only the records this parse parses are looked at: an append's
+        // records, or every record when the parse starts again.
         let start = plan.parse_pos.min(plan.size);
         let blobs = Arc::clone(&self.blobs);
         let mut before = || directory_before(references, &stored, &blobs, start);

@@ -408,7 +408,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
                 value: Change::Set(
                     serde_json::to_value(SavedQuery {
                         text: "events".into(),
-                        hash: BlobHash(plan.question_id().0),
+                        hash: BlobHash(plan.query_id().0),
                         denominator: None,
                     })
                     .unwrap(),

@@ -1,7 +1,7 @@
 use super::*;
 use polylogue_model::{Block, ErrorReason, PromptKind, Role, ToolOutcome};
 
-fn tool_database(path: &Path, id: &str, question: &str) {
+fn tool_database(path: &Path, id: &str, prompt: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let connection = rusqlite::Connection::open(path).unwrap();
     connection.execute_batch("CREATE TABLE schema_version(version INTEGER); INSERT INTO schema_version VALUES(16);
@@ -11,7 +11,7 @@ fn tool_database(path: &Path, id: &str, question: &str) {
     connection
         .execute(
             "INSERT INTO messages VALUES(1,?1,'user',?2,NULL,NULL,NULL,NULL,1712000001,1,0,0)",
-            rusqlite::params![id, question],
+            rusqlite::params![id, prompt],
         )
         .unwrap();
     connection.execute("INSERT INTO messages VALUES(2,?1,'assistant','answer λ🙂',NULL,NULL,?2,'native reasoning',1712000002,1,0,0)", rusqlite::params![id,r#"[{"id":"ok-call","function":{"name":"terminal","arguments":"{\"command\":\"printf x\"}"}},{"id":"bad-call","function":{"name":"terminal","arguments":"{}"}}]"#]).unwrap();

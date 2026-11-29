@@ -151,7 +151,7 @@ pub(crate) struct MessageRow {
     /// Its blocks in order: key, kind and whether a text row holds its text.
     pub blocks: Vec<BlockRow>,
     pub calls: Vec<CallRow>,
-    /// The inputs whose readings state the message.
+    /// The inputs whose parses state the message.
     pub inputs: Vec<i64>,
 }
 
@@ -528,14 +528,14 @@ const PAGE: i64 = 256;
 
 /// A session's rows after a key, messages and events merged in key order,
 /// read a page at a time. The narrow columns of a page are read at once; a
-/// message's blocks, calls and readings when it is reached.
+/// message's blocks, calls and parses when it is reached.
 struct Rows<'c> {
     session_pk: i64,
     after: Key,
     messages: Page<MessageRow>,
     events: Page<EventRow>,
-    /// The message IDs a shown message's readings name it by: a copy's
-    /// content-named messages keep the copy's ID in its readings.
+    /// The message IDs a shown message's parses name it by: a copy's
+    /// content-named messages keep the copy's ID in its parses.
     ids: crate::writer::identity::Identities<'c>,
 }
 

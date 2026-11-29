@@ -122,7 +122,7 @@ fn query_explanation_uses_archive_definitions_session_and_day_without_writes() {
         .answer(&w.daemon),
     );
     let crate::protocol::line::StepAnswer::Saved(kept) = kept else {
-        panic!("expected kept result")
+        panic!("expected saved result")
     };
     let position = w.daemon.reads.reader().unwrap().read_position().unwrap();
     for expression in [

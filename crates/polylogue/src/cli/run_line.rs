@@ -299,7 +299,7 @@ fn resolve_row_numbers(
         let minutes = (client.clock.now().as_millisecond() - shown.shown_at).max(0) / 60_000;
         eprintln!(
             "rows of '{}' shown {minutes} min ago",
-            polylogue_render::terminal::escape(&shown.question)
+            polylogue_render::terminal::escape(&shown.selection)
         );
     }
     parsed.selection = Some(SelectionWord::References(references));
@@ -392,7 +392,7 @@ fn choose_in_picker(
                 ));
             }
         }
-        let question = before.arguments["selection"]
+        let selection = before.arguments["selection"]
             .as_str()
             .unwrap_or(if needs_choice {
                 "unfinished"
@@ -494,17 +494,17 @@ fn choose_in_picker(
                 archive: client.archive.clone(),
                 paths: client.paths.clone(),
                 shown_at: client.clock.now().as_millisecond(),
-                question: question.clone(),
+                selection: selection.clone(),
                 request: before.clone(),
                 frozen: frozen.then(|| choices.rows.clone()),
             });
             let selection = if frozen || (needs_choice && parsed.steps[0].verb == "resume") {
                 picker::Selection::Ambiguous {
-                    question,
+                    selection,
                     candidates: std::mem::take(&mut choices.rows),
                 }
             } else {
-                picker::Selection::Query(question)
+                picker::Selection::Query(selection)
             };
             let options = picker::Options {
                 selection,
@@ -828,10 +828,10 @@ fn longer_than_screen(text: &str) -> bool {
     let rows = crossterm::terminal::size().map_or(24, |(_, rows)| usize::from(rows.max(1)));
     text.lines().count() >= rows
 }
-fn remember(client: &crate::config::Client, question: &str, rows: &crate::protocol::query::Rows) {
+fn remember(client: &crate::config::Client, selection: &str, rows: &crate::protocol::query::Rows) {
     let native = rows.references.as_deref().unwrap_or_default();
     let shown = crate::row_numbers::ShownRows {
-        question: question.into(),
+        selection: selection.into(),
         shown_at: client.clock.now().as_millisecond(),
         rows: rows
             .rows
@@ -945,14 +945,14 @@ struct Source {
     archive: std::path::PathBuf,
     paths: crate::config::Paths,
     shown_at: i64,
-    question: String,
+    selection: String,
     request: RunnableRequest,
     frozen: Option<Vec<picker::Candidate>>,
 }
 impl picker::Source for Source {
     async fn page(&self, request: picker::PageRequest) -> picker::Result<picker::Page> {
         if let Some(rows) = &self.frozen {
-            if request.selection != self.question {
+            if request.selection != self.selection {
                 return Err(crate::daemon::Failure::bad_request(
                     "earlier steps fixed this population; use fuzzy mode to choose within it",
                 ));
@@ -964,7 +964,7 @@ impl picker::Source for Source {
         let mut call = self.request.clone();
         call.request_id = polylogue_store::user_writes::new_request_id();
         call.arguments["steps"] = json!([]);
-        if request.selection != self.question {
+        if request.selection != self.selection {
             call.arguments["selection"] = json!(request.selection);
             call.arguments["references"] = json!([]);
         }
@@ -1039,12 +1039,12 @@ impl picker::Source for Source {
         );
         Ok(())
     }
-    fn shown(&self, question: &str, rows: &[picker::Candidate]) -> picker::Result<()> {
+    fn shown(&self, selection: &str, rows: &[picker::Candidate]) -> picker::Result<()> {
         crate::row_numbers::remember_listing(
             &self.paths,
             &self.archive,
             &crate::row_numbers::ShownRows {
-                question: question.into(),
+                selection: selection.into(),
                 shown_at: self.shown_at,
                 rows: rows
                     .iter()

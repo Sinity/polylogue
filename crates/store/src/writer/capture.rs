@@ -625,7 +625,7 @@ pub(crate) fn take_in_inputs(tx: &Transaction<'_>, after: u64, through: u64) -> 
 /// new revision of a chain, an append or a rewrite back to its bytes, makes
 /// it its input's latest. Returns the inputs whose current chain (the most
 /// recent parsed one) changed; their sessions are composed again, as a newly
-/// current chain shows other readings.
+/// current chain shows other parses.
 pub(crate) fn take_in_revisions(
     tx: &Transaction<'_>,
     after: u64,
@@ -661,7 +661,7 @@ pub(crate) fn take_in_revisions(
         crate::parse_state::take_in_latest_revision(tx, input_pk, chain)?;
     }
     // An append moves its own chain's revision and leaves it current; only
-    // a change of the current chain shows other readings.
+    // a change of the current chain shows other parses.
     let mut moved = Vec::new();
     for (input_pk, was) in before {
         if current(input_pk)? != was {

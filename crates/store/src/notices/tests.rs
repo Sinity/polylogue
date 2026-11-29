@@ -38,7 +38,7 @@ fn request(id: &str, commit: Commit) -> UserRequest {
             via: polylogue_model::authorship::Channel::Daemon,
         },
         at: Timestamp::from_unix_ms(100).unwrap(),
-        write: UserWrite::SignalCommit(Box::new(commit)),
+        write: UserWrite::NoticeCommit(Box::new(commit)),
     }
 }
 fn prepare_pending(
@@ -105,7 +105,7 @@ fn checkpoint_and_receipts_are_stored_once_across_restart() {
         std::slice::from_ref(&p),
     )
     .unwrap();
-    assert_eq!(q.effect.signal_events.len(), 1);
+    assert_eq!(q.effect.notice_events.len(), 1);
     assert!(
         prepare_pending(
             &conn,
@@ -203,8 +203,8 @@ fn historical_snapshots_keep_receipts_but_run_no_effects() {
         RunsHere::Historical
     );
     let mut corrupt = q.clone();
-    let duplicate = corrupt.effect.signal_events[0].clone();
-    corrupt.effect.signal_events.push(duplicate);
+    let duplicate = corrupt.effect.notice_events[0].clone();
+    corrupt.effect.notice_events.push(duplicate);
     assert!(super::validate(&corrupt).is_err());
 }
 
@@ -229,9 +229,9 @@ fn imported_effect_with_receipts_beyond_the_request_is_refused() {
     let q = prepare_pending(&origin, &request("next", next), &[]).unwrap();
     assert!(super::validate(&q).is_ok());
     let mut extra = q.clone();
-    let mut second = extra.effect.signal_events[0].clone();
+    let mut second = extra.effect.notice_events[0].clone();
     second.request_position += 1;
-    extra.effect.signal_events.push(second);
+    extra.effect.notice_events.push(second);
     assert!(super::validate(&extra).is_err());
 }
 
