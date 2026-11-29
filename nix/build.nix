@@ -164,7 +164,7 @@ in
       pkgs.fish
       pkgs.jq
       pkgs.mold
-      pkgs.linuxPackages.perf
+      pkgs.perf
     ];
     RUST_SRC_PATH = "${toolchain}/lib/rustlib/src/rust/library";
     LLVM_COV = "${toolchain}/lib/rustlib/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/bin/llvm-cov";

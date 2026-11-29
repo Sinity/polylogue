@@ -89,7 +89,7 @@ CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none \
 build_dir=${CARGO_TARGET_DIR:-target}/release
 perf record -e cpu-clock:u -F 99 --call-graph dwarf -o "$profile_dir/first-build.data" -- \
   "$build_dir/examples/first_build" --home "$sample_home" --dir "$profile_dir/archive"
-perf report --stdio -i "$profile_dir/first-build.data"
+perf report --stdio --no-inline -i "$profile_dir/first-build.data"
 ```
 
 Use an existing private directory for `profile_dir` and a fresh archive inside it. In hosted runs use the matching unstripped binary or matching build-ID debug output. Compare CPU stacks with native phase wall times and systemd I/O accounting so time spent waiting for storage is visible. Keep raw profiles and the sample home private.

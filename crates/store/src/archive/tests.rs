@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn opening_a_fresh_archive_reports_initial_index_setup_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    let mut steps = Vec::new();
+    {
+        let (_archive, _lock) =
+            Archive::open_for_serving_with_progress(&root, |step| steps.push(step)).unwrap();
+    }
+    let first_index = [
+        "checking for an interrupted index rebuild",
+        "creating the initial index schema",
+        "enabling the initial index write-ahead log",
+        "installing the initial index",
+        "opening the installed index writer",
+    ];
+    assert!(
+        steps
+            .windows(first_index.len())
+            .any(|window| window == first_index)
+    );
+
+    steps.clear();
+    let (_archive, _lock) =
+        Archive::open_for_serving_with_progress(&root, |step| steps.push(step)).unwrap();
+    assert!(steps.windows(2).any(|window| window
+        == [
+            "checking for an interrupted index rebuild",
+            "opening the installed index writer",
+        ]));
+}
+
+#[test]
 fn open_refuses_mode_mismatch_before_creating_files() {
     fn files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut result = Vec::new();
