@@ -80,7 +80,9 @@ fn a_census_counts_copies_across_cumulative_exports_and_a_long_session_in_its_ba
     assert_eq!(chatgpt.members, 2);
     assert_eq!(chatgpt.files, 0);
     assert_eq!(chatgpt.failed_inputs, 0);
-    assert_eq!(chatgpt.rows.messages, 2 + 2 + 3);
+    // The index holds each message once: the repeated conversation's two
+    // messages are copies, not rows.
+    assert_eq!(chatgpt.rows.messages, 2 + 3);
     assert_eq!(chatgpt.copies, 2);
     assert_eq!(chatgpt.sessions.count, 2);
     assert_eq!(chatgpt.sessions.messages, 5);
