@@ -81,6 +81,21 @@ Use `cargo xtask bench tails` for the last pages of archived sessions or `cargo 
 
 On the host runner, use `measure` for benchmarks, index rebuilds with a prebuilt binary and measurement drivers. Coordinate measurements that share a disk. The host's declared operation sets admission and resource priority.
 
+Use Linux `perf` from the development shell for CPU stacks. Build the release executable with symbols for the profiling run, keep the binary and profile together, and use a separate run from the paired timings.
+
+```sh
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none \
+  cargo build --release --locked -p polylogue-engine --example first_build
+build_dir=${CARGO_TARGET_DIR:-target}/release
+perf record -e cpu-clock:u -F 99 --call-graph dwarf -o "$profile_dir/first-build.data" -- \
+  "$build_dir/examples/first_build" --home "$sample_home" --dir "$profile_dir/archive"
+perf report --stdio -i "$profile_dir/first-build.data"
+```
+
+Use an existing private directory for `profile_dir` and a fresh archive inside it. In hosted runs use the matching unstripped binary or matching build-ID debug output. Compare CPU stacks with native phase wall times and systemd I/O accounting so time spent waiting for storage is visible. Keep raw profiles and the sample home private.
+
+Normal journal priorities are error, warning and information. Set `POLYLOGUE_LOG_PERFORMANCE=1` on the process to add debug-priority pass timings for captures, slow passes and failures. The record gives the outcome, phase times, work counts and archive writes. It stays out of the recent events returned by `status` and includes no file names or conversation text.
+
 Set `POLYLOGUE_TIMING_WORKERS` to print pipeline stage and worker CPU times at daemon exit. On GNU/Linux this also prints C allocator statistics.
 
 ## Shared crates
