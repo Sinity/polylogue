@@ -133,29 +133,60 @@ fn in_content_order<T>(
         .map(|(id, row)| (id, row.value))
 }
 
-/// Keeps, of each input's readings of one item, those of the newest of its
-/// chains holding it; `key` gives a reading's input key and chain.
-fn keep_newest_chains<T>(readings: &mut Vec<T>, key: impl Fn(&T) -> (i64, i64)) {
+/// How recent a chain of an input is: the number of its latest revision
+/// the index has taken in (`parse_state.latest_revision`). A rewrite back to
+/// an earlier chain's bytes continues that chain, so chain numbers do not
+/// follow recency; a chain the index holds no revision of yet ranks by the
+/// revision that started it.
+pub(crate) fn chain_recency(tx: &Connection, input_pk: i64, chain: i64) -> Result<i64> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT coalesce(latest_revision, chain) FROM parse_state WHERE input_pk = ?1 AND chain = ?2",
+        )?
+        .query_row(params![input_pk, chain], |row| row.get(0))
+        .optional()?
+        .unwrap_or(chain))
+}
+
+/// Keeps, of each input's readings of one item, those of the most recent of
+/// its chains holding it ([`chain_recency`]); `key` gives a reading's input
+/// key and chain.
+fn keep_newest_chains<T>(
+    tx: &Connection,
+    readings: &mut Vec<T>,
+    key: impl Fn(&T) -> (i64, i64),
+) -> Result<()> {
+    let mut recency = BTreeMap::<(i64, i64), i64>::new();
     let mut newest = BTreeMap::<i64, i64>::new();
     for r in readings.iter() {
         let (input, chain) = key(r);
-        let n = newest.entry(input).or_insert(chain);
-        *n = (*n).max(chain);
+        let rank = match recency.get(&(input, chain)) {
+            Some(rank) => *rank,
+            None => {
+                let rank = chain_recency(tx, input, chain)?;
+                recency.insert((input, chain), rank);
+                rank
+            }
+        };
+        let n = newest.entry(input).or_insert(rank);
+        *n = (*n).max(rank);
     }
     readings.retain(|r| {
         let (input, chain) = key(r);
-        newest.get(&input) == Some(&chain)
+        newest.get(&input) == recency.get(&(input, chain))
     });
+    Ok(())
 }
 
 /// Each input's reading of a shown message: that of the newest of its
 /// chains holding it, without a content-named message an input's newer
 /// chain, read to its end, no longer holds (`gone` says whether it does).
 fn latest_readings(
+    tx: &Connection,
     mut all: Vec<MessageReading>,
     mut gone: impl FnMut(&MessageReading) -> Result<bool>,
 ) -> Result<Vec<MessageReading>> {
-    keep_newest_chains(&mut all, |r| (r.input_pk, r.chain));
+    keep_newest_chains(tx, &mut all, |r| (r.input_pk, r.chain))?;
     let mut kept = Vec::with_capacity(all.len());
     for r in all {
         if r.content && gone(&r)? {
@@ -550,10 +581,11 @@ impl<'c> Work<'_, 'c> {
             }
         }
         let tx = self.tx();
-        latest_readings(all, |r| {
+        latest_readings(tx, all, |r| {
             tx.exists(
-                "SELECT EXISTS(SELECT 1 FROM parse_state WHERE input_pk=?1 AND chain>?2 AND state='parsed')",
-                params![r.input_pk, r.chain],
+                "SELECT EXISTS(SELECT 1 FROM parse_state WHERE input_pk=?1 AND state='parsed'
+                     AND coalesce(latest_revision, chain) > ?2)",
+                params![r.input_pk, chain_recency(tx, r.input_pk, r.chain)?],
             )
         })
     }
@@ -1210,7 +1242,7 @@ impl<'c> Work<'_, 'c> {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
             found.extend(rows);
         }
-        keep_newest_chains(&mut found, |o| (o.0, o.1));
+        keep_newest_chains(self.tx(), &mut found, |o| (o.0, o.1))?;
         let best = found.into_iter().min_by(|a, b| {
             (FieldGroup::Content.rank(a.4), &a.3, std::cmp::Reverse(a.2)).cmp(&(
                 FieldGroup::Content.rank(b.4),
@@ -1313,7 +1345,7 @@ impl<'c> Work<'_, 'c> {
                 });
             }
         }
-        keep_newest_chains(&mut found, |r| (r.input_pk, r.chain));
+        keep_newest_chains(self.tx(), &mut found, |r| (r.input_pk, r.chain))?;
         found.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
         let stored: Option<(i64, Option<i64>, crate::content::Piece)> = self
             .tx()
@@ -1521,7 +1553,7 @@ impl<'c> Work<'_, 'c> {
                 }
             }
         }
-        keep_newest_chains(&mut found, |r| (r.1, r.2));
+        keep_newest_chains(self.tx(), &mut found, |r| (r.1, r.2))?;
         found.sort_by(|a, b| (&a.0, a.2).cmp(&(&b.0, b.2)));
         let (parent, child, kind, reason, at, call): (
             String,
@@ -1698,7 +1730,7 @@ impl<'c> Work<'_, 'c> {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        keep_newest_chains(&mut found, |r| (r.1, r.2));
+        keep_newest_chains(self.tx(), &mut found, |r| (r.1, r.2))?;
         let stored: Option<(i64, Vec<u8>)> = self
             .tx()
             .prepare_cached("SELECT pk,version_hash FROM document WHERE id=?1")?

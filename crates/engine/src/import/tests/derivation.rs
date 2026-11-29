@@ -126,8 +126,14 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     assert!(!current.pass.derivation_pending, "{current:?}");
 }
 
+/// The summary worker runs after every commit, so an unrelated wave can be in
+/// progress when an import asks for its own sessions' summaries. A reader's
+/// request is answered before the next session of the pass in progress
+/// (`store/src/writer/derive_thread.rs`): the import waits for at most that
+/// wave, then gets its summaries, and does not wait for the rest of the
+/// unrelated work.
 #[test]
-fn changed_import_finishes_its_summaries_while_unrelated_derivation_is_held() {
+fn changed_import_finishes_its_summaries_after_an_unrelated_wave_in_progress() {
     let home = ClaudeHome::new();
     let path = home.dir.path().join("selected.jsonl");
     let first = claude_user("one", "selected", "first");
@@ -135,16 +141,19 @@ fn changed_import_finishes_its_summaries_while_unrelated_derivation_is_held() {
     let (mut engine, _lock) = engine(&home, 4096);
     let initial = import(&mut engine, &path);
     assert!(initial.pass.errors.is_empty(), "{initial:?}");
-    let (returned, held) = held_derivation(&engine);
+    // The unrelated wave is held while it is computed, then released after
+    // a while, as a slow wave would be.
+    let pause = engine.writer.pause_derive_for_test();
+    let slow_wave = std::thread::spawn(move || {
+        pause.wait().expect("derivation reached its computed wave");
+        std::thread::sleep(Duration::from_millis(200));
+        pause.release();
+    });
     unrelated_reading(&engine, &home);
     let changed_bytes = first + &claude_user("two", "selected", "second");
     std::fs::write(&path, &changed_bytes).unwrap();
     let changed = import(&mut engine, &path);
-    let _ = returned.send(());
-    assert!(
-        held.join().unwrap(),
-        "changed import waited for unrelated derivation"
-    );
+    slow_wave.join().unwrap();
     assert!(changed.pass.errors.is_empty(), "{changed:?}");
     assert_eq!(
         changed.pass.bytes_read,
@@ -152,8 +161,14 @@ fn changed_import_finishes_its_summaries_while_unrelated_derivation_is_held() {
         "{changed:?}"
     );
     assert_eq!(changed.pass.messages_written, 1, "{changed:?}");
-    assert_eq!(changed.pass.sessions_derived, 1, "{changed:?}");
-    assert!(changed.pass.derivation_pending, "{changed:?}");
     assert_eq!(changed.readable, crate::Readable::Now);
+    // The import's own session is summarized when it returns.
+    assert_eq!(
+        home.count(
+            "SELECT COUNT(*) AS n FROM summary_pending d JOIN session s ON s.pk = d.session_pk
+             WHERE s.id = 'claude-code:selected'"
+        ),
+        0
+    );
     assert_eq!(home.texts("selected"), ["first", "second"]);
 }

@@ -123,8 +123,31 @@ fn recompose_sessions(
     let Some((_, last_input, last_at)) = inputs.last().cloned() else {
         return Ok((true, cursor.map_or(0, |c| c.done)));
     };
+    let pks: Vec<i64> = inputs.iter().map(|(pk, _, _)| *pk).collect();
+    recompose_inputs(tx, counter, &pks)?;
+    let done = cursor.map_or(0, |c| c.done) + inputs.len() as u64;
+    crate::meta_set(
+        tx,
+        CURSOR_KEY,
+        serde_json::to_string(&InputCursor {
+            observed_at: last_at,
+            input: last_input,
+            done,
+        })?,
+    )?;
+    Ok((inputs.len() < budget, done))
+}
+
+/// Composes whole, from the parses present, every session the inputs
+/// `input_pks` state, by the code that composes touched sessions; their
+/// summaries start again from their first rows.
+pub(crate) fn recompose_inputs(
+    tx: &Transaction<'_>,
+    counter: i64,
+    input_pks: &[i64],
+) -> Result<()> {
     let mut touched = readings::Touched::default();
-    for (pk, _, _) in &inputs {
+    for pk in input_pks {
         for session in tx
             .prepare_cached("SELECT DISTINCT session_id FROM session_parse WHERE input_pk = ?1")?
             .query_map([pk], |row| row.get::<_, String>(0))?
@@ -142,7 +165,6 @@ fn recompose_sessions(
         },
         touched,
     )?;
-    // A recomposed session's summaries start again from its first row.
     for session in &sessions {
         if let Some(pk) = tx
             .prepare_cached("SELECT pk FROM session WHERE id = ?1")?
@@ -152,18 +174,7 @@ fn recompose_sessions(
             changes.whole_session(pk);
         }
     }
-    rows::finish_summaries(tx, &changes, counter)?;
-    let done = cursor.map_or(0, |c| c.done) + inputs.len() as u64;
-    crate::meta_set(
-        tx,
-        CURSOR_KEY,
-        serde_json::to_string(&InputCursor {
-            observed_at: last_at,
-            input: last_input,
-            done,
-        })?,
-    )?;
-    Ok((inputs.len() < budget, done))
+    rows::finish_summaries(tx, &changes, counter)
 }
 
 /// Marks every session (or those `only` names) due from its first row, newest

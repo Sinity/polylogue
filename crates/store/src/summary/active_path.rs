@@ -52,7 +52,9 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>
              SELECT m.id, e.kind, e.at, e.id AS event_id, r.id AS input_id,
                     row_number() OVER (
                       PARTITION BY r.id ORDER BY
-                        e.source_chain DESC, e.position DESC, e.id
+                        (SELECT coalesce(p.latest_revision, p.chain) FROM parse_state p
+                         WHERE p.input_pk = e.input_pk AND p.chain = e.source_chain) DESC,
+                        e.position DESC, e.id
                     ) AS newest
              FROM event e LEFT JOIN message m ON m.id = e.after_message_id
              JOIN input_key r ON r.pk = e.input_pk

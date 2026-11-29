@@ -1240,3 +1240,38 @@ fn no_unreferenced_versions_after_each_operation() {
         assert_eq!(unreferenced(&w), none);
     }
 }
+
+/// A rewrite back to an earlier chain's exact bytes continues that chain
+/// (inputs.sql, revision): the index shows that chain's reading again,
+/// although a chain with a higher number is parsed.
+#[test]
+fn a_rewrite_back_to_an_earlier_chain_shows_that_chain_again() {
+    let w = test_archive();
+    let reading = |text: &str| {
+        batch(
+            "file",
+            Route::Live,
+            0,
+            vec![row(1, text_message("m", "s", Role::User, text, None))],
+            &["s"],
+        )
+    };
+    w.store_reading(reading("first"), Some(&[b'a'; 100]))
+        .unwrap();
+    let mut second = reading("second");
+    second.change = Change::Rewritten;
+    let stored = w.store_reading(second, Some(&[b'b'; 100])).unwrap();
+    assert_eq!(stored.chain, 2);
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    assert_eq!(texts(&w, "s"), ["second"]);
+    // The file is saved back to its first bytes: a revision of chain 1, with
+    // nothing to parse.
+    let mut back = batch("file", Route::Live, 0, vec![], &["s"]);
+    back.change = Change::Rewritten;
+    back.parse.clear();
+    let stored = w.store_reading(back, Some(&[b'a'; 100])).unwrap();
+    assert_eq!(stored.chain, 1);
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    w.writer.derive().unwrap();
+    assert_eq!(texts(&w, "s"), ["first"]);
+}

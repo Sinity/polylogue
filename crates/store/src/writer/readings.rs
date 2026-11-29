@@ -517,12 +517,14 @@ pub(crate) fn write(
             Ok(chain.committed)
         })?;
     if chain.holds_changed {
-        // Once a newer chain is parsed, an older chain's content-named
-        // messages that it no longer holds are gone (`held_message_parse`).
+        // Once a more recent chain is parsed, another chain's content-named
+        // messages that it no longer holds are gone (`current_message_parse`).
+        // Chain numbers do not order chains by recency, so every other chain
+        // of the input is composed again.
         for row in tx
             .prepare_cached(
                 "SELECT session_id,message_id FROM message_parse
-                 WHERE input_pk=?1 AND chain<?2 AND id_kind='content'",
+                 WHERE input_pk=?1 AND chain<>?2 AND id_kind='content'",
             )?
             .query_map(key, |row| <(String, String)>::try_from(row))?
         {

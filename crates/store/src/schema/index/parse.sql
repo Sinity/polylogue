@@ -18,6 +18,10 @@ CREATE TABLE parse_state (
   parser_state      BLOB,                    -- what the parser carries at parsed_length
   failure_kind      TEXT,
   failure_detail    TEXT,
+  -- The number of the chain's latest revision the index has taken in: how
+  -- recent the chain is. A rewrite back to an earlier chain's bytes is a
+  -- revision of that chain, so chain numbers do not order chains by recency.
+  latest_revision   INTEGER,
   PRIMARY KEY (input_pk, chain),
   CHECK ((failure_kind IS NULL) = (failure_detail IS NULL))
 ) STRICT, WITHOUT ROWID;
@@ -79,12 +83,16 @@ CREATE INDEX message_parse_content ON message_parse(input_pk, chain, content_nam
 CREATE INDEX message_parse_hash ON message_parse(hash);
 CREATE INDEX message_parse_group ON message_parse(content_group);
 
--- The message parses an input still holds: a content-named message a newer
--- parsed chain of its input no longer holds is gone from that input.
+-- The message parses an input still holds: a content-named message a more
+-- recent parsed chain of its input (by latest revision) no longer holds is
+-- gone from that input.
 CREATE VIEW current_message_parse AS
 SELECT * FROM message_parse r
 WHERE NOT (r.id_kind = 'content' AND EXISTS(SELECT 1 FROM parse_state p
-  WHERE p.input_pk = r.input_pk AND p.chain > r.chain AND p.state = 'parsed'));
+  WHERE p.input_pk = r.input_pk AND p.state = 'parsed'
+    AND coalesce(p.latest_revision, p.chain) > coalesce(
+      (SELECT q.latest_revision FROM parse_state q WHERE q.input_pk = r.input_pk AND q.chain = r.chain),
+      r.chain)));
 
 -- One block's text in a parse's message or document body.
 CREATE TABLE parse_text (

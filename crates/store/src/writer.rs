@@ -909,8 +909,15 @@ impl Inner {
             .index
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before = tx.total_changes();
+        let mut counter = None;
         if followed.inputs > kept.inputs {
             capture::take_in_inputs(&tx, kept.inputs, followed.inputs)?;
+            let moved = capture::take_in_revisions(&tx, kept.inputs, followed.inputs)?;
+            if !moved.is_empty() {
+                let number = bump_counter(&tx)?;
+                recompute::recompose_inputs(&tx, number, &moved)?;
+                counter = Some(number);
+            }
             crate::meta_set(&tx, INPUTS_COMMIT, followed.inputs.to_string())?;
         }
         if followed.authored > kept.authored {
@@ -925,11 +932,16 @@ impl Inner {
             crate::meta_set(&tx, AUTHORED_COMMIT, followed.authored.to_string())?;
         }
         let changed = tx.total_changes() != before;
-        if changed {
+        if changed && counter.is_none() {
             bump_counter(&tx)?;
         }
         tx.commit()?;
         self.published.publish(followed);
+        if counter.is_some() {
+            // Recomposed sessions wait for their summaries.
+            self.search.wake();
+            self.derive.request(derive_thread::Waiting::Nobody);
+        }
         if changed {
             self.commits
                 .committed(crate::completion::Committed::CONTENT);

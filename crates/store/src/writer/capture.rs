@@ -430,6 +430,39 @@ pub(crate) fn take_in_inputs(tx: &Transaction<'_>, after: u64, through: u64) -> 
     Ok(())
 }
 
+/// Takes in how recent each parsed chain is after inputs.db commits `after`
+/// through `through` ([`crate::parse_state::take_in_latest_revision`]): a
+/// new revision of a chain, an append or a rewrite back to its bytes, makes
+/// it its input's latest. Returns the inputs whose chains' recency moved;
+/// their sessions are composed again, as a newly current chain shows other
+/// readings.
+pub(crate) fn take_in_revisions(
+    tx: &Transaction<'_>,
+    after: u64,
+    through: u64,
+) -> Result<Vec<i64>> {
+    let chains: Vec<(i64, i64)> = tx
+        .prepare_cached(
+            "SELECT DISTINCT k.pk, r.chain FROM inputs.revision r JOIN input_key k ON k.id = r.input
+             JOIN parse_state p ON p.input_pk = k.pk AND p.chain = r.chain
+             WHERE r.commit_number > ?1 AND r.commit_number <= ?2",
+        )?
+        .query_map(params![after as i64, through as i64], |row| {
+            <(i64, i64)>::try_from(row)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut moved = Vec::new();
+    for (input_pk, chain) in chains {
+        if crate::parse_state::take_in_latest_revision(tx, input_pk, chain)?
+            && moved.last() != Some(&input_pk)
+        {
+            moved.push(input_pk);
+        }
+    }
+    moved.dedup();
+    Ok(moved)
+}
+
 impl WriterSender {
     /// Replaces the stored file census with `counts`, measured now: replies
     /// use it, marked as from the previous run, after a start until the

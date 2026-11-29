@@ -218,6 +218,7 @@ pub(crate) fn write(
     match ParseStateRow::of(input_pk, chain, state)? {
         Some(row) => {
             conn.insert(&ParseStateRow::UPSERT, &row)?;
+            take_in_latest_revision(conn, input_pk, chain)?;
         }
         None => {
             conn.prepare_cached("DELETE FROM parse_state WHERE input_pk = ?1 AND chain = ?2")?
@@ -225,6 +226,27 @@ pub(crate) fn write(
         }
     }
     Ok(())
+}
+
+/// Records in chain `chain`'s state the number of its latest revision in
+/// inputs.db (`latest_revision`, how recent the chain is); returns whether
+/// it moved. The connection has inputs.db attached.
+pub(crate) fn take_in_latest_revision(
+    conn: &Connection,
+    input_pk: i64,
+    chain: i64,
+) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "UPDATE parse_state SET latest_revision = (
+                 SELECT max(v.number) FROM inputs.revision v JOIN input_key k ON k.id = v.input
+                 WHERE k.pk = ?1 AND v.chain = ?2)
+             WHERE input_pk = ?1 AND chain = ?2 AND latest_revision IS NOT (
+                 SELECT max(v.number) FROM inputs.revision v JOIN input_key k ON k.id = v.input
+                 WHERE k.pk = ?1 AND v.chain = ?2)",
+        )?
+        .execute(params![input_pk, chain])?
+        > 0)
 }
 
 /// The rows this module declares statements for, for the every-statement test.
