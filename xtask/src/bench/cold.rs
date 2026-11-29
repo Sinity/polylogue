@@ -835,6 +835,8 @@ pub fn run(
     };
     let binary_json = results::binary(&run.client.binary, true)?;
     let load = devkit::bench::LoadMonitor::start()?;
+    let (host_before, host_pressure_before) = (daemon::Host::now(), daemon::Pressure::host());
+    let mut unit_pressure = daemon::Pressure::default();
     let started = Instant::now();
     let mut unit = run.launch(&[])?;
     let (first, first_status_seconds) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
@@ -909,6 +911,7 @@ pub fn run(
             let at = pending.pop_front().expect("a pending stop");
             signal(pid, libc::SIGKILL);
             unit.wait_exited(Duration::from_secs(60));
+            unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
             accounting = accounting.add(unit.finish(None, Duration::from_secs(5)));
             let launched = started.elapsed().as_secs_f64();
             unit = run.launch(&[])?;
@@ -957,7 +960,12 @@ pub fn run(
     let end_seconds = started.elapsed().as_secs_f64();
     let log_mark = daemon::log_length(&run.log);
     stop.store(true, Ordering::Relaxed);
+    unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
+    let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
     accounting = accounting.add(unit.finish(pid, Duration::from_secs(600)));
+    // What else ran over the run, from the host's totals less the unit's.
+    let others = host_after.others(host_before, accounting, end_seconds);
+    let quiet = daemon::quiet(&others);
     for worker in [importer, reader].into_iter().flatten() {
         let _ = worker.join();
     }
@@ -1041,6 +1049,7 @@ pub fn run(
             "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
         })),
         outcome: outcome.into(),
+        quiet: Some(quiet),
         figures,
         detail: json!({
             "run_directory": run.dir,
@@ -1055,6 +1064,13 @@ pub fn run(
             "opening_steps": daemon::opening_steps(&daemon::log_after(&run.log, 0)),
             "log_after_stop": daemon::log_after(&run.log, log_mark).lines().collect::<Vec<_>>(),
             "host_load": load.to_json(),
+            "beside": {
+                "others": others,
+                "quiet": quiet,
+                "rule": format!("others below {} cores and {} MB/s of disk", daemon::QUIET_CPU_CORES, daemon::QUIET_DISK_MB_PER_S),
+                "host_pressure": host_pressure_after.shares(host_pressure_before, end_seconds),
+                "unit_pressure": unit_pressure.shares(daemon::Pressure::default(), end_seconds),
+            },
         }),
     };
     let path = results.write(&run.out)?;

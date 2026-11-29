@@ -16,7 +16,7 @@ fn call(id: &str, arguments: Value) -> crate::test_daemon::Call {
         })
 }
 fn steps(answer: command_surface::Answer<Value>) -> StepsAnswer {
-    let value = crate::test_answers::ok(answer);
+    let value = crate::test_answers::line(answer);
     let LineAnswer::Steps(steps) = serde_json::from_value(value).unwrap() else {
         panic!("expected steps")
     };

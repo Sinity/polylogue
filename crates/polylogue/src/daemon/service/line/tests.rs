@@ -26,7 +26,7 @@ fn line(d: &TestDaemon, id: &str, rows: Value) -> command_surface::Answer<Value>
 
 #[track_caller]
 fn steps(d: &TestDaemon, id: &str, rows: Value) -> Vec<Value> {
-    let answer = crate::test_answers::ok(line(d, id, rows));
+    let answer = crate::test_answers::line(line(d, id, rows));
     assert_eq!(answer["kind"], "steps", "{answer}");
     answer["reply"]["steps"].as_array().unwrap().clone()
 }
@@ -950,7 +950,7 @@ fn line_deadline_still_applies_after_resolution_journal_handoff() {
         handed_off,
         "line did not hand off its resolution journal: {answer:?}"
     );
-    let answer = crate::test_answers::ok(answer);
+    let answer = crate::test_answers::line(answer);
     let reports = answer["reply"]["steps"].as_array().unwrap();
     assert_eq!(reports[0]["outcome"]["status"], "failed");
     assert_eq!(reports[0]["outcome"]["error"]["kind"], "timeout");
@@ -968,7 +968,7 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
     let bytes = polylogue_testkit::claude_user("u-pending", "s-pending", "not parsed yet");
     let mut batch = polylogue_store::fixture::writer::step(
         "pending-completeness",
-        "synthetic-unregistered",
+        "claude-code",
         "/home/op/pending.jsonl",
         Default::default(),
         0,
@@ -987,7 +987,7 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
         .unwrap();
     assert!(
         polylogue_model::missing::degrades(&missing),
-        "captured source has no declared reading"
+        "a stored file not read yet degrades reads"
     );
     let finite = line(
         &d,
@@ -1362,7 +1362,7 @@ fn an_owned_save_finishes_atomically_after_deadline_then_stops_later_steps() {
         pause.release();
         worker.join().unwrap()
     });
-    let value = crate::test_answers::ok(answer);
+    let value = crate::test_answers::line(answer);
     let reports = value["reply"]["steps"].as_array().unwrap();
     assert_eq!(reports[0]["outcome"]["status"], "done", "{value}");
     assert_eq!(

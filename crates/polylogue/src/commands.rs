@@ -480,6 +480,13 @@ pub static COMMANDS: &[Command] = &[
         ..CLI
     },
     Command {
+        name: "dev census",
+        examples: &["polylogue dev census /home/op --import /home/op/exports/chatgpt.zip --json"],
+        help: "Count what ROOTs (each walked as a home) and --import items would add, per origin, by the product's own parsers, storing nothing: bytes, inputs, records, rows, searchable characters, sessions by length, copies, parse time and CPU",
+        run: configured_local::<local::arguments::Census>(local::census),
+        ..CLI
+    },
+    Command {
         name: "dev recompute",
         examples: &["polylogue dev recompute summary --json"],
         help: "Recompute one index table group (session, summary, live, capture_facts, search) as a stage status shows, and reply with how it ended and how long it took",

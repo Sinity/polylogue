@@ -187,14 +187,15 @@ impl Daemon {
     }
 
     /// `missing` with what the index cannot count: the watched folders not
-    /// checked through once since the start, or a check still collecting.
+    /// checked through once since the start. Later checks do not bring it
+    /// back: an idle daemon reports one state.
     pub(super) fn missing_at(
         &self,
         mut missing: Vec<polylogue_model::missing::Missing>,
         status: &polylogue_engine::LoopStatus,
     ) -> Vec<polylogue_model::missing::Missing> {
         use polylogue_model::missing::{Missing, MissingKind};
-        if self.captures_sources && (status.full_scans == 0 || status.last_pass.capture_pending) {
+        if self.captures_sources && status.full_scans == 0 {
             missing.insert(0, Missing::new(MissingKind::FoldersBeingChecked));
         }
         missing

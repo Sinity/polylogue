@@ -293,13 +293,22 @@ fn print(value: &Value) {
 /// Prints a results file's figures after its run.
 fn report(path: &Path) -> Result<(), String> {
     let recorded = results::read(path)?;
-    let figures: serde_json::Map<String, Value> = recorded
-        .figures
-        .0
-        .iter()
-        .map(|(name, _, value)| (name.clone(), json!(value)))
-        .collect();
-    print(&json!({"results": path, "outcome": recorded.outcome, "figures": figures}));
+    let of_kind = |kind: results::Kind| -> serde_json::Map<String, Value> {
+        recorded
+            .figures
+            .0
+            .iter()
+            .filter(|(_, k, _)| *k == kind)
+            .map(|(name, _, value)| (name.clone(), json!(value)))
+            .collect()
+    };
+    // Work figures hold under load; times count only from a quiet run.
+    print(&json!({
+        "results": path, "outcome": recorded.outcome,
+        "work": of_kind(results::Kind::Work),
+        "time": if recorded.quiet == Some(true) { json!(of_kind(results::Kind::Time)) }
+                else { json!({"under_load": of_kind(results::Kind::Time)}) },
+    }));
     Ok(())
 }
 

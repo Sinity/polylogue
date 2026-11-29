@@ -308,7 +308,13 @@ fn compose(
         socket: Some(d.address().socket),
         pid: std::process::id(),
         uptime_seconds: d.started.elapsed().as_secs(),
-        version: crate::protocol::status::Version::of_this_binary(),
+        version: {
+            let mut version = crate::protocol::status::Version::of_this_binary();
+            if !details {
+                version.parsers.clear();
+            }
+            version
+        },
         figures_from,
         changes,
         caught_up: false,
@@ -462,14 +468,12 @@ fn finish(
             .iter()
             .filter_map(|thread| thread.worker.as_ref()?.problem(&thread.name)),
     );
-    // Without --details only the threads worth a look: a long statement, no
-    // progress for a while, or a worker's problem.
+    // Without --details only the threads doing something or with a
+    // worker's problem; idle threads are left out.
     if !details {
         status.threads.retain(|thread| {
-            !thread.statements.is_empty()
-                || thread
-                    .seconds_since_progress
-                    .is_some_and(|since| since >= crate::protocol::status::PROGRESS_SHOWN_AFTER)
+            !thread.doing.is_empty()
+                || !thread.statements.is_empty()
                 || thread
                     .worker
                     .as_ref()

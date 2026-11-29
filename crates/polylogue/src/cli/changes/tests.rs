@@ -244,12 +244,16 @@ fn a_receiver_stages_the_replacement_references_until_complete_after_a_rebuild()
     }
     // The sessions a batch lists (docs/operations.md, The change feed: a full
     // listing names every current reference).
+    // Sorted: the feed orders by commit, and catch-up stores the newest file
+    // first, so the order of two files written together is not fixed.
     fn sessions(lines: &[Value]) -> Vec<&str> {
-        lines
+        let mut sessions: Vec<&str> = lines
             .iter()
             .filter(|line| line["change"]["kind"] == "session")
             .map(|line| line["change"]["ref"].as_str().unwrap())
-            .collect()
+            .collect();
+        sessions.sort_unstable();
+        sessions
     }
     let home = ClaudeHome::new();
     for id in ["a", "b"] {

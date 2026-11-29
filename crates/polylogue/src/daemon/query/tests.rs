@@ -1142,7 +1142,9 @@ fn attached_rows_repeat_with_a_repeated_parent() {
     }
     let joined = q(
         &w,
-        "origin:claude-code with messages(id)[last:2] | join (origin:claude-code | fields repo) on repo = repo",
+        // Every claude-code session joins every other on its origin, so
+        // each parent repeats (Morrow's sessions name no repository).
+        "origin:claude-code with messages(id)[last:2] | join (origin:claude-code | fields origin) on origin = origin",
     );
     let rows = joined["rows"].as_array().unwrap();
     let mut repeated = std::collections::BTreeMap::<String, usize>::new();

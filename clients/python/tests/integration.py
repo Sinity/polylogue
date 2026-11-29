@@ -327,7 +327,8 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(following[-1]["replacement"])
         index_instance = first[-1]["position"].split(":")[0]
         with self.assertRaises(Refused) as raised:
-            list(self.direct.feed(f"{index_instance}:9223372036854775807:9223372036854775807"))
+            ahead = ":".join(["9223372036854775807"] * 4)
+            list(self.direct.feed(f"{index_instance}:{ahead}"))
         self.assertEqual(raised.exception.kind, "bad_request")
 
 

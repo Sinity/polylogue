@@ -312,3 +312,31 @@ fn hermes_snapshots_merge_with_the_profile_database_and_restore_from_the_record(
         }
     }
 }
+
+/// A Hermes session snapshot is a record of its own: with no `state.db`
+/// beside it, the snapshot alone yields its session and messages
+/// (docs/capture.md, "the snapshot is the record").
+#[test]
+fn a_hermes_snapshot_alone_yields_its_session() {
+    let w = ClaudeHome::new();
+    let sessions = w.home.join(".hermes/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join("session_alone.json"),
+        br#"{"messages":[{"role":"user","content":"snapshot request"},{"role":"assistant","content":"snapshot reply"}],"session_id":"alone","session_start":"2026-01-02T03:04:05"}"#,
+    )
+    .unwrap();
+    let (mut engine, _lock) = w.engine(64 << 20);
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    let sessions =
+        w.read(|reader| reader.query("SELECT id FROM session WHERE id LIKE 'hermes:%alone%'", &[]));
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    let id = polylogue_model::SessionId::parse(sessions[0]["id"].as_str().unwrap()).unwrap();
+    let texts: Vec<String> = w
+        .read(|reader| reader.messages(&id, false))
+        .iter()
+        .map(polylogue_model::Message::text)
+        .collect();
+    assert_eq!(texts, ["snapshot request", "snapshot reply"]);
+}

@@ -454,6 +454,8 @@ pub fn run(
             "timeout"
         }
         .into(),
+        // Not measured for this workload yet: its times count as under load.
+        quiet: None,
         figures,
         detail: json!({
             "run_directory": run.dir, "changes_replayed": plan.events.len(),

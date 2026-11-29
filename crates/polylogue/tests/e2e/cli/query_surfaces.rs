@@ -159,6 +159,9 @@ fn answer(
 #[test]
 fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
     let directory = tempfile::tempdir().unwrap();
+    // One user's processes share one runtime directory, where each daemon's
+    // socket is; an MCP server picking another archive finds it there.
+    let shared = directory.path().join("shared-runtime");
     let fixture = |name| {
         let root = directory.path().join(name);
         crate::Fixture::new(
@@ -166,6 +169,7 @@ fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
             &root.join("home"),
             &root.join("config"),
         )
+        .with_runtime(shared.clone())
     };
     let first = fixture("first");
     let second = fixture("second");

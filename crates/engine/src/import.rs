@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 mod assets;
 mod authored;
 mod bundle;
+pub(crate) mod census;
 pub(crate) mod exports;
 mod package;
 pub(crate) mod python_polylogue;

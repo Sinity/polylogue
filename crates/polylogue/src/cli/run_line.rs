@@ -412,7 +412,9 @@ fn choose_in_picker(
                     Ok(answer) => answer,
                     Err(error) => return failed(&error),
                 };
-                if answer.is_error() {
+                // A line that ended in a failed step still prints the
+                // reports of the steps before it.
+                if matches!(answer.outcome, Outcome::Error(_)) {
                     return Break(super::fail_answer(client.output, json, &answer));
                 }
                 let line = match decoded(&answer) {
@@ -623,7 +625,9 @@ fn deliver(
         );
         return ExitCode::from(failed_code(&answer).unwrap_or_else(|| answer.exit_code()));
     }
-    if answer.is_error() {
+    // A line that ended in a failed step (`ErrorAfter`) prints the reports
+    // of the steps before it, then exits with the step's code.
+    if matches!(answer.outcome, Outcome::Error(_)) {
         return super::fail_answer(client.output, json, &answer);
     }
     let line = match decoded(&answer) {
