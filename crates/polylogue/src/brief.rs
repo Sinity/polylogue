@@ -1292,13 +1292,13 @@ fn session_start(
     let mut header = format!(
         "[polylogue brief delivery:{delivery_id}: refs in entry map]\nPolylogue brief for {here} (delivery {delivery_id})\n"
     );
-    let gaps = brief
+    let gap = brief
         .coverage
         .filter(|coverage| {
             !coverage.freshness.up_to_date() || !coverage.freshness.local.failed_parses.is_empty()
         })
-        .map(|coverage| coverage.freshness.status_notes());
-    if let Some(reason) = gaps.as_ref().and_then(|notes| notes.first()) {
+        .and_then(|coverage| coverage.freshness.status_notes().into_iter().next());
+    if let Some(reason) = gap {
         let _ = writeln!(
             header,
             "Archive coverage is partial or unmeasured ({reason}). Check `polylogue status`."
@@ -1361,12 +1361,6 @@ fn session_start(
         let _ = writeln!(header, "No session is recorded for this directory: {here}.");
     }
     let mut fit = Fitter::new(budget, header)?;
-    if let Some(reasons) = gaps {
-        fit.left_out.push(LeftOut {
-            item: "archive coverage".into(),
-            reason: reasons.join(". "),
-        });
-    }
     fit.refs.extend(prompt_refs);
 
     fit.section(

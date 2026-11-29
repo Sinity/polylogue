@@ -247,11 +247,14 @@ fn mcp_brief_names_a_delivery_only_when_the_brief_is_not_empty() {
     );
     let _daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 0);
+    let archive = polylogue_store::Archive::at(env.archive());
+    let reads = polylogue_store::ReadPool::open(&archive).unwrap();
     let mut mcp = Mcp::start(&env);
     for (source, request_id, empty) in [
         ("startup", "native-context-startup", false),
         ("resume", "native-context-resume", true),
     ] {
+        let position = reads.reader().unwrap().change_position().unwrap();
         let direct: command_surface::Answer<Value> = if source == "startup" {
             let output = cli(
                 &env,
@@ -286,6 +289,7 @@ fn mcp_brief_names_a_delivery_only_when_the_brief_is_not_empty() {
         };
         let mut expected = brief(direct);
         assert_eq!(expected["delivery"], Value::Null);
+        assert_eq!(expected["coverage"]["position"], json!(position));
         assert_eq!(expected["prepared"]["empty"], empty);
         assert!(
             expected["prepared"]["text"]
@@ -310,6 +314,18 @@ fn mcp_brief_names_a_delivery_only_when_the_brief_is_not_empty() {
             expected["delivery"] = Value::String(format!("{request_id}-1"));
         }
         assert_eq!(brief(mcp), expected, "native {source} context");
+        if let Some(delivery) = expected["delivery"].as_str() {
+            // The next case should observe the same committed position on
+            // both surfaces, after this asynchronously accepted delivery.
+            wait_status(&env, |_| {
+                reads
+                    .reader()
+                    .unwrap()
+                    .delivery(delivery)
+                    .unwrap()
+                    .is_some()
+            });
+        }
     }
 }
 
