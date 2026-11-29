@@ -1,11 +1,12 @@
 use super::*;
+use crate::fixture::writer::WriterArchive;
 
 #[test]
 fn logical_members_use_known_roots_before_and_after_lineage_derivation() {
-    use crate::fixture::{Fixture, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    for name in [
+    use crate::fixture::writer::{WriterArchive, prose, sid};
+    use polylogue_model::LinkKind;
+    let mut w = WriterArchive::new();
+    let names = [
         "root",
         "continued",
         "spawned",
@@ -17,41 +18,42 @@ fn logical_members_use_known_roots_before_and_after_lineage_derivation() {
         "missing",
         "cycle-a",
         "cycle-b",
-    ] {
-        fixture
-            .session(SessionFacts {
-                id: &format!("claude-code:{name}"),
-                kind: "main",
-                ..Default::default()
-            })
-            .unwrap();
+    ];
+    for (n, name) in names.iter().enumerate() {
+        w.write(name, prose(name, 0, 1_000 + n as i64, "a synthetic prompt"));
     }
     for (parent, child, kind) in [
-        ("root", "continued", "continuation"),
-        ("continued", "spawned", "spawn"),
-        ("spawned", "forked", "fork"),
-        ("forked", "resumed", "resume"),
-        ("root", "reference", "reference"),
-        ("root", "conflict", "continuation"),
-        ("other", "conflict", "fork"),
-        ("absent", "missing", "continuation"),
-        ("cycle-a", "cycle-b", "continuation"),
-        ("cycle-b", "cycle-a", "continuation"),
+        ("root", "continued", LinkKind::Continuation),
+        ("continued", "spawned", LinkKind::Spawn),
+        ("spawned", "forked", LinkKind::Fork),
+        ("forked", "resumed", LinkKind::Resume),
+        ("root", "reference", LinkKind::Reference),
+        ("root", "conflict", LinkKind::Continuation),
+        ("other", "conflict", LinkKind::Fork),
+        ("absent", "missing", LinkKind::Continuation),
+        ("cycle-a", "cycle-b", LinkKind::Continuation),
+        ("cycle-b", "cycle-a", LinkKind::Continuation),
     ] {
-        fixture
-            .link(
-                &format!("claude-code:{parent}"),
-                &format!("claude-code:{child}"),
-                kind,
-                None,
-            )
-            .unwrap();
+        w.links.push(polylogue_model::Link {
+            kind,
+            copies_prefix: false,
+            reason: (kind == LinkKind::Reference)
+                .then_some(polylogue_model::ReferenceReason::Briefing),
+            parent: sid(parent),
+            child: sid(child),
+            branch_point: None,
+            call_id: None,
+            evidence: "recorded source relation".into(),
+        });
     }
+    // The links arrive with a later step of one input, before the lineage
+    // they make is derived.
+    w.write_underived("root", prose("root", 1, 2_000, "a second synthetic prompt"));
     for derived in [false, true] {
         if derived {
-            fixture.derive().unwrap();
+            w.writer.derive().unwrap();
         }
-        let pool = fixture.reads().unwrap();
+        let pool = crate::ReadPool::open(&w.archive).unwrap();
         let reader = pool.reader().unwrap();
         let members = |names: &[&str]| {
             reader
@@ -558,28 +560,53 @@ fn ranked_options() -> crate::query::Options {
             "2026-10-29T12:00:00Z",
             "Europe/Warsaw",
             4,
-            &["test"],
+            &["claude-code"],
         )
     }
 }
 
+/// Writes `sessions` sessions `many-<n>` through the real writer, a minute
+/// apart, each in `/home/op/work/d<n % 97>/w<n % 13>` with three messages:
+/// a model message, a prompt, and a model answer whose one text is
+/// "Answer <n>: the synthetic work is finished.".
+fn many_sessions(sessions: usize) -> WriterArchive {
+    use crate::fixture::writer::{message, sid};
+    use polylogue_model::{Block, Role, Session, SessionKind};
+    let last = 1_800_000_000_000_i64;
+    let mut w = WriterArchive::new();
+    w.write_many(
+        (0..sessions)
+            .map(|n| {
+                let native = format!("many-{n}");
+                let mut session = Session::new(sid(&native), SessionKind::Main);
+                session.cwd = vec![format!("/home/op/work/d{}/w{}", n % 97, n % 13)];
+                let started = last - 60_000 * (sessions - 1 - n) as i64 - 30_000;
+                let messages = (0..3)
+                    .map(|m| {
+                        let model = m != 1;
+                        let blocks = if m == 2 {
+                            vec![Block::Text {
+                                text: format!("Answer {n}: the synthetic work is finished."),
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        let role = if model { Role::Assistant } else { Role::User };
+                        message(&m.to_string(), &native, role, started + m, blocks)
+                    })
+                    .collect();
+                (session, messages)
+            })
+            .collect(),
+    );
+    w
+}
+
 /// An archive of `sessions` sessions whose answers each have one text,
 /// every text with a vector from `vector(session number)`.
-fn ranked_archive(
-    sessions: usize,
-    vector: impl Fn(usize) -> Vec<f32>,
-) -> (tempfile::TempDir, crate::fixture::Fixture) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = crate::fixture::Fixture::new(dir.path()).unwrap();
-    f.many_sessions(crate::fixture::ManySessions {
-        prefix: "/home/op/work",
-        sessions,
-        messages: 3,
-        answered: sessions,
-        last: 1_800_000_000_000,
-    })
-    .unwrap();
-    let pool = f.reads().unwrap();
+fn ranked_archive(sessions: usize, vector: impl Fn(usize) -> Vec<f32>) -> WriterArchive {
+    let f = many_sessions(sessions);
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let texts = reader
         .query(
@@ -617,16 +644,12 @@ fn ranked_archive(
         .unwrap();
     drop(reader);
     drop(pool);
-    (dir, f)
+    f
 }
 
 /// The message IDs `text` answers in order, ranked by `similarity`.
-fn ranked_ids(
-    f: &crate::fixture::Fixture,
-    text: &str,
-    similarity: &Arc<Similarity>,
-) -> Vec<String> {
-    let pool = f.reads().unwrap();
+fn ranked_ids(f: &WriterArchive, text: &str, similarity: &Arc<Similarity>) -> Vec<String> {
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let program = crate::query::compile(text, &ranked_options()).unwrap();
     assert!(program.near.is_some(), "{text}");
@@ -641,8 +664,8 @@ fn ranked_ids(
     ids
 }
 
-fn loaded_similarity(f: &crate::fixture::Fixture, query: &[f32]) -> Arc<Similarity> {
-    let pool = f.reads().unwrap();
+fn loaded_similarity(f: &WriterArchive, query: &[f32]) -> Arc<Similarity> {
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let loaded = Arc::new(
         reader
@@ -663,21 +686,21 @@ fn similar_scores_only_the_selected_rows_vectors() {
         "messages where session.cwd:/home/op/work/d3/w3 similar:\"finished work\"",
     ] {
         for sessions in [100, 1_200] {
-            let (_dir, f) = ranked_archive(sessions, |_| unit(&[1.0, 1.0]));
+            let f = ranked_archive(sessions, |_| unit(&[1.0, 1.0]));
             let similarity = loaded_similarity(&f, &unit(&[1.0, 0.0]));
             let ids = ranked_ids(&f, text, &similarity);
             // Rows without a vector follow the ranked ones, so a messages
             // answer lists all of session 3's messages, its vectored one first.
             if text.starts_with("sessions") {
-                assert_eq!(ids, ["test:many-3"], "{text}");
+                assert_eq!(ids, ["claude-code:many-3"], "{text}");
             } else {
                 assert_eq!(
                     ids.first().map(String::as_str),
-                    Some("test:many-3-2"),
+                    Some("claude-code:many-3-2"),
                     "{text}"
                 );
                 assert!(
-                    ids.iter().all(|id| id.starts_with("test:many-3-")),
+                    ids.iter().all(|id| id.starts_with("claude-code:many-3-")),
                     "{ids:?}"
                 );
             }
@@ -696,13 +719,13 @@ fn the_f32_rescore_orders_what_int8_misorders() {
     // (each scaled by its larger value) both take 40 steps of their scale,
     // and 0.298's scale is the larger: int8 ranks it first.
     let along = |x: f32| vec![x, (1.0 - x * x).sqrt()];
-    let (_dir, f) = ranked_archive(12, |n| match n {
+    let f = ranked_archive(12, |n| match n {
         4 => along(0.298),
         7 => along(0.303),
         _ => vec![0.0, 1.0],
     });
     let int8 = loaded_similarity(&f, &[1.0, 0.0]);
-    let pool = f.reads().unwrap();
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let hash_of = |native: &str| -> Vec<u8> {
         let hex = reader
@@ -726,7 +749,11 @@ fn the_f32_rescore_orders_what_int8_misorders() {
     drop(pool);
     let similarity = loaded_similarity(&f, &[1.0, 0.0]);
     let ids = ranked_ids(&f, "messages where similar:\"near\"", &similarity);
-    assert_eq!(ids[..2], ["test:many-7-2", "test:many-4-2"], "{ids:?}");
+    assert_eq!(
+        ids[..2],
+        ["claude-code:many-7-2", "claude-code:many-4-2"],
+        "{ids:?}"
+    );
 }
 
 #[test]
@@ -771,18 +798,8 @@ mod restore;
 #[test]
 fn request_text_lookup_ignores_unrelated_texts() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = crate::fixture::Fixture::new(dir.path()).unwrap();
-    fixture
-        .many_sessions(crate::fixture::ManySessions {
-            prefix: "/home/op/work",
-            sessions: 256,
-            messages: 3,
-            answered: 256,
-            last: 1_800_000_000_000,
-        })
-        .unwrap();
-    let pool = fixture.reads().unwrap();
+    let fixture = many_sessions(256);
+    let pool = crate::ReadPool::open(&fixture.archive).unwrap();
     let reader = pool.reader().unwrap();
     let all = reader.prose_texts(0, 4096, None).unwrap();
     assert_eq!(all.len(), 256);

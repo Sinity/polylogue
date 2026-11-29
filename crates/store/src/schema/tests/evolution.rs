@@ -12,12 +12,37 @@
 //! - any other change fails, naming the table, index or column.
 //!
 //! The newest snapshot must also equal the current declarations, so a schema
-//! edit is recorded as a new snapshot: run `record_the_schema_snapshot`
-//! (the command is in docs/archive.md).
+//! edit is recorded as a snapshot: run `record_the_schema_snapshot` (the
+//! command is in docs/archive.md); see [`FIRST_RELEASE_LANDED`].
 use super::*;
 use crate::index::file::ArchiveId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+/// Whether the first release has landed. Until it has, nothing was ever
+/// stored at format 1, so snapshot 1 is recorded again whenever a schema file
+/// changes, with every version left at 1. The commit that lands the first
+/// release sets this to `true`; from then on snapshot 1 is frozen and every
+/// change is an addition, a raised rule version or an in-place step,
+/// followed by the next snapshot.
+const FIRST_RELEASE_LANDED: bool = false;
+
+/// The command that records the current schema as a snapshot.
+const RECORD: &str = "cargo test -p polylogue-store --lib --features fixture -- --ignored --exact \
+     schema::tests::evolution::record_the_schema_snapshot";
+
+/// What a developer does about a schema change the snapshots refuse.
+fn what_to_do(after_release: &str) -> String {
+    if FIRST_RELEASE_LANDED {
+        format!("{after_release}, then record the next snapshot with `{RECORD}`")
+    } else {
+        format!(
+            "Before the first release (FIRST_RELEASE_LANDED is false in \
+             crates/store/src/schema/tests/evolution.rs): record snapshot 1 again with \
+             `{RECORD}`, leaving every version at 1"
+        )
+    }
+}
 
 /// The directory holding the snapshots, one numbered directory each.
 fn snapshots_dir() -> PathBuf {
@@ -261,11 +286,14 @@ fn archive_file_opens(
             format!("{what} ({columns})")
         };
         format!(
-            "{name}.db of schema snapshot {} does not open with this build: {detail}. An archive \
-             file changes only by an addition appended to `{}.additions` in crates/store/src/schema.rs, \
-             never by editing its base or an earlier addition.",
+            "{name}.db of schema snapshot {} does not open with this build: {detail}. {}.",
             snapshot.number,
-            name.to_uppercase()
+            what_to_do(&format!(
+                "After the first release an archive file changes only by an addition appended \
+                 to `{}.additions` in crates/store/src/schema.rs, never by editing its base or \
+                 an earlier addition",
+                name.to_uppercase()
+            ))
         )
     };
     match opened {
@@ -354,14 +382,18 @@ fn index_opens(snapshot: &Snapshot) -> std::result::Result<(), String> {
     let named = |group: &str| {
         format!(
             "index group `{group}` of schema snapshot {} changed without a new rule version or an \
-             in-place step{}. Raise its rule version in crates/store/src/schema/groups.rs (its rows \
-             are then recomputed) or add a step to crates/store/src/schema/steps.rs.",
+             in-place step{}. {}.",
             snapshot.number,
             if columns.is_empty() {
                 String::new()
             } else {
                 format!(" ({columns})")
-            }
+            },
+            what_to_do(
+                "After the first release, raise its rule version in \
+                 crates/store/src/schema/groups.rs (its rows are then recomputed) or add a step \
+                 to crates/store/src/schema/steps.rs"
+            )
         )
     };
     let check = check_groups(&conn).map_err(|error| error.to_string())?;
@@ -455,46 +487,86 @@ fn recorded(snapshot: &Snapshot) -> (Numbers, Vec<String>) {
 
 #[test]
 fn the_newest_snapshot_is_the_current_schema() {
-    let newest = snapshots().pop().unwrap();
+    let mut all = snapshots();
+    assert!(
+        FIRST_RELEASE_LANDED || all.len() == 1,
+        "before the first release only snapshot 1 is recorded"
+    );
+    let newest = all.pop().unwrap();
     assert!(
         recorded(&newest) == recorded(&current()),
-        "the schema files differ from schema snapshot {}: record a new snapshot with \
-         `cargo test -p polylogue-store --lib --features fixture -- --ignored --exact \
-         schema::tests::evolution::record_the_schema_snapshot` (docs/archive.md, \
-         \"How the stored layout changes\")",
-        newest.number
+        "the schema files differ from schema snapshot {}. {} (docs/archive.md, \
+         \"How the stored layout changes\").",
+        newest.number,
+        what_to_do(
+            "After the first release, make the change an addition, a raised rule version or a step"
+        )
     );
 }
 
-/// Writes the current declarations as the next numbered snapshot, when they
+/// Writes the current declarations as a snapshot: before the first release
+/// over snapshot 1, in place (removing the files of archive files or groups
+/// that no longer exist); after it as the next numbered snapshot, when they
 /// differ from the newest one. Run on demand (`--ignored`), never by the
 /// ordinary suite.
 #[test]
-#[ignore = "writes a new schema snapshot; run on demand"]
+#[ignore = "writes a schema snapshot; run on demand"]
 fn record_the_schema_snapshot() {
-    let existing = snapshots_dir()
-        .read_dir()
-        .map(|entries| entries.count())
-        .unwrap_or(0);
     let now = current();
-    if existing > 0 && recorded(&snapshots().pop().unwrap()) == recorded(&now) {
+    let existing: Vec<Snapshot> = if snapshots_dir().exists() {
+        snapshots()
+    } else {
+        Vec::new()
+    };
+    if existing
+        .last()
+        .is_some_and(|newest| recorded(newest) == recorded(&now))
+    {
         println!("the newest schema snapshot already is the current schema");
         return;
     }
-    let number = if existing == 0 {
-        1
+    let number = if FIRST_RELEASE_LANDED {
+        existing.last().map_or(1, |newest| newest.number + 1)
     } else {
-        snapshots().pop().unwrap().number + 1
+        assert!(
+            existing.len() <= 1,
+            "before the first release there is only snapshot 1"
+        );
+        1
     };
     let dir = snapshots_dir().join(number.to_string());
-    std::fs::create_dir_all(dir.join("archive")).unwrap();
-    std::fs::create_dir_all(dir.join("index")).unwrap();
-    for (name, (_, sql)) in &now.files {
-        std::fs::write(dir.join("archive").join(format!("{name}.sql")), sql).unwrap();
-    }
-    for (name, _, sql) in &now.groups {
-        std::fs::write(dir.join("index").join(format!("{name}.sql")), sql).unwrap();
-    }
+    let write = |part: &str, names: Vec<(&String, &String)>| {
+        let part = dir.join(part);
+        std::fs::create_dir_all(&part).unwrap();
+        let keep: BTreeSet<String> = names
+            .iter()
+            .map(|(name, _)| format!("{name}.sql"))
+            .collect();
+        for entry in std::fs::read_dir(&part).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !keep.contains(&name) {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        for (name, sql) in names {
+            std::fs::write(part.join(format!("{name}.sql")), sql).unwrap();
+        }
+    };
+    write(
+        "archive",
+        now.files
+            .iter()
+            .map(|(name, (_, sql))| (name, sql))
+            .collect(),
+    );
+    write(
+        "index",
+        now.groups
+            .iter()
+            .map(|(name, _, sql)| (name, sql))
+            .collect(),
+    );
     let (numbers, _) = recorded(&now);
     std::fs::write(
         dir.join("numbers.json"),
