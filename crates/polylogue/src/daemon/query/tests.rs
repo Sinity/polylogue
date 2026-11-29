@@ -803,7 +803,7 @@ fn assert_same_query(actual: &str, expected: &str) {
     );
     let identity = |text: &str| {
         let query = query_language::parse::parse(text, &catalog).unwrap();
-        query_language::identity::question_id(&query, &catalog, &Default::default()).unwrap()
+        query_language::identity::query_id(&query, &catalog, &Default::default()).unwrap()
     };
     assert_eq!(identity(actual), identity(expected));
 }
@@ -1111,10 +1111,7 @@ fn pages_continue_with_a_cursor_and_keep_their_now() {
     a.cursor = Some(&c);
     let failure = run_q(&w, a).unwrap_err();
     let detail = query_failure_detail(&failure, query_language::ErrorKind::InvalidQuery, 0);
-    assert_eq!(
-        detail["message"],
-        "the cursor belongs to a different question"
-    );
+    assert_eq!(detail["message"], "the cursor belongs to a different query");
 }
 
 #[test]

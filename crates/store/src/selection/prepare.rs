@@ -25,8 +25,8 @@ impl ProvisionalQueries {
     }
     /// The one prepared query whose id starts with `prefix`; two are
     /// ambiguous, as they are among stored queries.
-    fn by_prefix(&self, prefix: &str) -> Result<Option<QuestionId>, QueryError> {
-        let matching: Vec<QuestionId> = self
+    fn by_prefix(&self, prefix: &str) -> Result<Option<QueryId>, QueryError> {
+        let matching: Vec<QueryId> = self
             .objects
             .values()
             .filter(|object| object.id.to_string().starts_with(prefix))
@@ -44,7 +44,7 @@ impl ProvisionalQueries {
     /// The prepared body held by this preflight; reading it persists nothing.
     pub(crate) fn object(
         &self,
-        id: QuestionId,
+        id: QueryId,
     ) -> Option<&polylogue_model::query_objects::QueryObject> {
         self.objects.get(&id.to_string())
     }
@@ -336,7 +336,7 @@ fn saved_queries_from(
     let mut saved = BTreeMap::<String, Vec<SavedQuery>>::new();
     for (name, definitions) in definitions {
         for definition in definitions {
-            let hash = QuestionId(definition.value.hash.0);
+            let hash = QueryId(definition.value.hash.0);
             let denominator = definition
                 .value
                 .denominator
@@ -403,7 +403,7 @@ fn stored_bindings(
     original: &Connection,
     authored: &Connection,
     provisional: Option<&ProvisionalQueries>,
-    hash: QuestionId,
+    hash: QueryId,
 ) -> Result<Option<BTreeMap<String, Vec<SavedQuery>>>, SelectionError> {
     let object = crate::query_objects::query_object_on(original, &hash.to_string())?
         .or_else(|| provisional.and_then(|prepared| prepared.object(hash).cloned()));

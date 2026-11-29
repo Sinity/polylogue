@@ -294,7 +294,7 @@ fn run_card_suppresses_an_unresolved_question_until_its_object_arrives() {
     let RunBinding::Original { execution } = &mut run.binding else {
         panic!("query execution")
     };
-    execution.replay.context.question = object.id;
+    execution.replay.context.query = object.id;
     execution.replay.bound_ast = object.query.clone();
     execution.replay.source_outputs = object.source_outputs.clone();
     execution.replay.original_text = "messages".into();

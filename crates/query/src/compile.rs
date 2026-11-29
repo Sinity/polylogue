@@ -47,8 +47,8 @@ pub struct SavedQuery {
     /// The annotation family's root identity.
     pub root: String,
     /// The query identity the current annotation declares.
-    pub hash: query_language::identity::QuestionId,
-    pub denominator: Option<query_language::identity::QuestionId>,
+    pub hash: query_language::identity::QueryId,
+    pub denominator: Option<query_language::identity::QueryId>,
     /// Every current head when the owning family forks, across all names.
     pub conflicts: Vec<polylogue_model::Reference>,
     pub body: SavedQueryBody,

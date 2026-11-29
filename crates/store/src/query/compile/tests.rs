@@ -28,7 +28,7 @@ fn saved_bindings(
                 text: (*text).into(),
                 revision: format!("{name}-revision"),
                 root: format!("{name}-first"),
-                hash: query_language::identity::QuestionId([0; 32]),
+                hash: query_language::identity::QueryId([0; 32]),
                 denominator: None,
                 conflicts: vec![],
                 body: polylogue_query::SavedQueryBody::Available {

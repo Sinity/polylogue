@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-fn identity(text: &str, options: &Options) -> Result<QuestionId, Failure> {
+fn identity(text: &str, options: &Options) -> Result<QueryId, Failure> {
     Ok(polylogue_query::compile(text, options)?.query_id())
 }
 
