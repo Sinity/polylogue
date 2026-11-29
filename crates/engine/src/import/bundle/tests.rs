@@ -1,6 +1,6 @@
 use super::*;
 use polylogue_model::bundle::{
-    MessageRecord, StatedSource, TextCoverage, TextFragment, TextFragmentRecord,
+    MessageRecord, StatedSource, TextFragment, TextFragmentRange, TextFragmentRecord,
     TextFragmentSource, TextSourceVersion, TextSpanOrigin,
 };
 use polylogue_model::{BlobHash, Message, Reference, SpanUnit};
@@ -14,7 +14,7 @@ fn fragment(version: BlobHash, text: &str, total: u64, source: &str) -> Record {
             record: container.clone(),
             hash: version,
         },
-        coverage: TextCoverage {
+        coverage: TextFragmentRange {
             start: 0,
             end,
             total_bytes: Some(total),

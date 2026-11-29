@@ -2,11 +2,11 @@
 //! each input's latest reading and the route precedence (docs/sessions.md, one
 //! conversation through several routes). [`super::shown`] gathers the
 //! readings and writes the result.
-use polylogue_model::{Completion, FieldGroup, Message, Route, Timestamp};
+use polylogue_model::{FieldGroup, FinishState, Message, Route, Timestamp};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 /// One input's latest reading of a message.
-pub(super) struct MessageReading<'a> {
+pub(super) struct ComposeMessageParse<'a> {
     /// The input's ID: between readings with the same content, the main
     /// route is the one whose input ID sorts first, which changes nothing
     /// shown but where the message's reading is stored.
@@ -14,7 +14,7 @@ pub(super) struct MessageReading<'a> {
     pub route: Route,
     /// The reading's session is a main session, not a sidechain's copy of it.
     pub main: bool,
-    pub completion: Completion,
+    pub completion: FinishState,
     pub hash: &'a [u8],
     pub message: &'a Message,
 }
@@ -29,10 +29,10 @@ pub(super) struct Composition {
     pub message: Message,
 }
 
-type FieldOrder<'a> = (bool, Reverse<bool>, u8, Completion, &'a [u8], &'a str);
+type FieldOrder<'a> = (bool, Reverse<bool>, u8, FinishState, &'a [u8], &'a str);
 
 /// Source precedence after the content's explicit-session preference.
-fn field_order<'a>(reading: &MessageReading<'a>, group: FieldGroup) -> FieldOrder<'a> {
+fn field_order<'a>(reading: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldOrder<'a> {
     (
         !group.present(reading.message),
         Reverse(reading.main),
@@ -49,7 +49,7 @@ fn field_order<'a>(reading: &MessageReading<'a>, group: FieldGroup) -> FieldOrde
 /// finished before unknown before in-progress, and last by content hash, so
 /// the result never depends on arrival order. `None` without readings.
 pub(super) fn message(
-    readings: &[MessageReading<'_>],
+    readings: &[ComposeMessageParse<'_>],
     mut explicit_session: impl FnMut(usize) -> crate::Result<bool>,
 ) -> crate::Result<Option<Composition>> {
     // Build in linear time, then inspect possible explicit winners only
@@ -95,7 +95,7 @@ pub(super) fn message(
 }
 
 /// One input's latest reading of a document.
-pub(super) struct DocumentReading<'a> {
+pub(super) struct DocumentParse<'a> {
     pub input: &'a str,
     pub time: Option<Timestamp>,
     pub route: Route,
@@ -104,7 +104,7 @@ pub(super) struct DocumentReading<'a> {
 
 /// The shown document: the newest source time, then route precedence, then
 /// the content hash; between equal versions, the first input ID.
-pub(super) fn document(readings: &[DocumentReading<'_>]) -> Option<usize> {
+pub(super) fn document(readings: &[DocumentParse<'_>]) -> Option<usize> {
     (0..readings.len()).min_by_key(|&n| {
         let r = &readings[n];
         (

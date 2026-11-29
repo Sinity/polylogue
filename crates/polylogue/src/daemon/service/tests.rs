@@ -1,5 +1,5 @@
 use super::*;
-use crate::brief::Ask;
+use crate::brief::BriefRequest;
 use crate::test_daemon;
 use polylogue_engine::Config;
 use polylogue_model::user::UserWrite;
@@ -371,7 +371,7 @@ fn stopping_releases_requests_waiting_for_a_full_pool_before_workers_or_running_
                 polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
             let reader = daemon
                 .reads
-                .checkout(polylogue_store::Lane::Interactive, &limit)
+                .checkout(polylogue_store::ConnectionClass::Interactive, &limit)
                 .unwrap();
             assert_eq!(reader.query("SELECT 42 AS n", &[]).unwrap()[0]["n"], 42);
             held.send(()).unwrap();
@@ -471,7 +471,7 @@ fn read_and_query_share_stored_titles() {
             .unwrap();
         serde_json::to_writer(
             &mut socket,
-            &crate::protocol::wire::Outgoing {
+            &crate::protocol::wire::OutgoingRequest {
                 request: &envelope,
                 caller: Default::default(),
                 parent_deadline_ms: None,
@@ -567,7 +567,11 @@ fn an_invalidated_read_phase_does_not_enter_the_authored_writer() {
     let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
     let response = limit.scope(|| {
         drop(daemon.daemon.reads.reader().unwrap());
-        daemon.daemon.archive.advance_generation_for_test().unwrap();
+        daemon
+            .daemon
+            .archive
+            .advance_index_instance_for_test()
+            .unwrap();
         write(
             &daemon.daemon,
             &invocation,
@@ -603,7 +607,11 @@ fn read_derived_write_keeps_its_selected_scope_after_reader_release() {
     let reader = daemon.daemon.reads.reader().unwrap();
     let selected_scope = reader.scope_token();
     drop(reader);
-    daemon.daemon.archive.advance_generation_for_test().unwrap();
+    daemon
+        .daemon
+        .archive
+        .advance_index_instance_for_test()
+        .unwrap();
     // No active ReadLimit: the queued read scope token decides here.
     let response = write_from_read(
         &daemon.daemon,

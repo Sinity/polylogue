@@ -63,8 +63,8 @@ fn a_link_that_copies_nothing_is_never_the_unstored_copy_marker() {
 
 #[test]
 fn transcript_and_store_compose_the_same_copied_prefix() {
-    use polylogue_testkit::{Morrow, Set, session};
-    let archive = Morrow::build(Set::Main);
+    use polylogue_testkit::{Morrow, MorrowSet, session};
+    let archive = Morrow::build(MorrowSet::Main);
     let pool = archive.reads();
     let reader = pool.reader().unwrap();
     let id = session(4);
@@ -79,7 +79,7 @@ fn transcript_and_store_compose_the_same_copied_prefix() {
     let (mut parts, parents, unstored) = reader.parent_parts(&id).unwrap();
     assert!(parents.issues.is_empty());
     assert!(!unstored);
-    parts.push(Part {
+    parts.push(CompositionPart {
         session: id.clone(),
         start: 0,
         end: reader.item_state(&id).unwrap().unwrap().entries as usize,

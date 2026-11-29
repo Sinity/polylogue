@@ -33,7 +33,7 @@ fn rejected_replacement_keeps_the_committed_reading() {
         drop(engine);
         let archive = Archive::at(&w.root);
         assert_eq!(
-            polylogue_store::fixture::older_reading(&archive, "claude-code")
+            polylogue_store::fixture::older_parse(&archive, "claude-code")
                 .unwrap()
                 .0,
             1

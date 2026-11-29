@@ -226,7 +226,7 @@ fn takeouts_with_different_zone_text_give_one_copy() {
         )
         .unwrap()
     };
-    let ids = |step: &crate::parse::Step| -> Vec<String> {
+    let ids = |step: &crate::parse::ParseStep| -> Vec<String> {
         step.output
             .messages
             .iter()

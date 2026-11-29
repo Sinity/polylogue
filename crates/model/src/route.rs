@@ -150,7 +150,7 @@ stored_names! {
     /// same route, a finished one wins over one of unknown completion, which
     /// wins over one still being produced.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub enum Completion {
+    pub enum FinishState {
         Finished => "finished",
         /// The source does not say: an assistant message without a stop reason
         /// from an origin that does not record one.
@@ -164,7 +164,7 @@ stored_names! {
 /// Origins whose finished assistant messages always carry a stop reason.
 const RECORDS_STOP_REASON: &[&str] = &["claude-code", "claude-ai", "ai-studio", "hermes"];
 
-impl Completion {
+impl FinishState {
     /// A message's completion as its route read it. Page text records no
     /// stop reasons.
     pub fn of(message: &Message, route: Route) -> Self {

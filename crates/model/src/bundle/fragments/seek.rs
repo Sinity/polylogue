@@ -1,6 +1,6 @@
 //! Source text coordinates kept in an acknowledged read execution. These are
 //! seek instructions, not copied text or a check of a complete source hash.
-use super::{TextCoverage, TextFragmentError};
+use super::{TextFragmentError, TextFragmentRange};
 use crate::Reference;
 use serde::{Deserialize, Serialize};
 
@@ -53,7 +53,7 @@ impl SourceSpanSeek {
     pub fn validate(
         &self,
         container: &Reference,
-        coverage: &TextCoverage,
+        coverage: &TextFragmentRange,
     ) -> Result<(), TextFragmentError> {
         if coverage.start > coverage.end
             || coverage

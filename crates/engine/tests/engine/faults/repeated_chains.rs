@@ -196,12 +196,12 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
     out
 }
 
-/// Columns holding values of the write counter rather than content: which
+/// Columns holding values of the commit number rather than content: which
 /// write committed a row, last changed a session, or last derived or indexed
 /// it. A copy and a parse are different writes.
 const WRITE_COUNTER_VALUES: &[(&str, &str)] = &[
     ("*", "committed"),
-    ("*", "commit_seq"),
+    ("*", "commit_number"),
     ("session", "changed"),
     ("session", "summary_changed"),
     ("session_first_prompt", "changed"),
@@ -272,7 +272,7 @@ fn resume_without_read_range(value: rusqlite::types::Value) -> rusqlite::types::
     rusqlite::types::Value::Text(checkpoint.to_string())
 }
 
-/// Rows of `meta` that are the write counter itself or identities each index
+/// Rows of `meta` that are the commit number itself or identities each index
 /// is given when it is created.
 const CREATED_WITH_THE_INDEX: &[&str] = &[
     "key=Text(\"write_counter\")",

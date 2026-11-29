@@ -2,7 +2,7 @@ use super::*;
 use crate::parse::run_document;
 use serde_json::json;
 
-fn parse(markdown: &str) -> crate::Step {
+fn parse(markdown: &str) -> crate::ParseStep {
     let value = json!({"source":"antigravity_language_server", "cascadeId":"cascade-1", "title":"Checks", "markdown":markdown,
         "workspaceName":"example", "lastModifiedTime":"2026-03-05T04:21:34Z"});
     run_document(&Antigravity, &serde_json::to_vec(&value).unwrap()).unwrap()
@@ -72,7 +72,7 @@ fn identical_runs_have_distinct_ids_stable_after_unrelated_insertions() {
     let second = parse(
         "### Planner Response\nNew\n*Checked command status*\nA\n*Edited relevant file*\nB\n*Edited relevant file*",
     );
-    let edits = |s: &crate::Step| {
+    let edits = |s: &crate::ParseStep| {
         s.output.messages.iter().filter(|r| matches!(&r.message.blocks[0], Block::ToolCall {tool:Some(t), ..} if t=="edited_file")).map(|r| r.message.id.clone()).collect::<Vec<_>>()
     };
     let ids = edits(&first);

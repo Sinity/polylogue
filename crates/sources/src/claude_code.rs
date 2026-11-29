@@ -33,7 +33,7 @@ use crate::time;
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     ApiError, Attribution, Block, ErrorReason, Event, IdKind, Json, Link, LinkKind, Message,
-    MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit, QuotaReading, QuotaWindow,
+    MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit, QuotaSample, QuotaWindow,
     Role, Session, SessionId, SessionKind, Timestamp, TitleSource, ToolOutcome, Usage,
 };
 use serde::{Deserialize, Serialize};
@@ -988,14 +988,14 @@ pub(crate) const QUOTA_LIMITS: &[QuotaLimit] = &[
 
 /// `quotaLimits`, which Claude Code records only when it refuses a turn:
 /// `{status, resetsAt, rateLimitType}`.
-fn quota(q: &Json) -> Option<QuotaReading> {
+fn quota(q: &Json) -> Option<QuotaSample> {
     let kind = q.str("rateLimitType").filter(|s| !s.is_empty())?;
     let limit = QUOTA_LIMITS.iter().find(|l| {
         kind == l.limit
             || (l.minutes == polylogue_model::WEEK_MINUTES && kind.starts_with("seven_day"))
     })?;
     let status = q.str("status").filter(|s| !s.is_empty()).map(str::to_owned);
-    Some(QuotaReading {
+    Some(QuotaSample {
         windows: vec![QuotaWindow {
             limit: QuotaLimit {
                 limit: Cow::Owned(kind.to_owned()),
@@ -1007,7 +1007,7 @@ fn quota(q: &Json) -> Option<QuotaReading> {
             resets_at: q.i64("resetsAt").and_then(Timestamp::from_unix_seconds),
             status,
         }],
-        ..QuotaReading::default()
+        ..QuotaSample::default()
     })
 }
 

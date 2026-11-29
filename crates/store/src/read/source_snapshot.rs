@@ -1,7 +1,7 @@
 //! Reads of the stored source observation of a location.
 use super::Reader;
 use crate::Result;
-use crate::capture_read::{SourceSelector, SourceSnapshot};
+use crate::source_read::{SourceSelector, SourceSnapshot};
 
 impl Reader<'_> {
     /// The source snapshot a capture read samples before provider I/O, from

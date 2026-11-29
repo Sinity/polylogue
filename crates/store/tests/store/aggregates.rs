@@ -5,7 +5,7 @@
 //! computed yet.
 
 use crate::rows;
-use polylogue_testkit::{Morrow, Set};
+use polylogue_testkit::{Morrow, MorrowSet};
 use serde_json::json;
 
 const SUM: &str = "kind:* | agg sum(messages)";
@@ -18,7 +18,7 @@ const SUM: &str = "kind:* | agg sum(messages)";
 /// both sessions' rows and names them pending.
 #[test]
 fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
-    let morrow = Morrow::lay_out(Set::Main);
+    let morrow = Morrow::lay_out(MorrowSet::Main);
     let (mut engine, _lock) = morrow.engine();
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
@@ -68,7 +68,7 @@ fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
 /// messages (FACTS.md: 12 + 18 + 6 + 11 + 13 + 10 + 6 + 4), none pending.
 #[test]
 fn a_summarized_archive_has_nothing_pending() {
-    let morrow = Morrow::build(Set::Main);
+    let morrow = Morrow::build(MorrowSet::Main);
     let pool = morrow.reads();
     assert_eq!(
         rows(&pool.reader().unwrap(), SUM, &[]),

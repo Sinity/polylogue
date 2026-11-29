@@ -180,7 +180,7 @@ fn setting_details_select_the_target_host_not_the_recording_host() {
         let mut fact = revision(
             id,
             id,
-            "signal.interrupts_per_hour",
+            "notice.interrupts_per_hour",
             Some(target),
             settings::Value::InterruptBudget(value),
             Some(100),
@@ -196,7 +196,7 @@ fn setting_details_select_the_target_host_not_the_recording_host() {
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
     let details = reader
-        .setting_details("signal.interrupts_per_hour", "host-b")
+        .setting_details("notice.interrupts_per_hour", "host-b")
         .unwrap();
     assert_eq!(details.machine.as_deref(), Some("host-b"));
     assert_eq!(details.current.scope, settings::Scope::Host);
@@ -208,7 +208,7 @@ fn setting_details_select_the_target_host_not_the_recording_host() {
     assert_eq!(details.history[0].authored.machine, "writing-host");
     assert!(details.allowed_values.is_empty());
     let untouched = reader
-        .setting_details("signal.interrupts_per_hour", "host-c")
+        .setting_details("notice.interrupts_per_hour", "host-c")
         .unwrap();
     assert_eq!(
         untouched.current.default,

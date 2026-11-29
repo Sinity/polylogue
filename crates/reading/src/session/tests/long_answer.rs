@@ -2,7 +2,7 @@
 //! page can carry, read in the dialogue view with no token budget through the
 //! reading's page path, following each page's next cursor.
 use crate::operation::{Context, Invocation};
-use crate::{Compile, Error, ReadRequest, ReadServices};
+use crate::{CompileInput, Error, ReadRequest, ReadServices};
 use polylogue_model::read::*;
 use polylogue_store::Reader;
 use serde_json::{Value, json};
@@ -127,12 +127,12 @@ impl ReadServices for Services {
         _: &Reader<'_>,
         operation: &Arc<Context>,
         _: &str,
-        run: impl FnOnce(Compile<'_>) -> Result<T, Error>,
+        run: impl FnOnce(CompileInput<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let near = |_: &str| -> polylogue_store::Result<_> {
             Err(polylogue_model::Reason::EmbeddingsOff {}.into())
         };
-        run(Compile {
+        run(CompileInput {
             options: polylogue_store::query::Options::fixture(
                 operation.clock.clone(),
                 vec!["chatgpt".into()],

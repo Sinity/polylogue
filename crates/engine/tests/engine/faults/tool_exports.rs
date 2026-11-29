@@ -18,7 +18,7 @@ fn row_lines(w: &Morrow, db: &std::path::Path) -> Vec<serde_json::Value> {
 fn interrupted_database_read_keeps_committed_batches_and_retries_without_duplicates() {
     for action in [Action::Fail, Action::Panic] {
         fault::clear();
-        let w = Morrow::lay_out(Set::Main);
+        let w = Morrow::lay_out(MorrowSet::Main);
         let db = database(&w);
         fault::arm("database.after_row", "kept_rows", action, 9, 1);
         {
@@ -61,7 +61,7 @@ fn interrupted_database_read_keeps_committed_batches_and_retries_without_duplica
 #[test]
 fn a_failed_comparison_commit_recovers_stored_database_rows_on_retry() {
     fault::clear();
-    let w = Morrow::lay_out(Set::Main);
+    let w = Morrow::lay_out(MorrowSet::Main);
     let db = database(&w);
     // Original bytes commit first. A failed parse must finish through the
     // stored-input path before another source read compares the same rows.
@@ -92,7 +92,7 @@ fn a_failed_comparison_commit_recovers_stored_database_rows_on_retry() {
 #[test]
 fn database_progress_does_not_reload_unrelated_sources() {
     fault::clear();
-    let w = Morrow::lay_out(Set::Main);
+    let w = Morrow::lay_out(MorrowSet::Main);
     let db = database(&w);
     let (mut engine, _lock) = w.engine();
     assert!(engine.run_pass().unwrap().errors.is_empty());

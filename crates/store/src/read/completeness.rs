@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::{OnceLock, RwLock, TryLockError, Weak};
 
-use super::behind_index::ChainCount;
+use super::pending_chains::ChainCount;
 
 pub(crate) fn parsing_commit(conn: &Connection) -> Result<i64> {
     conn.scalar(
@@ -30,7 +30,7 @@ struct CensusPosition {
 struct CensusKey {
     scope: scope::ReadScopeToken,
     position: CensusPosition,
-    contracts: Vec<ReadingContract>,
+    contracts: Vec<ParserContract>,
 }
 
 impl CensusKey {
@@ -38,7 +38,7 @@ impl CensusKey {
         &self,
         scope: &scope::ReadScopeToken,
         position: &CensusPosition,
-        contracts: &[ReadingContract],
+        contracts: &[ParserContract],
     ) -> bool {
         self.scope.same(scope)
             && &self.position == position
@@ -289,7 +289,7 @@ impl CensusCache {
         &self,
         scope: &scope::ReadScopeToken,
         position: &CensusPosition,
-        contracts: &[ReadingContract],
+        contracts: &[ParserContract],
     ) -> Option<Arc<ChainCensus>> {
         let state = match self.state.try_read() {
             Ok(state) => state,
@@ -305,7 +305,7 @@ impl CensusCacheState {
         &self,
         scope: &scope::ReadScopeToken,
         position: &CensusPosition,
-        contracts: &[ReadingContract],
+        contracts: &[ParserContract],
     ) -> Option<Arc<ChainCensus>> {
         self.latest.as_ref().and_then(|latest| {
             latest
@@ -436,7 +436,7 @@ impl MeasuringCensus<'_> {
 /// Supplied by the origin registry, never inferred from a stored cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ReadingContract {
+pub enum ParserContract {
     Expected {
         origin: String,
         version: String,
@@ -449,7 +449,7 @@ pub enum ReadingContract {
         origin: String,
     },
 }
-impl ReadingContract {
+impl ParserContract {
     pub fn origin(&self) -> &str {
         match self {
             Self::Expected { origin, .. } | Self::Kept { origin } | Self::RawOnly { origin } => {
@@ -559,9 +559,9 @@ impl FileCounts {
 }
 
 /// The census judged against the origin table: each chain's state by origin.
-fn judge(census: &ChainCensus, contracts: &[ReadingContract]) -> FileCounts {
+fn judge(census: &ChainCensus, contracts: &[ParserContract]) -> FileCounts {
     use polylogue_model::chain::ChainStatusName as Status;
-    let declared: BTreeMap<&str, &ReadingContract> = contracts
+    let declared: BTreeMap<&str, &ParserContract> = contracts
         .iter()
         .map(|contract| (contract.origin(), contract))
         .collect();
@@ -582,8 +582,8 @@ fn judge(census: &ChainCensus, contracts: &[ReadingContract]) -> FileCounts {
         );
         match declared.get(origin.as_str()).copied() {
             None => add(origin, FileState::UnknownOrigin, n),
-            Some(ReadingContract::Kept { .. }) => add(origin, FileState::Side, n),
-            Some(ReadingContract::RawOnly { origin: name }) => add(
+            Some(ParserContract::Kept { .. }) => add(origin, FileState::Side, n),
+            Some(ParserContract::RawOnly { origin: name }) => add(
                 origin,
                 if polylogue_model::missing::is_side_file_origin(name) {
                     FileState::Side
@@ -592,7 +592,7 @@ fn judge(census: &ChainCensus, contracts: &[ReadingContract]) -> FileCounts {
                 },
                 n,
             ),
-            Some(ReadingContract::Expected { .. }) => match status {
+            Some(ParserContract::Expected { .. }) => match status {
                 Status::Done => add(origin, FileState::Read, n),
                 Status::Waiting => add(origin, FileState::Growing, n),
                 Status::Repeated => add(origin, FileState::Repeated, n),
@@ -635,7 +635,7 @@ fn judge(census: &ChainCensus, contracts: &[ReadingContract]) -> FileCounts {
 impl Reader<'_> {
     fn input_coverage(
         &self,
-        contracts: &[ReadingContract],
+        contracts: &[ParserContract],
         selected: Option<&[String]>,
         mut count: impl FnMut(ChainCount, &str),
     ) -> Result<HashMap<String, InputCoverage>> {
@@ -695,7 +695,7 @@ impl Reader<'_> {
     /// Exact parsing coverage for the capture and parser state in this read.
     pub(crate) fn chain_census_at_position(
         &self,
-        contracts: &[ReadingContract],
+        contracts: &[ParserContract],
     ) -> Result<std::sync::Arc<ChainCensus>> {
         let position = self.census_position()?;
         let cache = &self.pool.census;
@@ -753,26 +753,26 @@ impl Reader<'_> {
 
     /// What a reply is missing, from a census of this read's snapshot,
     /// measured now when no reader has measured it yet.
-    pub fn missing(&self, contracts: &[ReadingContract]) -> Result<Vec<Missing>> {
+    pub fn missing(&self, contracts: &[ParserContract]) -> Result<Vec<Missing>> {
         self.read_missing(contracts, true)
     }
 
     /// [`Self::missing`] without measuring: when no census of this snapshot
     /// is measured yet, the counts stored by the last census (before a
     /// restart too) stand in, with a note saying so.
-    pub fn missing_during_catch_up(&self, contracts: &[ReadingContract]) -> Result<Vec<Missing>> {
+    pub fn missing_during_catch_up(&self, contracts: &[ParserContract]) -> Result<Vec<Missing>> {
         self.read_missing(contracts, false)
     }
 
     /// Every stored file's state by origin, measured now: what status
     /// counts and what the writer stores in `file_census`.
-    pub fn file_counts(&self, contracts: &[ReadingContract]) -> Result<FileCounts> {
+    pub fn file_counts(&self, contracts: &[ParserContract]) -> Result<FileCounts> {
         check_contracts(contracts)?;
         let census = self.chain_census_at_position(contracts)?;
         Ok(judge(&census, contracts))
     }
 
-    fn read_missing(&self, contracts: &[ReadingContract], count: bool) -> Result<Vec<Missing>> {
+    fn read_missing(&self, contracts: &[ParserContract], count: bool) -> Result<Vec<Missing>> {
         check_contracts(contracts)?;
         let token = self.scope_token();
         let conn = self.conn()?;
@@ -854,7 +854,7 @@ fn bounded(conn: &Connection, sql: &str) -> Result<(u64, bool)> {
     Ok((n.min(COUNT_BOUND), n > COUNT_BOUND))
 }
 
-fn check_contracts(contracts: &[ReadingContract]) -> Result<()> {
+fn check_contracts(contracts: &[ParserContract]) -> Result<()> {
     let mut declared = BTreeSet::new();
     for contract in contracts {
         if contract.origin().is_empty() || !declared.insert(contract.origin()) {
@@ -862,7 +862,7 @@ fn check_contracts(contracts: &[ReadingContract]) -> Result<()> {
                 "reading contracts need unique nonempty origins",
             ));
         }
-        if let ReadingContract::Expected { version, .. } = contract
+        if let ParserContract::Expected { version, .. } = contract
             && version.is_empty()
         {
             return Err(StoreError::internal(

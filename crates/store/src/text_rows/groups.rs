@@ -29,7 +29,7 @@ pub(crate) struct PreparedText {
 
 /// A prepared text with its group, as the writer stores them.
 #[derive(Clone, Copy)]
-pub(crate) struct Prepared<'a> {
+pub(crate) struct PreparedTextInGroup<'a> {
     pub(crate) text: &'a PreparedText,
     pub(crate) group: &'a Group,
 }
@@ -68,9 +68,9 @@ impl PreparedTexts {
         Ok(())
     }
 
-    pub(crate) fn get(&self, hash: &[u8; 32]) -> Option<Prepared<'_>> {
+    pub(crate) fn get(&self, hash: &[u8; 32]) -> Option<PreparedTextInGroup<'_>> {
         let text = self.texts.get(hash)?;
-        Some(Prepared {
+        Some(PreparedTextInGroup {
             text,
             group: &self.groups[text.group],
         })
@@ -122,7 +122,11 @@ row! {
 
 /// Inserts a prepared text and returns its key. Its group is stored once
 /// ([`crate::content::store`]).
-pub(crate) fn insert(conn: &Connection, hash: &[u8; 32], prepared: Prepared<'_>) -> Result<i64> {
+pub(crate) fn insert(
+    conn: &Connection,
+    hash: &[u8; 32],
+    prepared: PreparedTextInGroup<'_>,
+) -> Result<i64> {
     let row = NewText {
         hash: *hash,
         normalized_hash: prepared.text.normalized_hash,

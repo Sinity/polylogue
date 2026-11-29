@@ -1,7 +1,7 @@
 //! Tool-database row dumps: the line format the store writes for every
 //! captured SQLite database, the one reader of that format every database
 //! parser uses ([`Line`]), and the parser for dumps whose origin has no
-//! domain parser, which emits only counts and wire shapes. The archive owns
+//! domain parser, which emits only counts and field shapes. The archive owns
 //! original rows.
 use crate::fields::{ExpectedType as T, Fields, Rule};
 use crate::lines::NoState;

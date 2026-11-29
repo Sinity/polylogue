@@ -146,7 +146,7 @@ pub(crate) fn write(
         method: new.method.clone(),
         machine: r.machine.clone(),
         created_at: rows::millis(r.at)?,
-        commit_seq: counter.try_into().or_stored("negative alternate counter")?,
+        commit_number: counter.try_into().or_stored("negative alternate counter")?,
     };
     rows::insert(conn, &v, counter)?;
     for (n, p) in new.parts.iter().enumerate() {

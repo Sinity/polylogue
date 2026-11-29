@@ -472,7 +472,7 @@ fn replies(w: &TestArchive) -> Vec<String> {
 enum Reading {
     /// Bytes only.
     Never,
-    /// Each step's rows with its bytes (upkeep).
+    /// Each step's rows with its bytes (catch-up).
     Each,
     /// Bytes only for the first steps; then the index is built from the
     /// record, and each later step's rows come with its bytes.
@@ -606,7 +606,7 @@ fn upkeep(inputs: &[Input], cuts: &[bool], picks: &[u32]) -> Vec<String> {
 }
 
 /// The index built from the record after the first `built` steps, the
-/// rest read by upkeep.
+/// rest read by catch-up.
 fn built_then_upkeep(inputs: &[Input], cuts: &[bool], picks: &[u32], built: usize) -> Vec<String> {
     let (w, _) = capture(
         test_archive(),
@@ -673,8 +673,8 @@ proptest! {
         prop_assert_eq!(upkeep(&inputs, &cuts, &picks), expected);
     }
 
-    /// A build reads the record at one position and upkeep reads what
-    /// arrived after it; together they give the replies upkeep alone gives
+    /// A build reads the record at one position and catch-up reads what
+    /// arrived after it; together they give the replies catch-up alone gives
     /// (docs/architecture.md, one path).
     #[test]
     fn a_build_equals_upkeep_for_the_same_record(
@@ -689,7 +689,7 @@ proptest! {
 }
 
 /// Two sessions state one quota reading: the build shows it once, from both
-/// sessions' readings, as upkeep does.
+/// sessions' readings, as catch-up does.
 #[test]
 fn a_reading_two_sessions_state_is_built_once() {
     let input = |session: usize, version: u8| Input {

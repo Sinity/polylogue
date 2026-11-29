@@ -11,7 +11,7 @@ fn session(id: &str, parent: Option<&str>, end: Option<&str>) -> Json {
 fn message(id: i64, session: &str, role: &str, content: &str) -> Json {
     json!({"t":"messages","k":[id],"r":{"id":id,"session_id":session,"role":role,"content":content,"timestamp":1,"active":1,"compacted":0}})
 }
-fn parse(records: Vec<Json>) -> Step {
+fn parse(records: Vec<Json>) -> ParseStep {
     let input = records
         .into_iter()
         .map(|record| format!("{record}\n"))

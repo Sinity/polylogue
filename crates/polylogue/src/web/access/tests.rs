@@ -227,7 +227,7 @@ fn reader_location_agrees_with_daemon_paths_with_and_without_xdg_runtime_dir() {
             state.join("runtime")
         }
         .join("polylogue")
-        .join(crate::runtime_dir::archive_key(&archive));
+        .join(crate::runtime_dir::archive_path_hash(&archive));
         assert_eq!(paths.runtime_dir(&archive), expected);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

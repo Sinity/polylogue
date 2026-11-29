@@ -57,7 +57,7 @@ pub enum Again {
 /// The chains made pending by [`Again::Origin`]: no parser version is empty.
 const AGAIN: &str = "";
 
-impl Inner {
+impl IndexWriterThread {
     pub(super) fn again(&mut self, again: &Again) -> Result<u64> {
         let of_origin = "input_pk IN (SELECT pk FROM input_key WHERE origin = ?1)";
         if let Again::OriginWaiting(origin) = again {
@@ -85,7 +85,7 @@ impl Inner {
         };
         tx.commit()?;
         self.commits
-            .committed(crate::completion::Committed::CONTENT);
+            .committed(crate::completion::CommittedParts::CONTENT);
         Ok(count)
     }
 
@@ -121,9 +121,9 @@ impl Inner {
         }
         tx.commit()?;
         self.commits
-            .committed(crate::completion::Committed::CONTENT);
+            .committed(crate::completion::CommittedParts::CONTENT);
         self.search.wake();
-        self.derive.request(derive_thread::Waiting::Nobody);
+        self.derive.request(derive_thread::DeriveWaiter::Nobody);
         self.report.transactions += 1;
         Ok(Some(RecomputeProgress {
             group,
@@ -193,7 +193,7 @@ pub(crate) fn recompose_inputs(
     counter: i64,
     input_pks: &[i64],
 ) -> Result<()> {
-    let mut touched = readings::Touched::default();
+    let mut touched = parses::ChangedNames::default();
     for pk in input_pks {
         for session in tx
             .prepare_cached("SELECT DISTINCT session_id FROM session_parse WHERE input_pk = ?1")?
@@ -204,8 +204,8 @@ pub(crate) fn recompose_inputs(
     }
     let sessions: Vec<String> = touched.whole.iter().cloned().collect();
     let changes = crate::change_summary::ChangeSummary::start(tx)?;
-    shown::compose(
-        &shown::Context {
+    session_rows::compose(
+        &session_rows::Context {
             tx,
             counter,
             changes: &changes,

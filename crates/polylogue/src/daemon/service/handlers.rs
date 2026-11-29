@@ -6,10 +6,12 @@ use super::{
     Failure, advisory_silence, context, delivery_event, error, ok, query_targets_in,
     repeated_request, status, store_error, write, write_from_read,
 };
-use crate::brief::Ask;
+use crate::brief::BriefRequest;
 use crate::cli::print;
 use crate::commands::ToolAccess;
-use crate::daemon::handler::{Bound, Call, Lane, Late, Operation, Policy};
+use crate::daemon::handler::{
+    Call, ConnectionClass, DeadlineAnswer, Operation, Policy, ReadTimeLimit,
+};
 use crate::protocol;
 use command_surface::{Answer, JsonSchema, TextStyle};
 use polylogue_model::authorship::Channel;
@@ -57,7 +59,7 @@ impl Operation for ImportStatus {
 
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
         use polylogue_model::chain::{ChainFacts, ChainStatus, status};
-        use polylogue_store::ReadingContract;
+        use polylogue_store::ParserContract;
 
         if arguments.inputs.is_empty() {
             return Err(Failure::bad_request("name at least one imported input"));
@@ -70,12 +72,12 @@ impl Operation for ImportStatus {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         let summaries_due = reader.import_inputs_with_pending_summaries(&input_names)?;
-        let contracts = polylogue_engine::reading_contracts();
+        let contracts = polylogue_engine::parser_contracts();
         let mut inputs = Vec::with_capacity(input_names.len());
         for (input, name) in arguments.inputs.into_iter().zip(input_names) {
             let stored = if let Some((origin, chain)) = reader.imported_input(&name)? {
                 let parser_version = contracts.iter().find_map(|contract| match contract {
-                    ReadingContract::Expected {
+                    ParserContract::Expected {
                         origin: expected,
                         version,
                     } if origin == *expected => Some(version.clone()),
@@ -116,13 +118,13 @@ impl Operation for ImportStatus {
 
 /// Completions at a UTF-8 byte offset in the full query text, with the
 /// archive's values; or a setting's keys or values.
-pub(crate) struct Complete;
-impl Operation for Complete {
+pub(crate) struct CompleteOperation;
+impl Operation for CompleteOperation {
     type Arguments = protocol::complete::Arguments;
     type Reply = protocol::complete::Answer;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            lane: Lane::Interactive,
+            lane: ConnectionClass::Interactive,
             ..Policy::READ
         })
     }
@@ -222,20 +224,20 @@ impl Operation for Status {
         }
         Ok(if status_is_deep(arguments) {
             Policy {
-                bound: Bound::CallerOnly,
-                lane: Lane::Background,
+                bound: ReadTimeLimit::CallerOnly,
+                lane: ConnectionClass::Background,
                 ..Policy::READ
             }
         } else if arguments.wait.is_some() {
             Policy {
-                bound: Bound::CallerOnly,
+                bound: ReadTimeLimit::CallerOnly,
                 pin_scope: false,
-                lane: Lane::Interactive,
+                lane: ConnectionClass::Interactive,
                 ..Policy::READ
             }
         } else {
             Policy {
-                lane: Lane::Interactive,
+                lane: ConnectionClass::Interactive,
                 ..Policy::READ
             }
         })
@@ -306,17 +308,17 @@ impl Operation for Help {
 /// Observes stored wire structure at idle priority.
 pub(crate) struct SchemaInfer;
 impl Operation for SchemaInfer {
-    type Arguments = protocol::schema::Infer;
+    type Arguments = protocol::schema::InferArguments;
     type Reply = super::super::schema::Inference;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            bound: Bound::CallerOnly,
-            lane: Lane::Background,
+            bound: ReadTimeLimit::CallerOnly,
+            lane: ConnectionClass::Background,
             ..Policy::READ
         })
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
-        let protocol::schema::Infer {
+        let protocol::schema::InferArguments {
             origin,
             all,
             input,
@@ -338,7 +340,7 @@ impl Operation for SchemaInfer {
         };
         Ok(super::super::schema::infer(
             call.daemon,
-            super::super::schema::Infer {
+            super::super::schema::InferArguments {
                 origin,
                 inputs: input.into_iter().collect(),
                 revision,
@@ -352,7 +354,7 @@ impl Operation for SchemaInfer {
 /// Stored wire fields no parser reads.
 pub(crate) struct SchemaUnread;
 impl Operation for SchemaUnread {
-    type Arguments = protocol::schema::Unread;
+    type Arguments = protocol::schema::UnreadArguments;
     type Reply = polylogue_store::wire_shapes::Report;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy::READ)
@@ -383,7 +385,7 @@ impl Operation for Import {
             Policy::write(ToolAccess::Act)
         } else {
             Policy {
-                lane: Lane::Background,
+                lane: ConnectionClass::Background,
                 ..Policy::write(ToolAccess::Write)
             }
         })
@@ -491,7 +493,7 @@ fn import_files(
             polylogue_engine::EngineError::Stopped,
         ))) => store_error(&polylogue_store::StoreError::Stopped),
         Ok(Err(polylogue_engine::ImportFailure::Import(error))) => {
-            use polylogue_model::{Caused, Code};
+            use polylogue_model::{Code, HasCause};
             let code = match &error {
                 polylogue_engine::EngineError::Io(io)
                     if io.kind() == std::io::ErrorKind::NotFound =>
@@ -547,8 +549,8 @@ pub(crate) fn save_selection(
     let context = call.context()?;
     let kept =
         super::super::query::with_ranking(&reader, &d.warm, &d.config, |ranking_identity, near| {
-            let ask =
-                super::super::query::Ask::new(&save.query, context).ranked(ranking_identity, near);
+            let ask = super::super::query::QueryRequest::new(&save.query, context)
+                .ranked(ranking_identity, near);
             super::super::query::save_selected(
                 &reader,
                 ask,
@@ -706,9 +708,9 @@ fn context_policy(_: Channel) -> Policy {
 /// The context rows; a hook's answer carries the delivery it becomes.
 pub(crate) fn prepare_context(
     call: &Call<'_>,
-    ask: Ask,
+    ask: BriefRequest,
 ) -> Result<Answer<crate::brief::BriefReply>, Failure> {
-    let advisory = matches!(ask, Ask::Advisory { .. });
+    let advisory = matches!(ask, BriefRequest::Advisory { .. });
     match call.reader() {
         Ok(reader) => drop(reader),
         Err(failure) if failure.code() == "shutting_down" || !advisory => {
@@ -749,7 +751,7 @@ impl Operation for Advisory {
     const PRINT: fn(&Self::Reply, TextStyle) -> String = print::brief;
     fn policy(_: &Self::Arguments, channel: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            late: Late::AnswerEmpty,
+            late: DeadlineAnswer::AnswerEmpty,
             ..context_policy(channel)
         })
     }
@@ -757,7 +759,7 @@ impl Operation for Advisory {
         let cwd = call.directory(arguments.cwd.as_deref())?;
         prepare_context(
             call,
-            Ask::Advisory {
+            BriefRequest::Advisory {
                 prompt: arguments.prompt,
                 cwd,
                 session: arguments.session,
@@ -807,7 +809,7 @@ impl Operation for SelectionNote {
     type Reply = polylogue_model::user::UserOutcome;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            bound: Bound::Whole,
+            bound: ReadTimeLimit::Whole,
             ..Policy::write(ToolAccess::Write)
         })
     }
@@ -933,8 +935,8 @@ impl Operation for Recompute {
     type Reply = AgainReply;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            bound: Bound::CallerOnly,
-            lane: Lane::Background,
+            bound: ReadTimeLimit::CallerOnly,
+            lane: ConnectionClass::Background,
             ..Policy::write(ToolAccess::Write)
         })
     }
@@ -982,8 +984,8 @@ impl Operation for Reparse {
     type Reply = AgainReply;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            bound: Bound::CallerOnly,
-            lane: Lane::Background,
+            bound: ReadTimeLimit::CallerOnly,
+            lane: ConnectionClass::Background,
             ..Policy::write(ToolAccess::Write)
         })
     }

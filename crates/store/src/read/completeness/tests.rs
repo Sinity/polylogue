@@ -15,15 +15,15 @@ fn edit(database: &std::path::Path, position: &str, sql: &str) {
     tx.commit().unwrap();
 }
 
-fn expected(origin: &str, version: &str) -> ReadingContract {
-    ReadingContract::Expected {
+fn expected(origin: &str, version: &str) -> ParserContract {
+    ParserContract::Expected {
         origin: origin.into(),
         version: version.into(),
     }
 }
 
 /// Each origin's files by state, for counts above zero.
-fn files(reader: &Reader<'_>, contracts: &[ReadingContract]) -> BTreeMap<(String, FileState), u64> {
+fn files(reader: &Reader<'_>, contracts: &[ParserContract]) -> BTreeMap<(String, FileState), u64> {
     let counts = reader.file_counts(contracts).unwrap();
     assert!(!counts.from_previous_run);
     counts
@@ -145,7 +145,7 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
         files(&reader, &[]),
         one("synthetic", FileState::UnknownOrigin)
     );
-    let kept = [ReadingContract::Kept {
+    let kept = [ParserContract::Kept {
         origin: "synthetic".into(),
     }];
     assert!(file_items(&reader.missing(&kept).unwrap()).is_empty());
@@ -225,7 +225,7 @@ fn status_names_failed_and_refused_parses_and_not_lag() {
 #[test]
 fn bytes_only_declaration_needs_no_parser_or_parsed_coverage() {
     let stored = WriterArchive::new();
-    let contracts = [ReadingContract::RawOnly {
+    let contracts = [ParserContract::RawOnly {
         origin: "unparsed-provider".into(),
     }];
     let pool = ReadPool::open(&stored.archive).unwrap();
@@ -247,8 +247,8 @@ fn bytes_only_declaration_needs_no_parser_or_parsed_coverage() {
 /// The parsing answer of a walk over every chain of the source joined with
 /// its parse state, written from the rules of `docs/archive.md` (parse
 /// versions) rather than through `model::chain`: the independent oracle.
-fn walked(reader: &Reader<'_>, contracts: &[ReadingContract]) -> Walked {
-    let declared: BTreeMap<&str, &ReadingContract> =
+fn walked(reader: &Reader<'_>, contracts: &[ParserContract]) -> Walked {
+    let declared: BTreeMap<&str, &ParserContract> =
         contracts.iter().map(|c| (c.origin(), c)).collect();
     let conn = reader.conn().unwrap();
     let mut statement = conn
@@ -282,9 +282,9 @@ fn walked(reader: &Reader<'_>, contracts: &[ReadingContract]) -> Walked {
         let failure: Option<String> = row.get(5).unwrap();
         let state = match declared.get(origin.as_str()) {
             None => FileState::UnknownOrigin,
-            Some(ReadingContract::Kept { .. }) => FileState::Side,
-            Some(ReadingContract::RawOnly { .. }) => FileState::NoReader,
-            Some(ReadingContract::Expected {
+            Some(ParserContract::Kept { .. }) => FileState::Side,
+            Some(ParserContract::RawOnly { .. }) => FileState::NoReader,
+            Some(ParserContract::Expected {
                 version: wanted, ..
             }) => {
                 if state.is_none() {
@@ -362,10 +362,10 @@ fn caught_up_equals_a_full_walk() {
     let contract_sets = [
         vec![
             expected("claude-code", "synthetic=1"),
-            ReadingContract::RawOnly {
+            ParserContract::RawOnly {
                 origin: "unparsed-provider".into(),
             },
-            ReadingContract::Kept {
+            ParserContract::Kept {
                 origin: "chatgpt-export".into(),
             },
         ],
@@ -373,7 +373,7 @@ fn caught_up_equals_a_full_walk() {
             expected("claude-code", "synthetic=2"),
             expected("chatgpt-export", "synthetic=1"),
         ],
-        vec![ReadingContract::Kept {
+        vec![ParserContract::Kept {
             origin: "claude-code".into(),
         }],
         vec![],

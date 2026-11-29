@@ -50,7 +50,7 @@ fn stored_annotation(conn: &Connection, fact: &AnnotationFact) -> Result<bool> {
     Ok(true)
 }
 
-impl Inner {
+impl WriterThread {
     pub(super) fn restore_request(
         &mut self,
         prepared: PreparedRequest,
@@ -66,7 +66,7 @@ impl Inner {
         let tx = self.begin()?;
         let counter = self.bump(&tx)?;
         let outcome = crate::authored_records::restore(&tx, &prepared, counter)?;
-        let position = self.commit(tx, counter, crate::completion::Committed::AUTHORED)?;
+        let position = self.commit(tx, counter, crate::completion::CommittedParts::AUTHORED)?;
         Ok(Committed { position, outcome })
     }
 
@@ -102,7 +102,7 @@ impl Inner {
         if let Some(import) = &import {
             crate::annotations::imports::record(&tx, &fact.id, import, counter)?;
         }
-        let position = self.commit(tx, counter, crate::completion::Committed::AUTHORED)?;
+        let position = self.commit(tx, counter, crate::completion::CommittedParts::AUTHORED)?;
         Ok(Committed { position, outcome })
     }
 }

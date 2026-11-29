@@ -17,7 +17,7 @@ pub struct Position {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Resolved {
+pub struct ResolvedQuery {
     pub context: polylogue_model::context::RunContext,
     #[serde(default)]
     pub times: Vec<query_language::time::ResolvedTime>,
@@ -103,7 +103,7 @@ pub struct Rows {
     pub ranked: bool,
     pub notes: Vec<String>,
     pub incomplete: Vec<String>,
-    pub resolved: Resolved,
+    pub resolved: ResolvedQuery,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub definitions: Vec<polylogue_query::Definition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -118,7 +118,7 @@ pub struct PagedMeasure {
     pub measure: String,
     pub data: Value,
     pub read_position: Position,
-    pub resolved: Resolved,
+    pub resolved: ResolvedQuery,
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(required, schema_with = "Option::<u64>::json_schema")]
     pub count: Option<u64>,
@@ -133,7 +133,7 @@ pub struct Measure {
     pub measure: String,
     pub data: Value,
     pub read_position: Position,
-    pub resolved: Resolved,
+    pub resolved: ResolvedQuery,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -115,7 +115,7 @@ fn history_boundaries(
 }
 
 impl crate::Reader<'_> {
-    pub fn setting_current(&self, key: &str, machine: &str) -> Result<settings::Current> {
+    pub fn setting_current(&self, key: &str, machine: &str) -> Result<settings::SettingValue> {
         let spec = settings::declaration(key).map_err(polylogue_model::Reason::from)?;
         let conn = self.conn()?;
         let target =
@@ -141,7 +141,7 @@ impl crate::Reader<'_> {
             if let Some((reference, fact, value)) = candidates.pop() {
                 (
                     Some(value),
-                    Some(settings::Authored {
+                    Some(settings::SettingAuthorship {
                         reference,
                         machine: fact.machine,
                         author: fact.author,
@@ -156,7 +156,7 @@ impl crate::Reader<'_> {
             (None, None)
         };
         self.check()?;
-        Ok(settings::Current {
+        Ok(settings::SettingValue {
             key: key.into(),
             kind: spec.kind,
             scope: spec.scope,
@@ -199,7 +199,7 @@ impl crate::Reader<'_> {
                 crate::StoreError::stored_data("a setting revision has no current-revision state")
             })?;
             history.push(settings::HistoryEntry {
-                authored: settings::Authored {
+                authored: settings::SettingAuthorship {
                     reference: Reference::Annotation(revision),
                     machine: annotation.fact.machine,
                     author: annotation.fact.author,

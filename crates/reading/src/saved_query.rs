@@ -7,7 +7,7 @@ pub(super) struct SavedQuery {
     pub header: SavedQueryHeader,
     pub seed: BlobHash,
     query: SavedQueryRecord,
-    selection_question: query_language::identity::QuestionId,
+    selection_query_id: query_language::identity::QuestionId,
     dependents: Vec<DependentSavedQuery>,
 }
 
@@ -65,20 +65,20 @@ pub(super) fn prepare(
         .iter()
         .any(|revision| revision.reference == selected_revision)
     {
-        // A withdrawn authored saved query may leave its shipped saved query in force.
+        // A withdrawn authored saved query may leave its built-in saved query in force.
         return Ok(None);
     }
     let dependents = reader.dependent_saved_queries(&query.dependents)?;
-    let self_question = format!("query:{}", selection.question_id());
+    let self_query_id = format!("query:{}", selection.question_id());
     if !dependents
         .iter()
-        .any(|dependent| format!("query:{}", dependent.value.hash) == self_question)
+        .any(|dependent| format!("query:{}", dependent.value.hash) == self_query_id)
     {
         // Queuing this read's own question must not change its own history.
         // A current saved query remains a real dependent with its Save call.
         query
             .dependents
-            .retain(|reference| *reference != self_question);
+            .retain(|reference| *reference != self_query_id);
     }
     Ok(Some(SavedQuery {
         seed: seed(operation)?,
@@ -90,7 +90,7 @@ pub(super) fn prepare(
                 parameters: vec![],
             },
         },
-        selection_question: selection.question_id(),
+        selection_query_id: selection.question_id(),
         query,
         dependents,
     }))
@@ -102,7 +102,7 @@ impl SavedQuery {
     fn version_material(&self) -> Result<Vec<u8>, Error> {
         serde_json::to_vec(&(
             &self.header,
-            self.selection_question,
+            self.selection_query_id,
             self.query
                 .revisions
                 .iter()

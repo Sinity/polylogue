@@ -61,7 +61,7 @@ impl Stored {
             )
             .unwrap();
     }
-    fn read(&self, selection: Infer) -> Inference {
+    fn read(&self, selection: InferArguments) -> Inference {
         observe(
             &ReadPool::open(&self.archive).unwrap(),
             &IdleGate::default(),
@@ -70,8 +70,8 @@ impl Stored {
         .unwrap()
     }
 }
-fn selection(origin: Option<&str>, inputs: &[&str], revision: Option<i64>) -> Infer {
-    Infer {
+fn selection(origin: Option<&str>, inputs: &[&str], revision: Option<i64>) -> InferArguments {
+    InferArguments {
         origin: origin.map(str::to_owned),
         inputs: inputs.iter().map(|s| (*s).into()).collect(),
         revision,

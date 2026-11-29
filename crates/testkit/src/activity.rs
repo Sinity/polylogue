@@ -33,7 +33,7 @@ pub struct Transcript {
     /// The leading entries of another session's file, copied before this
     /// file's own entries, as a resume writes them.
     pub copy: Option<Copy>,
-    pub entries: Vec<Entry>,
+    pub entries: Vec<HarnessEntry>,
 }
 
 /// A resume's copy of the start of another file.
@@ -73,7 +73,7 @@ pub enum ChangeHow {
 /// One message as the harness wrote it: one record, or several records of
 /// one response. Every record of an entry has the entry's time.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Entry {
+pub struct HarnessEntry {
     /// The first record's `uuid`, which names the message.
     pub uuid: String,
     /// The record `parentUuid` names. A fork is two entries naming one.
@@ -108,11 +108,11 @@ pub enum Body {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResponseRecord {
     pub uuid: String,
-    pub parts: Vec<Part>,
+    pub parts: Vec<ActivityPart>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Part {
+pub enum ActivityPart {
     Text(String),
     Thinking(String),
     /// A `Bash` call running `command`.
@@ -136,7 +136,7 @@ pub struct ToolResult {
 pub struct Line<'a> {
     pub owner: &'a str,
     pub cwd: &'a str,
-    pub entry: &'a Entry,
+    pub entry: &'a HarnessEntry,
     pub change: Option<ChangeHow>,
 }
 
@@ -190,8 +190,14 @@ impl Transcript {
     }
 
     /// Adds an entry replying to `parent`; returns it for further changes.
-    pub fn push(&mut self, uuid: &str, parent: Option<&str>, at: i64, body: Body) -> &mut Entry {
-        self.entries.push(Entry {
+    pub fn push(
+        &mut self,
+        uuid: &str,
+        parent: Option<&str>,
+        at: i64,
+        body: Body,
+    ) -> &mut HarnessEntry {
+        self.entries.push(HarnessEntry {
             uuid: uuid.into(),
             parent: parent.map(str::to_owned),
             at,
@@ -201,7 +207,13 @@ impl Transcript {
         self.entries.last_mut().expect("just pushed")
     }
 
-    pub fn prompt(&mut self, uuid: &str, parent: Option<&str>, at: i64, text: &str) -> &mut Entry {
+    pub fn prompt(
+        &mut self,
+        uuid: &str,
+        parent: Option<&str>,
+        at: i64,
+        text: &str,
+    ) -> &mut HarnessEntry {
         self.push(uuid, parent, at, Body::Prompt(text.into()))
     }
 
@@ -211,8 +223,8 @@ impl Transcript {
         uuid: &str,
         parent: Option<&str>,
         at: i64,
-        parts: Vec<Part>,
-    ) -> &mut Entry {
+        parts: Vec<ActivityPart>,
+    ) -> &mut HarnessEntry {
         self.split_response(parent, at, vec![(uuid, parts)])
     }
 
@@ -221,8 +233,8 @@ impl Transcript {
         &mut self,
         parent: Option<&str>,
         at: i64,
-        records: Vec<(&str, Vec<Part>)>,
-    ) -> &mut Entry {
+        records: Vec<(&str, Vec<ActivityPart>)>,
+    ) -> &mut HarnessEntry {
         let uuid = records.first().expect("a response has a record").0;
         let body = Body::Response {
             key: format!("msg_{uuid}"),
@@ -243,12 +255,12 @@ impl Transcript {
         parent: Option<&str>,
         at: i64,
         results: Vec<ToolResult>,
-    ) -> &mut Entry {
+    ) -> &mut HarnessEntry {
         self.push(uuid, parent, at, Body::Results(results))
     }
 }
 
-impl Entry {
+impl HarnessEntry {
     /// The `uuid` of the entry's last record: what a reply names.
     pub fn last_record(&self) -> &str {
         match &self.body {
@@ -268,7 +280,7 @@ impl Entry {
     }
 }
 
-impl Part {
+impl ActivityPart {
     pub fn text(text: &str) -> Self {
         Self::Text(text.into())
     }

@@ -188,7 +188,7 @@ impl Context {
         .into()
     }
     /// Only an authenticated evaluation clock may be replayed; capture time stays current.
-    pub fn replay_clock(&self, clock: Clock) -> Result<Self, Error> {
+    pub fn rerun_clock(&self, clock: Clock) -> Result<Self, Error> {
         if clock.day != self.clock.day {
             return Err(Error::StaleCursor {
                 changed: "the logical day setting changed since this cursor was issued".into(),

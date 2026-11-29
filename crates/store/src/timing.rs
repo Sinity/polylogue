@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 polylogue_model::stored_names! {
     name, from_name;
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Stage {
+    pub enum PassStage {
         /// Reading input bytes from files or stored blobs (pool threads).
         Read => "read",
         /// Reading archive chain and blob locations, included in read or writer time
@@ -36,14 +36,19 @@ polylogue_model::stored_names! {
     }
 }
 
-static NANOS: [AtomicU64; Stage::ALL.len()] = [const { AtomicU64::new(0) }; Stage::ALL.len()];
+static NANOS: [AtomicU64; PassStage::ALL.len()] =
+    [const { AtomicU64::new(0) }; PassStage::ALL.len()];
 
-impl Stage {
+impl PassStage {
     /// Runs on a pool thread, so its sum is thread-seconds.
     pub fn parallel(self) -> bool {
         matches!(
             self,
-            Stage::Read | Stage::BlobCatalog | Stage::Store | Stage::Parse | Stage::Database
+            PassStage::Read
+                | PassStage::BlobCatalog
+                | PassStage::Store
+                | PassStage::Parse
+                | PassStage::Database
         )
     }
 
@@ -52,12 +57,12 @@ impl Stage {
     }
 }
 
-pub fn add(stage: Stage, spent: Duration) {
+pub fn add(stage: PassStage, spent: Duration) {
     NANOS[stage.index()].fetch_add(spent.as_nanos() as u64, Ordering::Relaxed);
 }
 
 /// Times `f` as `stage`.
-pub fn time<T>(stage: Stage, f: impl FnOnce() -> T) -> T {
+pub fn time<T>(stage: PassStage, f: impl FnOnce() -> T) -> T {
     let started = Instant::now();
     let out = f();
     add(stage, started.elapsed());
@@ -65,8 +70,8 @@ pub fn time<T>(stage: Stage, f: impl FnOnce() -> T) -> T {
 }
 
 /// Seconds per stage since the process started.
-pub fn stage_seconds() -> Vec<(Stage, f64)> {
-    Stage::ALL
+pub fn stage_seconds() -> Vec<(PassStage, f64)> {
+    PassStage::ALL
         .iter()
         .map(|s| (*s, NANOS[s.index()].load(Ordering::Relaxed) as f64 / 1e9))
         .collect()
@@ -74,11 +79,11 @@ pub fn stage_seconds() -> Vec<(Stage, f64)> {
 
 /// Times a stage from its creation until it is dropped, so the time includes
 /// the final operation and early returns.
-pub struct StageTimer(Stage, Instant);
-pub fn start_stage(stage: Stage) -> StageTimer {
-    StageTimer(stage, Instant::now())
+pub struct PassStageTimer(PassStage, Instant);
+pub fn start_stage(stage: PassStage) -> PassStageTimer {
+    PassStageTimer(stage, Instant::now())
 }
-impl Drop for StageTimer {
+impl Drop for PassStageTimer {
     fn drop(&mut self) {
         add(self.0, self.1.elapsed());
     }
@@ -88,7 +93,7 @@ impl Drop for StageTimer {
 /// included: one message can run for minutes, so its busy time is read
 /// while it runs, from the writer's activity.
 pub fn writer_seconds() -> f64 {
-    NANOS[Stage::Writer.index()].load(Ordering::Relaxed) as f64 / 1e9
+    NANOS[PassStage::Writer.index()].load(Ordering::Relaxed) as f64 / 1e9
         + crate::activity::busy_seconds(crate::writer::WRITER_THREAD)
 }
 

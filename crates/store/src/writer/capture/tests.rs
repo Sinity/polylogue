@@ -338,7 +338,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     }))
     .unwrap();
     for (chain, length) in [(1, 0), (2, 0), (2, 100), (2, 200), (4, 10)] {
-        let stored = stored_readings(&conn, &[reading("input", chain, length)])
+        let stored = stored_parses(&conn, &[reading("input", chain, length)])
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -360,7 +360,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
         reading("input", 1, u64::MAX),
     ] {
         assert!(matches!(
-            stored_readings(&conn, &[item]),
+            stored_parses(&conn, &[item]),
             Err(StoreError::Invalid(_) | StoreError::Internal(_))
         ));
     }
@@ -368,13 +368,13 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
 
 /// Where each batch of a group that only reads stored bytes is, as the
 /// archive writer answers it without writing.
-fn stored_readings(conn: &Connection, group: &[PreparedBatch]) -> Result<Option<Vec<StoredInput>>> {
+fn stored_parses(conn: &Connection, group: &[PreparedBatch]) -> Result<Option<Vec<StoredInput>>> {
     group
         .iter()
         .map(|item| {
             Ok(StoredInput {
                 input: item.batch.input.id.clone(),
-                chain: crate::archive::writer::captured::stored_reading_chain(conn, &item.batch)?,
+                chain: crate::archive::writer::captured::stored_parse_chain(conn, &item.batch)?,
                 length: item.batch.length,
                 already_stored: true,
                 bytes_written: 0,
@@ -407,7 +407,7 @@ fn validation_steps(revisions: usize) -> usize {
         }),
     )
     .unwrap();
-    let stored = stored_readings(&conn, &[reading("input", 1, revisions as u64)])
+    let stored = stored_parses(&conn, &[reading("input", 1, revisions as u64)])
         .unwrap()
         .unwrap();
     assert_eq!(stored[0].length, revisions as u64);

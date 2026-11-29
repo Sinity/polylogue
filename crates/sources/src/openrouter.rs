@@ -16,7 +16,7 @@ use crate::document::{Sink, first_key, message_id, session_id, text_of, time_of}
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{ExtractedBlob, Output, Parse, Step};
+use crate::parse::{ExtractedBlob, Output, Parse, ParseStep};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Attachment, AttachmentDirection, BlobHash, Block, Event, Json, Message, PromptKind, Role,
@@ -157,7 +157,7 @@ impl ExportParser for OpenRouter {
         Ok(stats)
     }
 
-    fn begin(&mut self, length: u64, first: Option<&[u8]>) -> Result<Option<Step>, String> {
+    fn begin(&mut self, length: u64, first: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
         let doc = self.metadata.take().ok_or("room metadata not scanned")?;
         let mut output = Output::default();
         let mut records = Records::default();
@@ -173,7 +173,7 @@ impl ExportParser for OpenRouter {
         for event in &mut output.events {
             event.range = Some((0, length));
         }
-        Ok(Some(Step {
+        Ok(Some(ParseStep {
             output,
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,

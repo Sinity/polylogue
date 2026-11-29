@@ -1,0 +1,545 @@
+//! Revision chains whose index lags their stored bytes: what catch-up
+//! parses again from the archive, for watched and imported inputs alike,
+//! page by page in `catch_up_order` (newest activity first). One query
+//! joins the archive's chains with their `parse_state` rows, and the
+//! model's [`due`] judges each; nothing here decides by itself whether a
+//! chain is caught up.
+use super::*;
+use polylogue_model::chain::{
+    ChainFacts, ChainState, ChainStatusName, ParseNeed, parse_need, status,
+};
+use polylogue_model::missing::MissingKind;
+
+/// One revision chain the index has not parsed to its stored length or
+/// under its parser's version, in catch-up order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingChain {
+    pub input: String,
+    /// The chain holds the input's latest revision.
+    pub current: bool,
+    /// The selected parser format and recorded path, independent of local discovery.
+    pub source: StoredSource,
+    pub chain: i64,
+    /// The chain's bytes came in through `polylogue import`.
+    pub imported: bool,
+    /// The chain's stored length.
+    pub stored: u64,
+    /// Its state; a kept parser state is read as present only
+    /// ([`Reader::chain_state`] reads it whole).
+    pub state: ChainState,
+    /// What the chain needs ([`due`]); never [`Due::No`].
+    pub pending: ParseNeed,
+    /// The input's latest activity (Unix ms) that orders catch-up; `None`
+    /// when unknown, which sorts after every known time.
+    pub observed_at: Option<i64>,
+}
+
+/// Where a page of [`Reader::pending_chains`] ended: the last input it read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderKey {
+    pub observed_at: Option<i64>,
+    pub input: String,
+}
+
+/// One page of pending chains, and where the next page starts; `next` is
+/// `None` once the catch-up order is exhausted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    pub chains: Vec<PendingChain>,
+    pub next: Option<OrderKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSource {
+    pub format: String,
+    /// The path the parser reads the bytes as, never a file to open.
+    pub path: Option<String>,
+    /// The path's raw bytes from the same observation, when recorded.
+    /// This is a parser hint, never permission to reopen a source file.
+    pub path_bytes: Option<Vec<u8>>,
+}
+
+/// Every chain of the archive by origin and by how it is shown, and the
+/// chains due with their stored bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChainCensus {
+    pub chains: BTreeMap<(String, ChainStatusName), u64>,
+    /// Why the chains shown as `parsing` are due, counted by origin: never
+    /// parsed, parsed under another parser version, or stored further.
+    pub behind: BTreeMap<String, BTreeMap<MissingKind, u64>>,
+    /// The stored bytes of those chains, by origin and how they are shown;
+    /// for a chain that grew, only the part not read yet.
+    pub bytes: BTreeMap<(String, ChainStatusName), u64>,
+    /// The bytes of the pending chains by origin and why they are pending.
+    pub behind_bytes: BTreeMap<String, BTreeMap<MissingKind, u64>>,
+}
+
+impl ChainCensus {
+    /// Chains by how they are shown, over every origin.
+    pub fn by_status(&self) -> BTreeMap<String, u64> {
+        let mut counts = BTreeMap::new();
+        for ((_, name), n) in &self.chains {
+            *counts.entry(name.as_str().to_owned()).or_default() += n;
+        }
+        counts
+    }
+}
+
+/// A chain's contribution to the archive's parsed and pending counts.
+#[derive(Clone, Copy)]
+pub(super) struct ChainCount {
+    name: ChainStatusName,
+    behind: Option<MissingKind>,
+    /// Its stored bytes; for a chain that grew, the part not read yet.
+    bytes: u64,
+}
+
+impl ChainCount {
+    pub(super) fn add(self, census: &mut ChainCensus, origin: &str) {
+        *census
+            .chains
+            .entry((origin.to_owned(), self.name))
+            .or_default() += 1;
+        // Only bytes above zero have entries, so a walk and an update agree.
+        if self.bytes > 0 {
+            *census
+                .bytes
+                .entry((origin.to_owned(), self.name))
+                .or_default() += self.bytes;
+        }
+        if let Some(why) = self.behind {
+            *census
+                .behind
+                .entry(origin.to_owned())
+                .or_default()
+                .entry(why)
+                .or_default() += 1;
+            if self.bytes > 0 {
+                *census
+                    .behind_bytes
+                    .entry(origin.to_owned())
+                    .or_default()
+                    .entry(why)
+                    .or_default() += self.bytes;
+            }
+        }
+    }
+
+    pub(super) fn remove(self, census: &mut ChainCensus, origin: &str) {
+        fn remove<K: Ord>(counts: &mut BTreeMap<K, u64>, key: &K) {
+            let count = counts
+                .get_mut(key)
+                .expect("each input contributed to the census");
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(key);
+            }
+        }
+        remove(&mut census.chains, &(origin.to_owned(), self.name));
+        // Bytes are a sum, so a removal subtracts and drops zero entries.
+        fn subtract<K: Ord>(sums: &mut BTreeMap<K, u64>, key: &K, bytes: u64) {
+            if let Some(sum) = sums.get_mut(key) {
+                *sum = sum.saturating_sub(bytes);
+                if *sum == 0 {
+                    sums.remove(key);
+                }
+            }
+        }
+        subtract(
+            &mut census.bytes,
+            &(origin.to_owned(), self.name),
+            self.bytes,
+        );
+        if let Some(why) = self.behind {
+            if let Some(sums) = census.behind_bytes.get_mut(origin) {
+                subtract(sums, &why, self.bytes);
+                if sums.is_empty() {
+                    census.behind_bytes.remove(origin);
+                }
+            }
+            let reasons = census
+                .behind
+                .get_mut(origin)
+                .expect("pending chains have a reason");
+            remove(reasons, &why);
+            if reasons.is_empty() {
+                census.behind.remove(origin);
+            }
+        }
+    }
+}
+
+/// The facts of a chain of `stored` bytes whose origin's parser version is
+/// `parser` (`None`: it has no parser).
+fn facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts {
+    ChainFacts {
+        stored,
+        repeated_by: None,
+        own_from: 0,
+        parser: parser.map(str::to_owned),
+        finished: imported,
+    }
+}
+
+fn parser<'a>(versions: &'a [(String, String)], origin: &str) -> Option<&'a str> {
+    versions
+        .iter()
+        .find(|(name, _)| name == origin)
+        .map(|(_, version)| version.as_str())
+}
+
+/// Each chain of the revisions `revisions` (a table or subquery) with its
+/// length: that of its latest revision among them, the rule of
+/// [`crate::source::chain_length`] over a set of revisions (a sweep's are
+/// bounded by its inputs commit). SQLite reads a bare column from the row
+/// that holds `max(number)`.
+fn latest_lengths(revisions: &str) -> String {
+    format!(
+        "SELECT input, chain, length FROM
+         (SELECT input, chain, length, max(number) FROM {revisions} GROUP BY input, chain)"
+    )
+}
+
+fn import_formats(observations: &str) -> String {
+    use crate::source::{IMPORT_FORMAT, IMPORT_FORMAT_ORDER, STATES_IMPORT_FORMAT};
+    format!(
+        "SELECT o.input, o.path_bytes, {IMPORT_FORMAT} AS format,
+            row_number() OVER (PARTITION BY o.input ORDER BY {IMPORT_FORMAT_ORDER}) AS choice
+        FROM {observations} o WHERE {STATES_IMPORT_FORMAT}"
+    )
+}
+
+impl Reader<'_> {
+    /// The next `inputs` inputs in catch-up order after `after` (newest
+    /// activity first, then input, both descending), with every chain of
+    /// theirs that is pending under the parser `versions`: an input's
+    /// current chain first, then its older chains. Only archive rows
+    /// committed through inputs commit `through` count, so one sweep sees
+    /// one population. An input with nothing pending still moves the page
+    /// on (docs/architecture.md, catch-up).
+    pub fn pending_chains(
+        &self,
+        versions: &[(String, String)],
+        after: Option<&OrderKey>,
+        through: u64,
+        inputs: usize,
+    ) -> Result<Page> {
+        let token = self.scope_token();
+        // A NULL activity sorts after every known one; the keyset is
+        // spelled out so the order's index can seek to it.
+        let position = match after {
+            None => "1",
+            Some(OrderKey {
+                observed_at: Some(_),
+                ..
+            }) => "(observed_at < ?1 OR (observed_at = ?1 AND input < ?2) OR observed_at IS NULL)",
+            Some(OrderKey {
+                observed_at: None, ..
+            }) => "observed_at IS NULL AND input < ?2",
+        };
+        let page: Vec<(String, Option<i64>)> = self
+            .conn()?
+            .prepare_cached(&format!(
+                "SELECT input, observed_at FROM catch_up_order WHERE {position}
+                 ORDER BY observed_at DESC, input DESC LIMIT ?3"
+            ))?
+            .query_map(
+                params![
+                    after.and_then(|key| key.observed_at),
+                    after.map(|key| key.input.as_str()),
+                    inputs as u64
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let next = (page.len() == inputs)
+            .then(|| page.last().cloned())
+            .flatten()
+            .map(|(input, observed_at)| OrderKey { observed_at, input });
+        let selected: Vec<&str> = page.iter().map(|(input, _)| input.as_str()).collect();
+        let through = i64::try_from(through)
+            .map_err(|_| StoreError::internal("inputs commit exceeds SQLite's integer range"))?;
+        let chains = self
+            .chain_rows(&selected, Some(through))?
+            .into_iter()
+            .filter_map(|row| row.into_pending(versions))
+            .collect();
+        token.check()?;
+        Ok(Page { chains, next })
+    }
+
+    /// One chain, if it is pending under the parser `versions`: the live
+    /// queue and import members ask for the chain they just stored.
+    pub fn pending_chain(
+        &self,
+        input: &str,
+        chain: i64,
+        versions: &[(String, String)],
+    ) -> Result<Option<PendingChain>> {
+        Ok(self
+            .chain_rows(&[input], None)?
+            .into_iter()
+            .find(|row| row.chain == chain)
+            .and_then(|row| row.into_pending(versions)))
+    }
+
+    /// Every chain of `selected` with its parse state, in catch-up order;
+    /// with `through`, only archive rows committed through that inputs
+    /// commit.
+    fn chain_rows(&self, selected: &[&str], through: Option<i64>) -> Result<Vec<ChainRow>> {
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        let token = self.scope_token();
+        let bound = |column: &str| match through {
+            Some(_) => format!(" AND {column} <= ?2"),
+            None => String::new(),
+        };
+        let (revisions, extents, observations) = (
+            bound("r.commit_number"),
+            bound("e.commit_number"),
+            bound("o.commit_number"),
+        );
+        let formats = import_formats("observations");
+        let latest = latest_lengths("revisions");
+        let state = crate::parse_state::PLANNED_COLUMNS;
+        let sql = format!(
+            "WITH chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
+             revisions AS MATERIALIZED (
+                 SELECT r.* FROM chosen CROSS JOIN inputs.revision r ON r.input = chosen.input
+                 WHERE 1{revisions}
+             ),
+             observations AS MATERIALIZED (
+                 SELECT o.* FROM chosen CROSS JOIN inputs.observation o ON o.input = chosen.input
+                 WHERE 1{observations}
+             ),
+             -- One row per input each, so every chain row below joins them
+             -- by input without scanning the input's history again. A bare
+             -- column comes from the row holding the one max().
+             latest AS MATERIALIZED (
+                 SELECT input, chain AS current_chain, max(number) AS number
+                 FROM revisions GROUP BY input
+             ),
+             imports AS MATERIALIZED (
+                 SELECT input, max(kind = 'imported') AS imported FROM revisions GROUP BY input
+             ),
+             -- Another chunk of the same read extends a revision in place
+             -- without moving its commit: a chain is as long as the extents
+             -- committed through the bound.
+             extents AS (
+                 SELECT e.input, e.chain, max(e.chain_offset + e.length) AS length
+                 FROM chosen CROSS JOIN inputs.extent e ON e.input = chosen.input
+                 WHERE 1{extents} GROUP BY e.input, e.chain
+             ),
+             chains AS (
+                 SELECT c.input, c.chain, min(c.length, coalesce(x.length, c.length)) AS length
+                 FROM ({latest}) c
+                 LEFT JOIN extents x USING (input, chain)
+             ),
+             first_paths AS MATERIALIZED (
+                 SELECT input, path_bytes, min(id) AS observation FROM observations GROUP BY input
+             ),
+             formats AS MATERIALIZED (
+                 SELECT input, format, path_bytes FROM ({formats}) WHERE choice = 1
+             )
+             SELECT c.input, c.chain, c.length, s.current_chain = c.chain, m.imported,
+                 COALESCE(f.format, i.origin), COALESCE(f.path_bytes, fp.path_bytes), w.observed_at,
+                 {state}
+             FROM chains c JOIN inputs.input i ON i.id = c.input
+             JOIN latest s ON s.input = c.input
+             JOIN imports m ON m.input = c.input
+             LEFT JOIN catch_up_order w ON w.input = c.input
+             LEFT JOIN formats f ON f.input = c.input
+             LEFT JOIN first_paths fp ON fp.input = c.input
+             LEFT JOIN input_key ir ON ir.id = c.input
+             LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain
+             WHERE c.length > 0
+             ORDER BY w.observed_at DESC, c.input DESC, s.current_chain = c.chain DESC, c.chain DESC"
+        );
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(&sql)?;
+        let selected = serde_json::to_string(selected)?;
+        let mut rows = match through {
+            Some(through) => statement.query(params![selected, through])?,
+            None => statement.query(params![selected])?,
+        };
+        let mut found = Vec::new();
+        while let Some(row) = rows.next()? {
+            token.check()?;
+            let path_bytes: Option<Vec<u8>> = row.get(6)?;
+            found.push(ChainRow {
+                input: row.get(0)?,
+                chain: row.get(1)?,
+                stored: row.get(2)?,
+                current: row.get(3)?,
+                imported: row.get(4)?,
+                source: StoredSource {
+                    format: row.get(5)?,
+                    path: path_bytes
+                        .as_deref()
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
+                    path_bytes,
+                },
+                observed_at: row.get(7)?,
+                state: crate::parse_state::ParseStateRow::planned(row, 8)?,
+            });
+        }
+        token.check()?;
+        Ok(found)
+    }
+
+    /// Every chain of the archive counted by origin and status, judged
+    /// against the origins' parser versions in `contracts`.
+    pub fn chain_census(&self, contracts: &[ParserContract]) -> Result<ChainCensus> {
+        let mut census = ChainCensus::default();
+        self.visit_census(contracts, None, |_, origin, count| {
+            count.add(&mut census, &origin)
+        })?;
+        Ok(census)
+    }
+
+    /// Captures change chain lengths and can replace the parser declaration
+    /// chosen for an input. A SQLite export's row stream changes the original
+    /// container's declaration as well as its own. Both links and observations
+    /// are committed together with the child's newly assigned observation ID.
+    pub(super) fn captured_inputs(&self, after: i64, through: i64) -> Result<Vec<String>> {
+        if after == through {
+            return Ok(Vec::new());
+        }
+        self.conn()?.values(
+            "SELECT r.input FROM inputs.revision r WHERE r.commit_number > ?1 AND r.commit_number <= ?2
+             UNION SELECT o.input FROM inputs.observation o WHERE o.commit_number > ?1 AND o.commit_number <= ?2",
+            params![after, through],
+        )
+    }
+
+    pub(super) fn visit_census(
+        &self,
+        contracts: &[ParserContract],
+        inputs: Option<&[String]>,
+        mut found: impl FnMut(String, String, ChainCount),
+    ) -> Result<()> {
+        let token = self.scope_token();
+        let state = crate::parse_state::PLANNED_COLUMNS;
+        let (sources, lengths) = if inputs.is_some() {
+            // Use point lookups before aggregation. A one-input change does
+            // not materialize the archive's other revisions or observations.
+            let format = crate::source::parse_format("i.id", "i.origin");
+            (
+                format!(
+                    "chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
+                         formats AS MATERIALIZED (
+                             SELECT i.id AS input, {format} AS format
+                             FROM chosen CROSS JOIN inputs.input i ON i.id=chosen.input
+                         )"
+                ),
+                latest_lengths(
+                    "(SELECT r.* FROM chosen CROSS JOIN inputs.revision r ON r.input=chosen.input)",
+                ),
+            )
+        } else {
+            // A cold read resolves format precedence once for the whole
+            // archive, avoiding repeated searches of each observation history.
+            let formats = import_formats("inputs.observation");
+            (
+                format!(
+                    "imported AS MATERIALIZED ({formats}),
+                         formats AS (
+                             SELECT i.id AS input, coalesce(f.format,i.origin) AS format
+                             FROM inputs.input i
+                             LEFT JOIN imported f ON f.input=i.id AND f.choice=1
+                         )"
+                ),
+                latest_lengths("inputs.revision"),
+            )
+        };
+        let sql = format!(
+            "WITH {sources}
+             SELECT c.input, c.length, f.format, {state}
+             FROM ({lengths}) c JOIN formats f ON f.input=c.input
+             LEFT JOIN input_key ir ON ir.id=c.input
+             LEFT JOIN parse_state p ON p.input_pk=ir.pk AND p.chain=c.chain"
+        );
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(&sql)?;
+        let selected = inputs.map(serde_json::to_string).transpose()?;
+        let mut rows = match &selected {
+            Some(ids) => statement.query([ids])?,
+            None => statement.query([])?,
+        };
+        while let Some(row) = rows.next()? {
+            token.check()?;
+            let input = row.get(0)?;
+            let stored: u64 = row.get(1)?;
+            let origin: String = row.get(2)?;
+            let state = crate::parse_state::ParseStateRow::planned(row, 3)?;
+            let parser = contracts
+                .iter()
+                .find(|c| c.origin() == origin)
+                .and_then(|contract| match contract {
+                    ParserContract::Expected { version, .. } => Some(version.as_str()),
+                    _ => None,
+                });
+            let name = status(&state, &facts(stored, parser, false)).name();
+            let behind = (name == ChainStatusName::Parsing).then(|| match state.version() {
+                None => MissingKind::FilesNotRead,
+                Some(version) if parser != Some(version) => MissingKind::FilesReadAgain,
+                Some(_) => MissingKind::NewLinesNotRead,
+            });
+            let bytes = if behind == Some(MissingKind::NewLinesNotRead) {
+                stored.saturating_sub(state.parsed_to())
+            } else {
+                stored
+            };
+            found(
+                input,
+                origin,
+                ChainCount {
+                    name,
+                    behind,
+                    bytes,
+                },
+            );
+        }
+        token.check()
+    }
+}
+
+/// One chain as [`Reader::chain_rows`] reads it.
+struct ChainRow {
+    input: String,
+    chain: i64,
+    stored: u64,
+    current: bool,
+    imported: bool,
+    source: StoredSource,
+    observed_at: Option<i64>,
+    state: ChainState,
+}
+
+impl ChainRow {
+    fn into_pending(self, versions: &[(String, String)]) -> Option<PendingChain> {
+        let pending = parse_need(
+            &self.state,
+            &facts(
+                self.stored,
+                parser(versions, &self.source.format),
+                self.imported,
+            ),
+        );
+        (pending != ParseNeed::No).then_some(PendingChain {
+            input: self.input,
+            current: self.current,
+            source: self.source,
+            chain: self.chain,
+            imported: self.imported,
+            stored: self.stored,
+            state: self.state,
+            pending,
+            observed_at: self.observed_at,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

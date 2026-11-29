@@ -1,7 +1,7 @@
 //! The archive directory, its single-writer lock and connection settings.
 
-pub(crate) mod generation;
 pub mod index_build;
+pub(crate) mod index_instance;
 pub(crate) mod metadata;
 pub mod writer;
 pub use metadata::Mode;
@@ -136,7 +136,7 @@ pub struct Archive {
     /// ([`index_build`]).
     pub(crate) index_build: std::sync::Arc<index_build::State>,
     /// The summary worker readers of this root ask, shared like `index_build`.
-    pub(crate) summaries: std::sync::Arc<crate::summary::ask::Asking>,
+    pub(crate) summaries: std::sync::Arc<crate::summary::ask::SummaryWorkerHandle>,
 }
 
 /// Held by the daemon for as long as it runs. Only the holder writes.
@@ -195,15 +195,15 @@ impl Archive {
         self.read_scope.token()
     }
 
-    /// Start a new index generation in synthetic transport tests.
+    /// Start a new index instance in synthetic transport tests.
     /// This changes cursor identity only.
     #[cfg(any(test, feature = "fixture"))]
-    pub fn advance_generation_for_test(&self) -> Result<()> {
+    pub fn advance_index_instance_for_test(&self) -> Result<()> {
         let mut index = open_write(&self.index_db(), cache::SETUP)?;
         index.pragma_update(None, "synchronous", 2)?;
         self.read_scope.begin_reset()?;
         let tx = index.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        generation::rotate(&tx)?;
+        index_instance::rotate(&tx)?;
         tx.commit()?;
         self.read_scope.finish_reset();
         Ok(())

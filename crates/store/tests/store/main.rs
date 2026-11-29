@@ -18,7 +18,7 @@ use polylogue_model::user::{UserRequest, UserWrite};
 use polylogue_store::query::{Options, Program, execute::present};
 use polylogue_store::selection::SelectionError;
 use polylogue_store::user_writes::PreparationContext;
-use polylogue_store::writer::UserSubmission;
+use polylogue_store::writer::CheckedRequest;
 use polylogue_store::{Reader, WriterSender};
 use polylogue_testkit::short;
 use serde_json::Value;
@@ -91,7 +91,7 @@ pub fn session_list(reader: &Reader<'_>, text: &str) -> Vec<String> {
 pub fn submit(writer: &WriterSender, id: &str, write: UserWrite) -> String {
     writer
         .archive()
-        .user(UserSubmission {
+        .user(CheckedRequest {
             request: UserRequest {
                 authorship: Authorship {
                     author: polylogue_model::Author::Operator,

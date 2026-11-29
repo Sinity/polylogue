@@ -19,7 +19,7 @@ pub fn morrow_dir() -> PathBuf {
 
 /// Which of the example's sets an archive holds (`FACTS.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Set {
+pub enum MorrowSet {
     /// Sessions #1–#8: Claude Code, Codex with its state database, the
     /// hook spool, and the ChatGPT, claude.ai and Polylogue exports.
     Main,
@@ -62,12 +62,12 @@ pub struct Morrow {
     pub dir: tempfile::TempDir,
     pub home: PathBuf,
     pub root: PathBuf,
-    pub set: Set,
+    pub set: MorrowSet,
 }
 
 impl Morrow {
     /// The set's files laid out in a fresh home; nothing run yet.
-    pub fn lay_out(set: Set) -> Self {
+    pub fn lay_out(set: MorrowSet) -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let home = dir.path().join("home");
         let root = dir.path().join("archive");
@@ -81,13 +81,13 @@ impl Morrow {
     }
 
     /// The set's files laid out in `home`, where each tool writes them.
-    pub fn lay_out_in(set: Set, home: &Path) {
+    pub fn lay_out_in(set: MorrowSet, home: &Path) {
         let src = morrow_dir();
         let parts: Vec<&(&str, &str)> = match set {
-            Set::Main => MAIN.iter().collect(),
-            Set::Live => LIVE.iter().collect(),
-            Set::Parents => PARENTS.iter().collect(),
-            Set::Annotation => MAIN.iter().chain(ANNOTATION).collect(),
+            MorrowSet::Main => MAIN.iter().collect(),
+            MorrowSet::Live => LIVE.iter().collect(),
+            MorrowSet::Parents => PARENTS.iter().collect(),
+            MorrowSet::Annotation => MAIN.iter().chain(ANNOTATION).collect(),
         };
         for (from, to) in parts {
             copy(&src.join(from), &home.join(to)).expect("lay out the example");
@@ -95,7 +95,7 @@ impl Morrow {
     }
 
     /// The set run, with its exports imported.
-    pub fn build(set: Set) -> Self {
+    pub fn build(set: MorrowSet) -> Self {
         let morrow = Self::lay_out(set);
         let (pass, _) = morrow.run_pass();
         assert!(
@@ -146,7 +146,7 @@ impl Morrow {
 
     /// Imports the set's exports.
     pub fn import_exports(&self, engine: &mut Engine) -> Option<ImportReport> {
-        if !matches!(self.set, Set::Main | Set::Annotation) {
+        if !matches!(self.set, MorrowSet::Main | MorrowSet::Annotation) {
             return None;
         }
         let paths: Vec<PathBuf> = EXPORTS.iter().map(|p| morrow_dir().join(p)).collect();

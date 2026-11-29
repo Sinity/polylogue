@@ -10,7 +10,7 @@ use crate::daemon::Failure;
 pub(crate) use answers::*;
 pub use start::{ModeRefused, Runtime, start};
 pub use state::Daemon;
-pub(crate) use state::{Running, STOP_WAIT};
+pub(crate) use state::{RunningRequest, STOP_WAIT};
 pub(crate) use status::headline;
 
 pub(crate) mod browser;

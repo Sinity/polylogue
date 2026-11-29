@@ -15,7 +15,7 @@
 //! Hermes' snapshot has no shared ID for a plain text message. Only unique,
 //! identical message content in the same order pairs with the state database.
 
-use super::{Kind, Summary, Version, When};
+use super::{Kind, Summary, SummaryTrigger, Version};
 use crate::Result;
 use polylogue_model::Block;
 use rusqlite::{Connection, Transaction, params};
@@ -29,7 +29,7 @@ pub(super) const SUMMARY: Summary = Summary {
             out.duplicates = compute(conn, pk)?;
             Ok(())
         },
-        when: When::WholeSession,
+        when: SummaryTrigger::WholeSession,
     },
 };
 
@@ -197,7 +197,7 @@ struct TextMessage {
     pieces: Vec<(&'static str, i64)>,
 }
 
-struct Reading {
+struct DuplicateCandidate {
     pk: i64,
     id: String,
     text: Option<TextMessage>,
@@ -226,8 +226,8 @@ fn hermes(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
          ORDER BY m.session_order,m.id,b.position",
     )?;
     let mut rows = statement.query(params![session_pk, HERMES_SNAPSHOT, HERMES_DATABASE])?;
-    let mut snapshot = Vec::<Reading>::new();
-    let mut database = Vec::<Reading>::new();
+    let mut snapshot = Vec::<DuplicateCandidate>::new();
+    let mut database = Vec::<DuplicateCandidate>::new();
     while let Some(row) = rows.next()? {
         let pk = row.get(0)?;
         let messages = if row.get::<_, bool>(3)? {
@@ -236,7 +236,7 @@ fn hermes(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
             &mut database
         };
         if messages.last().is_none_or(|message| message.pk != pk) {
-            messages.push(Reading {
+            messages.push(DuplicateCandidate {
                 pk,
                 id: row.get(1)?,
                 text: Some(TextMessage {
@@ -265,8 +265,11 @@ fn hermes(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
         .collect())
 }
 
-fn hermes_pairs(snapshot: &[Reading], database: &[Reading]) -> Vec<(usize, usize)> {
-    fn once(readings: &[Reading]) -> HashMap<&TextMessage, Option<usize>> {
+fn hermes_pairs(
+    snapshot: &[DuplicateCandidate],
+    database: &[DuplicateCandidate],
+) -> Vec<(usize, usize)> {
+    fn once(readings: &[DuplicateCandidate]) -> HashMap<&TextMessage, Option<usize>> {
         let mut seen = HashMap::new();
         for (index, text) in readings
             .iter()

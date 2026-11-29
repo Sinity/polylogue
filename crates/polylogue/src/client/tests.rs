@@ -10,7 +10,7 @@ impl Read for Trickle<'_> {
         Ok(count)
     }
 }
-impl Receive for Trickle<'_> {
+impl DeadlineRead for Trickle<'_> {
     fn wait_until(&mut self, _: Option<Instant>) -> io::Result<()> {
         Ok(())
     }

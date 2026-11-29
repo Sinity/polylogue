@@ -42,8 +42,8 @@ fn entries(session: &str, messages: u32) -> Vec<IndexEntry> {
         .collect()
 }
 
-fn whole(session: &str, entries: &[IndexEntry]) -> Part {
-    Part {
+fn whole(session: &str, entries: &[IndexEntry]) -> CompositionPart {
+    CompositionPart {
         session: SessionId::parse(&format!("test:{session}")).unwrap(),
         start: 0,
         end: entries.len(),
@@ -72,20 +72,26 @@ fn compacted() -> Vec<IndexEntry> {
 fn the_newest_boundary_replaces_everything_before_it() {
     let entries = compacted();
     let parts = [whole("one", &entries)];
-    let last = Place {
+    let last = CompositionPlace {
         part: 0,
         entry: entries.len() - 1,
     };
     let context = context_at(&parts, |_| &entries, last);
     assert!(context.complete);
-    assert_eq!(context.boundary, Some(Place { part: 0, entry: 6 }));
+    assert_eq!(
+        context.boundary,
+        Some(CompositionPlace { part: 0, entry: 6 })
+    );
     // Entries 0..=5 are three messages (header and text each), 6 the boundary,
     // 7 and 8 the summary, 9..=14 the three messages after it.
-    let at = |entry| Place { part: 0, entry };
+    let at = |entry| CompositionPlace { part: 0, entry };
     assert_eq!(context.evicted, [at(0), at(2), at(4)]);
-    assert_eq!(context.members, (7..=14).map(at).collect::<Vec<Place>>());
+    assert_eq!(
+        context.members,
+        (7..=14).map(at).collect::<Vec<CompositionPlace>>()
+    );
     // Before the boundary everything so far is in context.
-    let early = context_at(&parts, |_| &entries, Place { part: 0, entry: 3 });
+    let early = context_at(&parts, |_| &entries, CompositionPlace { part: 0, entry: 3 });
     assert_eq!(early.members.len(), 4);
     assert!(early.evicted.is_empty());
 }
@@ -98,7 +104,7 @@ fn replacement_history_in_the_boundary_makes_the_context_incomplete() {
         context_at(
             &parts,
             |_| entries,
-            Place {
+            CompositionPlace {
                 part: 0,
                 entry: entries.len() - 1,
             },
@@ -135,7 +141,7 @@ fn an_incomplete_newest_boundary_never_falls_back_to_an_older_summary() {
     let context = context_at(
         &parts,
         |_| &entries,
-        Place {
+        CompositionPlace {
             part: 0,
             entry: entries.len() - 1,
         },
@@ -147,7 +153,7 @@ fn an_incomplete_newest_boundary_never_falls_back_to_an_older_summary() {
     );
     assert_eq!(
         context.boundary,
-        Some(Place {
+        Some(CompositionPlace {
             part: 0,
             entry: entries.len() - 3
         })
@@ -155,7 +161,7 @@ fn an_incomplete_newest_boundary_never_falls_back_to_an_older_summary() {
     // The second boundary is entry 15; every message header before it is
     // evicted (the old summary's at 7 included) and only the message after
     // it (entries 16 and 17) remains.
-    let at = |entry| Place { part: 0, entry };
+    let at = |entry| CompositionPlace { part: 0, entry };
     assert_eq!(context.evicted, [0, 2, 4, 7, 9, 11, 13].map(at));
     assert_eq!(context.members, [at(16), at(17)]);
 }
@@ -166,10 +172,10 @@ fn context_at_a_minus_left_plus_entered_is_context_at_b() {
     let parts = [whole("one", &entries)];
     for a in 0..entries.len() {
         for b in a..entries.len() {
-            let earlier = context_at(&parts, |_| &entries, Place { part: 0, entry: a });
-            let later = context_at(&parts, |_| &entries, Place { part: 0, entry: b });
+            let earlier = context_at(&parts, |_| &entries, CompositionPlace { part: 0, entry: a });
+            let later = context_at(&parts, |_| &entries, CompositionPlace { part: 0, entry: b });
             let difference = context_difference(&earlier, &later);
-            let mut rebuilt: Vec<Place> = earlier
+            let mut rebuilt: Vec<CompositionPlace> = earlier
                 .members
                 .iter()
                 .filter(|place| !difference.left.contains(place))
@@ -189,7 +195,7 @@ fn a_key_is_found_in_its_part() {
     let parent = entries("parent", 4);
     let child = entries("child", 2);
     let parts = [
-        Part {
+        CompositionPart {
             inherited: true,
             end: 4,
             ..whole("parent", &parent)
@@ -200,7 +206,7 @@ fn a_key_is_found_in_its_part() {
     let key = EntryKey::header(&MessageId::parse("test:child:m1").unwrap());
     assert_eq!(
         find(&parts, lookup, &key),
-        Some(Place { part: 1, entry: 2 })
+        Some(CompositionPlace { part: 1, entry: 2 })
     );
     let outside = EntryKey::header(&MessageId::parse("test:parent:m3").unwrap());
     assert_eq!(find(&parts, lookup, &outside), None);
@@ -236,7 +242,7 @@ fn a_microcompaction_removes_the_results_it_names_before_it() {
     // A later result with a cleared ID is not removed by an earlier event.
     entries.extend(result(2, "first"));
     let parts = [whole("micro", &entries)];
-    let at = |entry| Place { part: 0, entry };
+    let at = |entry| CompositionPlace { part: 0, entry };
     let context = context_at(&parts, |_| &entries, at(entries.len() - 1));
     assert!(context.complete);
     assert!(context.boundary.is_none());
@@ -274,7 +280,7 @@ fn compaction_keeps_later_messages_in_recorded_order() {
     let context = context_at(
         &parts,
         |_| &source,
-        Place {
+        CompositionPlace {
             part: 0,
             entry: source.len() - 1,
         },
@@ -297,7 +303,7 @@ fn compaction_keeps_later_messages_in_recorded_order() {
         ]
     );
     assert!(context.complete, "{:?}", context.reason);
-    assert_eq!(context.evicted, [Place { part: 0, entry: 2 }]);
+    assert_eq!(context.evicted, [CompositionPlace { part: 0, entry: 2 }]);
 }
 
 #[test]
@@ -320,7 +326,7 @@ fn a_listed_kept_message_does_not_hide_the_kept_range() {
     let context = context_at(
         &parts,
         |_| &source,
-        Place {
+        CompositionPlace {
             part: 0,
             entry: source.len() - 1,
         },
@@ -357,7 +363,7 @@ fn compaction_reports_missing_kept_context() {
     let context = context_at(
         &parts,
         |_| &source,
-        Place {
+        CompositionPlace {
             part: 0,
             entry: source.len() - 1,
         },

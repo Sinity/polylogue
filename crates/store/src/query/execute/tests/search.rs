@@ -125,7 +125,7 @@ fn archive(unrelated: usize, cycle: bool) -> (tempfile::TempDir, Fixture) {
     (dir, fixture)
 }
 
-/// Gathers the planner's statistics, as the daemon's upkeep does.
+/// Gathers the planner's statistics, as the daemon's catch-up does.
 fn analyze(fixture: &Fixture) {
     crate::archive::open_write(&fixture.archive.index_db(), 1024)
         .unwrap()

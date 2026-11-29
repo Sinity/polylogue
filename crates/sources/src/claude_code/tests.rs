@@ -27,7 +27,7 @@ fn jsonl(records: &[Json]) -> Vec<u8> {
 /// writer does for one input: a row at the same offset replaces the earlier
 /// one, and of several versions of one message the earliest in the input is
 /// shown.
-fn final_messages(steps: &[crate::parse::Step]) -> Vec<Message> {
+fn final_messages(steps: &[crate::parse::ParseStep]) -> Vec<Message> {
     let mut rows: BTreeMap<u64, Message> = BTreeMap::new();
     for step in &crate::chain_names::tests::settled(steps) {
         for row in &step.output.messages {
@@ -738,7 +738,7 @@ fn an_event_after_a_reopened_response_follows_the_latest_opened_message() {
         json!({"type":"system","subtype":"informational","uuid":"e1","sessionId":"s1"}),
     ];
     let bytes = jsonl(&records);
-    let after = |steps: Vec<crate::parse::Step>| {
+    let after = |steps: Vec<crate::parse::ParseStep>| {
         crate::chain_names::tests::settled(&steps)
             .iter()
             .flat_map(|step| step.output.events.clone())
@@ -776,7 +776,7 @@ fn a_sessionless_event_follows_the_latest_opened_message_of_any_session() {
         json!({"type":"file-history-snapshot","messageId":"b2","snapshot":{}}),
     ];
     let bytes = jsonl(&records);
-    let after = |steps: Vec<crate::parse::Step>| {
+    let after = |steps: Vec<crate::parse::ParseStep>| {
         crate::chain_names::tests::settled(&steps)
             .iter()
             .flat_map(|step| step.output.events.clone())
@@ -1039,7 +1039,11 @@ fn a_parent_before_the_latest_sidechain_record_starts_a_separate_sidechain() {
     );
 }
 
-fn check_appended(parser: &ClaudeCode, records: &[Json], check: impl Fn(&[crate::parse::Step])) {
+fn check_appended(
+    parser: &ClaudeCode,
+    records: &[Json],
+    check: impl Fn(&[crate::parse::ParseStep]),
+) {
     let bytes = jsonl(records);
     check(&[run(parser, &mut ParserState::default(), &bytes, 0).unwrap()]);
     for cut in bytes

@@ -392,7 +392,7 @@ pub(crate) fn apply_resolving(
             };
             crate::annotations::write_preparing(tx, &[statement], context, &mut resolve_saved)
         }
-        UserWrite::SignalCommit(commit) => crate::signals::write(tx, r, commit, seq),
+        UserWrite::SignalCommit(commit) => crate::notices::write(tx, r, commit, seq),
         UserWrite::Alternate { alternate } => crate::alternates::write(tx, r, alternate, seq),
         UserWrite::Deliver(_) | UserWrite::Delivered(_) => {
             unreachable!("literal deliveries are applied before resolving other writes")

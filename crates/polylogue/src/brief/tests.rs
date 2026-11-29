@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::scope::SharedScopeIndex;
+use crate::daemon::scope::SharedSessionsByDirectory;
 use polylogue_model::JsonExt as _;
 
 /// Decode the exact source quotes without confusing rendering escapes with
@@ -99,7 +99,7 @@ fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
     .unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let ask = Ask::Words {
+    let ask = BriefRequest::Words {
         text: "Quokka!".into(),
         cwd: None,
         for_session: None,
@@ -107,7 +107,7 @@ fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
     };
     let p = brief_of(
         &reader,
-        &SharedScopeIndex::default(),
+        &SharedSessionsByDirectory::default(),
         &ask,
         "d1",
         &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
@@ -166,8 +166,8 @@ fn recall_with_no_exact_hit_says_semantic_search_is_off() {
     let reader = pool.reader().unwrap();
     let brief = brief_of(
         &reader,
-        &SharedScopeIndex::default(),
-        &Ask::Words {
+        &SharedSessionsByDirectory::default(),
+        &BriefRequest::Words {
             text: "wombat".into(),
             cwd: None,
             for_session: None,
@@ -347,7 +347,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
     let (_dir, f) = worked_directory();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let ask = Ask::SessionStart {
+    let ask = BriefRequest::SessionStart {
         cwd: "/home/op/proj".into(),
         session: None,
         source: StartSource::Startup,
@@ -401,9 +401,9 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
 fn a_brief_fits_its_budget_and_names_what_it_left_out() {
     for budget in [200u64, 500, 1_000, 2_000, 8_000] {
         let mut fit = Fitter::new(budget, "Polylogue brief for /x (delivery d)\n".into()).unwrap();
-        let items = |n: usize, width: usize| -> Vec<Item> {
+        let items = |n: usize, width: usize| -> Vec<BriefItem> {
             (0..n)
-                .map(|i| Item {
+                .map(|i| BriefItem {
                     expansion: None,
                     attribution: None,
                     text: format!("- item {i} {}", "x".repeat(width)),
@@ -482,7 +482,7 @@ fn recall_pages_continue_by_cursor() {
     let mut cursor = None;
     let mut first_next = None;
     loop {
-        let ask = Ask::Words {
+        let ask = BriefRequest::Words {
             text: "wombat".into(),
             cwd: None,
             for_session: None,
@@ -490,7 +490,7 @@ fn recall_pages_continue_by_cursor() {
         };
         let p = brief_of(
             &reader,
-            &SharedScopeIndex::default(),
+            &SharedSessionsByDirectory::default(),
             &ask,
             "d",
             &fixture_context(now),
@@ -512,7 +512,7 @@ fn recall_pages_continue_by_cursor() {
     unique.dedup();
     assert_eq!(unique.len(), 45, "no hit repeats across pages");
     // A cursor belongs to its text.
-    let ask = Ask::Words {
+    let ask = BriefRequest::Words {
         text: "other".into(),
         cwd: None,
         for_session: None,
@@ -521,7 +521,7 @@ fn recall_pages_continue_by_cursor() {
     assert!(
         brief_of(
             &reader,
-            &SharedScopeIndex::default(),
+            &SharedSessionsByDirectory::default(),
             &ask,
             "d",
             &fixture_context(now),
@@ -535,12 +535,12 @@ fn recall_pages_continue_by_cursor() {
 /// no ranking identity and no vectors.
 fn brief_of(
     reader: &Reader<'_>,
-    scope: &SharedScopeIndex,
-    ask: &Ask,
+    scope: &SharedSessionsByDirectory,
+    ask: &BriefRequest,
     delivery_id: &str,
     context: &std::sync::Arc<polylogue_reading::operation::Context>,
     budget: command_surface::TokenBudget,
-) -> Result<Prepared, StoreError> {
+) -> Result<PreparedBrief, StoreError> {
     prepare(
         BriefContext {
             reader,
@@ -558,9 +558,9 @@ fn brief_of(
     )
 }
 
-/// The scope index over everything `reader` sees.
-fn scope_of(reader: &Reader<'_>) -> SharedScopeIndex {
-    let scope = SharedScopeIndex::default();
+/// The map of sessions by directory over everything `reader` sees.
+fn scope_of(reader: &Reader<'_>) -> SharedSessionsByDirectory {
+    let scope = SharedSessionsByDirectory::default();
     scope.refresh(reader).unwrap();
     scope
 }
@@ -649,7 +649,7 @@ fn brief_page_reads(sessions: usize, messages: usize) -> Vec<(&'static str, u64)
 fn briefs_at_each_directory(
     sessions: usize,
     messages: usize,
-) -> Vec<(&'static str, u64, crate::brief::Prepared)> {
+) -> Vec<(&'static str, u64, crate::brief::PreparedBrief)> {
     use polylogue_store::fixture::{Fixture, ManySessions};
     let dir = tempfile::tempdir().unwrap();
     let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
@@ -679,7 +679,7 @@ fn briefs_at_each_directory(
             let p = brief_of(
                 &reader,
                 &scope,
-                &Ask::SessionStart {
+                &BriefRequest::SessionStart {
                     cwd: cwd.into(),
                     session: None,
                     source: StartSource::Startup,
@@ -715,7 +715,7 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
         brief_of(
             &reader,
             &scope,
-            &Ask::SessionStart {
+            &BriefRequest::SessionStart {
                 cwd: "/home/op/proj".into(),
                 session: None,
                 source: StartSource::Startup,
@@ -727,7 +727,7 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
         .unwrap()
     });
     assert!(!p.empty, "{}", p.text);
-    // Open Beads come from the scope index and need no read.
+    // Open Beads come from the map of sessions by directory and need no read.
     assert!(
         p.text
             .contains("Bead claims last observed here, with no observed close or release:"),
@@ -831,8 +831,8 @@ fn takeover_prompt_times_match_records() {
     ));
     let prepared = brief_of(
         &reader,
-        &SharedScopeIndex::default(),
-        &Ask::Session {
+        &SharedSessionsByDirectory::default(),
+        &BriefRequest::Session {
             session: SessionId::parse("codex:synthetic-takeover").unwrap(),
             for_session: None,
         },
@@ -882,14 +882,14 @@ fn named_context_default_budgets_and_tight_budgets_fit() {
     let (_dir, f) = worked_directory();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let ask = Ask::SessionStart {
+    let ask = BriefRequest::SessionStart {
         cwd: "/home/op/proj".into(),
         session: None,
         source: StartSource::Resume,
     };
     assert_eq!(ask.default_budget_tokens(), 4000);
     assert_eq!(
-        Ask::Session {
+        BriefRequest::Session {
             session: polylogue_model::SessionId::parse("claude-code:s1").unwrap(),
             for_session: None
         }
@@ -946,7 +946,7 @@ fn numeric_default_and_unlimited_budgets_keep_distinct_meanings() {
         .unwrap();
     let pool = polylogue_store::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let ask = Ask::SessionStart {
+    let ask = BriefRequest::SessionStart {
         cwd: "/work/budget".into(),
         session: None,
         source: StartSource::Resume,
@@ -985,13 +985,13 @@ fn tight_fitting_keeps_later_candidates_and_lossless_bounded_prefixes() {
     fit.section(
         "Notes:",
         vec![
-            Item {
+            BriefItem {
                 expansion: None,
                 attribution: Some("author:operator via:cli".into()),
                 text: first.clone(),
                 refs: vec!["annotation:old@v1".into()],
             },
-            Item {
+            BriefItem {
                 expansion: None,
                 attribution: Some("author:operator via:cli".into()),
                 text: correction.clone(),
@@ -1065,7 +1065,7 @@ fn startup_manual_and_compaction_prompts_fit_whole() {
         let p = brief_of(
             &reader,
             &scope,
-            &Ask::SessionStart {
+            &BriefRequest::SessionStart {
                 cwd: "/home/op/proj".into(),
                 session: Some(polylogue_model::SessionId::parse("claude-code:protected").unwrap()),
                 source,
@@ -1105,7 +1105,7 @@ fn older_observed_claims_remain_visible_without_claiming_external_state() {
     let p = brief_of(
         &reader,
         &scope_of(&reader),
-        &Ask::SessionStart {
+        &BriefRequest::SessionStart {
             cwd: "/home/op/proj".into(),
             session: None,
             source: StartSource::Resume,
@@ -1230,7 +1230,7 @@ fn contrary_note_comes_before_the_claim_under_a_tight_budget() {
 fn omitted_candidates_never_read_their_deferred_bodies() {
     let mut fit = Fitter::new(400, "delivery:selected-bodies\n".into()).unwrap();
     let candidates: Vec<_> = (0..40)
-        .map(|index| Item {
+        .map(|index| BriefItem {
             expansion: Some(Expansion::Annotation(
                 polylogue_model::RevisionReference::exact(
                     format!("family-{index}"),
@@ -1323,7 +1323,7 @@ fn latest_human_correction_is_shown_before_the_older_model_answer() {
     let prepared = brief_of(
         &reader,
         &scope_of(&reader),
-        &Ask::SessionStart {
+        &BriefRequest::SessionStart {
             cwd: "/work/corrected".into(),
             session: None,
             source: StartSource::Resume,
@@ -1519,18 +1519,18 @@ fn unjudged_contrary_bodies_are_counted_without_hiding_the_eligible_claim() {
 
 #[test]
 fn a_morrow_brief_names_an_unloaded_scope_and_an_unrecorded_directory() {
-    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
     let pool = archive.reads();
     let reader = pool.reader().unwrap();
     let context = fixture_context(Timestamp::from_unix_ms(T0).unwrap());
-    let ask = Ask::SessionStart {
+    let ask = BriefRequest::SessionStart {
         cwd: "/an/unrecorded/dir".into(),
         session: None,
         source: StartSource::Startup,
     };
     for (scope, expected) in [
         (
-            SharedScopeIndex::default(),
+            SharedSessionsByDirectory::default(),
             "- live sessions, open Beads, recent sessions: not available (scope index has not loaded); check `polylogue status`",
         ),
         (
@@ -1555,7 +1555,7 @@ fn a_morrow_brief_names_an_unloaded_scope_and_an_unrecorded_directory() {
         assert!(!prepared.empty);
     }
     let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
-    // A brief never waits for the scope index; until the daemon's first
+    // A brief never waits for the map of sessions by directory; until the daemon's first
     // read of it finishes the brief says it has not loaded (checked above),
     // so wait for that read before asking.
     runtime.daemon.scope.read(None, |_| ());

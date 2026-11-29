@@ -114,7 +114,7 @@ Built-in saved queries are data in the code (`crates/model/src/saved_queries.rs`
 | `waiting` | `sessions where waiting:true \| sort by live_since` (a permission request, a question, or a held web-chat turn) |
 | `recent` | `sessions \| sort by last_event_at desc` |
 | `unfinished` | `sessions where repo:here ends_open:true \| sort by last_event_at desc` (an unanswered prompt, an unfinished tool call, an open todo or handoff, a partial outcome) |
-| `notices` | `deliveries where sender:signal \| sort by at desc` |
+| `notices` | `deliveries where sender:notice \| sort by at desc` |
 | `review` | `annotations where NOT author:operator judged:unknown \| sort by at desc` |
 | `questions` | `annotations where kind:question answered:false` |
 | `triage` | `sessions where triage_score > 0 \| sort by triage_score desc` |

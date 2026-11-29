@@ -28,7 +28,7 @@ pub enum Layout {
 
 /// One vector's identity in an addressed store.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Addressed {
+pub struct VectorAddress {
     pub address: [u8; 32],
     /// The provider's model name, as sent in the request.
     pub model: String,
@@ -197,7 +197,7 @@ impl VectorStore {
     }
 
     /// Every vector's identity in an addressed store.
-    pub fn addressed(&self) -> Result<Vec<Addressed>> {
+    pub fn addressed(&self) -> Result<Vec<VectorAddress>> {
         if self.layout != Layout::Addressed {
             return Err(StoreError::stored_data(
                 "a store by message names no addresses",
@@ -241,7 +241,7 @@ impl VectorStore {
             } else {
                 None
             };
-            out.push(Addressed {
+            out.push(VectorAddress {
                 address,
                 model,
                 dims,

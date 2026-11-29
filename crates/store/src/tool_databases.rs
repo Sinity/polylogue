@@ -35,7 +35,7 @@ pub enum DatabaseError {
     Stopped,
 }
 
-impl polylogue_model::Caused for DatabaseError {
+impl polylogue_model::HasCause for DatabaseError {
     fn cause(&self) -> polylogue_model::Cause {
         match self {
             Self::Io(error) => crate::StoreError::io_cause(error),
@@ -100,7 +100,7 @@ pub struct DatabaseReader {
 pub struct ReadReport {
     /// Created only inside the consistent provider read. It records where the
     /// bytes came from, never a resumable database revision or data_version.
-    pub snapshot: Option<crate::capture_read::DatabaseSnapshotToken>,
+    pub snapshot: Option<crate::source_read::DatabaseSnapshotToken>,
     /// Rows written as changed since the last read.
     pub changed: u64,
     pub gone: u64,
@@ -489,7 +489,7 @@ fn read_rows(
         }
     };
     stopped()?;
-    let _busy = crate::timing::start_stage(crate::timing::Stage::Database);
+    let _busy = crate::timing::start_stage(crate::timing::PassStage::Database);
     let sql_err = |e| DatabaseError::Sqlite(db.to_owned(), e);
     let (source, tables) = open_read(db)?;
     let catalog = catalog::Catalog::open(archive, input)?;
@@ -504,7 +504,7 @@ fn read_rows(
         )?;
     }
     let mut done = ReadReport {
-        snapshot: Some(crate::capture_read::DatabaseSnapshotToken {
+        snapshot: Some(crate::source_read::DatabaseSnapshotToken {
             nonce: uuid::Uuid::now_v7().to_string(),
         }),
         ..Default::default()

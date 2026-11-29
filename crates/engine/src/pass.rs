@@ -2,19 +2,19 @@
 //! pending a parse, newest first ([`crate::catch_up`]); and the loop that
 //! runs passes.
 
-use crate::capture_read::PlannedFile;
 use crate::plan::{InputState, Plan, batch, input_key, span, whole};
+use crate::source_read::PlannedFile;
 use crate::*;
 use crossbeam_channel::RecvTimeoutError;
 use polylogue_sources::export::ExportParser;
-use polylogue_store::activity::{self, Doing};
+use polylogue_store::activity::{self, ActivityGuard};
 
 /// The loop has one current phase. Worker and per-root work can report
 /// nested activity without counting the same time twice.
 struct PassProgress {
     phase: &'static str,
     began: Instant,
-    doing: Doing,
+    doing: ActivityGuard,
     /// The pass's record in `status.work` and its running part.
     pass_stage: activity::StageHandle,
     stage: activity::StageHandle,
@@ -484,7 +484,7 @@ impl Engine {
                     self.finish_writer_work(&mut pass, "failed");
                     self.failure_log.pass_ended(
                         &[polylogue_model::Failure::of(&error)],
-                        crate::failure_log::Looked {
+                        crate::failure_log::PassScope {
                             files: &HashSet::new(),
                             walked: false,
                             completed: false,
@@ -499,7 +499,7 @@ impl Engine {
         let planned = std::mem::take(&mut self.planned);
         self.failure_log.pass_ended(
             &total.errors,
-            crate::failure_log::Looked {
+            crate::failure_log::PassScope {
                 files: &planned,
                 walked: total.full_scans > 0,
                 completed: true,
@@ -633,7 +633,7 @@ impl Engine {
         let (found, unreadable) = if !sources {
             (Vec::new(), Vec::new())
         } else if discover {
-            let scan = collect::scan_with_coverage(&self.config);
+            let scan = collect::scan_with_file_counts(&self.config);
             self.last_source_walk = Some(Instant::now());
             // Coverage reports the walk; a refused report is this pass's
             // error and the walk's files are still read.
@@ -642,7 +642,7 @@ impl Engine {
                     .ok_or_else(|| {
                         EngineError::internal("capture observation time is out of range")
                     })?;
-            let coverage = self.writer.coverage(polylogue_model::capture::Coverage {
+            let coverage = self.writer.coverage(polylogue_model::capture::FileWalk {
                 version: 1,
                 machine: self.config.machine.clone(),
                 observed_at,
@@ -676,7 +676,7 @@ impl Engine {
         found.sort_by(|a, b| a.path.cmp(&b.path));
         found.dedup_by(|a, b| a.path == b.path);
         if !discover
-            && !self.catch_up_due()?
+            && !self.catch_up_pending()?
             && !continuing
             && paths.is_empty()
             && !pass.capture_pending
@@ -920,7 +920,7 @@ impl Engine {
     /// Plans for found files; `seen` collects their paths.
     fn plan_found(
         &mut self,
-        found: Vec<collect::Found>,
+        found: Vec<collect::FoundFile>,
         priority: Priority,
         pass: &mut Pass,
         seen: &mut HashSet<PathBuf>,
@@ -993,7 +993,7 @@ impl Engine {
 
     /// Starts tracking a found path its origin recognizes; false when it
     /// does not.
-    fn track(&mut self, f: &collect::Found) -> bool {
+    fn track(&mut self, f: &collect::FoundFile) -> bool {
         if self.inputs.contains_key(&f.path) {
             return true;
         }
@@ -1240,18 +1240,17 @@ impl Engine {
             .source_read_context(
                 path,
                 origin.name,
-                polylogue_store::capture_read::ReadRoute::NativeCapture,
+                polylogue_store::source_read::ReadRoute::NativeCapture,
             )
             .source;
         let snapshot = self.source_snapshot(source)?;
-        let source_uncertain =
-            snapshot.status != polylogue_store::capture_read::SourceStatus::Ready;
+        let source_uncertain = snapshot.status != polylogue_store::source_read::SourceStatus::Ready;
         let obs = self.observation(path, Some(now));
         let st = self.inputs.get_mut(path).expect("tracked input");
         if st.unread == Some(now) {
             return Ok(None);
         }
-        let parsed = has_reading(st.origin);
+        let parsed = has_parse(st.origin);
         let mut change = polylogue_store::blobs::classify(st.facts, Some(now));
         if change == Change::Unchanged && st.stored < now.size {
             // A previous pass stored only part of the file.
@@ -1428,11 +1427,10 @@ impl Engine {
 
     /// Reconcile notifications or a missed-event backstop between stored pages.
     pub(crate) fn source_changes_waiting(&self) -> bool {
-        self.watcher.as_ref().is_some_and(watch::Roots::has_changes)
-            || self.source_reconciliation_due()
+        self.watcher.as_ref().is_some_and(watch::Roots::has_changes) || self.source_walk_pending()
     }
 
-    fn source_reconciliation_due(&self) -> bool {
+    fn source_walk_pending(&self) -> bool {
         self.config.reads_sources
             && self
                 .last_source_walk
@@ -1461,13 +1459,13 @@ impl Engine {
             // Where the parse starts: on from the stored state, or from the
             // first byte replacing the parse whole.
             let from = match c.pending {
-                polylogue_model::chain::Due::Extend { from } => Some(from),
+                polylogue_model::chain::ParseNeed::Extend { from } => Some(from),
                 _ => None,
             };
             let (path, origin) = if stored_source {
                 let source = &c.source;
                 let Some(origin) = polylogue_sources::origin::by_name(&source.format)
-                    .filter(|origin| has_reading(origin))
+                    .filter(|origin| has_parse(origin))
                 else {
                     continue;
                 };
@@ -1516,7 +1514,7 @@ impl Engine {
                 }
                 (path.clone(), st.origin)
             };
-            if !has_reading(origin) {
+            if !has_parse(origin) {
                 continue;
             }
             let tracked = self.config.reads_sources
@@ -1587,7 +1585,7 @@ impl Engine {
         let Some(st) = self.inputs.get(path) else {
             return Ok(None);
         };
-        if st.chain.is_none() || !has_reading(st.origin) || st.stored == 0 || st.unread.is_some() {
+        if st.chain.is_none() || !has_parse(st.origin) || st.stored == 0 || st.unread.is_some() {
             return Ok(None);
         }
         let (input_id, origin, facts) = (st.input_id.clone(), st.origin, st.facts);
@@ -1607,10 +1605,10 @@ impl Engine {
         }
         let imported = latest.imported || origin.route.is_imported();
         // Parse on from the stored state where it can go on from there.
-        let from = match crate::plan::chain_due(origin, stored, &latest) {
-            polylogue_model::chain::Due::Extend { from } => from,
-            polylogue_model::chain::Due::Whole => 0,
-            polylogue_model::chain::Due::No | polylogue_model::chain::Due::Remove => {
+        let from = match crate::plan::chain_parse_need(origin, stored, &latest) {
+            polylogue_model::chain::ParseNeed::Extend { from } => from,
+            polylogue_model::chain::ParseNeed::Whole => 0,
+            polylogue_model::chain::ParseNeed::No | polylogue_model::chain::ParseNeed::Remove => {
                 return Ok(None);
             }
         };
@@ -1681,7 +1679,7 @@ impl Engine {
             if plan.parser_state.is_none()
                 && plan.parse_pos > 0
                 && !plan.storing_only
-                && has_reading(plan.origin)
+                && has_parse(plan.origin)
                 && let Some(chain) = plan.parser_chain
             {
                 let reader = self.reads.reader()?;
@@ -1727,7 +1725,7 @@ impl Engine {
             .reader()?
             .stored_chain(&plan.input.id, chain, length)?;
         plan.source = if decoded {
-            pool::Bytes::Import(Arc::new(Mutex::new(read::Imported::from_chain(
+            pool::Bytes::Import(Arc::new(Mutex::new(read::ImportedBlobReader::from_chain(
                 stored,
                 Arc::clone(&self.blobs),
             ))))
@@ -2120,7 +2118,7 @@ impl Engine {
                         let mut context = self.source_read_context(
                             &plan.path,
                             plan.origin.name,
-                            polylogue_store::capture_read::ReadRoute::NativeCapture,
+                            polylogue_store::source_read::ReadRoute::NativeCapture,
                         );
                         context.facts = plan.facts;
                         plan.source_read = Some(context);
@@ -2282,7 +2280,7 @@ impl Engine {
                         let mut context = self.source_read_context(
                             &job.path,
                             &job.input.format,
-                            polylogue_store::capture_read::ReadRoute::NativeCapture,
+                            polylogue_store::source_read::ReadRoute::NativeCapture,
                         );
                         context.facts = plan.facts;
                         job.source_read = Some(context);
@@ -2314,14 +2312,14 @@ impl Engine {
                 outstanding -= 1;
                 activity::progressed();
                 let d = match d {
-                    pool::Finished::Range(done) => *done,
-                    pool::Finished::Chain(done) => {
+                    pool::FinishedJob::Range(done) => *done,
+                    pool::FinishedJob::Chain(done) => {
                         active_chains.remove(&done.id);
                         pass.bytes_read += done.bytes_read;
                         self.finish_chain(done.plan, done.written, pass);
                         continue;
                     }
-                    pool::Finished::Export(done) => {
+                    pool::FinishedJob::Export(done) => {
                         let pool::ExportDone { mut plan, outcome } = *done;
                         exporting.remove(&plan.path);
                         match outcome {
@@ -2343,7 +2341,7 @@ impl Engine {
                         }
                         continue;
                     }
-                    pool::Finished::Captured(captured) => {
+                    pool::FinishedJob::Captured(captured) => {
                         capturing.remove(&captured.path);
                         let turn = capture_turns.remove(&captured.path);
                         let path = captured.path.clone();
@@ -2428,7 +2426,7 @@ impl Engine {
                         .push(polylogue_model::Failure::new(d.path.display(), e)),
                     None => {}
                 }
-                let parsed = has_reading(plan.origin);
+                let parsed = has_parse(plan.origin);
                 plan.apply(d, parsed);
                 if plan.finished() {
                     self.finish_plan(plan, pass);
@@ -2568,15 +2566,16 @@ impl Engine {
         let Some(st) = self.inputs.get(path) else {
             return Ok(false);
         };
-        if !has_reading(st.origin) || st.stored == 0 {
+        if !has_parse(st.origin) || st.stored == 0 {
             return Ok(false);
         }
         let Some(latest) = self.reads.reader()?.latest_chain(&st.input_id)? else {
             return Ok(false);
         };
         Ok(matches!(
-            crate::plan::chain_due(st.origin, latest.stored, &latest),
-            polylogue_model::chain::Due::Extend { .. } | polylogue_model::chain::Due::Whole
+            crate::plan::chain_parse_need(st.origin, latest.stored, &latest),
+            polylogue_model::chain::ParseNeed::Extend { .. }
+                | polylogue_model::chain::ParseNeed::Whole
         ))
     }
 
@@ -2684,7 +2683,7 @@ impl Engine {
                 return Ok(self.stopped(summary));
             }
             discover |= self.take_watched(&mut changed, &mut watch_errors);
-            discover |= self.source_reconciliation_due();
+            discover |= self.source_walk_pending();
             busy(true);
             let pending;
             self.planned.clear();
@@ -2788,7 +2787,7 @@ impl Engine {
             let planned = std::mem::take(&mut self.planned);
             self.failure_log.pass_ended(
                 &finished.errors,
-                crate::failure_log::Looked {
+                crate::failure_log::PassScope {
                     files: &planned,
                     walked: completed && finished.full_scans > 0,
                     completed,
@@ -2906,7 +2905,7 @@ impl Engine {
             if !pending && summarizing {
                 let wake = self.wake.clone().expect("the running loop's inbox");
                 let commits = self.writer.completion_commits_with_wake(
-                    polylogue_store::completion::Committed::CONTENT,
+                    polylogue_store::completion::CommittedParts::CONTENT,
                     move || {
                         let _ = wake.try_send(LoopMsg::Changed);
                     },
@@ -3005,7 +3004,7 @@ impl Engine {
         changed: &mut std::collections::BTreeSet<PathBuf>,
         errors: &mut Vec<polylogue_model::Failure>,
     ) -> bool {
-        let reconcile = self.source_reconciliation_due();
+        let reconcile = self.source_walk_pending();
         let Some(watcher) = self.watcher.as_mut() else {
             return false;
         };

@@ -42,31 +42,36 @@ pub(crate) fn write_to(
             }
             ExitCode::SUCCESS
         }
-        Err(Written::Refused(error)) => super::fail_with(client.output, json, &error, &[]),
-        Err(Written::Output(message)) => {
+        Err(AttachmentWrite::Refused(error)) => super::fail_with(client.output, json, &error, &[]),
+        Err(AttachmentWrite::Output(message)) => {
             super::fail(client.output, json, Code::AttachmentOutput, &message)
         }
     }
 }
 
-enum Written {
+enum AttachmentWrite {
     /// The daemon refused a range.
     Refused(command_surface::Failure),
     /// The ranges do not make the attachment, or the file could not be written.
     Output(String),
 }
 
-impl From<String> for Written {
+impl From<String> for AttachmentWrite {
     fn from(message: String) -> Self {
         Self::Output(message)
     }
 }
 
 /// One range: the line answer's attachment page, or the refusal.
-fn range(daemon: &crate::client::Address, request: &RunnableRequest) -> Result<BytePage, Written> {
+fn range(
+    daemon: &crate::client::Address,
+    request: &RunnableRequest,
+) -> Result<BytePage, AttachmentWrite> {
     let answer = crate::client::call_ready(daemon, request).map_err(|e| e.to_string())?;
     let value: &Value = match &answer.outcome {
-        command_surface::Outcome::Error(error) => return Err(Written::Refused(error.clone())),
+        command_surface::Outcome::Error(error) => {
+            return Err(AttachmentWrite::Refused(error.clone()));
+        }
         _ => answer.value().expect("a non-error answer has a value"),
     };
     let line: LineAnswer = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
@@ -78,7 +83,7 @@ fn range(daemon: &crate::client::Address, request: &RunnableRequest) -> Result<B
             reply: StepAnswer::Attachment(page),
             ..
         }) => Ok(*page),
-        Some(StepOutcome::Failed { error }) => Err(Written::Refused(error)),
+        Some(StepOutcome::Failed { error }) => Err(AttachmentWrite::Refused(error)),
         _ => Err("the line returned no attachment".to_owned().into()),
     }
 }
@@ -87,7 +92,7 @@ fn write(
     client: &crate::config::Client,
     request: &RunnableRequest,
     path: &Path,
-) -> Result<std::path::PathBuf, Written> {
+) -> Result<std::path::PathBuf, AttachmentWrite> {
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
     let mut temporary = super::staged_file::StagedFile::new(path).map_err(|e| e.to_string())?;
     let mut request = request.clone();

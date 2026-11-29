@@ -5,7 +5,7 @@
 //! physical sessions a condition and its negation list every session once.
 
 use crate::session_list;
-use polylogue_testkit::{ClaudeHome, Morrow, Set};
+use polylogue_testkit::{ClaudeHome, Morrow, MorrowSet};
 use serde_json::json;
 
 /// Morrow's agent sessions all work in `/home/op/morrow`; the two web
@@ -14,7 +14,7 @@ use serde_json::json;
 /// and the chats #8 (10-07) and #7 (10-04).
 #[test]
 fn morrow_splits_into_its_directory_and_the_chats_without_one() {
-    let morrow = Morrow::build(Set::Main);
+    let morrow = Morrow::build(MorrowSet::Main);
     let pool = morrow.reads();
     let reader = pool.reader().unwrap();
     let agents = ["#6", "#5", "#4", "#2", "#3", "#1"];

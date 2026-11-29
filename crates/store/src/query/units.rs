@@ -1065,7 +1065,7 @@ static QUERIES: UnitSpec = UnitSpec {
         (
             "watched",
             T(
-                "EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.state='current' WHERE w.kind='signal' AND w.key={r}.name)",
+                "EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.state='current' WHERE w.kind='notice_rule' AND w.key={r}.name)",
             ),
             Bool,
         ),

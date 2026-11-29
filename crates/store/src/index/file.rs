@@ -1,13 +1,13 @@
 //! The installed index (`index/index.db`) and what it means
 //! (docs/architecture.md, Durability: the index file). The archive's open
-//! derives it from disk with [`IndexFiles::inspect`]; a process that opens
-//! the archive without holding it uses [`IndexFiles::read_paths`].
+//! derives it from disk with [`IndexState::inspect`]; a process that opens
+//! the archive without holding it uses [`IndexState::read_paths`].
 //!
 //! An index belongs to one archive: its meta holds the archive's identity
 //! (`archive_id`, from `archive.json`) and the commits of `inputs.db` and
 //! `authored.db` it has taken in (`inputs_commit`, `authored_commit`). An
 //! index of another archive, or one ahead of the archive files beside it, is
-//! never read: it is [`Installed::Unusable`], and the holder's open replaces
+//! never read: it is [`InstalledIndex::Unusable`], and the holder's open replaces
 //! it with an empty index that catch-up fills, newest first. Why an index
 //! started empty is kept in its meta (`index_start`) for `status`.
 //!
@@ -102,7 +102,7 @@ impl IndexStart {
 /// The index at `index/index.db`, as this build reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum Installed {
+pub enum InstalledIndex {
     /// No index file.
     None,
     /// An index of this archive that this build reads, at the commits it
@@ -116,7 +116,7 @@ pub enum Installed {
     Unusable { why: IndexStart },
 }
 
-impl Installed {
+impl InstalledIndex {
     pub(crate) fn is_current(&self) -> bool {
         matches!(self, Self::Current { .. })
     }
@@ -124,20 +124,20 @@ impl Installed {
 
 /// The installed index and what it means: what `status` shows of the index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct IndexFiles {
-    pub installed: Installed,
+pub struct IndexState {
+    pub installed: InstalledIndex,
 }
 
 /// What the holder's open found of the installed index.
 pub(crate) struct Inspected {
-    pub(crate) files: IndexFiles,
+    pub(crate) files: IndexState,
     /// The reader that inspected it, kept until the writer has opened.
     pub(crate) connection: Option<Connection>,
     /// Its full-text files are missing or belong to another set.
     pub(crate) search_files_invalid: bool,
 }
 
-impl IndexFiles {
+impl IndexState {
     /// Inspects the installed file and keeps its SQLite log open while
     /// the writer opens its own connection. Full-text files that are
     /// missing or belong to another set leave the index current: the
@@ -203,9 +203,9 @@ impl IndexFiles {
     /// Why no index can be read, if none can.
     pub fn reason(&self) -> Option<IndexStart> {
         match &self.installed {
-            Installed::None => Some(IndexStart::NoIndex),
-            Installed::Unusable { why } => Some(why.clone()),
-            Installed::Current { .. } => None,
+            InstalledIndex::None => Some(IndexStart::NoIndex),
+            InstalledIndex::Unusable { why } => Some(why.clone()),
+            InstalledIndex::Current { .. } => None,
         }
     }
 }
@@ -249,9 +249,9 @@ pub(crate) fn invalid_index_data(error: &StoreError) -> bool {
     }
 }
 
-/// The index generation stored in the main database.
+/// The index instance stored in the main database.
 #[cfg(test)]
-pub(crate) fn index_generation(index: &Connection) -> Result<String> {
+pub(crate) fn read_index_instance(index: &Connection) -> Result<String> {
     crate::meta_get(index, "index_instance")?
         .filter(|generation| !generation.is_empty())
         .ok_or_else(|| StoreError::stored_data("the index names no generation"))
@@ -294,7 +294,7 @@ pub(crate) fn record_start(
 pub(crate) fn installed(
     index: &Path,
     archive: Option<(&ArchiveId, Position)>,
-) -> Result<Installed> {
+) -> Result<InstalledIndex> {
     installed_in(open_installed(index)?.as_ref(), archive)
 }
 
@@ -319,42 +319,42 @@ fn open_installed(path: &Path) -> Result<Option<Connection>> {
 fn installed_in(
     index: Option<&Connection>,
     archive: Option<(&ArchiveId, Position)>,
-) -> Result<Installed> {
+) -> Result<InstalledIndex> {
     let Some(conn) = index else {
-        return Ok(Installed::None);
+        return Ok(InstalledIndex::None);
     };
     // An empty file: an index whose creation did not commit.
     if !conn.exists(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='meta')",
         [],
     )? {
-        return Ok(Installed::None);
+        return Ok(InstalledIndex::None);
     }
     let Some((archive, position)) = archive else {
-        return Ok(Installed::Unusable {
+        return Ok(InstalledIndex::Unusable {
             why: IndexStart::OtherArchive,
         });
     };
     let Some(built_from) = crate::meta_get(conn, ARCHIVE_ID)? else {
-        return Ok(Installed::Unusable {
+        return Ok(InstalledIndex::Unusable {
             why: IndexStart::OtherArchive,
         });
     };
     if built_from != archive.0 {
-        return Ok(Installed::Unusable {
+        return Ok(InstalledIndex::Unusable {
             why: IndexStart::OtherArchive,
         });
     }
     let taken_in = index_position(conn)?;
     if taken_in.inputs > position.inputs || taken_in.authored > position.authored {
-        return Ok(Installed::Unusable {
+        return Ok(InstalledIndex::Unusable {
             why: IndexStart::AheadOfArchive {
                 index: taken_in,
                 archive: position,
             },
         });
     }
-    Ok(Installed::Current {
+    Ok(InstalledIndex::Current {
         archive: archive.clone(),
         position: taken_in,
     })

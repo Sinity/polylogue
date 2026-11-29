@@ -2,8 +2,8 @@
 //! is the directory's brief, one session is that session's brief (to take
 //! it over), three or more named sessions are an index of them, and search
 //! words are what is already known about them.
-use super::{Given, RowRule, Selection, StepDone, Verb};
-use crate::brief::{Ask, BriefReply};
+use super::{LineSubject, RowRule, Selection, StepDone, Verb};
+use crate::brief::{BriefReply, BriefRequest};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
@@ -61,7 +61,7 @@ impl Verb for Brief {
             }
             Form::Sessions(sessions) => prepare_context(
                 &call,
-                Ask::Sessions {
+                BriefRequest::Sessions {
                     sessions,
                     for_session,
                 },
@@ -108,7 +108,7 @@ fn directory(
     let cwd = call.directory(step.cwd.as_deref())?;
     prepare_context(
         call,
-        Ask::SessionStart {
+        BriefRequest::SessionStart {
             cwd,
             session: for_session,
             source: step.source,
@@ -124,7 +124,7 @@ fn session(
 ) -> Result<Answer<BriefReply>, Failure> {
     prepare_context(
         call,
-        Ask::Session {
+        BriefRequest::Session {
             session,
             for_session,
         },
@@ -141,7 +141,7 @@ fn words(
     call.runs_query(&text);
     prepare_context(
         call,
-        Ask::Words {
+        BriefRequest::Words {
             text,
             cwd: call.directory(cwd.as_deref()).ok(),
             for_session,
@@ -165,9 +165,9 @@ enum Form {
 
 fn form(selection: &Selection) -> Form {
     match &selection.given {
-        Given::None => Form::Directory,
-        Given::Reference(Reference::Session(session)) => Form::Session(session.clone()),
-        Given::Query(text) => {
+        LineSubject::None => Form::Directory,
+        LineSubject::Reference(Reference::Session(session)) => Form::Session(session.clone()),
+        LineSubject::Query(text) => {
             let text = text.trim();
             if matches!(text, "latest" | "self" | "last")
                 || polylogue_query::defaults::id_shaped(text)
@@ -179,7 +179,7 @@ fn form(selection: &Selection) -> Form {
                 Form::Other
             }
         }
-        Given::References(references) if references.len() >= 3 => references
+        LineSubject::References(references) if references.len() >= 3 => references
             .iter()
             .map(|reference| match reference {
                 Reference::Session(session) => Some(session.clone()),
@@ -187,7 +187,7 @@ fn form(selection: &Selection) -> Form {
             })
             .collect::<Option<Vec<_>>>()
             .map_or(Form::Other, Form::Sessions),
-        Given::Reference(_) | Given::References(_) => Form::Other,
+        LineSubject::Reference(_) | LineSubject::References(_) => Form::Other,
     }
 }
 

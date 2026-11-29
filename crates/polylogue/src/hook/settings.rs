@@ -257,7 +257,7 @@ pub(super) fn edit(
     let Kind::Object(events) = &hooks.kind else {
         return Err(invalid("hooks", "an object"));
     };
-    let is_ours = |hook: &spans::Spanned| {
+    let is_ours = |hook: &spans::SpannedValue| {
         serde_json::from_str::<Value>(&text[hook.start..hook.end]).is_ok_and(|hook| ours(&hook))
     };
     let mut removed_events = vec![false; events.len()];

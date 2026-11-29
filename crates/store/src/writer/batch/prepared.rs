@@ -398,13 +398,7 @@ impl ParsePart {
                 if let Some(identity) = self.output.imported_events.get(&index) {
                     return Ok(identity.id.clone());
                 }
-                super::super::readings::event_id(
-                    input,
-                    chain,
-                    event,
-                    &packed.content_id,
-                    occurrence,
-                )
+                super::super::parses::event_id(input, chain, event, &packed.content_id, occurrence)
             })
             .collect()
     }

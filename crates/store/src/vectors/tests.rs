@@ -1037,7 +1037,7 @@ fn the_writer_raises_a_key_revision_once_per_changed_row() {
             embedded_at: 10,
         }])
         .unwrap();
-    assert_eq!(restored, [Restored::Stored]);
+    assert_eq!(restored, [VectorRestoreOutcome::Stored]);
     assert_eq!(v.revision(key).unwrap(), 4);
     assert_eq!(v.revision(other).unwrap(), 0);
 }

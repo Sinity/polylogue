@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 #[derive(
     Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
-pub(crate) struct Facts {
+pub(crate) struct AttributionFacts {
     pub repo: Option<String>,
     pub objectives: Vec<Objective>,
     pub git_identity: Option<GitIdentity>,
@@ -46,7 +46,7 @@ fn observed<T: DeserializeOwned>(
 /// Accumulates only explicitly structured facts, paired with the record carrying them.
 #[derive(Default)]
 pub(crate) struct SessionAttribution {
-    out: Facts,
+    out: AttributionFacts,
     repositories: BTreeSet<String>,
     git: Vec<GitIdentity>,
     terminals: Vec<TerminalIdentity>,
@@ -142,7 +142,7 @@ impl SessionAttribution {
         );
     }
 
-    pub fn finish(mut self) -> Facts {
+    pub fn finish(mut self) -> AttributionFacts {
         let Self {
             ref mut out,
             repositories,

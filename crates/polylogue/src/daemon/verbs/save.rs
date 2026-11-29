@@ -20,7 +20,7 @@ impl Verb for Save {
             .query_text()
             .ok_or_else(|| Failure::bad_request("save needs rows"))?;
         let mut question = selection.query.clone().unwrap_or_else(|| rows.clone());
-        if let (Some(name), Some(retained), super::Given::Query(selected)) =
+        if let (Some(name), Some(retained), super::LineSubject::Query(selected)) =
             (&step.name, selection.retained.as_deref(), &selection.given)
             && (selected == name || selected.strip_prefix("query:") == Some(name.as_str()))
             && let Some(definition) = retained
@@ -139,7 +139,7 @@ fn check(step: &SaveStep, selection: &Selection) -> Result<(), Failure> {
     }
     if step.watch
         && let Some(hold) = &step.hold
-        && crate::signals::duration(hold).is_none()
+        && crate::notices::duration(hold).is_none()
     {
         return Err(Failure::invalid(format!(
             "--hold {hold:?} is not a duration such as 20m"

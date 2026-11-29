@@ -20,7 +20,7 @@ mod tests;
 /// Something done to an existing session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Act {
+pub enum SessionAct {
     /// An addressed message; `live` refuses rather than resuming a session
     /// that is not running.
     Send { live: bool },
@@ -245,7 +245,7 @@ fn refuse<T>(reason: &'static str, detail: String) -> Result<T, Refusal> {
 
 /// The channel `act` takes to a session in `state` whose harness `probe`
 /// describes; preference: protocol, hook, resume.
-pub fn channel(act: Act, state: LiveState, probe: &Probe) -> Result<Channel, Refusal> {
+pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Channel, Refusal> {
     let harness = &probe.harness;
     let running_channel = |what: &str| {
         if probe.hosted {
@@ -260,7 +260,7 @@ pub fn channel(act: Act, state: LiveState, probe: &Probe) -> Result<Channel, Ref
         }
     };
     match act {
-        Act::Send { live } => {
+        SessionAct::Send { live } => {
             if state.running() {
                 running_channel("a message")
             } else if live {
@@ -277,7 +277,7 @@ pub fn channel(act: Act, state: LiveState, probe: &Probe) -> Result<Channel, Ref
                 refuse("unsupported", format!("{harness} has no headless resume"))
             }
         }
-        Act::Notice => {
+        SessionAct::Notice => {
             if state.running() {
                 running_channel("a notice")
             } else {
@@ -290,7 +290,7 @@ pub fn channel(act: Act, state: LiveState, probe: &Probe) -> Result<Channel, Ref
                 )
             }
         }
-        Act::Answer => {
+        SessionAct::Answer => {
             if !state.running() {
                 refuse(
                     "session_not_live",
@@ -312,7 +312,7 @@ pub fn channel(act: Act, state: LiveState, probe: &Probe) -> Result<Channel, Ref
                 )
             }
         }
-        Act::Interrupt => {
+        SessionAct::Interrupt => {
             if !state.running() {
                 refuse(
                     "session_not_live",
@@ -327,7 +327,7 @@ pub fn channel(act: Act, state: LiveState, probe: &Probe) -> Result<Channel, Ref
                 )
             }
         }
-        Act::Resume => {
+        SessionAct::Resume => {
             if state.running() {
                 refuse(
                     "session_running",

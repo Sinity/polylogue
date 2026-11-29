@@ -2,7 +2,7 @@
 use super::*;
 use crate::annotations::{SavedInput, SavedResolver, WriteContext, single_named_current};
 use polylogue_model::Reason;
-use polylogue_model::saved_queries::KeptSummary;
+use polylogue_model::saved_queries::SavedResultSummary;
 use polylogue_model::user::{SaveReport, SavedPart, WatchPart};
 use polylogue_model::{
     Reference, RevisionReference,
@@ -106,7 +106,7 @@ pub(super) fn apply(
     {
         return Err(Reason::WatchDuration { text: hold.clone() }.into());
     }
-    let rows = crate::selection::decode_kept_body(&request.id, &save.rows_json)?
+    let rows = crate::selection::decode_saved_result_body(&request.id, &save.rows_json)?
         .rows
         .len() as u64;
     let mut statements = Vec::new();
@@ -253,9 +253,9 @@ pub(super) fn apply(
             part.new_rule = !parts[index].repeat;
         }
     }
-    crate::authored_records::insert_kept(
+    crate::authored_records::insert_saved_result(
         conn,
-        &polylogue_model::authored::KeptResult {
+        &polylogue_model::authored::SavedResult {
             id: request.id.clone(),
             name: save.name.clone(),
             query: save.query.clone(),
@@ -268,7 +268,7 @@ pub(super) fn apply(
     Ok(SaveReport {
         request: request.id.clone(),
         saved: saved_part,
-        saved_rows: KeptSummary {
+        saved_rows: SavedResultSummary {
             result: polylogue_model::Reference::Result {
                 id: request.id.clone(),
                 row: None,

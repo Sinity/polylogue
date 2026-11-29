@@ -9,11 +9,11 @@ use crate::query::time::{self, Milliseconds, Time};
 use crate::query::units::{self, Index, Search, Via};
 use combine::join;
 use polylogue_query::QueryError;
-use polylogue_query::bound::Bound;
+use polylogue_query::bound::QueryBinding;
 pub use polylogue_query::search::SnippetTerms;
 use polylogue_query::selection::{FieldSelection, Order, Selection, contains_order};
 pub use polylogue_query::{
-    ColKind, Column, ColumnReference, Definition, Kept, Options, SavedQuery, Shape,
+    ColKind, Column, ColumnReference, Definition, Options, SavedQuery, SavedResultSource, Shape,
 };
 use serde::Serialize;
 
@@ -30,7 +30,10 @@ macro_rules! merge_recorded {
         join(&mut into.notes, &mut from.notes);
         join(&mut into.incomplete, &mut from.incomplete);
         join(&mut into.id_checks, &mut from.id_checks);
-        join(&mut into.change_generations, &mut from.change_generations);
+        join(
+            &mut into.index_instance_changes,
+            &mut from.index_instance_changes,
+        );
         join(&mut into.annotation_cutoffs, &mut from.annotation_cutoffs);
         join(&mut into.definitions, &mut from.definitions);
     }};
@@ -50,7 +53,7 @@ mod stages;
 mod statements;
 use conditions::unknown_field;
 use polylogue_query::filter::{bind_unit, value_text};
-use ranking::{Cx, Ranking, Reading};
+use ranking::{LoweringContext, Ranking, RowPurpose};
 pub use statements::{
     DerivedRows, KeyedRows, PageColumns, RecentSearch, ScopedSearch, Statements, TextSearch,
     page_of,
@@ -85,7 +88,7 @@ pub struct IdCheck {
 
 /// Rows attached to each result row (`with messages(id, role)[last:1]`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Attach {
+pub struct AttachedRowsPlan {
     pub name: String,
     /// The child rows of a page's parents, whose `_pk`s bind as one JSON
     /// array to the parameter after `params`: each row's parent key as
@@ -109,7 +112,7 @@ pub struct WhyClause {
 /// text the caller computes and supplies while the query runs
 /// (`pl_similarity`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Near {
+pub struct SemanticMatch {
     pub text: String,
     /// Every semantic selection also has a text relevance ranking.
     pub text_ranked: bool,
@@ -152,9 +155,9 @@ pub struct Program {
     pub snippet_terms: Vec<SnippetTerms>,
     pub id_checks: Vec<IdCheck>,
     /// Required change-feed generations, validated before any result stages.
-    pub change_generations: Vec<String>,
+    pub index_instance_changes: Vec<String>,
     pub annotation_cutoffs: Vec<i64>,
-    pub attach: Vec<Attach>,
+    pub attach: Vec<AttachedRowsPlan>,
     pub notes: Vec<String>,
     /// Parts that could not run; the outcome is then `incomplete`.
     pub incomplete: Vec<String>,
@@ -167,7 +170,7 @@ pub struct Program {
     pub why_defaults: Vec<WhyClause>,
     pub page_size: u64,
     /// `similar:`: the text to embed and rank by.
-    pub near: Option<Near>,
+    pub near: Option<SemanticMatch>,
     /// The answer rows have their own semantic similarities to count.
     pub counts_near: bool,
     /// Saved-query revisions and result-name IDs resolved for this execution.
@@ -357,7 +360,7 @@ pub fn lower(plan: &polylogue_query::plan::Plan, opts: &Options) -> Result<Progr
 /// already bound it with `opts`.
 pub fn lower_bound(
     plan: &polylogue_query::plan::Plan,
-    bound: Option<&Bound>,
+    bound: Option<&QueryBinding>,
     opts: &Options,
 ) -> Result<Program, QueryError> {
     let mut captured = opts.clone();
@@ -387,7 +390,7 @@ pub fn lower_bound(
         }
     };
     let compiler = Compiler::new(plan.expanded_text(), opts);
-    let mut program = compiler.program(bound, Reading::answer())?;
+    let mut program = compiler.program(bound, RowPurpose::answer())?;
     let mut used: Vec<Definition> = plan
         .definitions()
         .iter()
@@ -464,21 +467,21 @@ pub(crate) struct Compiler<'a> {
     incomplete: Vec<String>,
     snippet_terms: Vec<SnippetTerms>,
     id_checks: Vec<IdCheck>,
-    change_generations: Vec<String>,
+    index_instance_changes: Vec<String>,
     annotation_cutoffs: Vec<i64>,
     /// Fields shown beside each row because a condition or sort named them.
     shown: Vec<RowColumn>,
     aliases: usize,
     /// The `similar:` text a statement of this query scores against,
     /// which execution embeds before reading.
-    similar_text: Option<Near>,
+    similar_text: Option<SemanticMatch>,
     definitions: Vec<Definition>,
     /// Top-level `since:`/`until:` bounds on the sessions, for measures.
     session_window: (Option<i64>, Option<i64>),
     /// The programs of the `in (…)` queries this compiler lowered, by the
     /// bound query, so a query a filter and its `--why` clause share is
     /// lowered once.
-    lowered_queries: std::collections::HashMap<*const Bound, Program>,
+    lowered_queries: std::collections::HashMap<*const QueryBinding, Program>,
     /// The last relation slot or step number given out, shared by every
     /// compiler of one query, so no two slots or steps share a name.
     slots: std::rc::Rc<std::cell::Cell<usize>>,
@@ -496,7 +499,7 @@ impl<'a> Compiler<'a> {
             snippet_terms: vec![],
             resolved_times: Default::default(),
             id_checks: vec![],
-            change_generations: vec![],
+            index_instance_changes: vec![],
             annotation_cutoffs: vec![],
             shown: vec![],
             aliases: 0,
@@ -555,18 +558,22 @@ impl<'a> Compiler<'a> {
         Aliases::suffixed(self.aliases)
     }
 
-    fn program(self, bound: &Bound, reading: Reading) -> Result<Program, QueryError> {
+    fn program(self, bound: &QueryBinding, reading: RowPurpose) -> Result<Program, QueryError> {
         if matches!(bound.query.source, Source::Result { .. }) {
-            self.kept_program(bound)
+            self.saved_result_program(bound)
         } else {
             self.program_with(bound, None, reading)
         }
     }
 
     /// The stages of `bound` over stored rows, its source ignored.
-    fn program_over(mut self, bound: &Bound, mut program: Program) -> Result<Program, QueryError> {
+    fn program_over(
+        mut self,
+        bound: &QueryBinding,
+        mut program: Program,
+    ) -> Result<Program, QueryError> {
         self.params = std::mem::take(&mut program.params);
-        let stages = polylogue_query::stages::stages(&bound.query.transforms, 0)?;
+        let stages = polylogue_query::transform_spans::stages(&bound.query.transforms, 0)?;
         self.finish_relations(bound, &stages, relations::Relation::new(program), None)
     }
 }

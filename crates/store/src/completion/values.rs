@@ -1,6 +1,6 @@
 //! What completion offers from the archive, read on demand by the daemon:
 //! the values of completable fields with their counts, sessions by ID
-//! prefix or title, kept results, and saved query and setting names.
+//! prefix or title, saved results, and saved query and setting names.
 use crate::{Reader, Result};
 use rusqlite::params;
 
@@ -27,9 +27,9 @@ pub struct Session {
     pub last_activity: Option<i64>,
 }
 
-/// A kept result as completion names it.
+/// A saved result as completion names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeptName {
+pub struct SavedResultName {
     pub id: String,
     pub name: Option<String>,
     pub unit: Option<String>,
@@ -162,7 +162,7 @@ impl Reader<'_> {
     }
 
     /// Kept results whose name or ID starts with `prefix`, by name.
-    pub fn completion_kept(&self, prefix: &str) -> Result<Vec<KeptName>> {
+    pub fn completion_saved_results(&self, prefix: &str) -> Result<Vec<SavedResultName>> {
         let conn = self.conn()?;
         let mut statement = conn.prepare(
             "SELECT k.id, k.name, k.unit, k.row_count
@@ -174,7 +174,7 @@ impl Reader<'_> {
         let mut kept = Vec::new();
         while let Some(row) = rows.next()? {
             self.check()?;
-            kept.push(KeptName {
+            kept.push(SavedResultName {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 unit: row.get(2)?,

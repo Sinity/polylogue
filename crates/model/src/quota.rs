@@ -36,7 +36,7 @@ pub struct QuotaWindow {
 /// The subscription quota a tool reported with a response, read from its
 /// own wire format by the origin's parser.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct QuotaReading {
+pub struct QuotaSample {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
     /// Prepaid credits left, as the tool wrote the number.

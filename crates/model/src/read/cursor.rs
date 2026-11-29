@@ -344,7 +344,7 @@ pub struct CursorSeal {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Sealed<C> {
+struct SealedCursorBody<C> {
     index_instance: String,
     cursor: C,
 }
@@ -354,7 +354,7 @@ impl CursorSeal {
     /// its keyed digest. `domain` names the kind of cursor, so a cursor of
     /// one kind never opens as another.
     pub fn seal(&self, domain: &[u8], cursor: &impl Serialize) -> String {
-        let payload = serde_json::to_vec(&Sealed {
+        let payload = serde_json::to_vec(&SealedCursorBody {
             index_instance: self.index_instance.clone(),
             cursor,
         })
@@ -377,15 +377,16 @@ impl CursorSeal {
         let payload = unhex(payload).ok_or(CursorError::Invalid)?;
         let mac = blake3::Hash::from_hex(mac).map_err(|_| CursorError::Invalid)?;
         if self.digest(domain, &payload) != mac {
-            let index_instance = serde_json::from_slice::<Sealed<serde::de::IgnoredAny>>(&payload)
-                .map(|sealed| sealed.index_instance);
+            let index_instance =
+                serde_json::from_slice::<SealedCursorBody<serde::de::IgnoredAny>>(&payload)
+                    .map(|sealed| sealed.index_instance);
             return Err(match index_instance {
                 Ok(index_instance) if index_instance != self.index_instance => CursorError::Stale,
                 _ => CursorError::Invalid,
             });
         }
-        let sealed =
-            serde_json::from_slice::<Sealed<C>>(&payload).map_err(|_| CursorError::Invalid)?;
+        let sealed = serde_json::from_slice::<SealedCursorBody<C>>(&payload)
+            .map_err(|_| CursorError::Invalid)?;
         // The key can outlive an index instance; the index instance it names decides.
         if sealed.index_instance != self.index_instance {
             return Err(CursorError::Stale);

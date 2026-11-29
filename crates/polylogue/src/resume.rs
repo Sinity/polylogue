@@ -91,9 +91,9 @@ pub fn resumable(
     use crate::daemon::query::annotations;
     use polylogue_model::{Reference, annotation::AnnotationKind};
     let text = "query:unfinished | where kind:main | fields id, kind, title, started, last_active as last_activity, messages, cwd";
-    let ask = crate::daemon::query::Ask {
+    let ask = crate::daemon::query::QueryRequest {
         page_size: Some(limit),
-        ..crate::daemon::query::Ask::new(text, std::sync::Arc::clone(context))
+        ..crate::daemon::query::QueryRequest::new(text, std::sync::Arc::clone(context))
     };
     let mut options = crate::daemon::query::options(reader, &ask, 0)?;
     if context.working_directory() != Some(cwd) {

@@ -7,14 +7,14 @@ use polylogue_model::Reason;
 use polylogue_store::StoreError;
 use polylogue_store::measure::{Selection, survival, time};
 use polylogue_store::query::execute::QueryPopulation;
-use polylogue_testkit::{Morrow, Set};
+use polylogue_testkit::{Morrow, MorrowSet};
 
 /// 2026-10-02 00:00 UTC, inside the week Morrow covers.
 const OCTOBER_2: i64 = 1_790_899_200_000;
 
 #[test]
 fn per_session_measures_refuse_since_until_and_undated_scopes() {
-    let morrow = Morrow::build(Set::Main);
+    let morrow = Morrow::build(MorrowSet::Main);
     let pool = morrow.reads();
     let reader = pool.reader().unwrap();
     let every = program(&reader, "kind:*", &[]).unwrap();

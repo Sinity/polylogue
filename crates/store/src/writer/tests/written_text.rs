@@ -132,7 +132,7 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
             assert_eq!(decoded, call(Some("written needle Łódź")));
             let original = message(Some("written needle Łódź"));
             let version = original.content_hash().unwrap();
-            let (kept, block_selection) = crate::writer::readings::read_version(
+            let (kept, block_selection) = crate::writer::parses::read_version(
                 r.conn().unwrap(),
                 &[original.id.to_string()],
                 &version.0,
@@ -151,7 +151,7 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
                         index: crate::search::SnippetIndex::Output,
                         terms: &terms,
                     }],
-                    &[crate::search::Within::Message(
+                    &[crate::search::HitScope::Message(
                         block[0]["message_pk"].as_i64().unwrap(),
                     )],
                 )

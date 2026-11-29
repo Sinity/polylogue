@@ -233,7 +233,7 @@ pub struct Batch {
     pub release: InFlight,
     /// The receiver's record of the capture read that produced the body; not
     /// parsed payload data.
-    pub capture_read: Option<crate::capture_read::CaptureRead>,
+    pub capture_read: Option<crate::source_read::SourceRead>,
 }
 
 /// A callback that runs once, when the value holding it is dropped. The

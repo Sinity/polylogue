@@ -9,7 +9,7 @@
 //! Which code calls count depends on whether the session holds a call run
 //! by a script, so the fold keeps both calculations and chooses at the end.
 use super::Output;
-use super::fold::{CallRow, Context, Flow, Fold, MessageRow, SessionRow};
+use super::ordered::{CallRow, Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use crate::measure::time::{Message, OrderKey, Prefix, TimeRow, Tool, UntimedRows, tool_time_key};
 use polylogue_model::derived::CLUSTER_GAP_MS;
@@ -20,9 +20,9 @@ pub(crate) struct SessionSpan;
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct State {
     /// Code calls counted, for a session without a script call.
-    with_code: Part,
+    with_code: SpanCalculation,
     /// Code calls left out, for a session with one.
-    without_code: Part,
+    without_code: SpanCalculation,
     script: bool,
     /// The earliest and latest event time, the clocks of a session
     /// without messages of its own.
@@ -31,13 +31,13 @@ pub(crate) struct State {
 
 /// The calculation up to its last settled message, and the rows after it.
 #[derive(Default, Serialize, Deserialize)]
-struct Part {
+struct SpanCalculation {
     prefix: Prefix,
-    pending: Vec<Pending>,
+    pending: Vec<UnsettledRow>,
 }
 
 #[derive(Serialize, Deserialize)]
-enum Pending {
+enum UnsettledRow {
     Clocked {
         key: OrderKey,
         earliest_start: i64,
@@ -73,7 +73,7 @@ impl CallPlacement {
     }
 }
 
-impl Pending {
+impl UnsettledRow {
     fn calculation(&self) -> TimeRow<'_> {
         match self {
             Self::Clocked { message, tools, .. } => TimeRow::Message(message, tools),
@@ -102,22 +102,22 @@ impl Pending {
     }
 }
 
-impl Part {
+impl SpanCalculation {
     /// Adds a message, with the calls `counted` keeps; whether its rows
     /// start before what is settled.
-    fn add(&mut self, m: &MessageRow, counted: impl Fn(&CallRow) -> bool) -> Flow {
+    fn add(&mut self, m: &MessageRow, counted: impl Fn(&CallRow) -> bool) -> ResumeCheck {
         let earliest_start =
             m.at.into_iter()
                 .chain(m.calls.iter().filter(|c| counted(c)).filter_map(|c| c.at))
                 .min();
         let Some(earliest_start) = earliest_start else {
-            if !matches!(self.pending.last(), Some(Pending::Untimed { .. })) {
-                self.pending.push(Pending::Untimed {
+            if !matches!(self.pending.last(), Some(UnsettledRow::Untimed { .. })) {
+                self.pending.push(UnsettledRow::Untimed {
                     rows: UntimedRows::default(),
                     placement: CallPlacement::default(),
                 });
             }
-            let Some(Pending::Untimed { rows, placement }) = self.pending.last_mut() else {
+            let Some(UnsettledRow::Untimed { rows, placement }) = self.pending.last_mut() else {
                 unreachable!("an untimed row is last");
             };
             if m.written_by == "model" {
@@ -132,7 +132,7 @@ impl Part {
                 rows.add_call(call.paired);
                 placement.add(call);
             }
-            return Flow::Continue;
+            return ResumeCheck::Continue;
         };
         if self
             .prefix
@@ -140,7 +140,7 @@ impl Part {
             .as_ref()
             .is_some_and(|(_, at)| earliest_start < *at)
         {
-            return Flow::Restart;
+            return ResumeCheck::Restart;
         }
         let last = m.blocks.last();
         let message = Message {
@@ -175,21 +175,25 @@ impl Part {
                 }
             })
             .collect();
-        self.pending.push(Pending::Clocked {
+        self.pending.push(UnsettledRow::Clocked {
             key: (m.order.clone(), m.id.clone()),
             earliest_start,
             message,
             tools,
             placement,
         });
-        Flow::Continue
+        ResumeCheck::Continue
     }
 
     /// The last message whose intervals can be summed independently.
     /// No later row reaches back before its clock. Calls up to it have
     /// their results up to it, or a later model message has passed them.
     fn settled(&self) -> Option<usize> {
-        let last_model = self.pending.iter().rposition(Pending::model).unwrap_or(0);
+        let last_model = self
+            .pending
+            .iter()
+            .rposition(UnsettledRow::model)
+            .unwrap_or(0);
         let mut earliest = None;
         let later: Vec<_> = self
             .pending
@@ -210,7 +214,7 @@ impl Part {
                 break;
             }
             furthest = furthest.max(placement.furthest_result.as_ref());
-            if let Pending::Clocked { key, message, .. } = row
+            if let UnsettledRow::Clocked { key, message, .. } = row
                 && let Some(at) = message.at
             {
                 latest = latest.max(Some(at));
@@ -230,12 +234,12 @@ impl Part {
         let Some(c) = self.settled() else {
             return;
         };
-        let Pending::Clocked { key, message, .. } = &self.pending[c] else {
+        let UnsettledRow::Clocked { key, message, .. } = &self.pending[c] else {
             unreachable!("a settled message has a clock");
         };
         self.prefix.end = Some((key.clone(), message.at.expect("a settled message is timed")));
         self.prefix.extend(
-            self.pending[..=c].iter().map(Pending::calculation),
+            self.pending[..=c].iter().map(UnsettledRow::calculation),
             CLUSTER_GAP_MS,
         );
         drop(self.pending.drain(..=c));
@@ -244,19 +248,24 @@ impl Part {
     fn whole(&self) -> Prefix {
         let mut whole = self.prefix.clone();
         whole.extend(
-            self.pending.iter().map(Pending::calculation),
+            self.pending.iter().map(UnsettledRow::calculation),
             CLUSTER_GAP_MS,
         );
         whole
     }
 }
 
-impl Fold for SessionSpan {
+impl OrderedSummary for SessionSpan {
     type State = State;
     const NAME: &'static str = "session_span";
     const VERSION: i64 = 1;
 
-    fn step(state: &mut State, row: &SessionRow, _: &Context<'_>, _: &mut Output) -> Result<Flow> {
+    fn step(
+        state: &mut State,
+        row: &SessionRow,
+        _: &Context<'_>,
+        _: &mut Output,
+    ) -> Result<ResumeCheck> {
         match row {
             SessionRow::Event(e) => {
                 if let Some(at) = e.at {
@@ -269,16 +278,16 @@ impl Fold for SessionSpan {
             SessionRow::Message(m) => {
                 state.script |= m.calls.iter().any(|c| c.run_by_script);
                 if m.own {
-                    if let Flow::Restart = state.with_code.add(m, |_| true) {
-                        return Ok(Flow::Restart);
+                    if let ResumeCheck::Restart = state.with_code.add(m, |_| true) {
+                        return Ok(ResumeCheck::Restart);
                     }
-                    if let Flow::Restart = state.without_code.add(m, |c| !c.is_code()) {
-                        return Ok(Flow::Restart);
+                    if let ResumeCheck::Restart = state.without_code.add(m, |c| !c.is_code()) {
+                        return Ok(ResumeCheck::Restart);
                     }
                 }
             }
         }
-        Ok(Flow::Continue)
+        Ok(ResumeCheck::Continue)
     }
 
     fn rest(state: &mut State) {

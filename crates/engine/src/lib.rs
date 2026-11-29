@@ -34,40 +34,40 @@ use std::sync::mpsc::{Receiver, SyncSender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod capture_read;
 mod catch_up;
 mod chain_names;
 mod collectors;
 mod databases;
 mod failure_log;
 mod import;
-pub use import::census::{Band, Census, OriginCensus, Refused, Rows, Sessions, census};
+mod source_read;
+pub use import::census::{Band, Census, OriginCensus, RefusedPath, Rows, Sessions, census};
 pub use import::python_polylogue::{ClassCount, PythonImportReport, RefusedRow};
 mod pass;
 mod plan;
 
 /// An origin has a reading only when its declared parser or generic row-dump
 /// reader supplies one. Unparsed provider bytes have no parser version to invent.
-fn has_reading(origin: &OriginSpec) -> bool {
+fn has_parse(origin: &OriginSpec) -> bool {
     origin.support == Support::Parsed
         || (origin.support == Support::NoParser && origin.capture.is_row_dump())
 }
 
 /// One view of the built-in registry is shared by reparse planning and what a reply is missing.
-pub fn reading_contracts() -> Vec<polylogue_store::ReadingContract> {
+pub fn parser_contracts() -> Vec<polylogue_store::ParserContract> {
     ORIGINS
         .iter()
         .map(|origin| {
             if origin.support == Support::Kept {
-                polylogue_store::ReadingContract::Kept {
+                polylogue_store::ParserContract::Kept {
                     origin: origin.name.to_owned(),
                 }
-            } else if !has_reading(origin) {
-                polylogue_store::ReadingContract::RawOnly {
+            } else if !has_parse(origin) {
+                polylogue_store::ParserContract::RawOnly {
                     origin: origin.name.to_owned(),
                 }
             } else {
-                polylogue_store::ReadingContract::Expected {
+                polylogue_store::ParserContract::Expected {
                     origin: origin.name.to_owned(),
                     version: origin.parse_version(),
                 }
@@ -79,14 +79,14 @@ pub fn reading_contracts() -> Vec<polylogue_store::ReadingContract> {
 /// Each parsed origin's name and current parse version: the origins whose
 /// chains planning judges due.
 pub(crate) fn parser_versions() -> Vec<(String, String)> {
-    reading_contracts()
+    parser_contracts()
         .into_iter()
         .filter_map(|contract| match contract {
-            polylogue_store::ReadingContract::Expected { origin, version } => {
+            polylogue_store::ParserContract::Expected { origin, version } => {
                 Some((origin, version))
             }
-            polylogue_store::ReadingContract::Kept { .. }
-            | polylogue_store::ReadingContract::RawOnly { .. } => None,
+            polylogue_store::ParserContract::Kept { .. }
+            | polylogue_store::ParserContract::RawOnly { .. } => None,
         })
         .collect()
 }
@@ -111,7 +111,7 @@ pub enum EngineError {
     Stopped,
 }
 
-impl polylogue_model::Caused for EngineError {
+impl polylogue_model::HasCause for EngineError {
     fn cause(&self) -> polylogue_model::Cause {
         use polylogue_model::Cause;
         match self {

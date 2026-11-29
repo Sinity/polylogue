@@ -1,5 +1,5 @@
 //! Captured bytes reach the index in the one order the two writers need:
-//! their blobs are put into the byte home ([`crate::bytes`]), their input,
+//! their blobs are put into the byte store ([`crate::bytes`]), their input,
 //! revision, extent and observation rows commit in the archive
 //! ([`crate::archive::writer`]), and only then are their parsed rows handed
 //! to the index writer, as parses of stored bytes. The first two steps run
@@ -16,10 +16,10 @@ use polylogue_model::LockExt as _;
 use std::collections::BTreeMap;
 use std::io::Read as _;
 
-/// Parsed rows of bytes the archive has committed, handed to the index
+/// ParsedGroup rows of bytes the archive has committed, handed to the index
 /// writer together. An atomic group's rows commit together or not at all.
 /// A group with no rows waits for the index to take in its archive commit.
-pub(super) struct Parsed {
+pub(super) struct ParsedGroup {
     pub batches: Vec<Batch>,
     pub atomic: bool,
     /// Every batch only parses bytes stored before (no capture of new bytes
@@ -29,7 +29,7 @@ pub(super) struct Parsed {
     pub reply: Reply,
 }
 
-/// Who waits for a [`Parsed`] group.
+/// Who waits for a [`ParsedGroup`] group.
 pub(super) enum Reply {
     /// Nobody: a failure is reported at the next flush.
     Nobody,
@@ -58,10 +58,10 @@ fn is_atomic_capture_group(items: &[PreparedBatch]) -> bool {
                 .capture_read
                 .as_ref()
                 .is_some_and(|capture_read| {
-                    capture_read.route == crate::capture_read::ReadRoute::ExplicitImport
+                    capture_read.route == crate::source_read::ReadRoute::ExplicitImport
                         || matches!(
-                            capture_read.generation,
-                            Some(crate::capture_read::ObservedState::Database { .. })
+                            capture_read.file_state,
+                            Some(crate::source_read::SourceFileState::Database { .. })
                         )
                 })
     })
@@ -108,7 +108,7 @@ impl WriterSender {
     /// failure after the hand-over is reported at the next flush.
     pub fn send(&self, mut batch: Batch) -> Result<()> {
         prepare_batches(&self.0.location, &mut [&mut batch])?;
-        let replay = replayed_input(&batch);
+        let replay = caught_up_input(&batch);
         if batch.stores() {
             if batch.parse.is_empty() {
                 return self.0.archive.hand_over(Group::Captured {
@@ -134,7 +134,7 @@ impl WriterSender {
             batch = batch.into_parsed(chain);
         }
         self.0
-            .send(Msg::Batch(Parsed {
+            .send(IndexWriterMessage::Batch(ParsedGroup {
                 batches: vec![batch],
                 atomic: false,
                 replay,
@@ -154,7 +154,7 @@ impl WriterSender {
 
     /// Puts the group's files and commits its archive rows, then hands its
     /// parsed rows to the index writer; the receiver answers once they are
-    /// committed, with where each batch is stored. Parsed rows of independent
+    /// committed, with where each batch is stored. ParsedGroup rows of independent
     /// inputs that are refused together are written again batch by batch, so
     /// one bad batch costs only itself; one capture group (a package, one
     /// consistent database read) succeeds or fails as a whole.
@@ -170,7 +170,7 @@ impl WriterSender {
             return Ok(wait);
         }
         let atomic = is_atomic_capture_group(&group);
-        let replay = group.iter().all(|item| replayed_input(&item.batch));
+        let replay = group.iter().all(|item| caught_up_input(&item.batch));
         self.0.capture.hand(CaptureJob {
             group,
             atomic,
@@ -361,7 +361,7 @@ impl WriterSender {
         // in what its commit changed (the progress of the chains it stored),
         // as one with parsed rows is once they commit.
         // A writer gone drops the reply: its receiver reports it gone.
-        let _ = self.0.send(Msg::Batch(Parsed {
+        let _ = self.0.send(IndexWriterMessage::Batch(ParsedGroup {
             batches: parsed,
             atomic,
             replay,
@@ -383,7 +383,7 @@ impl WriterSender {
             .flat_map(|item| item.files.drain(..))
             .collect();
         let put = if files.is_empty() {
-            crate::bytes::Put::default()
+            crate::bytes::PutResult::default()
         } else {
             self.0.bytes.put_all(files)?
         };
@@ -656,7 +656,7 @@ impl WriterSender {
     /// use it, marked as from the previous run, after a start until the
     /// first new census is in. Sent without waiting; a failure is logged.
     pub fn record_file_census(&self, counts: crate::read::FileCounts) {
-        if self.0.send(Msg::Census(counts)).is_err() {
+        if self.0.send(IndexWriterMessage::Census(counts)).is_err() {
             crate::log!(warning, "writer: file census: the writer has stopped");
         }
     }
@@ -667,7 +667,7 @@ impl WriterSender {
         if runs.is_empty() {
             return;
         }
-        if self.0.send(Msg::StageRuns(runs)).is_err() {
+        if self.0.send(IndexWriterMessage::StageRuns(runs)).is_err() {
             crate::log!(warning, "writer: stage runs: the writer has stopped");
         }
     }
@@ -759,11 +759,11 @@ fn errors(count: usize, error: StoreError) -> Vec<Result<Committed>> {
 /// The answer for a batch whose bytes are `stored` and whose rows `error`
 /// lost: a refusal of the rows' content keeps where the bytes are.
 fn rows_refused(stored: &StoredInput, error: StoreError) -> Result<StoredInput> {
-    if polylogue_model::Caused::cause(&error).recurs() {
+    if polylogue_model::HasCause::cause(&error).recurs() {
         return Err(StoreError::RowsRefused {
             stored: stored.clone(),
             reason: error.to_string(),
-            cause: polylogue_model::Caused::cause(&error),
+            cause: polylogue_model::HasCause::cause(&error),
         });
     }
     Err(error)

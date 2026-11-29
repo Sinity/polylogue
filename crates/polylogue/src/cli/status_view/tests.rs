@@ -78,7 +78,7 @@ fn answer() -> Answer {
             last_day: 0,
             latest: Vec::new(),
         }),
-        running: Some(Running::Measured {
+        running: Some(RunningSessions::Measured {
             waiting: 0,
             sessions: Vec::new(),
         }),
@@ -496,8 +496,8 @@ fn a_long_line_is_cut_to_the_width_with_a_mark() {
 #[test]
 fn archived_text_is_escaped_in_the_view() {
     let mut status = answer();
-    status.signals = Some(crate::protocol::status::Signals::Observed {
-        rules: vec![crate::protocol::status::SignalRule {
+    status.signals = Some(crate::protocol::status::NoticeRules::Observed {
+        rules: vec![crate::protocol::status::NoticeRule {
             id: "rule-1".into(),
             name: "\x1b]0;title\x07\x7f".into(),
             query: "since:1d".into(),
@@ -598,7 +598,7 @@ fn color_marks_the_state_and_the_running_stage() {
 fn threads_are_listed_when_worth_a_look() {
     let thread = |name: &str, since: Option<f64>| polylogue_store::activity::Thread {
         name: name.into(),
-        doing: vec![polylogue_store::activity::Work {
+        doing: vec![polylogue_store::activity::ThreadActivity {
             what: "parsing a file".into(),
             subject: Some("/p/a.jsonl".into()),
             seconds: 30.,

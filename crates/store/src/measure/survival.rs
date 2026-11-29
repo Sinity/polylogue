@@ -8,7 +8,7 @@ use serde::Serialize;
 
 /// One step of a Kaplan-Meier curve.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Step {
+pub struct CurveStep {
     pub at: f64,
     pub at_risk: u64,
     pub events: u64,
@@ -34,11 +34,11 @@ pub struct Survival {
     pub quiet_period_ms: Option<i64>,
     /// Where survival first drops to one half; `None` when it never does.
     pub median: Option<f64>,
-    pub curve: Vec<Step>,
+    pub curve: Vec<CurveStep>,
 }
 
 /// Kaplan-Meier over `(time, event)` pairs; `event = false` is censored.
-fn kaplan_meier(mut obs: Vec<(f64, bool)>) -> (Vec<Step>, Option<f64>) {
+fn kaplan_meier(mut obs: Vec<(f64, bool)>) -> (Vec<CurveStep>, Option<f64>) {
     obs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut at_risk = obs.len() as u64;
     let (mut s, mut greenwood) = (1.0_f64, 0.0_f64);
@@ -62,7 +62,7 @@ fn kaplan_meier(mut obs: Vec<(f64, bool)>) -> (Vec<Step>, Option<f64>) {
             if n > d as f64 {
                 greenwood += d as f64 / (n * (n - d as f64));
             }
-            curve.push(Step {
+            curve.push(CurveStep {
                 at: t,
                 at_risk,
                 events: d,

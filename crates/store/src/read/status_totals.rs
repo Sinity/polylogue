@@ -1,5 +1,5 @@
 //! Message and tool-call totals follow the same session change feed as the
-//! scope index. Hidden notes are read separately from the pinned snapshot.
+//! map of sessions by directory. Hidden notes are read separately from the pinned snapshot.
 
 use super::Reader;
 use crate::{Result, StoreError};
@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Counts(u64, u64, u64);
 
-/// Every session's totals at the index write counter `index`.
+/// Every session's totals at the index commit number `index`.
 pub(super) struct CachedTotals {
     index: i64,
     rows: HashMap<String, Counts>,

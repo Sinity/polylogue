@@ -13,7 +13,7 @@ fn unread(
         d,
         figures_from,
         None,
-        Parts {
+        StatusParts {
             vectors,
             whole_log,
             details,
@@ -24,7 +24,7 @@ fn unread(
 
 /// Before a snapshot is read, status says since when: the daemon's start,
 /// or a built index's install; once read, it answers from the snapshot with
-/// the time it was read. Whether the scope index is loaded is `warm`'s
+/// the time it was read. Whether the map of sessions by directory is loaded is `warm`'s
 /// (docs/operations.md#status).
 #[test]
 fn status_says_what_it_answers_from() {
@@ -33,7 +33,7 @@ fn status_says_what_it_answers_from() {
     let d = &daemon.daemon;
     assert!(matches!(
         StatusSnapshot::default().latest(),
-        Latest::NotRead(NotReadSince::Start)
+        LatestSnapshot::NotRead(NotReadSince::Start)
     ));
     let started = unread(
         d,
@@ -126,13 +126,13 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
         status_is_waiting(&plain);
         status_is_waiting(&deep);
 
-        d.archive.advance_generation_for_test().unwrap();
+        d.archive.advance_index_instance_for_test().unwrap();
         assert!(matches!(
             old.scope.check(),
             Err(polylogue_store::StoreError::ScopeChanged)
         ));
         // The previous snapshot can still be in memory when the index changes.
-        *d.status_snapshot.latest.locked() = Latest::Read(old);
+        *d.status_snapshot.latest.locked() = LatestSnapshot::Read(old);
         d.status.changed();
 
         let reply = Call::new("status", json!({})).answer(d);
@@ -363,7 +363,7 @@ fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpu
                     let reader = d
                         .reads
                         .checkout(
-                            polylogue_store::Lane::Interactive,
+                            polylogue_store::ConnectionClass::Interactive,
                             &polylogue_store::read::limit::ReadLimit::without_deadline(
                                 Default::default(),
                             ),
@@ -420,7 +420,7 @@ fn status_answers_while_every_reader_is_held() {
                     polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
                 let _reader = daemon
                     .reads
-                    .checkout(polylogue_store::Lane::Interactive, &limit)
+                    .checkout(polylogue_store::ConnectionClass::Interactive, &limit)
                     .unwrap();
                 taken.send(()).unwrap();
                 let _ = released.recv();
@@ -587,26 +587,28 @@ fn lasting_worker_failure_is_a_status_problem() {
 
 #[test]
 fn status_summarizes_twenty_roots_and_details_are_explicit() {
-    use polylogue_model::capture::{Accessibility, Classification, Coverage, Entry, RootCoverage};
-    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    use polylogue_model::capture::{
+        Accessibility, Classification, FileWalk, PatternFileCount, RootFileCounts,
+    };
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
     let mut store = morrow
         .reads()
         .reader()
         .unwrap()
-        .status(&polylogue_engine::reading_contracts())
+        .status(&polylogue_engine::parser_contracts())
         .unwrap();
     store.unused = vec![("synthetic:field".into(), 2)];
     store.unused_fields = 1;
-    store.capture_coverage = vec![Coverage {
+    store.file_walks = vec![FileWalk {
         version: 1,
         machine: "synthetic-host".into(),
         observed_at: polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
         roots: (0..20)
-            .map(|n| RootCoverage {
+            .map(|n| RootFileCounts {
                 path_bytes: format!("/home/op/root-{n}").into_bytes(),
                 status: Accessibility::Accessible,
                 entries: (0..100)
-                    .map(|p| Entry {
+                    .map(|p| PatternFileCount {
                         class: Classification::Collected,
                         pattern: format!("pattern-{p}/**"),
                         reason: None,
@@ -623,7 +625,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let d = &daemon.daemon;
     let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     snapshot.store = Ok(store);
-    *d.status_snapshot.latest.locked() = Latest::Read(std::sync::Arc::new(snapshot));
+    *d.status_snapshot.latest.locked() = LatestSnapshot::Read(std::sync::Arc::new(snapshot));
     d.status.update(|status| {
         status.last_pass.archive_write = polylogue_store::ArchiveWriteWork {
             blobs_prepared: 1,
@@ -666,11 +668,11 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let value = default.value().unwrap();
     assert!(value["last_pass"].get("archive_write").is_none());
     assert_eq!(
-        value["store"]["capture_coverage"][0]["roots"][19]["path"],
+        value["store"]["file_walks"][0]["roots"][19]["path"],
         "/home/op/root-19"
     );
     assert_eq!(
-        value["store"]["capture_coverage"][0]["roots"][0]["collected"],
+        value["store"]["file_walks"][0]["roots"][0]["collected"],
         100
     );
     let details = request(true);
@@ -680,7 +682,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         512
     );
     assert_eq!(
-        value["store"]["capture_coverage"][0]["roots"][19]["entries"][99]["pattern"],
+        value["store"]["file_walks"][0]["roots"][19]["entries"][99]["pattern"],
         "pattern-99/**"
     );
     assert_eq!(
@@ -695,14 +697,14 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
     let d = &daemon.daemon;
     let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     snapshot.notices = Err("synthetic notices read failed".into());
-    snapshot.store.as_mut().unwrap().capture_coverage =
+    snapshot.store.as_mut().unwrap().file_walks =
         [d.config.identity.machine.clone(), "other-machine".into()]
             .into_iter()
-            .map(|machine| polylogue_model::capture::Coverage {
+            .map(|machine| polylogue_model::capture::FileWalk {
                 version: 1,
                 machine,
                 observed_at: polylogue_model::Timestamp::from(d.clock.now()),
-                roots: vec![polylogue_model::capture::RootCoverage {
+                roots: vec![polylogue_model::capture::RootFileCounts {
                     path_bytes: b"/home/op/root".to_vec(),
                     status: polylogue_model::capture::Accessibility::Unavailable,
                     entries: Vec::new(),
@@ -710,7 +712,7 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
                 }],
             })
             .collect();
-    *d.status_snapshot.latest.locked() = Latest::Read(std::sync::Arc::new(snapshot));
+    *d.status_snapshot.latest.locked() = LatestSnapshot::Read(std::sync::Arc::new(snapshot));
     d.status.update(|s| {
         s.last_pass.errors = vec![polylogue_model::Failure::stated(
             "source root /home/op/root",
@@ -731,7 +733,7 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
             "notices: synthetic notices read failed"
         ]
     );
-    let roots = value.store.unwrap().capture_coverage;
+    let roots = value.store.unwrap().file_walks;
     assert_eq!(
         roots[0].roots[0].error.as_deref(),
         Some("source root /home/op/root: permission denied")
@@ -774,9 +776,7 @@ fn status_keeps_a_root_error_until_a_scan_finds_the_root_readable() {
             "{words}"
         );
         let value = result.value().unwrap();
-        let roots = value["store"]["capture_coverage"][0]["roots"]
-            .as_array()
-            .unwrap();
+        let roots = value["store"]["file_walks"][0]["roots"].as_array().unwrap();
         let observed = roots
             .iter()
             .find(|item| item["path"].as_str() == root.to_str())

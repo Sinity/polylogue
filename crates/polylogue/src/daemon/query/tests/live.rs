@@ -10,8 +10,8 @@ use polylogue_store::fixture::writer::WriterArchive;
 use polylogue_store::query::fields::{live_state, live_until};
 use serde_json::json;
 
-fn ask(text: &str, now: i64) -> Ask<'_> {
-    Ask {
+fn ask(text: &str, now: i64) -> QueryRequest<'_> {
+    QueryRequest {
         text,
         cursor: None,
         page_size: Some(100),
@@ -295,7 +295,7 @@ fn peers_are_symmetric() {
     let fields = ["id".to_owned(), "live".to_owned(), "peers".to_owned()];
     let out = run(
         &r,
-        Ask {
+        QueryRequest {
             fields: &fields,
             ..ask("sessions | sort by id", now)
         },

@@ -22,7 +22,7 @@ fn call_with_limit(w: &TestDaemon, id: &str, session: &str, limit: &ReadLimit) -
             via: Channel::Mcp,
         })
         .unwrap();
-    let ask = Ask::Advisory {
+    let ask = BriefRequest::Advisory {
         prompt: "Inspect src/parser.rs".into(),
         cwd: CWD.into(),
         session: SessionId::parse(session).unwrap(),
@@ -316,7 +316,7 @@ fn an_advisory_store_failure_is_reported() {
             via: Channel::Mcp,
         })
         .unwrap();
-    let ask = Ask::Advisory {
+    let ask = BriefRequest::Advisory {
         prompt: "Inspect src/parser.rs".into(),
         cwd: CWD.into(),
         session: SessionId::parse("codex:advisory-store-failure").unwrap(),

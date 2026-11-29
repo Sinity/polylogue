@@ -14,11 +14,12 @@ use crate::daemon::handler::{Call, Operation, Policy};
 use crate::hosting::SendFailure;
 use crate::live_acts::{ResumeRun, probe};
 use crate::protocol::acts::{
-    ActOutcome, Answered, Claim, Claimed, ClaimedDelivery, Continued, Decided, Delivered,
-    Interrupted, NotSentReason, Permission, Sent, Start, StartReply, Started,
+    ActOutcome, AnswerReply, Claim, ClaimedDeliveries, ClaimedDelivery, ContinueReply,
+    DeliveredSession, InterruptReply, NotSentReason, Permission, PermissionDecision, SendReply,
+    Start, StartReply, StartedSession,
 };
 use command_surface::{Answer, TextStyle};
-use polylogue_model::live::channel::{Act, Channel, channel};
+use polylogue_model::live::channel::{Channel, SessionAct, channel};
 use polylogue_model::user::{Delivery, UserOutcome, UserWrite};
 use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender, Reason, SessionId};
 use polylogue_reading::operation::Invocation;
@@ -33,12 +34,12 @@ pub(crate) mod web_chat;
 pub(crate) struct MailClaim;
 impl Operation for MailClaim {
     type Arguments = Claim;
-    type Reply = Claimed;
+    type Reply = ClaimedDeliveries;
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::claimed;
     fn policy(_: &Claim, _: polylogue_model::authorship::Channel) -> Result<Policy, Failure> {
         Ok(Policy::write(ToolAccess::Write))
     }
-    fn run(arguments: Claim, call: &Call<'_>) -> Result<Answer<Claimed>, Failure> {
+    fn run(arguments: Claim, call: &Call<'_>) -> Result<Answer<ClaimedDeliveries>, Failure> {
         claim(call.daemon, call.invocation, &arguments.session)
     }
 }
@@ -48,12 +49,12 @@ impl Operation for MailClaim {
 pub(crate) struct StandingPermission;
 impl Operation for StandingPermission {
     type Arguments = Permission;
-    type Reply = Decided;
+    type Reply = PermissionDecision;
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::decided;
     fn policy(_: &Permission, _: polylogue_model::authorship::Channel) -> Result<Policy, Failure> {
         Ok(Policy::write(ToolAccess::Write))
     }
-    fn run(a: Permission, call: &Call<'_>) -> Result<Answer<Decided>, Failure> {
+    fn run(a: Permission, call: &Call<'_>) -> Result<Answer<PermissionDecision>, Failure> {
         permission(call.daemon, call.invocation, &a.session, &a.tool, &a.input)
     }
 }
@@ -136,7 +137,7 @@ pub(super) fn author(
     } else {
         Ok(writes
             .archive()
-            .user(polylogue_store::writer::UserSubmission {
+            .user(polylogue_store::writer::CheckedRequest {
                 request,
                 scope: None,
                 preparation: Some(authored_preparation()),
@@ -379,7 +380,7 @@ fn protocol_send(
     session: &SessionId,
     delivery: &str,
     pack: &str,
-) -> Result<Delivered, Failure> {
+) -> Result<DeliveredSession, Failure> {
     let (outcome, reason, note, event) = match d.acts.host_send(session, pack, Some(delivery)) {
         Ok(true) => (
             ActOutcome::Delivered,
@@ -423,7 +424,7 @@ fn protocol_send(
             .recv()
             .map_err(|_| polylogue_store::StoreError::WriterGone)??;
     }
-    Ok(Delivered {
+    Ok(DeliveredSession {
         session: session.clone(),
         delivery: Some(delivery.to_owned()),
         channel: Some(Channel::Protocol),
@@ -491,7 +492,7 @@ fn previous_send(
     d: &Daemon,
     delivery: &str,
     session: &SessionId,
-) -> Result<Option<Delivered>, Failure> {
+) -> Result<Option<DeliveredSession>, Failure> {
     let writer = &d.writes;
     let Some(request) = writer.archive().committed_for(delivery)? else {
         return Ok(None);
@@ -533,7 +534,7 @@ fn previous_send(
             Some("the previous submission has no confirmed outcome".into()),
         ),
     };
-    Ok(Some(Delivered {
+    Ok(Some(DeliveredSession {
         session: session.clone(),
         delivery: Some(delivery.into()),
         channel,
@@ -601,7 +602,7 @@ pub(crate) fn send(
     text: &str,
     live: bool,
     about: Option<String>,
-) -> Result<Answer<Sent>, Failure> {
+) -> Result<Answer<SendReply>, Failure> {
     if text.trim().is_empty() {
         return Err(Reason::MessageNeedsText {}.into());
     }
@@ -659,7 +660,7 @@ pub(crate) fn send(
         let (view_state, facts, cwd) = match session_state(d, session, now)? {
             Some(state) => state,
             None => {
-                sent.push(Delivered {
+                sent.push(DeliveredSession {
                     session: session.clone(),
                     delivery: None,
                     channel: None,
@@ -672,7 +673,7 @@ pub(crate) fn send(
             }
         };
         let chosen = channel(
-            Act::Send { live },
+            SessionAct::Send { live },
             view_state,
             &probe(&d.acts, session, &facts),
         );
@@ -710,7 +711,7 @@ pub(crate) fn send(
             sent.push(previous);
             continue;
         }
-        let row = |channel, outcome, note: Option<&str>| Delivered {
+        let row = |channel, outcome, note: Option<&str>| DeliveredSession {
             session: session.clone(),
             delivery: Some(delivery.clone()),
             channel,
@@ -784,7 +785,7 @@ pub(crate) fn send(
                     DeliveryOutcome::NotSent,
                     reason.to_string(),
                 )?;
-                Delivered {
+                DeliveredSession {
                     reason: Some(reason),
                     ..row(Some(Channel::Resume), ActOutcome::NotSent, None)
                 }
@@ -798,7 +799,7 @@ pub(crate) fn send(
                     DeliveryOutcome::NotSent,
                     refusal.reason.to_owned(),
                 )?;
-                Delivered {
+                DeliveredSession {
                     reason: Some(if live && !view_state.running() {
                         NotSentReason::SessionNotLive { state: view_state }
                     } else {
@@ -812,7 +813,7 @@ pub(crate) fn send(
         };
         sent.push(row);
     }
-    Ok(Answer::ok(Sent {
+    Ok(Answer::ok(SendReply {
         message: Some(message.id),
         deliveries: sent,
         undo: "none: a sent message cannot be taken back".into(),
@@ -830,7 +831,7 @@ fn claim(
     d: &Daemon,
     invocation: &Invocation,
     session: &SessionId,
-) -> Result<Answer<Claimed>, Failure> {
+) -> Result<Answer<ClaimedDeliveries>, Failure> {
     let _claims = d.acts.claim_lock();
     // The flag is lowered before the pending list is read: a delivery handed
     // to the hook after that read raises it again, whereas lowering after
@@ -865,7 +866,7 @@ fn claim(
         .into_iter()
         .map(|(id, text)| ClaimedDelivery { id, text })
         .collect();
-    Ok(Answer::ok(Claimed { deliveries }))
+    Ok(Answer::ok(ClaimedDeliveries { deliveries }))
 }
 
 /// Messages and notices still pending for sessions that stopped running
@@ -1017,7 +1018,7 @@ pub(crate) fn answer(
     approve: bool,
     text: Option<String>,
     standing: bool,
-) -> Result<Answer<Answered>, Failure> {
+) -> Result<Answer<AnswerReply>, Failure> {
     let now = now(d);
     let Some((state, facts, cwd)) = session_state(d, session, now)? else {
         return Ok(error(
@@ -1025,7 +1026,7 @@ pub(crate) fn answer(
             format!("no session {session}"),
         ));
     };
-    let chosen = match channel(Act::Answer, state, &probe(&d.acts, session, &facts)) {
+    let chosen = match channel(SessionAct::Answer, state, &probe(&d.acts, session, &facts)) {
         Ok(chosen) => chosen,
         Err(refusal) => {
             return Ok(error(
@@ -1162,7 +1163,7 @@ pub(crate) fn answer(
                 ),
             };
             outcome_event(d, invocation, request_id, what, detail)?;
-            Ok(Answer::ok(Answered {
+            Ok(Answer::ok(AnswerReply {
                 delivery: request_id.to_owned(),
                 request: reference,
                 channel: Channel::Protocol,
@@ -1172,7 +1173,7 @@ pub(crate) fn answer(
                 undo: "none: an answer cannot be taken back".into(),
             }))
         }
-        _ => Ok(Answer::ok(Answered {
+        _ => Ok(Answer::ok(AnswerReply {
             delivery: request_id.to_owned(),
             request: reference,
             channel: Channel::Hook,
@@ -1192,9 +1193,9 @@ fn permission(
     session: &SessionId,
     tool: &str,
     input: &Value,
-) -> Result<Answer<Decided>, Failure> {
+) -> Result<Answer<PermissionDecision>, Failure> {
     let none = || {
-        Answer::ok(Decided {
+        Answer::ok(PermissionDecision {
             decision: None,
             text: None,
             delivery: None,
@@ -1231,7 +1232,7 @@ fn permission(
             return Err(failure);
         }
     }
-    Ok(Answer::ok(Decided {
+    Ok(Answer::ok(PermissionDecision {
         decision: body["decision"].as_str().map(str::to_owned),
         text: body["text"].as_str().map(str::to_owned),
         delivery: Some(row.id),
@@ -1245,7 +1246,7 @@ pub(crate) fn interrupt(
     invocation: &Invocation,
     request_id: &str,
     session: &SessionId,
-) -> Result<Answer<Interrupted>, Failure> {
+) -> Result<Answer<InterruptReply>, Failure> {
     let now = now(d);
     let Some(state) = d.reads.reader()?.live_state(&session.to_string(), now)? else {
         return Ok(error(
@@ -1270,7 +1271,7 @@ pub(crate) fn interrupt(
         }),
     )?;
     let (what, detail, answer) = match channel(
-        Act::Interrupt,
+        SessionAct::Interrupt,
         state.view.state,
         &probe(&d.acts, session, &state.facts),
     ) {
@@ -1278,7 +1279,7 @@ pub(crate) fn interrupt(
             Ok(()) => (
                 DeliveryOutcome::Delivered,
                 "interrupted over the hosted connection".to_owned(),
-                Answer::ok(Interrupted {
+                Answer::ok(InterruptReply {
                     session: session.clone(),
                     delivery: request_id.to_owned(),
                     channel: Channel::Protocol,
@@ -1517,7 +1518,7 @@ fn start_session(
         )
         .map(|(hosted, session)| {
             d.acts
-                .hold(&session, crate::live_acts::Hosted::Stdio(hosted));
+                .hold(&session, crate::live_acts::HostedSession::Stdio(hosted));
             session
         }),
     }
@@ -1572,7 +1573,7 @@ fn start(
     role_name: Option<&str>,
     cwd: &std::path::Path,
     text: &str,
-) -> Result<Answer<Started>, Failure> {
+) -> Result<Answer<StartedSession>, Failure> {
     let role = role_name
         .map(|name| role(d, invocation, name))
         .transpose()?;
@@ -1613,7 +1614,7 @@ fn start(
         Ok(session) => session,
         Err(refused) => return Ok(refused.answer()),
     };
-    Ok(Answer::ok(Started {
+    Ok(Answer::ok(StartedSession {
         session,
         delivery: request_id.to_owned(),
         channel: Channel::Protocol,
@@ -1650,7 +1651,7 @@ fn message_new_instance(
     role: &Role,
     text: &str,
     about: Option<&str>,
-) -> Result<Answer<Sent>, Failure> {
+) -> Result<Answer<SendReply>, Failure> {
     let Some(cwd) = role_cwd(d, &role.name)? else {
         return Ok(error(
             polylogue_model::Code::Refused,
@@ -1679,9 +1680,9 @@ fn message_new_instance(
         Ok(session) => session,
         Err(refused) => return Ok(refused.answer()),
     };
-    Ok(Answer::ok(Sent {
+    Ok(Answer::ok(SendReply {
         message: None,
-        deliveries: vec![Delivered {
+        deliveries: vec![DeliveredSession {
             session,
             delivery: Some(request_id.to_owned()),
             channel: Some(Channel::Protocol),
@@ -1758,7 +1759,7 @@ pub(crate) fn briefing(
         },
         &d.scope,
         &[],
-        &crate::brief::Ask::Session {
+        &crate::brief::BriefRequest::Session {
             session: c.source.clone(),
             for_session: None,
         },
@@ -1792,7 +1793,7 @@ pub(crate) fn resume_in(
     d: &Daemon,
     invocation: &Invocation,
     c: &Continuation<'_>,
-) -> Result<Answer<Continued>, Failure> {
+) -> Result<Answer<ContinueReply>, Failure> {
     let briefing = briefing(d, invocation, c)?;
     let Some(cwd) = briefing.cwd else {
         return Ok(error(
@@ -1851,7 +1852,7 @@ pub(crate) fn resume_in(
     } else {
         None
     };
-    Ok(Answer::ok(Continued {
+    Ok(Answer::ok(ContinueReply {
         session,
         delivery: c.request_id.to_owned(),
         channel: Channel::Protocol,

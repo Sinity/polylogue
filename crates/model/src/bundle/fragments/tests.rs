@@ -8,7 +8,7 @@ fn fragment(start: u64, text: &str) -> TextFragment {
             record: container.clone(),
             hash: BlobHash::of(b"source identity"),
         },
-        coverage: TextCoverage {
+        coverage: TextFragmentRange {
             start,
             end,
             total_bytes: None,
@@ -41,7 +41,7 @@ fn overlap_union_is_commutative_and_keeps_gaps() {
     assert_eq!(merged.text, "A😀B");
     assert_eq!(
         merged.coverage,
-        TextCoverage {
+        TextFragmentRange {
             start: 0,
             end: 6,
             total_bytes: None
