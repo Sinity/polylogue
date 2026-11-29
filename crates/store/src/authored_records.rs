@@ -57,9 +57,6 @@ pub(crate) fn stored_request(conn: &Connection, id: &str) -> Result<Option<Prepa
     if prepared.request.id != id || hash.as_slice() != request_hash(&prepared.request)? {
         return Err(StoreError::Conflict(id.into()));
     }
-    if prepared.outcome.pending {
-        return Err(StoreError::internal("pending is not a confirmed outcome"));
-    }
     Ok(Some(prepared))
 }
 
@@ -108,7 +105,6 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
         let rows: serde_json::Value = serde_json::from_str(&save.rows_json)?;
         if parts.request != prepared.request.id
             || parts.repeat
-            || parts.pending
             || parts.saved_rows.result != format!("result:{}", kept.id)
             || parts.saved_rows.at != kept.ran_at
             || Some(parts.saved_rows.rows) != rows["rows"].as_array().map(|rows| rows.len() as u64)
@@ -253,9 +249,6 @@ pub(crate) fn apply(tx: &Connection, prepared: &PreparedRequest, counter: i64) -
             Err(StoreError::Conflict(prepared.request.id.clone()))
         };
     }
-    if prepared.outcome.pending {
-        return Err(StoreError::internal("pending is not a confirmed outcome"));
-    }
     validate(prepared)?;
     records::apply(tx, &prepared.effect, counter, false)?;
     insert_request(tx, prepared, counter)
@@ -275,9 +268,6 @@ pub(crate) fn restore(
         let mut outcome = known.outcome;
         outcome.repeat = true;
         return Ok(outcome);
-    }
-    if prepared.outcome.pending {
-        return Err(StoreError::internal("pending is not a restorable outcome"));
     }
     validate(prepared)?;
     records::apply(tx, &prepared.effect, counter, true)?;

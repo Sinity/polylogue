@@ -15,7 +15,7 @@ pub struct QueryPage {
 /// Exact counts are reused only within the read position that produced them.
 #[derive(Default)]
 pub(crate) struct CountCache {
-    position: Option<polylogue_model::ChangePosition>,
+    position: Option<polylogue_model::ReadPosition>,
     entries: std::collections::VecDeque<(blake3::Hash, (u64, u64))>,
 }
 
@@ -182,7 +182,7 @@ impl Reader<'_> {
     }
 
     fn count_at_position(&self, program: &Program) -> Result<(u64, u64), SelectionError> {
-        let position = self.change_position()?;
+        let position = self.read_position()?;
         let sql = program.statements.count(program.counts_near);
         let key = blake3::hash(
             &serde_json::to_vec(&(

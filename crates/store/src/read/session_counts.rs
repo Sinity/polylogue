@@ -62,7 +62,7 @@ impl Reader<'_> {
             [LINKS_REVISION],
         )?;
         let scope = self.scope_token();
-        let index_instance = self.change_position()?.index_instance;
+        let index_instance = self.read_position()?.index_instance;
         let cache = &self.pool.session_counts;
         if let Some(linked) = cache.with(&scope, &index_instance, |held| {
             held.and_then(|held| held.at(links_revision))

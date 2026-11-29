@@ -143,7 +143,6 @@ pub(crate) fn write(
     Ok(UserOutcome {
         id: request.id.clone(),
         repeat: false,
-        pending: false,
     })
 }
 fn store_checkpoint(conn: &Connection, value: &Checkpoint, counter: i64) -> Result<()> {

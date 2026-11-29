@@ -744,7 +744,8 @@ impl Reader<'_> {
     /// counts and what the writer stores in `file_census`.
     pub fn file_counts(&self, contracts: &[ReadingContract]) -> Result<FileCounts> {
         check_contracts(contracts)?;
-        Ok(judge(&self.chain_census_at_position(contracts)?, contracts))
+        let census = self.chain_census_at_position(contracts)?;
+        Ok(judge(&census, contracts))
     }
 
     fn read_missing(&self, contracts: &[ReadingContract], count: bool) -> Result<Vec<Missing>> {

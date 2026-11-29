@@ -46,7 +46,7 @@ fn recount(conn: &Connection) -> Result<Counts> {
 impl Reader<'_> {
     /// Open roots at the exact snapshot whose totals the status read warmed.
     pub(crate) fn status_roots(&self) -> Result<Option<Vec<String>>> {
-        let position = self.change_position()?;
+        let position = self.read_position()?;
         Ok(self
             .pool
             .activity_counts
@@ -84,7 +84,7 @@ impl Reader<'_> {
     }
 
     fn activity_counts(&self, conn: &Connection) -> Result<Counts> {
-        let position = self.change_position()?;
+        let position = self.read_position()?;
         let scope = self.scope_token();
         let cache = &self.pool.activity_counts;
         let after = match cache.with(&scope, &position.index_instance, |held| {

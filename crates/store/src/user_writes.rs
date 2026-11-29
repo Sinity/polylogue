@@ -168,7 +168,6 @@ pub(crate) fn prepare_delivery(
     Some(PreparedRequest {
         request: r.clone(),
         outcome: UserOutcome {
-            pending: false,
             id: r.id.clone(),
             repeat: false,
         },
@@ -216,7 +215,6 @@ pub(crate) fn apply_resolving(
                 outcome: UserOutcome {
                     id: r.id.clone(),
                     repeat: true,
-                    pending: false,
                 },
                 save: None,
                 written: Vec::new(),
@@ -313,13 +311,11 @@ pub(crate) fn apply_resolving(
             Ok(UserOutcome {
                 id: r.id.clone(),
                 repeat: false,
-                pending: false,
             })
         }
         UserWrite::ResolveLine { .. } => Ok(UserOutcome {
             id: r.id.clone(),
             repeat: false,
-            pending: false,
         }),
         UserWrite::Assert { annotations } => {
             crate::annotations::write_preparing(tx, annotations, context, &mut resolve_saved)
@@ -366,7 +362,6 @@ pub(crate) fn apply_resolving(
                 Ok(UserOutcome {
                     id: r.id.clone(),
                     repeat: false,
-                    pending: false,
                 })
             } else {
                 crate::annotations::write_preparing(tx, &statements, context, &mut resolve_saved)
@@ -425,7 +420,6 @@ pub(crate) fn apply_resolving(
                 seq,
             )?;
             Ok(UserOutcome {
-                pending: false,
                 id: delivery.clone(),
                 repeat: false,
             })
@@ -433,13 +427,11 @@ pub(crate) fn apply_resolving(
         UserWrite::ChatEnqueue(new) => {
             let id = crate::chat_actions::enqueue(tx, original, new, at, seq, &r.id)?;
             Ok(UserOutcome {
-                pending: false,
                 repeat: id != new.id,
                 id,
             })
         }
         UserWrite::ChatClaim { by } => Ok(UserOutcome {
-            pending: false,
             id: crate::chat_actions::claim(tx, by, at, seq, &r.id)?,
             repeat: false,
         }),
@@ -466,7 +458,6 @@ pub(crate) fn apply_resolving(
                 },
             )?;
             Ok(UserOutcome {
-                pending: false,
                 id: action.clone(),
                 repeat: false,
             })
@@ -479,7 +470,6 @@ pub(crate) fn apply_resolving(
         } => {
             crate::chat_actions::decide(tx, action, *approve, by, detail.as_deref(), seq, r)?;
             Ok(UserOutcome {
-                pending: false,
                 id: action.clone(),
                 repeat: false,
             })
@@ -487,20 +477,17 @@ pub(crate) fn apply_resolving(
         UserWrite::ImportJobStart(new) => {
             let id = crate::import_jobs::start(tx, new, at, seq, &r.id)?;
             Ok(UserOutcome {
-                pending: false,
                 repeat: id != new.id,
                 id,
             })
         }
         UserWrite::ImportJobClaim { by } => Ok(UserOutcome {
-            pending: false,
             id: crate::import_jobs::claim(tx, by, at, seq, &r.id)?,
             repeat: false,
         }),
         UserWrite::ImportJobReport { job, by, report } => {
             crate::import_jobs::report(tx, job, by, report, at, seq, &r.id)?;
             Ok(UserOutcome {
-                pending: false,
                 id: job.clone(),
                 repeat: false,
             })
@@ -508,7 +495,6 @@ pub(crate) fn apply_resolving(
         UserWrite::ImportJobCancel { job } => {
             crate::import_jobs::cancel(tx, job, at, seq, &r.id)?;
             Ok(UserOutcome {
-                pending: false,
                 id: job.clone(),
                 repeat: false,
             })

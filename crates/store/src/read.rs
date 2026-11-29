@@ -133,24 +133,28 @@ fn version_commit(conn: &Connection, id: &str, hash: &[u8]) -> Result<Option<u64
     for reading in conn.all(&VersionReading::OF_VERSION, rusqlite::params![id, hash])? {
         let end = u64::try_from(reading.source_end)
             .map_err(|_| StoreError::stored(0, "negative message source endpoint"))?;
-        let commit =
-            crate::source::Source::committed_through(conn, &reading.input, reading.chain, end)?;
+        let commit = crate::source::committed_through(conn, &reading.input, reading.chain, end)?;
         latest = latest.max(commit);
     }
     Ok(latest)
 }
 
 row! {
-    /// Both write counters and the index instance.
-    struct ChangePosition {
+    /// The index instance and the commit numbers of the index and the three
+    /// attached archive files.
+    struct ReadPosition {
         index_instance: String,
         index: i64,
-        archive: i64,
+        inputs: i64,
+        authored: i64,
+        queries: i64,
     }
     statements {
         const CURRENT = "SELECT (SELECT value FROM main.meta WHERE key='index_instance') AS index_instance,
             COALESCE((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key='commit_number'),0) AS \"index\",
-            COALESCE((SELECT CAST(value AS INTEGER) FROM inputs.meta WHERE key='commit_number'),0) AS archive";
+            COALESCE((SELECT CAST(value AS INTEGER) FROM inputs.meta WHERE key='commit_number'),0) AS inputs,
+            COALESCE((SELECT CAST(value AS INTEGER) FROM authored.meta WHERE key='commit_number'),0) AS authored,
+            COALESCE((SELECT CAST(value AS INTEGER) FROM queries.meta WHERE key='commit_number'),0) AS queries";
     }
 }
 
@@ -551,9 +555,9 @@ pub struct Status {
     pub summaries_due: u64,
     /// The latest confirmed full discovery walk from each source machine.
     pub capture_coverage: Vec<polylogue_model::capture::Coverage>,
-    /// Why this index replaced the one before it, as its rebuild recorded.
+    /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_rebuild: Option<crate::index::file::IndexRebuild>,
+    pub index_start: Option<crate::index::file::IndexStart>,
 }
 
 /// The page-cache shares of one reader slot: the index, each of the three
@@ -654,7 +658,7 @@ impl ReadPool {
             Ok(()) => conn.execute_batch("COMMIT")?,
             Err(error) => {
                 let _ = conn.execute_batch("ROLLBACK");
-                return Err(error);
+                return Err(error.into());
             }
         }
         for schema in ["main", "inputs", "authored", "queries"] {
@@ -1293,7 +1297,7 @@ impl Reader<'_> {
     ) -> std::result::Result<query_language::cursor::Continuation, crate::selection::SelectionError>
     {
         let seal = query_language::cursor::CursorSeal::new(self.cursor_key()?);
-        let index_instance = self.change_position()?.index_instance;
+        let index_instance = self.read_position()?.index_instance;
         Ok(open_cursor(
             &seal,
             &index_instance,
@@ -1304,13 +1308,15 @@ impl Reader<'_> {
         )?)
     }
 
-    /// Both counters and the index identity from this reader's read.
-    pub fn change_position(&self) -> Result<polylogue_model::ChangePosition> {
-        let position = self.conn()?.one(&ChangePosition::CURRENT, [])?;
-        Ok(polylogue_model::ChangePosition {
+    /// The commit numbers and the index identity of this reader's read.
+    pub fn read_position(&self) -> Result<polylogue_model::ReadPosition> {
+        let position = self.conn()?.one(&ReadPosition::CURRENT, [])?;
+        Ok(polylogue_model::ReadPosition {
             index_instance: position.index_instance,
             index: position.index,
-            archive: position.archive,
+            inputs: position.inputs,
+            authored: position.authored,
+            queries: position.queries,
         })
     }
 
@@ -1703,7 +1709,7 @@ impl Reader<'_> {
             search_pending_is_minimum,
             summaries_due: count("SELECT count(*) FROM main.summary_pending")?,
             capture_coverage: self.all_capture_coverage()?,
-            index_rebuild: crate::index::file::IndexRebuild::recorded(c)?,
+            index_start: crate::index::file::IndexStart::recorded(c)?,
         })
     }
 
@@ -1824,7 +1830,6 @@ impl Reader<'_> {
             crate::assets::empty::source(
                 self.conn()?,
                 self.conn()?,
-                crate::source::Source::Cache,
                 &asset.input,
                 asset.chain,
                 None,
@@ -1849,7 +1854,7 @@ impl Reader<'_> {
     /// Use the byte catalog belonging to this reader's index snapshot.
     pub fn blob_reader(&self) -> Result<crate::blobs::Blobs> {
         self.conn()?;
-        self.pool.archive.blob_reader()
+        self.pool.archive.blobs()
     }
 
     /// Reads a range of the selected stored attachment in this reader's read.
@@ -2081,7 +2086,7 @@ impl StoredRecords {
 /// The rows this module declares statements for, for the every-statement test.
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
-    check.row::<ChangePosition>();
+    check.row::<ReadPosition>();
     check.row::<ShownSource>();
     check.row::<MessageCommit>();
     check.row::<MessageStart>();

@@ -477,7 +477,6 @@ fn accept(
                 parts.push(UserOutcome {
                     id: revision.rev,
                     repeat: false,
-                    pending: false,
                 });
                 written = true;
             }
@@ -487,7 +486,6 @@ fn accept(
                     parts.push(UserOutcome {
                         id: head.rev.clone(),
                         repeat: true,
-                        pending: false,
                     });
                 }
             }
@@ -538,7 +536,6 @@ fn accept(
         UserOutcome {
             id: first.expect("a nonempty request places at least one write"),
             repeat: !written,
-            pending: false,
         },
         parts,
     ))

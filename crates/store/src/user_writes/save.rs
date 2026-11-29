@@ -278,6 +278,5 @@ pub(super) fn apply(
         },
         watch: watch_part,
         repeat: false,
-        pending: false,
     })
 }

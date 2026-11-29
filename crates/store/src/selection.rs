@@ -7,7 +7,7 @@ use polylogue_query::catalog::{reference_unit, target_unit};
 pub use polylogue_query::plan::{Plan, ResolvedDefinition};
 use polylogue_query::{
     Options, QueryError, Shape,
-    ast::{ConditionKind, TextMode, Unit},
+    ast::{ConditionKind, Unit},
 };
 use query_language::{
     bind::BoundQuery,
@@ -359,7 +359,7 @@ impl Reader<'_> {
     ) -> Result<PreparedSelection<'read>, SelectionError> {
         let scope = self.scope_token();
         scope.check()?;
-        let position = self.change_position()?;
+        let position = self.read_position()?;
         let index_file = self.index_identity()?;
         let mut versions = BTreeMap::from([
             ("compiler".into(), "shared-query-v1".into()),
@@ -709,7 +709,7 @@ impl Reader<'_> {
         for cutoff in &program.annotation_cutoffs {
             self.prepare_annotation_history(*cutoff)?;
         }
-        let position = self.change_position()?;
+        let position = self.read_position()?;
         if program
             .change_generations
             .iter()

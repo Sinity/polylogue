@@ -625,7 +625,7 @@ pub fn current_cached(
     known: &[(&str, &[QuotaLimit])],
     cache: &mut CurrentReadings,
 ) -> Result<Vec<CurrentWindow>> {
-    let index = reader.change_position()?.index_instance;
+    let index = reader.read_position()?.index_instance;
     let mut sessions_seen = HashMap::new();
     let longest = known
         .iter()

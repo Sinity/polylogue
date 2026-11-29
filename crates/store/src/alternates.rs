@@ -165,7 +165,6 @@ pub(crate) fn write(
     Ok(UserOutcome {
         id: r.id.clone(),
         repeat: false,
-        pending: false,
     })
 }
 
