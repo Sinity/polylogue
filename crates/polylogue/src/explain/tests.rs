@@ -124,6 +124,9 @@ fn query_explanation_uses_archive_definitions_session_and_day_without_writes() {
     let crate::protocol::line::StepAnswer::Saved(kept) = kept else {
         panic!("expected kept result")
     };
+    // The index takes in the saves' authored commits on its own; the
+    // position compared is the one after that.
+    w.wait_for(|_| true);
     let position = w.daemon.reads.reader().unwrap().read_position().unwrap();
     for expression in [
         "tool_calls where outcome:error | group by session | count".to_owned(),

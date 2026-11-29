@@ -3,6 +3,8 @@
 pub(crate) struct Fixture {
     sandbox: polylogue_testkit::Sandbox,
     archive: std::path::PathBuf,
+    /// `XDG_RUNTIME_DIR` for every process, in place of the sandbox's.
+    runtime: Option<std::path::PathBuf>,
 }
 impl Fixture {
     /// The sandbox's root is `config`'s parent.
@@ -16,7 +18,20 @@ impl Fixture {
         Self {
             sandbox: polylogue_testkit::Sandbox::with_home(root, home, config).unwrap(),
             archive: archive.into(),
+            runtime: None,
         }
+    }
+    /// Every process of this fixture, the daemon and its clients alike,
+    /// gets `runtime` as its runtime directory.
+    pub(crate) fn with_runtime(mut self, runtime: std::path::PathBuf) -> Self {
+        std::fs::create_dir_all(&runtime).unwrap();
+        self.runtime = Some(runtime);
+        self
+    }
+    fn runtime(&self) -> std::path::PathBuf {
+        self.runtime
+            .clone()
+            .unwrap_or_else(|| self.sandbox.runtime())
     }
     pub(crate) fn archive(&self) -> &std::path::Path {
         &self.archive
@@ -30,8 +45,7 @@ impl Fixture {
     pub(crate) fn socket(&self) -> std::path::PathBuf {
         let resolved = polylogue_store::Archive::resolved_root(&self.archive);
         let key = blake3::hash(resolved.as_os_str().as_encoded_bytes());
-        self.sandbox
-            .runtime()
+        self.runtime()
             .join("polylogue")
             .join(&key.to_hex()[..12])
             .join("daemon.sock")
@@ -43,7 +57,8 @@ impl Fixture {
             .apply(command)
             .current_dir(self.sandbox.root())
             // A terminal read pages through $PAGER; no one reads these pages.
-            .env("PAGER", "cat");
+            .env("PAGER", "cat")
+            .env("XDG_RUNTIME_DIR", self.runtime());
     }
     pub(crate) fn command(&self) -> std::process::Command {
         let mut command = std::process::Command::new(crate::BIN);

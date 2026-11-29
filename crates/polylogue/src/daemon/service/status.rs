@@ -260,7 +260,7 @@ fn compose(
         Err(problem) => (None, Some(format!("signals: {problem}"))),
     };
     let (vectors, vectors_error) = split(vectors);
-    let work = polylogue_store::activity::stages();
+    let work = shown_work(polylogue_store::activity::stages(), details);
     let mut problems = Vec::new();
     let mut missing = match snapshot.map(|snapshot| &snapshot.missing) {
         Some(Ok(missing)) => d.missing_at(missing.clone(), &loop_status),
@@ -298,6 +298,7 @@ fn compose(
     }
     let mut status = crate::protocol::status::Answer {
         archive: Some(d.archive.root.clone()),
+        socket: Some(d.address().socket),
         pid: std::process::id(),
         uptime_seconds: d.started.elapsed().as_secs(),
         version: crate::protocol::status::Version::of_this_binary(),
@@ -324,7 +325,7 @@ fn compose(
         notices: None,
         running: None,
         warm: d.warm.summary(d.scope.is_loaded()),
-        recent_log: recent_log(whole_log),
+        recent_log: recent_log(whole_log, details),
         threads: Vec::new(),
         slow_statements: Vec::new(),
     };
@@ -511,13 +512,51 @@ fn split<T>(read: Option<Result<T, String>>) -> (Option<T>, Option<String>) {
     }
 }
 
-/// The daemon's log records an answer carries.
-fn recent_log(whole: bool) -> Vec<polylogue_store::log::Record> {
-    polylogue_store::log::recent(if whole {
-        polylogue_store::log::KEPT
-    } else {
-        crate::protocol::status::RECENT_LOG
-    })
+/// The daemon's log records an answer carries: every kept record with
+/// `--log`, the newest with `--details`, otherwise the newest warnings and
+/// errors, which are what the view shows (progress lines are in `work`).
+fn recent_log(whole: bool, details: bool) -> Vec<polylogue_store::log::Record> {
+    use polylogue_store::log::{KEPT, Priority, recent};
+    let shown = crate::protocol::status::RECENT_LOG;
+    if whole {
+        return recent(KEPT);
+    }
+    if details {
+        return recent(shown);
+    }
+    let mut records: Vec<_> = recent(KEPT)
+        .into_iter()
+        .filter(|record| record.priority != Priority::Info)
+        .collect();
+    records.drain(..records.len().saturating_sub(shown));
+    records
+}
+
+/// The stages an answer carries: all of them with `--details`; otherwise
+/// every running stage, and of those that ended in the last minute only the
+/// newest of each name, without its parts (their times are in the log).
+fn shown_work(
+    stages: Vec<polylogue_store::activity::Stage>,
+    details: bool,
+) -> Vec<polylogue_store::activity::Stage> {
+    if details {
+        return stages;
+    }
+    let mut shown: Vec<polylogue_store::activity::Stage> = Vec::new();
+    for mut stage in stages.into_iter().rev() {
+        if stage.ended.is_some() {
+            if shown
+                .iter()
+                .any(|kept| kept.ended.is_some() && kept.name == stage.name)
+            {
+                continue;
+            }
+            stage.children.clear();
+        }
+        shown.push(stage);
+    }
+    shown.reverse();
+    shown
 }
 
 fn loop_status(d: &Daemon, details: bool) -> polylogue_engine::LoopStatus {

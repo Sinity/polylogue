@@ -43,7 +43,7 @@ Use `client.read(identity, page_tokens=600)` to choose the number of tokens tran
 `polylogue --json`. It covers the other declared operations. A write is sent
 once. For retries, give the same `--request-id` and identical arguments; the
 client never invents a second write after a lost answer. An explicit archive is
-passed as the CLI's `--archive` argument for regular calls and change feeds, and selects `ARCHIVE/daemon.sock` for continuations. Without an explicit archive, the status reply supplies that path.
+passed as the CLI's `--archive` argument for regular calls and change feeds, and continuations go to the daemon's socket, which the status reply names (`socket`) unless `Client(socket=...)` gives it.
 Relative paths are made absolute when `Client` is constructed; declared path
 aliases are preserved, including short aliases used for Unix sockets.
 

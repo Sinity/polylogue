@@ -20,11 +20,12 @@ fn fixture(root: &Path, harness: &str, script: &str) -> (crate::Fixture, super::
         std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"));
-    let runtime = root.join("runtime").join("r".repeat(108));
-    std::fs::create_dir_all(&runtime).unwrap();
+    // A runtime directory too long for a socket address, shared by the
+    // daemon and its clients.
+    let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"))
+        .with_runtime(root.join("runtime").join("r".repeat(108)));
     let mut command = env.command();
-    command.env("PATH", path).env("XDG_RUNTIME_DIR", runtime);
+    command.env("PATH", path);
     let daemon = start_daemon_with(&env, command);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     (env, daemon)
@@ -360,12 +361,7 @@ done
     }
     drop(daemon);
     drop(locked);
-    let mut command = env.command();
-    command.env(
-        "XDG_RUNTIME_DIR",
-        root.path().join("runtime").join("r".repeat(108)),
-    );
-    let _daemon = start_daemon_with(&env, command);
+    let _daemon = start_daemon_with(&env, env.command());
     let replay = sent("lost", 5);
     assert_eq!(replay["outcome"], "unknown");
     assert_eq!(replay["delivery"], lost["delivery"]);
@@ -419,7 +415,6 @@ fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt
     use std::io::Write as _;
     let root = tempfile::tempdir().unwrap();
     let (env, mut daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
-    let runtime = root.path().join("runtime").join("r".repeat(108));
     // A session-start hook event makes s1 a running session with a hook.
     let mut hook = env.command();
     hook.args([
@@ -508,9 +503,7 @@ fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt
     let pid = Pid::from_raw(daemon.0.id().try_into().unwrap()).unwrap();
     kill_process(pid, Signal::KILL).unwrap();
     daemon.0.wait().unwrap();
-    let mut command = env.command();
-    command.env("XDG_RUNTIME_DIR", &runtime);
-    let _daemon = start_daemon_with(&env, command);
+    let _daemon = start_daemon_with(&env, env.command());
 
     assert_eq!(claim(), json!([]), "a claim is never handed out twice");
     assert_eq!(outcome(), json!([{"id": delivery, "outcome": "unknown"}]));

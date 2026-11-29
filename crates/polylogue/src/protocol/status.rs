@@ -25,7 +25,7 @@ pub struct Arguments {
     /// Every log record the daemon keeps (200), not only the last 20
     #[serde(default)]
     pub log: bool,
-    /// Include per-pattern capture counts, unread fields, readers and every thread
+    /// Include per-pattern capture counts, unread fields, readers, every thread, the parts of finished stages and progress log lines
     #[serde(default)]
     pub details: bool,
     /// Redraw the view every 2 seconds until interrupted (CLI on a color terminal only)
@@ -47,6 +47,10 @@ pub const STATEMENTS_AFTER: std::time::Duration = std::time::Duration::from_secs
 pub struct Answer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<PathBuf>,
+    /// The daemon's socket in its runtime directory, where a client sends
+    /// the generated requests of an answer unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
     pub pid: u32,
     pub uptime_seconds: u64,
     /// This binary's version and the parser version of every origin.

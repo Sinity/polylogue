@@ -79,7 +79,7 @@ class ClientTests(unittest.TestCase):
                             raw = incoming.readline()
                         observed["request"] = json.loads(raw)
                         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream:
-                            upstream.connect(str(self.archive_alias / "daemon.sock"))
+                            upstream.connect(self.direct.status().json()["value"]["socket"])
                             upstream.sendall(raw)
                             upstream.shutdown(socket.SHUT_WR)
                             with upstream.makefile("rb") as response:
@@ -88,7 +88,11 @@ class ClientTests(unittest.TestCase):
                         connection.sendall(raw_answer)
                 worker = threading.Thread(target=forward, daemon=True)
                 worker.start()
-                client = Client(directory, executable=EXECUTABLE)
+                client = Client(
+                    self.archive_alias,
+                    executable=EXECUTABLE,
+                    socket=Path(directory) / "daemon.sock",
+                )
                 refusal = None
                 try:
                     answer = client.follow_read(request).json()

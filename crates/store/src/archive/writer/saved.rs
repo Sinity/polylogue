@@ -52,6 +52,7 @@ impl Inner {
             )?;
             super::query_objects::PreparedObjects::validate(authored, selected, provisional)
         })?;
+        drop(source_snapshot);
         // No SQLite statement, transaction or borrowed source body survives
         // this boundary. Only validated owned question requirements remain.
         ArchiveSender(Arc::clone(&self.shared))

@@ -148,8 +148,8 @@ fn fresh_change_cursors_keep_two_counters_and_include_late_notes() {
             > initial["read_position"]["index"].as_i64().unwrap()
     );
     assert!(
-        changes["read_position"]["archive"].as_i64().unwrap()
-            > initial["read_position"]["archive"].as_i64().unwrap()
+        changes["read_position"]["authored"].as_i64().unwrap()
+            > initial["read_position"]["authored"].as_i64().unwrap()
     );
     let rows = changes["rows"].as_array().unwrap();
     let mut changed: Vec<(&str, &str)> = rows
@@ -217,7 +217,7 @@ fn save_refuses_a_stale_change_cursor_without_keeping_a_result() {
     let daemon = crate::test_daemon::start("synthetic source");
     let result = crate::test_daemon::Call::new(
         "rows",
-        serde_json::json!({"selection":"feed where after:obsolete:0:0 | limit 1", "steps":[{"verb":"save"}]}),
+        serde_json::json!({"selection":"feed where after:obsolete:0:0:0:0 | limit 1", "steps":[{"verb":"save"}]}),
     )
     .id("stale-keep")
     .answer(&daemon.daemon);
