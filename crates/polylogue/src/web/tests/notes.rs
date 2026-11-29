@@ -241,7 +241,7 @@ fn agent_write(f: &Fixture, request: crate::test_daemon::Call) -> Value {
 /// One line written by the operator (an identified caller with a
 /// terminal), returning its single step's reply.
 fn operator_write(f: &Fixture, request: crate::test_daemon::Call) -> Value {
-    let answer = request.as_operator().answer(&f.daemon.daemon);
+    let answer = request.by_operator().answer(&f.daemon.daemon);
     assert_eq!(answer.exit_code(), 0, "{answer:?}");
     // The reads that follow are other requests: they see the write once the
     // index has taken it in.

@@ -574,7 +574,7 @@ fn resolve(
             };
             return Ok(Selection {
                 given,
-                query: query,
+                query,
                 resolved,
                 retained: Some(Box::new(retained)),
             });
@@ -606,7 +606,7 @@ fn resolve(
     Ok(Selection {
         given,
         resolved,
-        query: query,
+        query,
         retained: None,
     })
 }

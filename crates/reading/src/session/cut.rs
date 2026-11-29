@@ -320,7 +320,7 @@ pub(super) fn page(
         Some(PageEnd::Bytes { limit: room as u64 })
     } else if next_entry.is_some() {
         Some(
-            if page_entries.len() + opened.is_none().then_some(lead.len()).unwrap_or(0) >= items {
+            if page_entries.len() + if opened.is_none() { lead.len() } else { 0 } >= items {
                 PageEnd::Items {
                     limit: items as u64,
                 }
@@ -553,15 +553,13 @@ fn fragments(
             let payload = &text[boundaries[start]..boundaries[until]];
             Ok(bytes <= room && estimate_tokens(payload) as u64 <= tokens)
         };
-        if total == 0 || !fits(start + 1)? {
-            if placed || !force {
-                // Not even one character fits beside what the page holds.
-                return Ok(EntryPlacement {
-                    placed,
-                    next: Some(place(start)),
-                    ended: Some(bound),
-                });
-            }
+        if (total == 0 || !fits(start + 1)?) && (placed || !force) {
+            // Not even one character fits beside what the page holds.
+            return Ok(EntryPlacement {
+                placed,
+                next: Some(place(start)),
+                ended: Some(bound),
+            });
         }
         // At least one character, so every page moves forward.
         let (mut low, mut high) = (start + 1, total.max(start + 1));

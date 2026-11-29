@@ -96,7 +96,7 @@ impl Search {
                 opened: None,
             };
             let handle =
-                polylogue_model::spawn_named(&format!("polylogue-search-{file}"), move || {
+                polylogue_model::spawn_named(format!("polylogue-search-{file}"), move || {
                     worker.run(rx, requests)
                 })?;
             files.push(FileThread {

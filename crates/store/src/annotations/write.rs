@@ -124,7 +124,7 @@ fn validate_value(
     }
     if let values::Value::SavedQuery(value) = &value {
         saved(SavedInput::Stored {
-            value: &value,
+            value,
             changed: live_value,
         })?;
     }
@@ -177,30 +177,33 @@ fn validate_value(
         if annotation.rationale.is_some() && rubric.rationale == Some(false) {
             return Err(refused("a rationale").into());
         }
-        let mut pass_found = false;
+        let mut rubric_run_found = false;
         for origin in statement
             .links
             .iter()
             .filter(|link| link.role == LinkRole::Origin)
         {
-            let pass = exact_fact(conn, &origin.reference)?;
-            if pass.kind != AnnotationKind::Pass || pass.author != request.authorship.author {
-                return Err(Reason::PassNotByAuthor {}.into());
+            let rubric_run = exact_fact(conn, &origin.reference)?;
+            if rubric_run.kind != AnnotationKind::RubricRun
+                || rubric_run.author != request.authorship.author
+            {
+                return Err(Reason::RubricRunNotByAuthor {}.into());
             }
-            let values::Value::Pass(pass) =
-                pass.validate().map_err(crate::StoreError::stored_data)?
+            let values::Value::RubricRun(rubric_run) = rubric_run
+                .validate()
+                .map_err(crate::StoreError::stored_data)?
             else {
                 return Err(crate::StoreError::stored_data(
-                    "a pass annotation holds another value kind",
+                    "a rubric_run annotation holds another value kind",
                 ));
             };
-            if pass.rubric.as_ref() != Some(&reference) {
-                return Err(Reason::PassForAnotherRubric {}.into());
+            if rubric_run.rubric.as_ref() != Some(&reference) {
+                return Err(Reason::RubricRunForAnotherRubric {}.into());
             }
-            pass_found = true;
+            rubric_run_found = true;
         }
-        if !pass_found {
-            return Err(Reason::PassRequired {}.into());
+        if !rubric_run_found {
+            return Err(Reason::RubricRunRequired {}.into());
         }
         Some(reference)
     } else {

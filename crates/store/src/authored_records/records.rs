@@ -109,7 +109,7 @@ fn time(at: i64) -> Result<Timestamp> {
 }
 /// The saved result a Save request wrote, carrying the reply body the
 /// request holds: the stored rows are that body taken apart.
-fn kept(conn: &Connection, id: &str, rows_json: &str) -> Result<SavedResult> {
+fn saved_result(conn: &Connection, id: &str, rows_json: &str) -> Result<SavedResult> {
     let row = conn.one(&SavedRowsRow::OF_ID, [id])?;
     Ok(SavedResult {
         id: id.into(),
@@ -200,7 +200,7 @@ pub(crate) fn capture(
     if let UserWrite::Save(save) = &request.write {
         effect
             .saved_rows
-            .push(kept(conn, &request.id, &save.rows_json)?);
+            .push(saved_result(conn, &request.id, &save.rows_json)?);
     }
     let mut delivery_ids: BTreeSet<String> = conn
         .all(&AuthoredIdRow::DELIVERIES_AT, [counter])?
@@ -259,7 +259,7 @@ pub(crate) fn insert_saved_result(
     counter: i64,
 ) -> Result<()> {
     let decoded = crate::selection::decode_saved_result_body(&value.id, &value.rows_json)?;
-    let kept = &decoded.kept;
+    let source = &decoded.source;
     conn.execute(
         "INSERT INTO authored.saved_result(id,name,query,ran_at,read_position,unit,shape,columns_json,
              match_columns_json,output_json,row_identity,coverage_json,row_count,commit_number)
@@ -270,15 +270,15 @@ pub(crate) fn insert_saved_result(
             value.query,
             value.ran_at.unix_ms(),
             value.read_position,
-            kept.unit,
-            kept.shape
+            source.unit,
+            source.shape
                 .map(|shape| serde_json::to_value(shape).map(|v| v.as_str().map(str::to_owned)))
                 .transpose()?
                 .flatten(),
-            serde_json::to_string(&kept.columns)?,
-            serde_json::to_string(&kept.match_columns)?,
-            serde_json::to_string(&kept.output_metadata)?,
-            kept.row_identity,
+            serde_json::to_string(&source.columns)?,
+            serde_json::to_string(&source.match_columns)?,
+            serde_json::to_string(&source.output_metadata)?,
+            source.row_identity,
             decoded.coverage,
             crate::to_i64(decoded.rows.len(), "saved result row count is out of range")?,
             counter

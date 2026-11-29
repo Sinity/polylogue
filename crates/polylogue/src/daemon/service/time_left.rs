@@ -150,7 +150,8 @@ impl Samples {
         let kinds: Vec<KindLeft> = self
             .latest
             .values()
-            .filter(|m| !(m.pending <= 0.))
+            // A NaN count is pending work whose size is not known yet.
+            .filter(|m| m.pending > 0. || m.pending.is_nan())
             .map(|m| {
                 let samples: Vec<Sample> = self
                     .kinds

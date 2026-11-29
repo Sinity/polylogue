@@ -126,7 +126,7 @@ fn parents_set_lineage_matches_morrow_facts() {
         ]
         .map(str::to_owned)
         .to_vec(),
-        kept: Default::default(),
+        saved_results: Default::default(),
         provider_catalog: None,
     };
     let program = compile("sessions where physical:true | sort by id", &options).unwrap();

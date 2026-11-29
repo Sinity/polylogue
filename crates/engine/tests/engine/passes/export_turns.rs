@@ -78,7 +78,7 @@ fn a_watched_file_is_read_while_an_export_delivery_is_held() {
         .unwrap()
         .map_err(|_| "the import failed")
         .unwrap();
-    assert_eq!(report.imported, [export.clone()]);
+    assert_eq!(report.imported, std::slice::from_ref(&export));
     let exported =
         |w: &ClaudeHome| w.count("SELECT count(*) AS n FROM session WHERE id LIKE 'chatgpt:%'");
     assert!(
