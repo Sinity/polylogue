@@ -14,7 +14,7 @@ fn bytes(archive: &Archive, from: u64, body: &[u8]) -> PreparedBatch {
         files: file.into_iter().collect(),
     }
 }
-fn store(w: &TestArchive, bytes: PreparedBatch) -> Result<crate::staging::StoredInput> {
+fn store(w: &TestArchive, bytes: PreparedBatch) -> Result<Committed> {
     w.writer.store_group(vec![bytes]).unwrap().pop().unwrap()
 }
 
@@ -41,29 +41,20 @@ fn extent_writer_refuses_stale_append_without_replacing_prefix() {
 
 #[test]
 fn a_continued_read_keeps_the_earlier_cut() {
-    use crate::archive::writer::Position;
-
     let w = test_archive();
     let reads = ReadPool::open(&w.archive).unwrap();
-    let first = store(&w, bytes(&w.archive, 0, b"abc")).unwrap();
-    let before = reads.reader().unwrap().change_position().unwrap().archive;
-    let cut = Position(before.try_into().unwrap());
+    let first = store(&w, bytes(&w.archive, 0, b"abc")).unwrap().stored;
+    let cut = reads.reader().unwrap().read_position().unwrap().inputs as u64;
     let mut continuation = bytes(&w.archive, 3, b"def");
     continuation.batch.continues = true;
     continuation.batch.observation = None;
-    let continued = store(&w, continuation).unwrap();
+    let continued = store(&w, continuation).unwrap().stored;
     assert_eq!(first.chain, continued.chain);
     assert_eq!(stored_bytes(&w), b"abcdef");
 
     let reader = reads.reader().unwrap();
-    let through = Position(
-        reader
-            .change_position()
-            .unwrap()
-            .archive
-            .try_into()
-            .unwrap(),
-    );
+    let through = reader.read_position().unwrap().inputs as u64;
+    assert!(through > cut);
     let conn = rusqlite::Connection::open(w.archive.paths.inputs_db()).unwrap();
     let counts: (i64, i64) = conn
         .query_row(
@@ -73,19 +64,11 @@ fn a_continued_read_keeps_the_earlier_cut() {
         )
         .unwrap();
     assert_eq!(counts, (1, 1));
-    let changed = vec!["input".to_owned()];
     let versions = [("claude-code".to_owned(), "synthetic=1".to_owned())];
     for (at, length) in [(cut, 3), (through, 6)] {
-        let chains = reader
-            .chains_behind_index_at(
-                &versions,
-                crate::RevisionChains::All,
-                Some(&changed),
-                Some(at),
-            )
-            .unwrap();
-        assert_eq!(chains.len(), 1);
-        assert_eq!(chains[0].stored, length);
+        let page = reader.pending_chains(&versions, None, at, 10).unwrap();
+        assert_eq!(page.chains.len(), 1);
+        assert_eq!(page.chains[0].stored, length);
     }
 }
 
@@ -105,7 +88,7 @@ fn stored_bytes(w: &TestArchive) -> Vec<u8> {
     actual
 }
 
-fn assert_refused(result: Result<crate::staging::StoredInput>, expected: &str) {
+fn assert_refused(result: Result<Committed>, expected: &str) {
     match result {
         Err(StoreError::Invalid(reason)) => assert_eq!(reason, expected),
         other => panic!("expected the refusal {expected:?}, got {other:?}"),

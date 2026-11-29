@@ -380,15 +380,17 @@ fn a_stopped_process_resumes_its_committed_parse_positions() {
         std::process::exit(0);
     }
     let dir = tempfile::tempdir().unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "archive::tests::a_stopped_process_resumes_its_committed_parse_positions",
-            "--nocapture",
-        ])
-        .env(CHILD, dir.path())
-        .status()
-        .unwrap();
+    let status = polylogue_testkit::die_with_parent(&mut std::process::Command::new(
+        std::env::current_exe().unwrap(),
+    ))
+    .args([
+        "--exact",
+        "archive::tests::a_stopped_process_resumes_its_committed_parse_positions",
+        "--nocapture",
+    ])
+    .env(CHILD, dir.path())
+    .status()
+    .unwrap();
     assert!(status.success());
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let pool = crate::ReadPool::open(&archive).unwrap();

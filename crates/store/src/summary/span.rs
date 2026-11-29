@@ -164,7 +164,7 @@ impl Part {
                     message_index: 0,
                     key: tool_time_key(
                         call.action.as_deref(),
-                        &call.tool,
+                        call.tool.as_deref(),
                         call.command.as_deref(),
                         call.command_norm.as_deref(),
                     ),

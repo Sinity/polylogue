@@ -115,7 +115,7 @@ fn sparse_stored_readings_commit_their_diagnosis_during_stop() {
             let conn = crate::archive::open_write(&w.archive.paths.inputs_db(), 1).unwrap();
             if missing == "prefix" {
                 conn.execute(
-                    "UPDATE extent SET offset=50,length=50,blob_offset=50 WHERE input='partial'",
+                    "UPDATE extent SET chain_offset=50,length=50,blob_offset=50 WHERE input='partial'",
                     [],
                 )
                 .unwrap();

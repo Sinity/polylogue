@@ -175,15 +175,17 @@ fn failure_lines_carry_error_priority() {
         );
         return;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "activity::follow::tests::failure_lines_carry_error_priority",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+    let output = polylogue_testkit::die_with_parent(&mut std::process::Command::new(
+        std::env::current_exe().unwrap(),
+    ))
+    .args([
+        "--exact",
+        "activity::follow::tests::failure_lines_carry_error_priority",
+        "--nocapture",
+    ])
+    .env(CHILD, "1")
+    .output()
+    .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),

@@ -40,12 +40,13 @@ impl Fold for Values {
                 .entry(model.into())
                 .or_default() += 1;
         }
-        for call in &m.calls {
+        // A call whose tool the source does not name counts under no name.
+        for tool in m.calls.iter().filter_map(|call| call.tool.as_deref()) {
             *state
                 .counts
                 .entry("tool".into())
                 .or_default()
-                .entry(call.tool.clone())
+                .entry(tool.into())
                 .or_default() += 1;
         }
         if state.first_prompt.is_none()

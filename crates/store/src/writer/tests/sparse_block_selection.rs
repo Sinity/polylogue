@@ -243,13 +243,12 @@ fn sparse_union_keeps_the_later_required_bytes() {
     }
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let first = crate::source::Source::committed_through(reader.conn().unwrap(), "a-first", 1, 100)
+    let first = crate::source::committed_through(reader.conn().unwrap(), "a-first", 1, 100)
         .unwrap()
         .unwrap();
-    let second =
-        crate::source::Source::committed_through(reader.conn().unwrap(), "z-second", 1, 100)
-            .unwrap()
-            .unwrap();
+    let second = crate::source::committed_through(reader.conn().unwrap(), "z-second", 1, 100)
+        .unwrap()
+        .unwrap();
     assert!(second > first);
     let shown: String = reader
         .conn()

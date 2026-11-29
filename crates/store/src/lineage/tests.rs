@@ -474,14 +474,14 @@ fn link_statements_resolve_to_relations() {
         }
     }
     conn.execute(
-        "INSERT INTO shared_prefix(input_pk, chain, parent_id, child_id, committed, explicit_members)
+        "INSERT INTO shared_prefix(input_pk, chain, parent_id, child_id, commit_number, explicit_members)
          VALUES ((SELECT min(pk) FROM input_key), 1, 'test:q', 'test:b', 1, 0)",
         [],
     )
     .unwrap();
     // A copied prefix no link records.
     conn.execute(
-        "INSERT INTO shared_prefix(input_pk, chain, parent_id, child_id, committed, explicit_members)
+        "INSERT INTO shared_prefix(input_pk, chain, parent_id, child_id, commit_number, explicit_members)
          VALUES ((SELECT min(pk) FROM input_key), 1, 'test:c', 'test:a', 1, 0)",
         [],
     )

@@ -220,13 +220,14 @@ fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
         let versions = version
             .map(|v| vec![("claude-code".into(), v.into())])
             .unwrap_or_default();
-        let mut chains: Vec<_> = pool
-            .reader()
+        let reader = pool.reader().unwrap();
+        let through = reader.read_position().unwrap().inputs as u64;
+        let mut chains: Vec<_> = reader
+            .pending_chains(&versions, None, through, 100)
             .unwrap()
-            .chains_behind_index(&versions, crate::RevisionChains::All, None)
-            .unwrap()
+            .chains
             .into_iter()
-            .map(|c| (c.input, c.due))
+            .map(|c| (c.input, c.pending))
             .collect();
         chains.sort_by(|a, b| a.0.cmp(&b.0));
         chains
@@ -460,7 +461,13 @@ fn newest_chain_is_selected_before_comparing_inputs() {
         for b in &batches {
             let mut bytes = b.clone();
             bytes.parse.clear();
-            w.store_reading(bytes, Some(&SOURCE_RECORD)).unwrap();
+            // The rewrite saves other bytes, so it starts chain 2.
+            let body = if matches!(b.change, Change::Rewritten) {
+                [b'w'; 100]
+            } else {
+                SOURCE_RECORD
+            };
+            w.store_reading(bytes, Some(&body)).unwrap();
         }
         assert!(w.writer.flush().unwrap().errors.is_empty());
         for i in order {
@@ -694,7 +701,7 @@ fn changing_a_shared_event_marks_the_old_and_restored_sessions() {
                 "SELECT commit_number FROM session WHERE id='claude-code:b'",
                 &[],
             )
-            .unwrap()[0]["changed"]
+            .unwrap()[0]["commit_number"]
             .as_i64()
             .unwrap()
     };
@@ -839,7 +846,7 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
                 "SELECT commit_number FROM session WHERE id='claude-code:events'",
                 &[],
             )
-            .unwrap()[0]["changed"]
+            .unwrap()[0]["commit_number"]
             .as_i64()
             .unwrap()
     };

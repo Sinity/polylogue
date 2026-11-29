@@ -40,6 +40,7 @@ fn append(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> Resu
         .into_iter()
         .next()
         .expect("one batch")
+        .map(|committed| committed.stored)
 }
 
 #[test]
@@ -125,9 +126,9 @@ fn record(archive: &Archive) -> Vec<String> {
     let conn = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
     let mut rows = Vec::new();
     for sql in [
-        "SELECT 'revision', input, number, chain, length, produced FROM revision ORDER BY input, number",
-        "SELECT 'extent', input, chain, offset, length, hex(blob) FROM extent ORDER BY input, chain, offset",
-        "SELECT 'blob', hex(hash), size, '', '', '' FROM blob ORDER BY hash",
+        "SELECT 'revision', input, number, chain, length, kind FROM revision ORDER BY input, number",
+        "SELECT 'extent', input, chain, chain_offset, length, hex(blob) FROM extent ORDER BY input, chain, chain_offset",
+        "SELECT 'blob', hex(hash), length, '', '', '' FROM blob ORDER BY hash",
     ] {
         let mut statement = conn.prepare(sql).unwrap();
         let mut query = statement.query([]).unwrap();
@@ -184,18 +185,20 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
                 .extent(&hashed_blobs::Hash::of(first))
                 .unwrap()
         };
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "writer::tests::segments::segment_crash_child",
-                "--nocapture",
-            ])
-            .env("POLYLOGUE_SEGMENT_CRASH_ROOT", directory.path())
-            .env("POLYLOGUE_SEGMENT_CRASH_POINT", point)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = polylogue_testkit::die_with_parent(&mut std::process::Command::new(
+            std::env::current_exe().unwrap(),
+        ))
+        .args([
+            "--exact",
+            "writer::tests::segments::segment_crash_child",
+            "--nocapture",
+        ])
+        .env("POLYLOGUE_SEGMENT_CRASH_ROOT", directory.path())
+        .env("POLYLOGUE_SEGMENT_CRASH_POINT", point)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
         let pid = child.id() as libc::pid_t;
         let status = wait_stopped(pid);
         assert!(
@@ -216,10 +219,14 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
         std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
         assert_eq!(bytes, first);
         let conn = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
-        let end: i64 = conn
-            .query_row("SELECT committed_end FROM segment", [], |row| row.get(0))
+        let (name, end): (String, i64) = conn
+            .query_row(
+                "SELECT name, committed_length FROM segment_file",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .unwrap();
-        let segment = directory.path().join("segments/current.hb");
+        let segment = archive.paths.archive_dir().join(name);
         assert_eq!(
             std::fs::metadata(&segment).unwrap().len(),
             end as u64,

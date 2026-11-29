@@ -14,23 +14,30 @@ fn observe(tx: &Transaction<'_>, b: &Batch, seq: i64) {
             b,
             crate::input_rows::Seen::Deleted,
             seq,
-            &std::collections::BTreeSet::new(),
         )
         .unwrap(),
     };
     rows.insert(tx, seq).unwrap();
 }
 
+/// The next inputs.db commit number, raised in `tx`.
+fn inputs_commit(tx: &Transaction<'_>) -> i64 {
+    crate::archive::bump_file_counter(tx, crate::source::ArchiveSchema::Inputs).unwrap() as i64
+}
+
 #[test]
 fn the_latest_observation_is_the_last_inserted_despite_earlier_times() {
     let w = test_archive();
     let mut db =
-        crate::archive::open_write(&w.archive.paths.inputs_db(), crate::archive::cache::SETUP)
+        crate::archive::open_archive_writer(&w.archive, crate::source::ArchiveSchema::Inputs)
             .unwrap();
-    db.execute("INSERT INTO input VALUES ('input','synthetic-text')", [])
-        .unwrap();
+    db.execute(
+        "INSERT INTO inputs.input VALUES ('input','synthetic-text')",
+        [],
+    )
+    .unwrap();
     let tx = db.transaction().unwrap();
-    let seq = bump_counter(&tx).unwrap();
+    let seq = inputs_commit(&tx);
     for at in [900, 1, 500, 2] {
         let mut b = batch("input", Route::Live, 0, vec![], &[]);
         let observation = b.observation.as_mut().unwrap();
@@ -42,7 +49,7 @@ fn the_latest_observation_is_the_last_inserted_despite_earlier_times() {
     tx.commit().unwrap();
     assert_eq!(
         db.query_row(
-            "SELECT CAST(path_bytes AS TEXT) FROM observation ORDER BY id DESC LIMIT 1",
+            "SELECT CAST(path_bytes AS TEXT) FROM inputs.observation ORDER BY id DESC LIMIT 1",
             [],
             |r| r.get::<_, String>(0)
         )
@@ -58,23 +65,28 @@ fn independent_archives_cannot_assign_the_same_observation_identity() {
     for seen_at in [900, 1] {
         let w = test_archive();
         let mut db =
-            crate::archive::open_write(&w.archive.paths.inputs_db(), crate::archive::cache::SETUP)
+            crate::archive::open_archive_writer(&w.archive, crate::source::ArchiveSchema::Inputs)
                 .unwrap();
-        db.execute("INSERT INTO input VALUES ('input','synthetic-text')", [])
-            .unwrap();
+        db.execute(
+            "INSERT INTO inputs.input VALUES ('input','synthetic-text')",
+            [],
+        )
+        .unwrap();
         let tx = db.transaction().unwrap();
-        let seq = bump_counter(&tx).unwrap();
+        let seq = inputs_commit(&tx);
         let mut b = batch("input", Route::Live, 0, vec![], &[]);
         b.observation.as_mut().unwrap().seen_at_ms = seen_at;
         observe(&tx, &b, seq);
         tx.commit().unwrap();
         ids.push(
-            db.query_row("SELECT id FROM observation", [], |r| r.get::<_, String>(0))
-                .unwrap(),
+            db.query_row("SELECT id FROM inputs.observation", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
         );
         coordinates.push(
             db.query_row(
-                "SELECT commit_number,substr(id,1,33),input,CAST(path_bytes AS TEXT) FROM observation",
+                "SELECT commit_number,substr(id,1,33),input,CAST(path_bytes AS TEXT) FROM inputs.observation",
                 [],
                 |r| {
                     Ok((

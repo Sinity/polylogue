@@ -30,13 +30,11 @@ fn queued_read_action_rejects_an_obsolete_generation_without_committing() {
             }),
         Err(StoreError::ScopeChanged)
     ));
-    let source = Connection::open(archive.archive.paths.inputs_db()).unwrap();
+    let source = Connection::open(archive.archive.paths.authored_db()).unwrap();
     let count: i64 = source
-        .query_row(
-            "SELECT count(*) FROM client_request WHERE id='stale'",
-            [],
-            |row| row.get(0),
-        )
+        .query_row("SELECT count(*) FROM request WHERE id='stale'", [], |row| {
+            row.get(0)
+        })
         .unwrap();
     assert_eq!(count, 0);
     archive
@@ -51,7 +49,7 @@ fn queued_read_action_rejects_an_obsolete_generation_without_committing() {
         .unwrap();
     let count: i64 = source
         .query_row(
-            "SELECT count(*) FROM client_request WHERE id='current'",
+            "SELECT count(*) FROM request WHERE id='current'",
             [],
             |row| row.get(0),
         )
@@ -72,9 +70,9 @@ fn a_current_token_from_another_archive_cannot_authorize_an_action() {
         }),
         Err(StoreError::ScopeChanged)
     ));
-    let source = Connection::open(target.archive.paths.inputs_db()).unwrap();
+    let source = Connection::open(target.archive.paths.authored_db()).unwrap();
     let count: i64 = source
-        .query_row("SELECT count(*) FROM client_request", [], |row| row.get(0))
+        .query_row("SELECT count(*) FROM request", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 0);
 }

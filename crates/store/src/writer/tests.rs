@@ -32,6 +32,7 @@ mod input_events;
 mod items;
 mod parent_order;
 mod parity;
+mod recompute;
 mod relationships;
 mod routes;
 mod saved;
@@ -155,6 +156,7 @@ impl TestArchive {
             .into_iter()
             .next()
             .expect("one source reading")
+            .map(|committed| committed.stored)
     }
 
     /// Separate storing the bytes from queued parsing when a test observes asynchronous work.
@@ -175,15 +177,13 @@ impl TestArchive {
 // Each synthetic writer reading occupies the test's declared 100-byte chunk.
 const SOURCE_RECORD: [u8; 100] = [b'r'; 100];
 
-/// A new archive with its empty build installed, as a daemon's first pass
-/// over nothing leaves it: its index is in WAL, where a reader keeps its
-/// snapshot while the writer commits. A build file has a rollback journal,
-/// where a held read blocks the writer (docs/architecture.md, Durability).
+/// A new archive and its writers: the open leaves an empty index in WAL,
+/// where a reader keeps its snapshot while the writer commits
+/// (docs/architecture.md, Durability).
 fn test_archive() -> TestArchive {
     let dir = tempfile::tempdir().unwrap();
     let (archive, lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
     let writer = Writer::start(&archive).unwrap();
-    crate::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
     TestArchive {
         _dir: dir,
         archive,
@@ -799,25 +799,28 @@ fn revisions_extents_and_parse_state_follow_appends() {
     let r = pool.reader().unwrap();
     let revs = r
         .query(
-            "SELECT number, chain, produced, length FROM a.revision ORDER BY number",
+            "SELECT number, chain, kind, length FROM inputs.revision ORDER BY number",
             &[],
         )
         .unwrap();
     assert_eq!(
         revs,
         vec![
-            serde_json::json!({"number": 1, "chain": 1, "produced": "first", "length": 9}),
-            serde_json::json!({"number": 2, "chain": 1, "produced": "appended", "length": 25}),
+            serde_json::json!({"number": 1, "chain": 1, "kind": "first", "length": 9}),
+            serde_json::json!({"number": 2, "chain": 1, "kind": "appended", "length": 25}),
         ]
     );
     let ext = r
-        .query("SELECT offset, length FROM a.extent ORDER BY offset", &[])
+        .query(
+            "SELECT chain_offset, length FROM inputs.extent ORDER BY chain_offset",
+            &[],
+        )
         .unwrap();
     assert_eq!(
         ext,
         vec![
-            serde_json::json!({"offset": 0, "length": 9}),
-            serde_json::json!({"offset": 9, "length": 16}),
+            serde_json::json!({"chain_offset": 0, "length": 9}),
+            serde_json::json!({"chain_offset": 9, "length": 16}),
         ]
     );
     let known = r.known_inputs("m").unwrap();
@@ -1031,6 +1034,125 @@ fn call_message(id: &str, call: &str) -> Message {
         path: None,
     }];
     m
+}
+
+/// A call whose source does not name its tool is stored with no tool, not
+/// with a word a real tool could have: `tool:unknown` cannot match it, and
+/// the session's tool counts leave it out (plnext-sjuf.48).
+#[test]
+fn a_tool_the_source_does_not_name_is_stored_as_unknown() {
+    let w = test_archive();
+    let mut unnamed = call_message("unnamed", "c1");
+    if let Block::ToolCall { tool, .. } = &mut unnamed.blocks[0] {
+        *tool = None;
+    }
+    let named = call_message("named", "c2");
+    w.store_reading(
+        batch(
+            "calls",
+            Route::Live,
+            0,
+            vec![row(1, unnamed), row(2, named)],
+            &["s"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.writer.derive().unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let r = pool.reader().unwrap();
+    assert_eq!(
+        r.query("SELECT tool FROM tool_call ORDER BY tool", &[])
+            .unwrap(),
+        vec![
+            serde_json::json!({"tool": null}),
+            serde_json::json!({"tool": "Bash"})
+        ]
+    );
+    assert_eq!(
+        r.query(
+            "SELECT value, count FROM session_field_count WHERE field = 'tool'",
+            &[]
+        )
+        .unwrap(),
+        vec![serde_json::json!({"value": "Bash", "count": 1})]
+    );
+}
+
+/// A title and its source, and a tool result's message and block, are
+/// each stored as one fact: present whole or absent whole, and read back as
+/// written (plnext-sjuf.59).
+#[test]
+fn titles_and_tool_results_are_stored_whole_or_not_at_all() {
+    let w = test_archive();
+    let mut result = text_message("result", "s", Role::User, "", None);
+    result.blocks = vec![Block::ToolResult {
+        reported_duration_ms: None,
+        call_id: Some("answered".into()),
+        outcome: ToolOutcome::Ok,
+        output: Some("done".into()),
+        data: None,
+        attachments: Vec::new(),
+    }];
+    let mut b = batch(
+        "titles",
+        Route::Live,
+        0,
+        vec![
+            row(1, call_message("answered-call", "answered")),
+            row(2, call_message("open-call", "open")),
+            row(3, result),
+        ],
+        &["s", "untitled"],
+    );
+    b.parse[0].output.sessions[0].title = Some(polylogue_model::Title {
+        text: "a stated title".into(),
+        source: polylogue_model::TitleSource::Generated,
+    });
+    w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.derive().unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let r = pool.reader().unwrap();
+    let title = |id: &str| r.session(&sid(id)).unwrap().unwrap().title;
+    assert_eq!(
+        title("s"),
+        Some(polylogue_model::Title {
+            text: "a stated title".into(),
+            source: polylogue_model::TitleSource::Generated,
+        })
+    );
+    assert_eq!(title("untitled"), None);
+    assert_eq!(
+        r.query(
+            "SELECT call_id, result_message_id, result_position FROM tool_call ORDER BY call_id",
+            &[]
+        )
+        .unwrap(),
+        vec![
+            serde_json::json!({"call_id": "answered", "result_message_id": "claude-code:result", "result_position": 0}),
+            serde_json::json!({"call_id": "open", "result_message_id": null, "result_position": null}),
+        ]
+    );
+    drop(r);
+    drop(pool);
+    // Half of either fact is refused by the index itself.
+    let index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
+    assert!(
+        index
+            .execute(
+                "UPDATE session SET title_source = NULL WHERE title IS NOT NULL",
+                []
+            )
+            .is_err()
+    );
+    assert!(
+        index
+            .execute(
+                "UPDATE tool_call SET result_position = NULL WHERE call_id = 'answered'",
+                []
+            )
+            .is_err()
+    );
 }
 
 fn reasons(w: &TestArchive) -> Vec<(String, String)> {
@@ -1288,6 +1410,9 @@ mod hash_order;
 
 mod documents;
 
+/// User writes commit on the authored writer, not behind the index writer's
+/// queue: one submitted while the index writer is held inside a batch, with
+/// more batches queued behind it, commits before the index writer goes on.
 #[test]
 fn a_user_write_goes_ahead_of_queued_batches() {
     let w = test_archive();
@@ -1299,26 +1424,11 @@ fn a_user_write_goes_ahead_of_queued_batches() {
     let mut a = w
         .commit_source(batch("a", Route::Live, 0, vec![], &[]), &SOURCE_RECORD)
         .unwrap();
-    let (committed, completed) = sync_channel(5);
     let queued_batches: Vec<_> = ["b", "c", "d", "e", "f"]
         .into_iter()
         .map(|name| {
-            let mut reading = w
-                .commit_source(batch(name, Route::Live, 0, vec![], &[]), &SOURCE_RECORD)
-                .unwrap();
-            let committed = committed.clone();
-            let archive = w.archive.paths.inputs_db();
-            reading.release = InFlight::new(move || {
-                let db = crate::archive::open_read(&archive).unwrap();
-                let value = db
-                    .query_row("SELECT json_extract(value,'$.value.value') FROM annotation WHERE kind='setting' AND key='browser.actions'", [], |r| {
-                        r.get::<_, bool>(0)
-                    })
-                    .optional()
-                    .unwrap();
-                committed.send(value).unwrap();
-            });
-            reading
+            w.commit_source(batch(name, Route::Live, 0, vec![], &[]), &SOURCE_RECORD)
+                .unwrap()
         })
         .collect();
     a.release = InFlight::new(move || {
@@ -1328,12 +1438,10 @@ fn a_user_write_goes_ahead_of_queued_batches() {
     sender.send(a).unwrap();
     inside.recv().unwrap();
     // The source bytes already exist; parsed batches fill the queue behind it
-    // (it has room for them, so each send returns once queued). Each
-    // completion observes whether the saved setting was already committed.
+    // (it has room for them, so each send returns once queued).
     for reading in queued_batches {
         sender.send(reading).unwrap();
     }
-    // The user write is queued behind them before the writer goes on.
     let crate::writer::Queued::Committing(user) = sender
         .archive()
         .try_submit(crate::writer::UserSubmission {
@@ -1353,16 +1461,23 @@ fn a_user_write_goes_ahead_of_queued_batches() {
     else {
         panic!("the user queue has room")
     };
+    let answer = user.recv_timeout(std::time::Duration::from_secs(30));
     open.send(()).unwrap();
-    assert!(user.recv().unwrap().is_ok());
-    w.writer.flush().unwrap();
-    for _ in 0..5 {
-        assert_eq!(
-            completed.recv().unwrap(),
-            Some(true),
-            "the user write must commit before every queued batch finishes"
-        );
-    }
+    assert!(
+        matches!(answer, Ok(Ok(_))),
+        "the user write must commit while the index writer is held: {answer:?}"
+    );
+    let authored = Connection::open(w.archive.paths.authored_db()).unwrap();
+    let value: Option<bool> = authored
+        .query_row(
+            "SELECT json_extract(value,'$.value.value') FROM annotation WHERE kind='setting' AND key='browser.actions'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(value, Some(true));
+    assert!(w.writer.flush().unwrap().errors.is_empty());
 }
 
 mod attachments;
@@ -1536,7 +1651,10 @@ fn a_refused_reading_in_a_group_of_independent_inputs_costs_only_itself() {
         "{results:?}"
     );
     assert_eq!(
-        results[1].as_ref().map(|stored| stored.input.as_str()).ok(),
+        results[1]
+            .as_ref()
+            .map(|committed| committed.stored.input.as_str())
+            .ok(),
         Some("accepted-group-input"),
         "{results:?}"
     );

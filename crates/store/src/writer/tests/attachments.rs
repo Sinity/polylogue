@@ -6,11 +6,14 @@ use polylogue_model::Attachment;
 fn absent_and_present_blobs_keep_other_prepared_values() {
     let archive = Connection::open_in_memory().unwrap();
     archive
-        .execute_batch("CREATE TABLE blob(hash BLOB, size INTEGER)")
+        .execute_batch(
+            "ATTACH DATABASE ':memory:' AS inputs;
+             CREATE TABLE inputs.blob(hash BLOB, length INTEGER)",
+        )
         .unwrap();
     let present = BlobHash::of(b"hello");
     archive
-        .execute("INSERT INTO blob VALUES (?1, 5)", [&present.0[..]])
+        .execute("INSERT INTO inputs.blob VALUES (?1, 5)", [&present.0[..]])
         .unwrap();
     for prepared in [false, true] {
         let mut message = text_message("m", "s", Role::Assistant, "text", Some("end_turn"));

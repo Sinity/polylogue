@@ -49,6 +49,7 @@ CREATE TABLE session (
   live_commit_number INTEGER,                -- index commit of the last change to its live columns
   live_facts        TEXT,                    -- model LiveFacts as JSON
   live_last_at      INTEGER,
+  CHECK ((title IS NULL) = (title_source IS NULL)),
   CHECK ((started_at IS NULL) = (started_precision IS NULL)),
   CHECK (started_until IS NULL OR started_until > started_at),
   CHECK ((last_active_at IS NULL) = (last_active_precision IS NULL)),
@@ -185,7 +186,7 @@ CREATE TABLE tool_call (
   result_message_id TEXT,
   result_position   INTEGER,
   at                INTEGER,
-  tool              TEXT NOT NULL,
+  tool              TEXT,                    -- NULL when the source does not name the tool
   action            TEXT,
   command           TEXT,
   command_norm      TEXT,                    -- written by session summaries
@@ -193,7 +194,8 @@ CREATE TABLE tool_call (
   outcome           TEXT NOT NULL,
   outcome_reason    TEXT,
   exit_code         INTEGER,
-  run_by_script     INTEGER NOT NULL DEFAULT 0
+  run_by_script     INTEGER NOT NULL DEFAULT 0,
+  CHECK ((result_message_id IS NULL) = (result_position IS NULL))
 ) STRICT;
 CREATE INDEX tool_call_session ON tool_call(session_pk, at);
 CREATE INDEX tool_call_pairing ON tool_call(session_pk, call_id) WHERE call_id IS NOT NULL;

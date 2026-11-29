@@ -1,0 +1,321 @@
+//! Group recomputes (layout/GROUPS.md): an index whose group rule moved
+//! drops that group and its dependents at open, and `recompute_step` fills
+//! them again. Each test compares the recomputed groups with the same groups
+//! filled by the ordinary writer from the same inputs.
+use super::*;
+
+/// A session with prose, a tool call and its result, hook events that give
+/// it live state, and a side file of another tool beside it.
+fn filled() -> TestArchive {
+    let w = test_archive();
+    let mut call = call_message("call", "c1");
+    call.at = Timestamp::from_unix_ms(2_000);
+    let mut result = text_message("result", "s", Role::User, "", None);
+    result.at = Timestamp::from_unix_ms(3_000);
+    result.blocks = vec![Block::ToolResult {
+        reported_duration_ms: None,
+        call_id: Some("c1".into()),
+        outcome: ToolOutcome::Ok,
+        output: Some("needle in the output".into()),
+        data: None,
+        attachments: Vec::new(),
+    }];
+    let chat = batch(
+        "chat",
+        Route::Live,
+        0,
+        vec![
+            row(
+                1,
+                text_message("prompt", "s", Role::User, "find the needle", None),
+            ),
+            row(2, call),
+            row(3, result),
+        ],
+        &["s"],
+    );
+    w.store_reading(chat, Some(&SOURCE_RECORD)).unwrap();
+    for (input, kind, at) in [
+        ("hook-a", "hook_permission_request", 1_000),
+        ("hook-b", "hook_stop", 2_000),
+        ("hook-c", "hook_notification", 4_000),
+    ] {
+        let mut hooks = batch(input, Route::Live, 0, Vec::new(), &["s"]);
+        hooks.parse[0].output.events.push(Event {
+            at_quality: polylogue_model::TimeQuality::Intrinsic,
+            at_precision: Some(polylogue_model::Precision::Instant),
+            at_until: None,
+            session: Some(sid("s")),
+            kind: kind.into(),
+            at: Timestamp::from_unix_ms(at),
+            after: None,
+            range: Some((1, 2)),
+            data: serde_json::json!({"notification_type": "other"}),
+        });
+        w.store_reading(hooks, Some(&SOURCE_RECORD)).unwrap();
+    }
+    let session = "0f4c8b1e-2d3a-4b5c-8d9e-1a2b3c4d5e6f";
+    let mut todo = batch("todo", Route::Live, 0, Vec::new(), &[]);
+    todo.input.format = "tool-context".into();
+    let path = format!("/home/op/.claude/todos/{session}-agent-{session}.json");
+    let observation = todo.observation.as_mut().unwrap();
+    observation.path_bytes = path.clone().into_bytes();
+    observation.path = path;
+    todo.parse.clear();
+    w.store_reading(todo, Some(&SOURCE_RECORD)).unwrap();
+    settled(&w);
+    w
+}
+
+fn settled(w: &TestArchive) {
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    w.writer.derive().unwrap();
+    w.writer.finish_search().unwrap();
+}
+
+/// The tables `group` declares.
+fn tables(group: &str) -> Vec<&'static str> {
+    let group = crate::schema::groups::GROUPS
+        .iter()
+        .find(|g| g.name == group)
+        .unwrap();
+    group
+        .sql
+        .lines()
+        .filter_map(|line| line.strip_prefix("CREATE TABLE "))
+        .map(|rest| rest.split(|c: char| c == ' ' || c == '(').next().unwrap())
+        .collect()
+}
+
+/// Every row of `groups`' tables by natural keys: row keys (`pk`) and the
+/// commit numbers a row was written at are left out, and a column naming a
+/// session, message, event, document or block row names its ID.
+fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
+    let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    crate::search::files::attach(&conn).unwrap();
+    let mut out = Vec::new();
+    for group in groups {
+        for table in tables(group) {
+            let columns: Vec<String> = conn
+                .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+                .unwrap()
+                .query_map([table], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let values: Vec<String> = columns
+                .iter()
+                .filter(|c| {
+                    *c != "pk" && *c != "marked" && !c.ends_with("commit_number")
+                })
+                .map(|c| match c.as_str() {
+                    "session_pk" => "(SELECT id FROM session WHERE pk=t.session_pk)".to_owned(),
+                    "message_pk" => "(SELECT id FROM message WHERE pk=t.message_pk)".to_owned(),
+                    "event_pk" => "(SELECT id FROM event WHERE pk=t.event_pk)".to_owned(),
+                    "document_pk" => "(SELECT id FROM document WHERE pk=t.document_pk)".to_owned(),
+                    c if c.ends_with("block_pk") => format!(
+                        "(SELECT m.id||'#'||b.position FROM block b JOIN message m ON m.pk=b.message_pk WHERE b.pk=t.{c})"
+                    ),
+                    c => format!("t.\"{c}\""),
+                })
+                .map(|value| format!("CASE WHEN typeof({value})='blob' THEN hex({value}) ELSE {value} END"))
+                .collect();
+            let mut found: Vec<String> = conn
+                .prepare(&format!(
+                    "SELECT json_array({}) FROM \"{table}\" t",
+                    values.join(",")
+                ))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|row| format!("{table} {}", row.unwrap()))
+                .collect();
+            found.sort();
+            out.extend(found);
+        }
+        if *group == "live" {
+            // Live facts are columns of the session row (group `session`),
+            // which the live recompute clears and replays.
+            let mut live: Vec<String> = conn
+                .prepare("SELECT json_array(id, live_facts, live_last_at) FROM session")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|row| format!("session live {}", row.unwrap()))
+                .collect();
+            live.sort();
+            out.extend(live);
+        }
+        if *group == "search" {
+            for n in 0..crate::search::files::FILES {
+                let schema = crate::search::files::schema(n);
+                for table in ["text_fts", "output_fts"] {
+                    let mut ids: Vec<i64> = conn
+                        .prepare(&format!(
+                            "SELECT rowid FROM {schema}.{table} WHERE rowid > 0"
+                        ))
+                        .unwrap()
+                        .query_map([], |r| r.get(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap();
+                    ids.sort_unstable();
+                    out.push(format!("{schema}.{table} {ids:?}"));
+                }
+                let totals: Vec<(String, i64, i64)> = conn
+                    .prepare(&format!(
+                        "SELECT name, entries, tokens FROM {schema}.totals ORDER BY name"
+                    ))
+                    .unwrap()
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                out.push(format!("{schema}.totals {totals:?}"));
+            }
+            let commands: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM tool_call_trigram WHERE tool_call_trigram MATCH '\"cargo\"'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            out.push(format!("tool_call_trigram cargo {commands}"));
+        }
+    }
+    out
+}
+
+/// Opens the archive again with `group`'s stored rule moved, as a build
+/// whose rule for the group changed opens it, and runs the recompute the
+/// open queued to its end, one row per step.
+fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
+    let TestArchive {
+        mut writer,
+        _lock,
+        archive,
+        _dir,
+    } = w;
+    writer.stop();
+    drop(writer);
+    let root = archive.root.clone();
+    let index = archive.paths.index_db();
+    drop(archive);
+    drop(_lock);
+    let conn = rusqlite::Connection::open(&index).unwrap();
+    conn.execute(
+        "UPDATE meta SET value = json_set(value, '$.' || ?1 || '.rule', 0) WHERE key = 'group_versions'",
+        [group],
+    )
+    .unwrap();
+    drop(conn);
+    let (archive, lock) = Archive::open_or_create(&root).unwrap();
+    let writer = Writer::start(&archive).unwrap();
+    let w = TestArchive {
+        writer,
+        _lock: lock,
+        archive,
+        _dir,
+    };
+    let mut groups = Vec::new();
+    let mut steps = 0;
+    while let Some(progress) = w.writer.recompute_step(1).unwrap() {
+        if groups.last() != Some(&progress.group) {
+            groups.push(progress.group);
+        }
+        steps += 1;
+        assert!(steps < 1_000, "the recompute does not end");
+    }
+    settled(&w);
+    (w, groups)
+}
+
+/// The group, every group that depends on it, and the queue the open left.
+fn check(group: &str, dropped: &[&str]) {
+    let fresh = filled();
+    let expected = rows(&fresh, dropped);
+    assert!(!expected.is_empty());
+    let (w, queued) = recomputed(fresh, group);
+    assert_eq!(queued, dropped);
+    let actual = rows(&w, dropped);
+    if actual != expected {
+        let missing: Vec<_> = expected.iter().filter(|r| !actual.contains(r)).collect();
+        let extra: Vec<_> = actual.iter().filter(|r| !expected.contains(r)).collect();
+        panic!(
+            "{group} recompute differs from a fresh fill:\nmissing {missing:#?}\nextra {extra:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_session_recompute_equals_a_fresh_fill() {
+    check("session", &["session", "summary", "live", "search"]);
+}
+
+#[test]
+fn a_summary_recompute_equals_a_fresh_fill() {
+    check("summary", &["summary"]);
+}
+
+#[test]
+fn a_live_recompute_equals_a_fresh_fill() {
+    check("live", &["live"]);
+}
+
+#[test]
+fn a_capture_facts_recompute_equals_a_fresh_fill() {
+    let fresh = filled();
+    assert!(
+        rows(&fresh, &["capture_facts"])
+            .iter()
+            .any(|row| row.starts_with("side_file ")),
+        "the fixture has a side file"
+    );
+    drop(fresh);
+    check("capture_facts", &["capture_facts"]);
+}
+
+#[test]
+fn a_search_recompute_equals_a_fresh_fill() {
+    check("search", &["search"]);
+}
+
+/// Full-text files that do not belong to the index are replaced by an empty
+/// set and filled by the search recompute; the rest of the index stays.
+#[test]
+fn invalid_search_files_recompute_search_and_keep_the_index() {
+    let fresh = filled();
+    let expected = rows(&fresh, &["session", "search"]);
+    let TestArchive {
+        mut writer,
+        _lock,
+        archive,
+        _dir,
+    } = fresh;
+    writer.stop();
+    drop(writer);
+    let root = archive.root.clone();
+    let index = archive.paths.index_db();
+    drop(archive);
+    drop(_lock);
+    let conn = rusqlite::Connection::open(&index).unwrap();
+    crate::search::files::attach(&conn).unwrap();
+    conn.execute("UPDATE search_0.search_file SET number = 7", [])
+        .unwrap();
+    drop(conn);
+    let (archive, lock) = Archive::open_or_create(&root).unwrap();
+    let writer = Writer::start(&archive).unwrap();
+    let w = TestArchive {
+        writer,
+        _lock: lock,
+        archive,
+        _dir,
+    };
+    let mut queued = Vec::new();
+    while let Some(progress) = w.writer.recompute_step(1).unwrap() {
+        queued.push(progress.group);
+    }
+    assert_eq!(queued, ["search"]);
+    settled(&w);
+    assert_eq!(rows(&w, &["session", "search"]), expected);
+}

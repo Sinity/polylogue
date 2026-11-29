@@ -326,10 +326,8 @@ fn shared_message_document_text_keeps_vectors_after_both_sources_disappear() {
         )
         .unwrap();
     drop(index);
-    let vectors =
-        crate::archive::open_write(&w.archive.embeddings_db(), crate::archive::cache::SETUP)
-            .unwrap();
-    vectors.execute("INSERT INTO embedded(text_hash,model,chunk,dims,vector,embedded_at) VALUES (?1,'synthetic/model/1/document/unit',0,1,?2,1)",rusqlite::params![hash,1.25f32.to_le_bytes().to_vec()]).unwrap();
+    let vectors = rusqlite::Connection::open(w.archive.paths.vectors_db()).unwrap();
+    vectors.execute("INSERT INTO vector(text_hash,embedding_key,chunk,chunk_chars,dims,vector,embedded_at) VALUES (?1,'synthetic/model/1/document/unit',0,4000,1,?2,1)",rusqlite::params![hash,1.25f32.to_le_bytes().to_vec()]).unwrap();
     drop(vectors);
     for input in ["message-input", "document-input"] {
         let mut gone = batch(input, Route::Capture, 0, vec![], &[]);
@@ -338,10 +336,10 @@ fn shared_message_document_text_keeps_vectors_after_both_sources_disappear() {
         w.writer.send(gone).unwrap();
     }
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    let vectors = crate::archive::open_read(&w.archive.embeddings_db()).unwrap();
+    let vectors = rusqlite::Connection::open(w.archive.paths.vectors_db()).unwrap();
     assert_eq!(
         vectors
-            .query_row("SELECT count(*) FROM embedded", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM vector", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         1
     );
@@ -453,7 +451,16 @@ fn search_completion_leaves_later_rows_to_upkeep() {
         Some(&SOURCE_RECORD),
     )
     .unwrap();
-    assert_eq!(w.writer.derive().unwrap(), 1);
+    // The summary worker runs after the commit while search is held; `derive`
+    // would wait for search too, so this waits for the summaries alone.
+    let started = std::time::Instant::now();
+    while w.writer.summaries_pending().unwrap() > 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the summary worker did not finish while search was held"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(reader.status(&[]).unwrap().sessions, 1);
@@ -558,7 +565,7 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
     drop(archive);
     drop(_lock);
     fault::clear();
-    let (archive, _lock) = Archive::open_for_serving(&root).unwrap();
+    let (archive, _lock) = Archive::open_or_create(&root).unwrap();
     let pool = ReadPool::open(&archive).unwrap();
     assert_eq!(
         pool.reader().unwrap().status(&[]).unwrap().search_pending,

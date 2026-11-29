@@ -520,7 +520,7 @@ fn wire_shape_unknown_kinds_and_tables_are_counted() {
 fn wire_shape_failed_and_refused_coverage_are_visible() {
     let conn = database();
     conn.execute_batch(
-        "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind) VALUES(2,1,'v1','failed',0,0,'malformed'),(3,1,'v1','failed',0,0,'refused');",
+        "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind,failure_detail) VALUES(2,1,'v1','failed',0,0,'malformed','synthetic malformed record'),(3,1,'v1','failed',0,0,'refused','synthetic refusal');",
     )
     .unwrap();
     let report = read(&conn, Scope::current(None)).unwrap();
@@ -938,13 +938,14 @@ fn wire_coverage_survives_parser_status_changes() {
         ] {
             conn.execute("DELETE FROM parse_state", []).unwrap();
             conn.execute(
-                "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind) VALUES(1,1,?1,?2,?3,?4,?5)",
+                "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind,failure_detail) VALUES(1,1,?1,?2,?3,?4,?5,?6)",
                 params![
                     version,
                     state,
                     i64::try_from(end).unwrap(),
                     waiting,
-                    failure
+                    failure,
+                    failure.map(|kind| format!("synthetic {kind} failure"))
                 ],
             )
             .unwrap();

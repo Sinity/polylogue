@@ -112,7 +112,7 @@ fn the_write_lock_excludes_other_processes_and_releases_on_exit() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _writer) = Archive::open_or_create(dir.path()).unwrap();
     let mut child = Child(
-        Command::new(std::env::current_exe().unwrap())
+        polylogue_testkit::die_with_parent(&mut Command::new(std::env::current_exe().unwrap()))
             .args([
                 "--exact",
                 "write_lock::tests::write_lock_process_child",

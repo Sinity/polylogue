@@ -535,7 +535,7 @@ fn capture(
         let [Ok(stored)] = &results[..] else {
             panic!("{results:?}");
         };
-        chains.insert((n, chain), stored.chain);
+        chains.insert((n, chain), stored.stored.chain);
         stored_records.insert((n, chain), to);
         w.writer.flush().unwrap();
     }
@@ -547,7 +547,8 @@ fn capture(
 
 /// Opens the archive again without its index, so the index starts empty,
 /// and brings it to the stored record the one way an index is built: the
-/// ordinary writer reading each chain whole, as the record holds it.
+/// ordinary writer reading each chain whole, as the record holds it, in one
+/// transaction and in the reverse of [`reference`]'s order.
 fn build_from_record(
     w: TestArchive,
     inputs: &[Input],
@@ -557,6 +558,7 @@ fn build_from_record(
     let w = w.reopened_without_index();
     let group = chains
         .iter()
+        .rev()
         .map(|(&(n, chain), &stored)| {
             let mut batch = step(n, &inputs[n], chain, 0, stored_records[&(n, chain)]);
             batch.change = Change::Reparse { chain: stored };

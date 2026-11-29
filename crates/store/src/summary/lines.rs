@@ -185,8 +185,14 @@ pub(crate) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<(
             }
         }
     }
-    let mut state = Vec::new();
-    lines.state.to_bytes(&mut state);
+    // A session without lines keeps no line state, however it came to have
+    // none (never had a line, or its last line moved to another session):
+    // its next run starts whole and a read finds it empty.
+    let state = (lines.state.entries > 0).then(|| {
+        let mut state = Vec::new();
+        lines.state.to_bytes(&mut state);
+        state
+    });
     tx.prepare_cached(
         "INSERT INTO summary_state(name, session_pk, version, state) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(name, session_pk) DO UPDATE SET version = excluded.version, state = excluded.state",

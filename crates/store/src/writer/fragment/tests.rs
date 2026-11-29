@@ -59,9 +59,8 @@ fn output(record: TextFragmentRecord) -> Output {
 }
 fn database() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE input_ref(pk INTEGER PRIMARY KEY,id TEXT,origin TEXT); INSERT INTO input_ref VALUES(1,'receiving-input','polylogue-bundle');").unwrap();
-    conn.execute_batch(include_str!("../schema/text_fragments.sql"))
-        .unwrap();
+    crate::schema::create_index(&conn).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON; INSERT INTO input_key(pk,id,origin) VALUES(1,'receiving-input','polylogue-bundle');").unwrap();
     conn
 }
 
@@ -76,7 +75,7 @@ fn a_known_commit_replaces_an_unknown_one_and_is_then_kept() {
     ));
     let prepared = PreparedFragments::prepare(&output).unwrap();
     let committed = |conn: &Connection| -> Option<i64> {
-        conn.query_row("SELECT committed FROM text_fragment_source", [], |r| {
+        conn.query_row("SELECT commit_number FROM text_fragment_source", [], |r| {
             r.get(0)
         })
         .unwrap()
@@ -118,7 +117,7 @@ fn fragment_preparation_binds_ranges_and_never_uses_sender_commit() {
     }
     let stored: (i64, i64, i64, i64) = conn
         .query_row(
-            "SELECT chain,start,end,committed FROM text_fragment_source",
+            "SELECT chain,start,end,commit_number FROM text_fragment_source",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -158,7 +157,7 @@ fn fragment_preparation_binds_ranges_and_never_uses_sender_commit() {
 fn fragment_conflicts_stay_distinct_per_source() {
     let conn = database();
     conn.execute(
-        "INSERT INTO input_ref VALUES(2,'other-input','polylogue-bundle')",
+        "INSERT INTO input_key(pk,id,origin) VALUES(2,'other-input','polylogue-bundle')",
         [],
     )
     .unwrap();
@@ -181,8 +180,8 @@ fn fragment_conflicts_stay_distinct_per_source() {
         .unwrap();
     let mut statement = conn
         .prepare(
-            "SELECT input_pk, chain, committed FROM text_fragment_source \
-             WHERE committed IS NOT NULL ORDER BY input_pk, chain",
+            "SELECT input_pk, chain, commit_number FROM text_fragment_source \
+             WHERE commit_number IS NOT NULL ORDER BY input_pk, chain",
         )
         .unwrap();
     let committed: Vec<(i64, i64, i64)> = statement

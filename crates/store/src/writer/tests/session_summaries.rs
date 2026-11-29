@@ -102,7 +102,7 @@ fn counts_follow_script_calls_and_late_results() {
         .unwrap();
     c.execute("UPDATE tool_call SET run_by_script=0", [])
         .unwrap();
-    crate::summary::mark(&c, pk, &crate::summary::Key::start()).unwrap();
+    crate::summary::mark(&c, pk, &crate::summary::Key::start(), None).unwrap();
     summarize(&mut c);
     assert_eq!(calls(&c), (2, 1));
 }

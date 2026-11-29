@@ -136,7 +136,9 @@ fn open_releases_encoded_preparations_after_process_death() {
     {
         let directory = tempfile::tempdir().unwrap();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
+        // The child parks until it is killed; it dies with this test's
+        // thread if the test ends first.
+        polylogue_testkit::die_with_parent(&mut command)
             .args([
                 "--exact",
                 "writer::capture::tests::encoded_preparation_crash_child",
@@ -158,7 +160,8 @@ fn open_releases_encoded_preparations_after_process_death() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let path = directory.path().join("archive");
-        assert_eq!(std::fs::read_dir(path.join("staging")).unwrap().count(), 1);
+        let staging = crate::paths::HomePaths::of(&path).staging_dir();
+        assert_eq!(std::fs::read_dir(staging).unwrap().count(), 1);
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
         let (archive, _lock) = Archive::open_or_create(&path).unwrap();
@@ -304,8 +307,8 @@ fn reading(input: &str, chain: i64, length: u64) -> PreparedBatch {
 
 fn kept() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(&crate::schema::ARCHIVE).unwrap();
-    conn.execute("INSERT INTO input VALUES ('input','synthetic')", [])
+    crate::authored_records::test_db::attach(&conn, "inputs", crate::schema::INPUTS.base);
+    conn.execute("INSERT INTO inputs.input VALUES ('input','synthetic')", [])
         .unwrap();
     conn
 }
@@ -317,7 +320,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     // states. Their parser diagnosis must not require full byte coverage.
     for (number, chain, length) in [(1, 1, 0), (2, 2, 100), (3, 2, 200), (4, 4, 10)] {
         conn.execute(
-            "INSERT INTO revision(input,number,produced,chain,length,commit_number) VALUES ('input',?1,'rewritten',?2,?3,1)",
+            "INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES ('input',?1,'rewritten',?2,?3,1)",
             params![number, chain, length],
         )
         .unwrap();
@@ -383,7 +386,7 @@ fn validation_steps(revisions: usize) -> usize {
         let tx = conn.transaction().unwrap();
         for number in 1..=revisions {
             tx.execute(
-                "INSERT INTO revision(input,number,produced,chain,length,commit_number) VALUES ('input',?1,'appended',1,?1,1)",
+                "INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES ('input',?1,'appended',1,?1,1)",
                 [number as i64],
             )
             .unwrap();

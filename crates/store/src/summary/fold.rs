@@ -151,7 +151,8 @@ pub(crate) struct BlockRow {
 pub(crate) struct CallRow {
     pub pk: i64,
     pub block_pk: i64,
-    pub tool: String,
+    /// `None` when the source does not name the tool.
+    pub tool: Option<String>,
     pub action: Option<String>,
     pub command: Option<String>,
     pub command_norm: Option<String>,

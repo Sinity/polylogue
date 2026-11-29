@@ -28,7 +28,13 @@ fn send(archive: &Archive, writer: &Writer, mut b: Batch) {
     let files = if matches!(b.change, Change::Reparse { .. }) {
         Vec::new()
     } else {
-        let (blob, file) = archive.prepare_blob(&SOURCE_RECORD).unwrap();
+        // A rewrite stores other bytes: equal bytes continue the stored chain.
+        let body = if matches!(b.change, Change::Rewritten) {
+            [b'w'; 100]
+        } else {
+            SOURCE_RECORD
+        };
+        let (blob, file) = archive.prepare_blob(&body).unwrap();
         b.new_blob = Some(blob);
         file.into_iter().collect()
     };

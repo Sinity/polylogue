@@ -189,7 +189,8 @@ struct Call {
     block_pk: i64,
     call_id: Option<String>,
     at: Option<i64>,
-    tool: String,
+    /// The tool's name; `None` when the source does not give it.
+    tool: Option<String>,
     action: &'static str,
     command: Option<String>,
     path: Option<String>,
@@ -1045,7 +1046,7 @@ impl<'c> Work<'_, 'c> {
                     block_pk,
                     call_id: call_id.clone(),
                     at,
-                    tool: tool.as_deref().unwrap_or("unknown").to_owned(),
+                    tool: tool.clone(),
                     action: action.as_str(),
                     command: command.clone(),
                     path: path.clone(),
@@ -1088,8 +1089,8 @@ impl<'c> Work<'_, 'c> {
                 pairing.reason,
                 call.run_by_script,
                 call.command_norm,
-                pairing.message,
-                pairing.idx,
+                pairing.message(),
+                pairing.position(),
                 pairing.exit,
                 pairing.result_at,
                 pairing.duration,
@@ -1148,7 +1149,7 @@ impl<'c> Work<'_, 'c> {
                          AND outcome_reason IS {SUMMARY_REASON}
                          AND exit_code IS ?7 AND result_at IS ?8 AND reported_duration_ms IS ?9))"
                 ),
-                params![session_pk, call_id, columns.message, columns.idx, columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration, columns.reason_from_summary()],
+                params![session_pk, call_id, columns.message(), columns.position(), columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration, columns.reason_from_summary()],
             )?;
             if same {
                 continue;
@@ -1167,8 +1168,8 @@ impl<'c> Work<'_, 'c> {
                 .execute(params![
                     session_pk,
                     call_id,
-                    columns.message,
-                    columns.idx,
+                    columns.message(),
+                    columns.position(),
                     columns.outcome,
                     columns.reason,
                     columns.exit,
@@ -1806,8 +1807,9 @@ const SUMMARY_REASON: &str =
 
 /// What a call's pairing with its result sets on its row.
 struct Pairing {
-    message: Option<String>,
-    idx: Option<i64>,
+    /// The result's message and its block's position, one fact: a call has
+    /// both or neither.
+    result: Option<(String, i64)>,
     outcome: String,
     reason: Option<String>,
     exit: Option<i64>,
@@ -1821,8 +1823,7 @@ impl Pairing {
     /// depends on the rows after it.
     fn unpaired() -> Self {
         Self {
-            message: None,
-            idx: None,
+            result: None,
             outcome: "unknown".into(),
             reason: None,
             exit: None,
@@ -1841,8 +1842,7 @@ impl Pairing {
         let mut columns = Self::unpaired();
         let answered = result.is_some();
         if let Some((message, idx, outcome, at)) = result {
-            columns.message = Some(message);
-            columns.idx = Some(idx);
+            columns.result = Some((message, idx));
             if let Some(result) = outcome {
                 columns.outcome = result.outcome.to_owned();
                 columns.reason = result.reason;
@@ -1875,7 +1875,17 @@ impl Pairing {
     /// The call's reason is the session summary's, which composition keeps
     /// as stored ([`Pairing::unpaired`]).
     fn reason_from_summary(&self) -> bool {
-        self.message.is_none() && self.outcome == "unknown" && self.reason.is_none()
+        self.result.is_none() && self.outcome == "unknown" && self.reason.is_none()
+    }
+
+    /// The result's message ID column.
+    fn message(&self) -> Option<&str> {
+        self.result.as_ref().map(|(message, _)| message.as_str())
+    }
+
+    /// The result's block position column.
+    fn position(&self) -> Option<i64> {
+        self.result.as_ref().map(|&(_, position)| position)
     }
 }
 

@@ -128,7 +128,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                 r.conn()
                     .unwrap()
                     .query_row(
-                        "SELECT size FROM a.blob WHERE hash=?1",
+                        "SELECT length FROM inputs.blob WHERE hash=?1",
                         [blob.hash.0.as_slice()],
                         |row| row.get::<_, i64>(0),
                     )
@@ -150,7 +150,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
             vec![serde_json::json!({"records":1,"parsed_upto":100,"status":"done"})]
         );
         assert_eq!(
-            r.query("SELECT length FROM a.revision", &[]).unwrap(),
+            r.query("SELECT length FROM inputs.revision", &[]).unwrap(),
             vec![serde_json::json!({"length":100})]
         );
         drop(r);

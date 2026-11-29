@@ -250,7 +250,8 @@ fn member_discovery_filters_before_decoding_and_propagates_visitor_refusal() {
         Err(StoreError::Conflict("synthetic visitor refusal".into()))
     });
     assert!(matches!(error, Err(StoreError::Conflict(_))));
-    assert_eq!(visited, vec!["member-a"]);
+    // The visit stops at the first member it refuses, in commit order.
+    assert_eq!(visited, vec!["root-a"]);
 }
 
 #[test]

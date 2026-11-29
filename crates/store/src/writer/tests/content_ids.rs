@@ -26,10 +26,14 @@ fn chunks(rows: &[(&str, &str)]) -> Vec<MessageRow> {
 
 fn store(w: &TestArchive, rows: Vec<MessageRow>, rewritten: bool) {
     let mut b = batch("prompt", Route::Live, 0, rows, &["s"]);
-    if rewritten {
+    // A rewrite saves other bytes: equal bytes are the chain already stored.
+    let bytes = if rewritten {
         b.change = Change::Rewritten;
-    }
-    w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
+        [b'w'; 100]
+    } else {
+        SOURCE_RECORD
+    };
+    w.store_reading(b, Some(&bytes)).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
 }
 
