@@ -187,6 +187,7 @@ pub(super) fn run(
     named: &[String],
     binary: Option<PathBuf>,
 ) -> Result<(), String> {
+    let _lock = lock(&drawn.root)?;
     let archive = drawn.dir().join("out").join("archive");
     if !archive.join("index.db").exists() {
         return Err(format!(
