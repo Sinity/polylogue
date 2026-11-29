@@ -113,10 +113,7 @@ fn parser_versions_include_referenced_modules() {
     use std::collections::BTreeSet;
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let opens: Vec<_> = include_str!("../origin.rs")
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("open: "))
-        .collect();
+    let opens = declared_opens(include_str!("../origin.rs"));
     assert_eq!(opens.len(), ORIGINS.len());
     for (origin, open) in ORIGINS.iter().zip(opens) {
         let version = origin.parse_version();
@@ -244,4 +241,57 @@ fn parser_versions_include_referenced_modules() {
             }
         }
     }
+}
+
+/// The `open:` value each `ORIGINS` entry declares, in order, as written in
+/// `origin.rs`. An entry that names a constant, or omits `open` and takes it
+/// from a base through `..BASE`, is followed to that constant's declaration.
+fn declared_opens(source: &str) -> Vec<&str> {
+    fn block<'a>(source: &'a str, start: &str) -> Vec<&'a str> {
+        source
+            .lines()
+            .skip_while(|line| *line != start)
+            .skip(1)
+            .take_while(|line| *line != "};")
+            .collect()
+    }
+    fn open<'a>(source: &'a str, lines: &[&'a str]) -> &'a str {
+        let field = |prefix: &str| {
+            lines
+                .iter()
+                .find_map(|line| line.trim().strip_prefix(prefix))
+        };
+        if let Some(open) = field("open: ") {
+            return open;
+        }
+        let base = field("..").expect("an entry without `open` names its base");
+        open(
+            source,
+            &block(source, &format!("const {base}: OriginSpec = OriginSpec {{")),
+        )
+    }
+    let mut opens = Vec::new();
+    let mut entry: Option<Vec<&str>> = None;
+    for line in block(source, "pub static ORIGINS: &[OriginSpec] = &[")
+        .into_iter()
+        .take_while(|line| *line != "];")
+    {
+        match (&mut entry, line) {
+            (None, "    OriginSpec {") => entry = Some(Vec::new()),
+            (None, comment) if comment.trim().starts_with("//") => {}
+            (None, constant) => {
+                let constant = constant.trim().trim_end_matches(',');
+                opens.push(open(
+                    source,
+                    &block(
+                        source,
+                        &format!("const {constant}: OriginSpec = OriginSpec {{"),
+                    ),
+                ));
+            }
+            (Some(_), "    },") => opens.push(open(source, &entry.take().unwrap())),
+            (Some(lines), line) => lines.push(line),
+        }
+    }
+    opens
 }

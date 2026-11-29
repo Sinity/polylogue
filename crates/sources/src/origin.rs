@@ -674,7 +674,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     OriginSpec {
         local_references: Some(crate::codex::LOCAL_REFERENCES),
         name: "codex",
-        modules: modules!(crate::codex, crate::inline_bytes),
+        modules: modules!(crate::codex, crate::hook_spool, crate::inline_bytes),
         input_identity: InputIdentity::ProviderId(crate::codex::ROLLOUT_ID),
         root: crate::codex::ROOT,
         locations: crate::codex::LOCATIONS,
@@ -690,6 +690,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         modules: modules!(
             crate::codex,
             crate::codex::database,
+            crate::hook_spool,
             crate::row_dump,
             crate::inline_bytes
         ),

@@ -1,5 +1,5 @@
 use super::*;
-use crate::parse::run;
+use crate::parse::{Output, run};
 
 #[test]
 fn row_dump_wire_shapes_hold_no_scalar_values() {

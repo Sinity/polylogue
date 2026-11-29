@@ -130,11 +130,6 @@ impl Records {
         );
         self.account("table metadata", metadata, &METADATA, Some(table), false);
     }
-    /// A row disappearance carries table identity and framing fields rather
-    /// than a replacement sample of that table's columns.
-    pub fn unknown_table_gone(&mut self, table: &str, record: &Json, envelope: &Fields) {
-        self.account("gone", record, envelope, Some(table), true);
-    }
 
     pub fn unknown_table_schema(&mut self, table: &str, schema: &Json) {
         static SCHEMA: Fields = Fields::new(

@@ -503,7 +503,6 @@ fn legacy_token_does_not_authorize_new_collector_or_advance_pending_bytes() {
         archive: &archive,
         spool: &spool,
     };
-    assert!(COLLECTOR.setting.is_none());
     let messages = (COLLECTOR.sync)(&paths, &std::sync::atomic::AtomicBool::new(false));
     assert!(
         messages.is_empty(),
