@@ -1321,7 +1321,7 @@ fn current_parsing_reports_saved_bytes_separately() {
         .find(|section| section.starts_with("READING"))
         .unwrap();
     assert_eq!(
-        reading,
+        reading.trim_end(),
         "READING    112,603 saved file copies parsed\n           22,290 kept as supporting data · 12,510 stored as bytes only\n           parsing current · session figures current · search current"
     );
 }

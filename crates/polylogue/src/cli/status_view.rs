@@ -352,7 +352,11 @@ fn reading(status: &Answer, view: &View<'_>) -> Vec<String> {
     let local = &status.freshness.local;
     let parsed = store.parse_states.get("done").copied().unwrap_or(0);
     if parsed > 0 {
-        lines.push(format!("{} saved file copies parsed", count(parsed)));
+        lines.push(format!(
+            "{} saved file {} parsed",
+            count(parsed),
+            if parsed == 1 { "copy" } else { "copies" },
+        ));
     }
     let mut others: Vec<String> = PARSE_STATES
         .iter()
