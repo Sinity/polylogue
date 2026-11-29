@@ -291,8 +291,10 @@ impl Engine {
             release: Default::default(),
         };
         self.writer.send(batch)?;
-        let report = self.flush_writes()?;
+        let mut report = self.flush_writes()?;
         let failure = report.failed();
+        // The caller adds the joined failure with its chain context.
+        report.errors.clear();
         pass.record_writes(report);
         match failure {
             None => Ok(()),
