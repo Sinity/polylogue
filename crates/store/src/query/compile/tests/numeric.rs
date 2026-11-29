@@ -1,60 +1,42 @@
 use super::*;
-use crate::fixture::{Fixture, MessageFacts, SessionFacts};
 use serde_json::{Value, json};
 
-fn fixture() -> (tempfile::TempDir, Fixture) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
+/// Four sessions priced under `gpt-4.1` (2 USD per million input tokens, 8
+/// per million output tokens): 2 000 and 8 000 nano-USD a token, so the
+/// costs are independently 34 000, 54 000 and 50 000 nano-USD. Missing usage
+/// stays unknown under the same derivation.
+fn fixture() -> WriterArchive {
+    let mut fixture = WriterArchive::new();
     for (id, input, output, repo) in [
         ("a", Some(1), Some(4), "east"),
         ("b", Some(3), Some(6), "east"),
         ("c", Some(5), Some(5), "west"),
         ("u", None, None, "west"),
     ] {
-        let session = fixture
-            .session(SessionFacts {
-                id: &format!("claude-code:{id}"),
-                repo: Some(repo),
-                started: Some(1000),
-                ..Default::default()
-            })
-            .unwrap();
-        let message = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: &format!("claude-code:message-{id}"),
-                    role: "assistant",
-                    written_by: "model",
-                    at: Some(3000),
-                    model: Some("numeric-test"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        fixture
-            .usage(
-                message,
-                &polylogue_model::Usage {
-                    input,
-                    output,
-                    ..Default::default()
-                },
-                None,
-            )
-            .unwrap();
+        let session_id = format!("claude-code:{id}");
+        let mut session = session_of(&session_id);
+        session.repo = Some(repo.into());
+        session.started = polylogue_model::Timestamp::from_unix_ms(1000);
+        session.started_quality = polylogue_model::TimeQuality::Intrinsic;
+        session.started_precision = Some(polylogue_model::Precision::Instant);
+        let mut message = message_in(
+            &session_id,
+            &format!("claude-code:message-{id}"),
+            Role::Assistant,
+            3000,
+            vec![],
+        );
+        message.model = Some("gpt-4.1".into());
+        message.usage = polylogue_model::Usage {
+            input,
+            output,
+            ..Default::default()
+        };
+        fixture.write_session(session, vec![message]);
     }
-    // One dollar per input token, no output charge: costs are independently
-    // 1, 3 and 5 USD. Missing usage remains unknown under the same derivation.
-    let catalog = serde_json::from_value(json!({
-        "version":"numeric-test-prices-v1",
-        "models":{"numeric-test":{"input":1_000_000,"output":0}}
-    }))
-    .unwrap();
-    fixture.derive_with_catalog(&catalog).unwrap();
-    (dir, fixture)
+    fixture
 }
-fn rows(fixture: &Fixture, text: &str) -> Vec<Value> {
+fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
     let mut options = opts(&[]);
     options.fields = vec!["id".into()];
     let program = compile(text, &options).unwrap_or_else(|error| panic!("{text}: {error}"));
@@ -71,7 +53,7 @@ fn rows(fixture: &Fixture, text: &str) -> Vec<Value> {
 
 #[test]
 fn computed_conditions_keep_unknowns_and_units() {
-    let (_dir, fixture) = fixture();
+    let fixture = fixture();
     let ids = |text: &str| {
         rows(&fixture, text)
             .into_iter()
@@ -92,7 +74,7 @@ fn computed_conditions_keep_unknowns_and_units() {
         ["claude-code:c"]
     );
     assert_eq!(
-        ids("sessions where cost / 2 > 1 | sort by id"),
+        ids("sessions where cost / 2 > 0.00002usd | sort by id"),
         ["claude-code:b", "claude-code:c"]
     );
     // Every session started at 1000 ms and was last active at 3000 ms, a
@@ -130,7 +112,7 @@ fn computed_conditions_keep_unknowns_and_units() {
 
 #[test]
 fn numeric_aggregates_execute_expressions_intervals_and_complete_pairs() {
-    let (_dir, fixture) = fixture();
+    let fixture = fixture();
     let answer = &rows(
         &fixture,
         "sessions | agg sum(input_tokens + output_tokens) as total, covered(input_tokens,output_tokens) as occupied, corr(input_tokens,output_tokens) as correlation, sum(cost / 2) as half_cost",
@@ -141,7 +123,7 @@ fn numeric_aggregates_execute_expressions_intervals_and_complete_pairs() {
         (answer["correlation"].as_f64().unwrap() - 0.5).abs() < 1e-12,
         "{answer}"
     );
-    assert_eq!(answer["half_cost"], 4.5);
+    assert_eq!(answer["half_cost"], 0.000069);
     assert_eq!(answer["unknown_input_tokens"], 1);
     assert_eq!(answer["unknown_output_tokens"], 1);
     let bins = &rows(&fixture, "sessions | agg histogram(repo) as repositories")[0]["repositories"];
@@ -164,7 +146,7 @@ fn numeric_aggregates_execute_expressions_intervals_and_complete_pairs() {
 
 #[test]
 fn sum_over_no_rows_is_zero() {
-    let (_dir, fixture) = fixture();
+    let fixture = fixture();
     let answer = &rows(
         &fixture,
         "sessions where repo:north | agg sum(input_tokens) as total, sum(cost) as spent",
@@ -176,7 +158,7 @@ fn sum_over_no_rows_is_zero() {
 
 #[test]
 fn sum_with_unknown_member_stays_unknown() {
-    let (_dir, fixture) = fixture();
+    let fixture = fixture();
     let only_unknown = &rows(
         &fixture,
         "sessions where id:claude-code:u | agg sum(input_tokens) as total",
@@ -193,7 +175,7 @@ fn sum_with_unknown_member_stays_unknown() {
 
 #[test]
 fn conditional_is_lazy_and_keeps_the_value_kind() {
-    let (_dir, fixture) = fixture();
+    let fixture = fixture();
     let options = opts(&[]);
     let mut compiler = Compiler::new("", &options);
     let expression = Expression::Function {
@@ -219,12 +201,7 @@ fn conditional_is_lazy_and_keeps_the_value_kind() {
         rows.iter()
             .map(|row| row["amount"].clone())
             .collect::<Vec<_>>(),
-        [
-            json!(1_000_000_000),
-            json!(3_000_000_000_u64),
-            Value::Null,
-            Value::Null
-        ]
+        [json!(34_000), json!(54_000), Value::Null, Value::Null]
     );
     let guarded = Expression::Function {
         name: "case_eq".into(),
@@ -252,7 +229,7 @@ fn conditional_is_lazy_and_keeps_the_value_kind() {
 
 #[test]
 fn expression_calendar_values_use_the_programs_logical_day_and_zone() {
-    let (_dir, fixture) = fixture();
+    let fixture = fixture();
     let answer = &rows(
         &fixture,
         "sessions | group by year(started),hour(started),weekday(started),month_day(started) | count",
@@ -266,7 +243,7 @@ fn expression_calendar_values_use_the_programs_logical_day_and_zone() {
 
 #[test]
 fn typed_glob_expressions_project_booleans_and_preserve_unknowns_in_filters() {
-    let (_dir, fixture) = fixture();
+    let fixture = fixture();
     let selected = rows(
         &fixture,
         "sessions where glob(repo, \"e*\") = true | sort by id | fields id, glob(repo, \"e*\") as eastern",
@@ -285,19 +262,19 @@ fn typed_glob_expressions_project_booleans_and_preserve_unknowns_in_filters() {
 
 #[test]
 fn absolute_expressions_preserve_money_and_duration_dimensions() {
-    let (_dir, fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         rows(
             &fixture,
-            "sessions where id = claude-code:a | fields abs(input_tokens - output_tokens) as tokens, abs(cost - 2usd) as money, abs(started - last_active) as elapsed"
+            "sessions where id = claude-code:a | fields abs(input_tokens - output_tokens) as tokens, abs(cost - 0.00005usd) as money, abs(started - last_active) as elapsed"
         ),
-        [json!({"tokens":3, "money":1, "elapsed":2000})]
+        [json!({"tokens":3, "money":0.000016, "elapsed":2000})]
     );
 }
 
 #[test]
 fn text_cast_returns_plain_strings_without_reference_lineage() {
-    let (_dir, fixture) = fixture();
+    let fixture = fixture();
     let text =
         "sessions where id = claude-code:b | fields text(id) as parent_id, text(unknown) as absent";
     let options = opts(&[]);
@@ -354,20 +331,20 @@ fn text_cast_refuses_a_json_object_value() {
 
 #[test]
 fn money_answers_are_exact_decimal_dollars() {
-    let (_dir, fixture) = fixture();
+    let fixture = fixture();
     let answer = &rows(
         &fixture,
         "sessions | agg avg(cost) as mean, sum(cost / 3) as thirds, sum(cost) as spent",
     )[0];
-    // 1, 3 and 5 USD: the mean is exact, and a third of each amount rounds
-    // once per row in nano-USD (0.333333333 + 1 + 1.666666667).
-    assert_eq!(answer["mean"].to_string(), "3", "{answer}");
-    assert_eq!(answer["thirds"].to_string(), "3", "{answer}");
-    assert_eq!(answer["spent"].to_string(), "9", "{answer}");
+    // 34 000, 54 000 and 50 000 nano-USD: the mean is exact, and a third of
+    // each amount rounds once per row in nano-USD (11 333 + 18 000 + 16 667).
+    assert_eq!(answer["mean"].to_string(), "0.000046", "{answer}");
+    assert_eq!(answer["thirds"].to_string(), "0.000046", "{answer}");
+    assert_eq!(answer["spent"].to_string(), "0.000138", "{answer}");
     let one = rows(
         &fixture,
-        "sessions where cost = 3.000000000usd | fields id, cost / 7 as seventh",
+        "sessions where cost = 0.000054000usd | fields id, cost / 7 as seventh",
     );
     assert_eq!(one.len(), 1);
-    assert_eq!(one[0]["seventh"].to_string(), "0.428571429");
+    assert_eq!(one[0]["seventh"].to_string(), "0.000007714");
 }

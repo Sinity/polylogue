@@ -314,14 +314,13 @@ pub(crate) fn mark_every_session(conn: &Connection) -> Result<()> {
 /// Computes every due session's summaries on `index` alone, reading and
 /// writing through the one connection; returns the number of sessions
 /// done. The writer's summary worker runs the same pass with its own read
-/// connection and the writer's [`apply`]; this one serves tests and the
-/// fixture builder.
-#[cfg(any(test, feature = "fixture"))]
+/// connection and the writer's [`apply`]; this one serves tests.
+#[cfg(test)]
 pub(crate) fn run(index: &mut Connection) -> Result<u64> {
     run_with_catalog(index, Catalog::active())
 }
 
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Result<u64> {
     let pass = Pass::start(index, catalog)?;
     let index: &Connection = index;

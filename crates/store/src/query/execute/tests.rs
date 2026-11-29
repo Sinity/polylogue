@@ -1,6 +1,5 @@
 use super::*;
 use crate::fixture::writer::{WriterArchive, message_in, result_block};
-use crate::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
 use polylogue_model::{Block, Message, Role, Session, SessionId, SessionKind, ToolOutcome};
 
 mod hidden_totals;

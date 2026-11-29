@@ -1,62 +1,67 @@
 use super::*;
-use crate::fixture::{Fixture, MessageFacts, SessionFacts};
+use crate::fixture::writer::{WriterArchive, message_in};
+use polylogue_model::{Block, PromptKind, Role, Session, SessionId, SessionKind};
+
+fn session(id: &str) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+}
+
+/// A message of `session` (a full ID) holding `text`.
+fn said(session: &str, id: &str, role: Role, text: &str) -> polylogue_model::Message {
+    message_in(
+        session,
+        id,
+        role,
+        1_000,
+        vec![Block::Text { text: text.into() }],
+    )
+}
 
 #[test]
 fn chosen_hit_batches_preserve_source_text_and_ignore_unselected_corruption() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:snippets",
-            kind: "main",
-            ..Default::default()
-        })
-        .unwrap();
-    let header = fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "claude-code:snippets/header",
-                role: "assistant",
-                written_by: "harness",
-                prompt_kind: Some("harness"),
-                text: Some("-----BEGIN PRIVATE KEY-----private prefix"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let message = fixture.message(session, MessageFacts { id:"claude-code:snippets/hit", role:"user", written_by:"human", prompt_kind:Some("prose"), text:Some("one two three four five six seven eight nine ten eleven twelve thirteen fourteen needleprivate -----END PRIVATE KEY----- visible"), ..Default::default() }).unwrap();
-    let late = fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "claude-code:snippets/late",
-                role: "assistant",
-                written_by: "model",
-                text: Some("later unrelated body"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let unrelated = fixture
-        .session(SessionFacts {
-            id: "claude-code:unrelated",
-            kind: "main",
-            ..Default::default()
-        })
-        .unwrap();
-    let unrelated = fixture
-        .message(
-            unrelated,
-            MessageFacts {
-                id: "claude-code:unrelated/body",
-                role: "user",
-                written_by: "human",
-                text: Some("unselected unrelated body"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    let mut header = said(
+        "claude-code:snippets",
+        "claude-code:snippets/header",
+        Role::Assistant,
+        "-----BEGIN PRIVATE KEY-----private prefix",
+    );
+    header.prompt_kind = Some(PromptKind::Harness);
+    fixture.write_session(
+        session("claude-code:snippets"),
+        vec![
+            header,
+            said(
+                "claude-code:snippets",
+                "claude-code:snippets/hit",
+                Role::User,
+                "one two three four five six seven eight nine ten eleven twelve thirteen fourteen needleprivate -----END PRIVATE KEY----- visible",
+            ),
+            said(
+                "claude-code:snippets",
+                "claude-code:snippets/late",
+                Role::Assistant,
+                "later unrelated body",
+            ),
+        ],
+    );
+    fixture.write_session(
+        session("claude-code:unrelated"),
+        vec![said(
+            "claude-code:unrelated",
+            "claude-code:unrelated/body",
+            Role::User,
+            "unselected unrelated body",
+        )],
+    );
+    let session = fixture.session_pk("claude-code:snippets");
+    let [header, message, late, unrelated] = [
+        "claude-code:snippets/header",
+        "claude-code:snippets/hit",
+        "claude-code:snippets/late",
+        "claude-code:unrelated/body",
+    ]
+    .map(|id| fixture.message_pk(id));
     let write =
         crate::archive::open_write(&fixture.archive.index_db(), crate::archive::cache::SETUP)
             .unwrap();
@@ -123,44 +128,21 @@ fn chosen_hit_batches_preserve_source_text_and_ignore_unselected_corruption() {
 
 #[test]
 fn credential_shaped_hits_keep_their_text_even_after_an_open_key_header() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:alone",
-            kind: "main",
-            ..Default::default()
-        })
-        .unwrap();
-    let text = |id: &'static str, text: &'static str| MessageFacts {
-        id,
-        role: "user",
-        written_by: "human",
-        prompt_kind: Some("prose"),
-        text: Some(text),
-        ..Default::default()
-    };
-    let first = fixture
-        .message(
-            session,
+    let mut fixture = WriterArchive::new();
+    let text = |id: &str, text: &str| said("claude-code:alone", id, Role::User, text);
+    fixture.write_session(
+        session("claude-code:alone"),
+        vec![
             text(
                 "claude-code:alone/1",
                 "wombat token AKIAIOSFODNN7EXAMPLE here",
             ),
-        )
-        .unwrap();
-    fixture
-        .message(
-            session,
             text("claude-code:alone/2", "-----BEGIN PRIVATE KEY-----open"),
-        )
-        .unwrap();
-    let after = fixture
-        .message(
-            session,
             text("claude-code:alone/3", "wombat keybody continues"),
-        )
-        .unwrap();
+        ],
+    );
+    let first = fixture.message_pk("claude-code:alone/1");
+    let after = fixture.message_pk("claude-code:alone/3");
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let terms = [polylogue_query::search::SnippetTerms::Word {

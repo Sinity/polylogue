@@ -87,33 +87,31 @@ fn page_reads(conn: &Connection) -> i32 {
 
 #[test]
 fn unmarked_sessions_do_not_read_all_message_rows_and_marks_without_capture_clear() {
-    use crate::fixture::{Fixture, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let sessions = ["gemini:withdrawn", "gemini:other"].map(|id| {
-        fixture
-            .session(SessionFacts {
-                id,
-                ..Default::default()
+    use crate::fixture::writer::{WriterArchive, message_in};
+    use polylogue_model::{Role, Session, SessionId, SessionKind};
+    // Two sessions of 256 prompts each, every row large enough that their
+    // rows exceed the reading connection's cache.
+    let mut fixture = WriterArchive::new();
+    let kept = serde_json::Value::String("x".repeat(2048));
+    fixture.write_many(
+        ["gemini:withdrawn", "gemini:other"]
+            .into_iter()
+            .map(|id| {
+                let messages = (1..=256)
+                    .map(|i| {
+                        let mut m = message_in(id, &format!("{id}-{i}"), Role::User, i, vec![]);
+                        m.attrs.insert("kept".into(), kept.clone());
+                        m
+                    })
+                    .collect();
+                (
+                    Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+                    messages,
+                )
             })
-            .unwrap()
-    });
-    let index = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
-    let input: i64 = index
-        .query_row("SELECT pk FROM input_key LIMIT 1", [], |r| r.get(0))
-        .unwrap();
-    let attrs = format!("{{\"kept\":\"{}\"}}", "x".repeat(2048));
-    for session in sessions {
-        index
-            .execute(
-                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<256)
-             INSERT INTO message(id,session_pk,input_pk,session_order,role,written_by,attrs_json)
-             SELECT printf('gemini:%d-%d',?1,i),?1,?2,CAST(printf('%08d',i) AS BLOB),'user','human',?3 FROM n",
-                params![session, input, attrs],
-            )
-            .unwrap();
-    }
-    drop(index);
+            .collect(),
+    );
+    let sessions = ["gemini:withdrawn", "gemini:other"].map(|id| fixture.session_pk(id));
     let conn = crate::archive::open_read(&fixture.archive.index_db()).unwrap();
     conn.pragma_update(None, "cache_size", -64).unwrap();
     conn.execute_batch("PRAGMA shrink_memory").unwrap();

@@ -1,17 +1,48 @@
 use super::*;
 use crate::archive::{cache, open_write};
-use crate::fixture::{Fixture, SessionFacts};
+use crate::fixture::writer::{WriterArchive, event, link, message_in};
+use polylogue_model::{
+    Block, LinkKind, Message, Output, ReferenceReason, Role, Session, SessionKind,
+};
 use rusqlite::params;
 
-fn session(f: &mut Fixture, id: &str) -> i64 {
-    f.session(SessionFacts {
-        id,
-        kind: "main",
-        ..Default::default()
-    })
-    .unwrap()
+fn session(id: &str) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
 }
-fn read(f: &Fixture, id: &str) -> SessionLineage {
+/// The user's message number `n` of the session `id`.
+fn said(id: &str, n: u32) -> Message {
+    message_in(
+        id,
+        &format!("{id}-m{n}"),
+        Role::User,
+        1_000 + i64::from(n),
+        vec![Block::Text {
+            text: format!("step {n}"),
+        }],
+    )
+}
+fn kind(name: &str) -> LinkKind {
+    match name {
+        "spawn" => LinkKind::Spawn,
+        "fork" => LinkKind::Fork,
+        "continuation" => LinkKind::Continuation,
+        "resume" => LinkKind::Resume,
+        "reference" => LinkKind::Reference,
+        other => panic!("no link kind {other}"),
+    }
+}
+fn reason(name: &str) -> ReferenceReason {
+    match name {
+        "mention" => ReferenceReason::Mention,
+        "briefing" => ReferenceReason::Briefing,
+        other => panic!("no reference reason {other}"),
+    }
+}
+/// The input a session's own writes go to.
+fn input(id: &str) -> String {
+    format!("input-{}", SessionId::parse(id).unwrap().native().as_str())
+}
+fn read(f: &WriterArchive, id: &str) -> SessionLineage {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     reader
@@ -27,15 +58,14 @@ fn rooted(root: &str, depth: u64) -> SessionLineage {
         issue: None,
     }
 }
-fn db(f: &Fixture) -> Connection {
+fn db(f: &WriterArchive) -> Connection {
     open_write(&f.archive.index_db(), cache::SETUP).unwrap()
 }
 
 #[test]
 fn arrival_order_permutation_oracle() {
     for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut f = Fixture::new(dir.path()).unwrap();
+        let mut f = WriterArchive::new();
         for id in [
             "test:root",
             "test:spawn",
@@ -43,24 +73,30 @@ fn arrival_order_permutation_oracle() {
             "test:continuation",
             "test:resume",
             "test:reference",
-            "test:copy",
         ] {
-            session(&mut f, id);
+            f.write_session(session(id), vec![said(id, 0)]);
         }
+        // A copy of the root's message: a copied prefix with no relation.
+        f.write_session(
+            session("test:copy"),
+            vec![said("test:root", 0), said("test:copy", 0)],
+        );
         let edges = [
             ("test:root", "test:spawn", "spawn"),
             ("test:spawn", "test:fork", "fork"),
             ("test:fork", "test:continuation", "continuation"),
             ("test:continuation", "test:resume", "resume"),
         ];
+        // Each link arrives with a later step of its child's input.
         for i in order {
             let (p, c, k) = edges[i];
-            f.link(p, c, k, None).unwrap();
-            f.derive().unwrap();
+            f.links = vec![link(kind(k), p, c)];
+            f.write_session(session(c), vec![said(c, i as u32 + 1)]);
         }
-        f.link("test:root", "test:reference", "reference", Some("mention"))
-            .unwrap();
-        db(&f).execute("INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,explicit_members) SELECT pk,0,'test:root','test:copy',0 FROM input_key LIMIT 1",[]).unwrap();
+        let mut mention = link(LinkKind::Reference, "test:root", "test:reference");
+        mention.reason = Some(ReferenceReason::Mention);
+        f.links = vec![mention];
+        f.write_session(session("test:reference"), vec![said("test:reference", 1)]);
         for (id, depth) in [
             ("root", 0),
             ("spawn", 1),
@@ -73,79 +109,78 @@ fn arrival_order_permutation_oracle() {
         for id in ["test:reference", "test:copy"] {
             assert_eq!(read(&f, id), rooted(id, 0));
         }
-        f.derive().unwrap();
+        f.writer.derive().unwrap();
         assert_eq!(read(&f, "test:resume"), rooted("test:root", 4));
     }
 }
 
 #[test]
 fn missing_parent_arrival_stub_resolution_and_retraction_invalidate_descendants() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    for id in ["test:child", "test:leaf"] {
-        session(&mut f, id);
-    }
-    f.link("test:parent", "test:child", "fork", None).unwrap();
-    f.link("test:child", "test:leaf", "resume", None).unwrap();
-    f.derive().unwrap();
-    assert_eq!(
-        read(&f, "test:leaf"),
-        SessionLineage {
-            root: None,
-            depth: None,
-            root_pending: true,
-            issue: Some(LineageIssue::MissingParent {
-                child: SessionId::parse("test:child").unwrap(),
-                parent: SessionId::parse("test:parent").unwrap()
-            })
-        }
+    let mut f = WriterArchive::new();
+    f.links = vec![link(LinkKind::Fork, "test:parent", "test:child")];
+    f.write_session(session("test:child"), vec![said("test:child", 0)]);
+    f.links = vec![link(LinkKind::Resume, "test:child", "test:leaf")];
+    f.write_session(session("test:leaf"), vec![said("test:leaf", 0)]);
+    let missing = SessionLineage {
+        root: None,
+        depth: None,
+        root_pending: true,
+        issue: Some(LineageIssue::MissingParent {
+            child: SessionId::parse("test:child").unwrap(),
+            parent: SessionId::parse("test:parent").unwrap(),
+        }),
+    };
+    assert_eq!(read(&f, "test:leaf"), missing);
+    f.write_from_underived(
+        &input("test:parent"),
+        session("test:parent"),
+        vec![said("test:parent", 0)],
     );
-    let parent = session(&mut f, "test:parent");
     // Current reads resolve before the background derive step catches up.
     assert_eq!(read(&f, "test:leaf"), rooted("test:parent", 2));
-    f.derive().unwrap();
-    let conn = db(&f);
-    conn.execute("UPDATE session SET has_transcript=0 WHERE pk=?1", [parent])
-        .unwrap();
-    // As the writer does when a session turns to or from a stub.
-    mark_pending(&conn, "test:parent").unwrap();
-    // A stub parent ends the walk at the child, exactly as a missing one does.
-    assert_eq!(
-        read(&f, "test:leaf"),
-        SessionLineage {
-            root: None,
-            depth: None,
-            root_pending: true,
-            issue: Some(LineageIssue::MissingParent {
-                child: SessionId::parse("test:child").unwrap(),
-                parent: SessionId::parse("test:parent").unwrap()
-            })
-        }
+    f.writer.derive().unwrap();
+    // The parent's input parsed again states only an event of it: the
+    // parent turns to a stub, which ends the walk at the child, exactly as
+    // a missing one does.
+    f.reparse_output(
+        &input("test:parent"),
+        Output {
+            events: vec![event("test:parent", "synthetic", 1_000, None)],
+            ..Output::default()
+        },
+        false,
     );
-    conn.execute("UPDATE session SET has_transcript=1 WHERE pk=?1", [parent])
-        .unwrap();
-    // As the writer does when a session turns to or from a stub.
-    mark_pending(&conn, "test:parent").unwrap();
+    assert_eq!(read(&f, "test:leaf"), missing);
+    f.reparse_session_underived(
+        &input("test:parent"),
+        session("test:parent"),
+        vec![said("test:parent", 0)],
+    );
     assert_eq!(read(&f, "test:leaf"), rooted("test:parent", 2));
-    conn.execute("DELETE FROM session_link WHERE parent_id='test:parent'", [])
-        .unwrap();
-    // As the writer does with a link it removes.
-    mark_pending(&conn, "test:child").unwrap();
+    // The child's input parsed again no longer states the fork.
+    f.reparse_session_underived(
+        &input("test:child"),
+        session("test:child"),
+        vec![said("test:child", 0)],
+    );
     assert_eq!(read(&f, "test:leaf"), rooted("test:child", 1));
-    f.derive().unwrap();
+    f.writer.derive().unwrap();
     assert_eq!(read(&f, "test:leaf"), rooted("test:child", 1));
 }
 
 #[test]
 fn depth_cycle_reported() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    for id in ["test:a", "test:b", "test:tail"] {
-        session(&mut f, id);
-    }
-    f.link("test:a", "test:b", "spawn", None).unwrap();
-    f.link("test:b", "test:a", "resume", None).unwrap();
-    f.link("test:b", "test:tail", "fork", None).unwrap();
+    let mut f = WriterArchive::new();
+    f.links = vec![link(LinkKind::Resume, "test:b", "test:a")];
+    f.write_session(session("test:a"), vec![said("test:a", 0)]);
+    f.links = vec![link(LinkKind::Spawn, "test:a", "test:b")];
+    f.write_session(session("test:b"), vec![said("test:b", 0)]);
+    f.links = vec![link(LinkKind::Fork, "test:b", "test:tail")];
+    f.write_from_underived(
+        &input("test:tail"),
+        session("test:tail"),
+        vec![said("test:tail", 0)],
+    );
     let value = read(&f, "test:tail");
     assert_eq!(value.root, None);
     assert_eq!(value.depth, None);
@@ -157,39 +192,40 @@ fn depth_cycle_reported() {
             session: SessionId::parse("test:b").unwrap()
         })
     );
-    f.derive().unwrap();
+    f.writer.derive().unwrap();
     assert_eq!(read(&f, "test:tail"), value);
 }
 
 #[test]
 fn conflicting_parents_choose_neither_and_keep_one_structural_parent() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    for id in ["test:a", "test:b", "test:child", "test:leaf"] {
-        session(&mut f, id);
+    let mut f = WriterArchive::new();
+    for id in ["test:a", "test:b"] {
+        f.write_session(session(id), vec![said(id, 0)]);
     }
-    f.link("test:a", "test:child", "fork", None).unwrap();
-    f.link("test:child", "test:leaf", "resume", None).unwrap();
-    let conn = db(&f);
-    conn.execute(
-        "UPDATE session_link SET branch_point='test:one' WHERE child_id='test:child'",
-        [],
-    )
-    .unwrap();
-    conn.execute("INSERT INTO session_link(parent_id,child_id,kind,evidence,input_pk,branch_point) SELECT parent_id,child_id,kind,evidence,input_pk,'test:two' FROM session_link WHERE child_id='test:child'",[]).unwrap();
-    mark_pending(&conn, "test:child").unwrap();
+    // One fork stated with two branch points: two relations to one parent.
+    let fork_at = |point: &str| {
+        let mut fork = link(LinkKind::Fork, "test:a", "test:child");
+        fork.branch_point = Some(polylogue_model::MessageId::parse(point).unwrap());
+        fork
+    };
+    f.links = vec![fork_at("test:one"), fork_at("test:two")];
+    f.write_session(session("test:child"), vec![said("test:child", 0)]);
+    f.links = vec![link(LinkKind::Resume, "test:child", "test:leaf")];
+    f.write_session(session("test:leaf"), vec![said("test:leaf", 0)]);
     assert_eq!(read(&f, "test:leaf"), rooted("test:a", 2));
     assert_eq!(
-        conn.query_row(
-            "SELECT count(*) FROM session_link WHERE child_id='test:child'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
+        db(&f)
+            .query_row(
+                "SELECT count(*) FROM session_link WHERE child_id='test:child'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
         2
     );
-    f.derive().unwrap();
-    f.link("test:b", "test:child", "spawn", None).unwrap();
+    // A second parent arrives with a later step of b's input.
+    f.links = vec![link(LinkKind::Spawn, "test:b", "test:child")];
+    f.write_session(session("test:b"), vec![said("test:b", 1)]);
     let value = read(&f, "test:leaf");
     assert_eq!(value.root, None);
     assert_eq!(value.depth, None);
@@ -203,43 +239,47 @@ fn conflicting_parents_choose_neither_and_keep_one_structural_parent() {
             ]
         })
     );
-    conn.execute("DELETE FROM session_link WHERE parent_id='test:b'", [])
-        .unwrap();
-    mark_pending(&conn, "test:child").unwrap();
+    // b's input parsed again no longer states it.
+    f.reparse_session(
+        &input("test:b"),
+        session("test:b"),
+        vec![said("test:b", 0), said("test:b", 1)],
+    );
     assert_eq!(read(&f, "test:leaf"), rooted("test:a", 2));
 }
 
 #[test]
 fn lineage_has_no_silent_depth_limit_and_unrelated_components_are_not_dirtied() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let unrelated = session(&mut f, "test:unrelated");
-    let conn = db(&f);
-    conn.execute_batch("BEGIN;
-      WITH RECURSIVE n(value) AS (SELECT 0 UNION ALL SELECT value+1 FROM n WHERE value<1005)
-      INSERT INTO session(id,origin,native_id,kind,commit_number) SELECT 'test:'||value,'test',cast(value AS TEXT),'main',1 FROM n;
-      INSERT INTO session_link(parent_id,child_id,kind,evidence,input_pk)
-      SELECT 'test:'||(cast(native_id AS INTEGER)-1),id,'continuation','fixture',(SELECT pk FROM input_key LIMIT 1)
-      FROM session WHERE origin='test' AND native_id<>'unrelated' AND cast(native_id AS INTEGER)>0;
-      COMMIT;").unwrap();
-    mark_pending(&conn, "test:0").unwrap();
+    let mut f = WriterArchive::new();
+    f.write_session(session("test:unrelated"), vec![said("test:unrelated", 0)]);
+    let unrelated = f.session_pk("test:unrelated");
+    // One input states 1006 sessions, each continuing the one before it
+    // from `first` on.
+    let chain = |first: usize| Output {
+        sessions: (0..=1005).map(|n| session(&format!("test:{n}"))).collect(),
+        links: (first..=1005)
+            .map(|n| {
+                link(
+                    LinkKind::Continuation,
+                    &format!("test:{}", n - 1),
+                    &format!("test:{n}"),
+                )
+            })
+            .collect(),
+        ..Output::default()
+    };
+    f.write_output("input-chain", "claude-code", "/p/chain", chain(1), 1);
     assert_eq!(read(&f, "test:1005"), rooted("test:0", 1005));
-    let conn = db(&f);
-    conn.execute(
-        "DELETE FROM summary_pending WHERE session_pk=?1",
-        [unrelated],
-    )
-    .unwrap();
-    conn.execute("DELETE FROM session_link WHERE child_id='test:1'", [])
-        .unwrap();
-    mark_pending(&conn, "test:1").unwrap();
+    // The chain parsed again without its first link.
+    f.reparse_output("input-chain", chain(2), false);
     assert_eq!(
-        conn.query_row(
-            "SELECT count(*) FROM summary_pending WHERE session_pk=?1",
-            params![unrelated],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
+        db(&f)
+            .query_row(
+                "SELECT count(*) FROM summary_pending WHERE session_pk=?1",
+                params![unrelated],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
         0
     );
     assert_eq!(read(&f, "test:1005"), rooted("test:1", 1004));
@@ -247,30 +287,30 @@ fn lineage_has_no_silent_depth_limit_and_unrelated_components_are_not_dirtied() 
 
 #[test]
 fn family_entries_keep_known_parents_and_cycles_without_a_root() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
+    let mut f = WriterArchive::new();
     for id in [
         "test:root",
         "test:cycle",
         "test:other",
         "test:fork",
         "test:tail",
-        "test:reference",
     ] {
-        session(&mut f, id);
+        f.write_session(session(id), vec![said(id, 0)]);
     }
-    for (parent, child, kind) in [
+    f.links = [
         ("test:root", "test:fork", "fork"),
         ("test:cycle", "test:fork", "spawn"),
         ("test:cycle", "test:other", "continuation"),
         ("test:other", "test:cycle", "resume"),
         ("test:fork", "test:tail", "resume"),
-    ] {
-        f.link(parent, child, kind, None).unwrap();
-    }
-    f.link("test:reference", "test:tail", "reference", Some("mention"))
-        .unwrap();
-    f.derive().unwrap();
+    ]
+    .into_iter()
+    .map(|(parent, child, k)| link(kind(k), parent, child))
+    .collect();
+    let mut mention = link(LinkKind::Reference, "test:reference", "test:tail");
+    mention.reason = Some(ReferenceReason::Mention);
+    f.links.push(mention);
+    f.write_session(session("test:reference"), vec![said("test:reference", 0)]);
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let tail = SessionId::parse("test:tail").unwrap();
@@ -301,10 +341,9 @@ fn family_entries_keep_known_parents_and_cycles_without_a_root() {
 /// reader reads them back as rows, with their inherited prefixes.
 #[test]
 fn link_statements_resolve_to_relations() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
+    let mut f = WriterArchive::new();
     for id in ["test:p", "test:q", "test:a", "test:b", "test:c", "test:d"] {
-        session(&mut f, id);
+        f.write_session(session(id), vec![said(id, 0)]);
     }
     type Coordinates = (Option<&'static str>, Option<&'static str>);
     // A parent, a child, a kind and reason; the statements of that relation
@@ -332,11 +371,11 @@ fn link_statements_resolve_to_relations() {
             "fork",
             None,
             &[
-                (Some("m1"), None, false),
+                (Some("test:m1"), None, false),
                 (None, Some("c1"), true),
                 (None, None, false),
             ],
-            &[(Some("m1"), Some("c1"))],
+            &[(Some("test:m1"), Some("c1"))],
         ),
         (
             "test:p",
@@ -344,11 +383,11 @@ fn link_statements_resolve_to_relations() {
             "fork",
             None,
             &[
-                (Some("m1"), None, false),
-                (Some("m2"), None, false),
+                (Some("test:m1"), None, false),
+                (Some("test:m2"), None, false),
                 (None, Some("c1"), false),
             ],
-            &[(Some("m1"), Some("c1")), (Some("m2"), Some("c1"))],
+            &[(Some("test:m1"), Some("c1")), (Some("test:m2"), Some("c1"))],
         ),
         (
             "test:p",
@@ -358,9 +397,9 @@ fn link_statements_resolve_to_relations() {
             &[
                 (None, Some("c2"), false),
                 (None, Some("c1"), false),
-                (Some("m1"), None, false),
+                (Some("test:m1"), None, false),
             ],
-            &[(Some("m1"), Some("c1")), (Some("m1"), Some("c2"))],
+            &[(Some("test:m1"), Some("c1")), (Some("test:m1"), Some("c2"))],
         ),
         (
             "test:p",
@@ -368,19 +407,19 @@ fn link_statements_resolve_to_relations() {
             "spawn",
             None,
             &[
-                (Some("m1"), Some("c1"), false),
-                (Some("m2"), Some("c2"), false),
-                (Some("m1"), None, false),
+                (Some("test:m1"), Some("c1"), false),
+                (Some("test:m2"), Some("c2"), false),
+                (Some("test:m1"), None, false),
                 (None, Some("c2"), false),
                 (None, None, false),
-                (Some("m3"), None, false),
+                (Some("test:m3"), None, false),
                 (None, Some("c3"), false),
             ],
             &[
                 (None, Some("c3")),
-                (Some("m1"), Some("c1")),
-                (Some("m2"), Some("c2")),
-                (Some("m3"), None),
+                (Some("test:m1"), Some("c1")),
+                (Some("test:m2"), Some("c2")),
+                (Some("test:m3"), None),
             ],
         ),
         (
@@ -416,9 +455,11 @@ fn link_statements_resolve_to_relations() {
             &[(None, None)],
         ),
     ];
-    let conn = db(&f);
     let mut expected_links: Vec<SessionLink> = Vec::new();
-    for (parent, child, kind, reason, statements, expected) in cases {
+    // Statement number n of every relation is stated by input `links-n`;
+    // the writer resolves each relation from its statements.
+    let mut stated_by: Vec<Vec<polylogue_model::Link>> = vec![vec![]; 7];
+    for (parent, child, kind_name, reason_name, statements, expected) in cases {
         let stated: Vec<LinkStatement> = statements
             .iter()
             .enumerate()
@@ -440,52 +481,52 @@ fn link_statements_resolve_to_relations() {
             .map(|r| (r.branch_point.clone(), r.spawning_call.clone()))
             .collect();
         let expected: Vec<_> = expected.iter().map(|c| owned(*c)).collect();
-        assert_eq!(coordinates, expected, "{parent} {child} {kind} {reason:?}");
+        assert_eq!(
+            coordinates, expected,
+            "{parent} {child} {kind_name} {reason_name:?}"
+        );
         let copies = statements.iter().any(|(_, _, copies)| *copies);
+        for (n, (point, call, copies)) in statements.iter().enumerate() {
+            let mut statement = link(kind(kind_name), parent, child);
+            statement.reason = reason_name.map(reason);
+            statement.branch_point =
+                point.map(|point| polylogue_model::MessageId::parse(point).unwrap());
+            statement.call_id = call.map(str::to_owned);
+            statement.copies_prefix = *copies;
+            statement.evidence = format!("field.{n}");
+            stated_by[n].push(statement);
+        }
         for relation in &resolved {
             assert_eq!(relation.evidence, "field.0");
             assert_eq!(relation.copies_prefix, copies);
-            conn.execute(
-                "INSERT INTO session_link(parent_id, child_id, kind, reason, copies_prefix, branch_point,
-                     spawning_call, evidence, source_chain, input_pk)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT min(pk) FROM input_key))",
-                params![
-                    parent,
-                    child,
-                    kind,
-                    reason,
-                    relation.copies_prefix,
-                    relation.branch_point,
-                    relation.spawning_call,
-                    relation.evidence,
-                    relation.source_chain
-                ],
-            )
-            .unwrap();
             expected_links.push(SessionLink {
                 parent: (*parent).into(),
                 child: (*child).into(),
-                kind: (*kind).into(),
-                reason: reason.map(str::to_owned),
+                kind: (*kind_name).into(),
+                reason: reason_name.map(str::to_owned),
                 copies_prefix: copies || (*parent, *child) == ("test:q", "test:b"),
                 branch_point: relation.branch_point.clone(),
                 spawning_call: relation.spawning_call.clone(),
             });
         }
     }
-    conn.execute(
-        "INSERT INTO shared_prefix(input_pk, chain, parent_id, child_id, commit_number, explicit_members)
-         VALUES ((SELECT min(pk) FROM input_key), 1, 'test:q', 'test:b', 1, 0)",
-        [],
-    )
-    .unwrap();
-    // A copied prefix no link records.
-    conn.execute(
-        "INSERT INTO shared_prefix(input_pk, chain, parent_id, child_id, commit_number, explicit_members)
-         VALUES ((SELECT min(pk) FROM input_key), 1, 'test:c', 'test:a', 1, 0)",
-        [],
-    )
-    .unwrap();
+    for (n, links) in stated_by.into_iter().enumerate() {
+        f.write_output(
+            &format!("links-{n}"),
+            "claude-code",
+            &format!("/p/links-{n}"),
+            Output {
+                links,
+                ..Output::default()
+            },
+            1,
+        );
+    }
+    // b's input repeats q's message, and a's repeats c's: copied prefixes,
+    // the second of which no link records.
+    f.write_session(session("test:b"), vec![said("test:q", 0)]);
+    f.write_session(session("test:a"), vec![said("test:c", 0)]);
+    let conn = db(&f);
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let sorted = |mut links: Vec<SessionLink>| {
@@ -519,14 +560,14 @@ fn link_statements_resolve_to_relations() {
             "test:a",
             vec![
                 ("test:c".into(), None, true),
-                ("test:p".into(), some("m1"), true),
+                ("test:p".into(), some("test:m1"), true),
             ],
         ),
         (
             "test:b",
             vec![
-                ("test:p".into(), some("m1"), false),
-                ("test:p".into(), some("m2"), false),
+                ("test:p".into(), some("test:m1"), false),
+                ("test:p".into(), some("test:m2"), false),
                 ("test:q".into(), None, true),
             ],
         ),

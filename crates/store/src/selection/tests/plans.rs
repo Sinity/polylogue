@@ -2,8 +2,7 @@
 //! read with `EXPLAIN QUERY PLAN` against the production schema.
 
 use super::*;
-use crate::fixture::CallFacts;
-use polylogue_model::live::{LiveFacts, OpenCall};
+use polylogue_model::ToolAction;
 
 fn plan(reader: &crate::read::Reader<'_>, sql: &str) -> Vec<String> {
     reader
@@ -14,7 +13,7 @@ fn plan(reader: &crate::read::Reader<'_>, sql: &str) -> Vec<String> {
         .collect()
 }
 
-fn page_plan(f: &Fixture, text: &str) -> Vec<String> {
+fn page_plan(f: &WriterArchive, text: &str) -> Vec<String> {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let program = crate::query::compile(text, &options()).unwrap();
@@ -30,7 +29,7 @@ fn page_plan(f: &Fixture, text: &str) -> Vec<String> {
     )
 }
 
-fn ids(f: &Fixture, text: &str, field: &str) -> Vec<String> {
+fn ids(f: &WriterArchive, text: &str, field: &str) -> Vec<String> {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -45,7 +44,7 @@ fn ids(f: &Fixture, text: &str, field: &str) -> Vec<String> {
 
 /// The steps of a default page's plan outside correlated subqueries: what
 /// the page itself reads, not the per-row values it computes.
-fn page_steps(f: &Fixture, text: &str) -> Vec<String> {
+fn page_steps(f: &WriterArchive, text: &str) -> Vec<String> {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let program = crate::query::compile(text, &options()).unwrap();
@@ -81,7 +80,7 @@ fn page_steps(f: &Fixture, text: &str) -> Vec<String> {
 /// for one row is the cost of a column, not of the page.
 #[test]
 fn default_pages_read_in_index_order() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     for unit in polylogue_query::units::Unit::all() {
         let text = unit.name();
         let Ok(program) = crate::query::compile(text, &options()) else {
@@ -156,7 +155,7 @@ fn default_pages_read_in_index_order() {
 /// seeks a range of the time index and reads no stored time bytes.
 #[test]
 fn time_bounds_seek_the_time_index() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     for (text, index) in [
         ("messages where since:2026-01-01", "message_time (at>?)"),
         (
@@ -191,16 +190,9 @@ fn time_bounds_seek_the_time_index() {
 #[test]
 fn time_conditions_test_whole_periods() {
     use polylogue_model::{Precision, TimeAccuracy, TimeQuality, Timestamp};
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let s = f
-        .session(SessionFacts {
-            id: "test:periods",
-            last: Some(3_000),
-            ..Default::default()
-        })
-        .unwrap();
+    let mut f = WriterArchive::new();
     let ms = |ms| Timestamp::from_unix_ms(ms).unwrap();
+    let mut messages = vec![];
     for (id, time) in [
         (
             "test:instant",
@@ -223,21 +215,16 @@ fn time_conditions_test_whole_periods() {
         ),
         ("test:undated", None),
     ] {
-        let m = f
-            .message(
-                s,
-                MessageFacts {
-                    id,
-                    role: "user",
-                    written_by: "human",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let mut message = said("test:periods", id, Role::User, None, Some("a prompt"));
         if let Some((at, accuracy)) = time {
-            f.message_time(m, Some(ms(at)), accuracy).unwrap();
+            message.at = Some(ms(at));
+            message.at_quality = accuracy.quality;
+            message.at_precision = accuracy.precision;
+            message.at_until = accuracy.until;
         }
+        messages.push(message);
     }
+    f.write_session(session_of("test:periods"), messages);
     let t = |s: u32| format!("1970-01-01T00:00:0{s}Z");
     for (condition, expected) in [
         (
@@ -293,32 +280,18 @@ fn time_conditions_test_whole_periods() {
 /// first, rows without a time after them.
 #[test]
 fn undated_messages_follow_dated_ones() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let s = f
-        .session(SessionFacts {
-            id: "test:order",
-            last: Some(3),
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, at) in [
-        ("test:undated", None),
-        ("test:late", Some(2_000)),
-        ("test:early", Some(1_000)),
-    ] {
-        f.message(
-            s,
-            MessageFacts {
-                id,
-                role: "user",
-                written_by: "human",
-                at,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session_of("test:order"),
+        [
+            ("test:undated", None),
+            ("test:late", Some(2_000)),
+            ("test:early", Some(1_000)),
+        ]
+        .into_iter()
+        .map(|(id, at)| said("test:order", id, Role::User, at, Some("a prompt")))
+        .collect(),
+    );
     assert_eq!(
         ids(&f, "messages", "id"),
         ["test:early", "test:late", "test:undated"]
@@ -329,7 +302,7 @@ fn undated_messages_follow_dated_ones() {
 /// `tool_call_action` index answers both conditions.
 #[test]
 fn outcome_condition_uses_tool_call_action_index() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let steps = page_plan(&f, "tool_calls where action:shell outcome:error");
     assert!(
         steps
@@ -341,53 +314,46 @@ fn outcome_condition_uses_tool_call_action_index() {
 
 #[test]
 fn named_session_drives_a_page_of_shell_calls() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
+    let mut fixture = WriterArchive::new();
     for (id, calls) in [
         (
             "test:target",
             &[
-                ("shell", "cargo test", 1),
-                ("shell", "Cargo Test", 2),
-                ("shell", "cargo build", 3),
-                ("file_read", "cargo test", 4),
+                (ToolAction::Shell, "cargo test", 1),
+                (ToolAction::Shell, "cargo Test", 2),
+                (ToolAction::Shell, "cargo build", 3),
+                (ToolAction::FileRead, "cargo test", 4),
             ][..],
         ),
-        ("test:target-other", &[("shell", "cargo test", 5)][..]),
+        (
+            "test:target-other",
+            &[(ToolAction::Shell, "cargo test", 5)][..],
+        ),
     ] {
-        let session = fixture
-            .session(SessionFacts {
+        // Each call is its own message at its time, its result beside it.
+        let mut messages = vec![];
+        for (n, &(action, command, at)) in calls.iter().enumerate() {
+            let call_id = format!("{id}-{n}");
+            let mut block = shell_block(&call_id, command);
+            if let Block::ToolCall { action: kind, .. } = &mut block {
+                *kind = action;
+            }
+            messages.push(message_in(
                 id,
-                ..Default::default()
-            })
-            .unwrap();
-        let message = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: &format!("{id}:m"),
-                    role: "assistant",
-                    written_by: "model",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        for &(action, command, at) in calls {
-            fixture
-                .tool_call(
-                    session,
-                    message,
-                    CallFacts {
-                        tool: "Bash",
-                        action,
-                        command: Some(command),
-                        outcome: "ok",
-                        at: Some(at),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
+                &format!("{id}:m{n}"),
+                Role::Assistant,
+                at,
+                vec![block],
+            ));
+            messages.push(message_in(
+                id,
+                &format!("{id}:r{n}"),
+                Role::User,
+                at,
+                vec![result_block(&call_id, ToolOutcome::Ok, "")],
+            ));
         }
+        fixture.write_session(session_of(id), messages);
     }
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -436,8 +402,8 @@ fn named_session_drives_a_page_of_shell_calls() {
                 serde_json::json!("cargo test")
             ),
             (
-                serde_json::json!("Cargo Test"),
-                serde_json::json!("Cargo Test")
+                serde_json::json!("cargo Test"),
+                serde_json::json!("cargo Test")
             ),
         ]
     );
@@ -447,60 +413,37 @@ fn named_session_drives_a_page_of_shell_calls() {
 /// open; `unknown` leaves it out; stored outcomes match as stored.
 #[test]
 fn pending_outcome_matches_open_live_call() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let s = f
-        .session(SessionFacts {
-            id: "test:calls",
-            last: Some(3),
-            ..Default::default()
-        })
-        .unwrap();
-    let mut calls = vec![];
+    let mut f = WriterArchive::new();
+    let mut messages = vec![];
     for (id, outcome) in [
-        ("test:open", ""),
-        ("test:lost", ""),
-        ("test:failed", "error"),
-        ("test:done", "ok"),
+        ("test:open", None),
+        ("test:lost", None),
+        ("test:failed", Some(ToolOutcome::Error { reason: None })),
+        ("test:done", Some(ToolOutcome::Ok)),
     ] {
-        let m = f
-            .message(
-                s,
-                MessageFacts {
-                    id,
-                    role: "assistant",
-                    written_by: "model",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        f.tool_call(
-            s,
-            m,
-            CallFacts {
-                tool: "Bash",
-                action: "shell",
-                outcome,
-                output: (!outcome.is_empty()).then_some("synthetic output"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        calls.push(m);
+        let call_id = format!("{id}-call");
+        messages.push(message_in(
+            "test:calls",
+            id,
+            Role::Assistant,
+            1,
+            vec![shell_block(&call_id, "true")],
+        ));
+        if let Some(outcome) = outcome {
+            messages.push(message_in(
+                "test:calls",
+                &format!("{id}:r"),
+                Role::User,
+                2,
+                vec![result_block(&call_id, outcome, "synthetic output")],
+            ));
+        }
     }
-    // The fixture names each call `c{message_pk}-{idx}`.
-    f.live_facts(
-        s,
-        &LiveFacts {
-            open_call: Some(OpenCall {
-                tool: "Bash".into(),
-                call_id: Some(format!("c{}-0", calls[0])),
-                at: 1,
-            }),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    // The session's hooks say the first call is running.
+    let mut running = crate::fixture::writer::event("test:calls", "hook_pre_tool_use", 3, None);
+    running.data = serde_json::json!({"tool_name": "Bash", "tool_use_id": "test:open-call"});
+    f.events = vec![running];
+    f.write_session(session_of("test:calls"), messages);
     let messages = |text: &str| {
         let mut found = ids(&f, text, "message");
         found.sort();
@@ -538,7 +481,7 @@ fn pending_outcome_matches_open_live_call() {
 /// whole table.
 #[test]
 fn parent_links_use_index() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     for sql in [
@@ -571,38 +514,34 @@ fn parent_links_use_index() {
 /// key, however many children other sessions have.
 #[test]
 fn attachment_reads_children_through_each_parent_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    // One session of 3,000 messages, written in one transaction.
-    f.many_sessions(crate::fixture::ManySessions {
-        prefix: "/synthetic",
-        sessions: 1,
-        messages: 3_000,
-        answered: 0,
-        last: 1_800_000_000_000,
-    })
-    .unwrap();
-    let small = f
-        .session(SessionFacts {
-            id: "test:small",
-            last: Some(1_800_000_060_000),
-            ..Default::default()
-        })
-        .unwrap();
-    for m in 0..3 {
-        let message = format!("test:small:m{m}");
-        f.message(
-            small,
-            MessageFacts {
-                id: &message,
-                role: if m % 2 == 0 { "user" } else { "assistant" },
-                written_by: if m % 2 == 0 { "human" } else { "model" },
-                at: Some(m as i64),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
+    let mut f = WriterArchive::new();
+    // One session of 3,000 messages and one of three.
+    f.write_many(crate::fixture::writer::many_sessions(
+        "/synthetic",
+        1,
+        3_000,
+        0,
+        1_800_000_000_000,
+    ));
+    f.write_session(
+        session_of("test:small"),
+        (0..3)
+            .map(|m| {
+                let role = if m % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                };
+                said(
+                    "test:small",
+                    &format!("test:small:m{m}"),
+                    role,
+                    Some(1_800_000_060_000 + m),
+                    None,
+                )
+            })
+            .collect(),
+    );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let program = crate::query::compile(
@@ -634,7 +573,7 @@ fn attachment_reads_children_through_each_parent_key() {
 /// many such stages follow.
 #[test]
 fn per_group_stages_read_the_rows_entering_them_once() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     for (text, alias) in [
         ("sessions | group by origin | first 1", "s"),
         ("sessions | group by origin | count", "s"),

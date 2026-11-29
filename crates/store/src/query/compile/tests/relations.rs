@@ -1,45 +1,42 @@
 use super::*;
-use crate::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
 use serde_json::{Value, json};
 
-fn fixture() -> (tempfile::TempDir, Fixture) {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    for (id, repo, tokens) in [("a", "east", 1), ("b", "east", 3), ("c", "west", 5)] {
-        let session = fixture
-            .session(SessionFacts {
-                id: &format!("claude-code:{id}"),
-                repo: Some(repo),
-                ..Default::default()
-            })
-            .unwrap();
-        let message = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: &format!("claude-code:m-{id}"),
-                    role: "assistant",
-                    written_by: "model",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        fixture
-            .usage(
-                message,
-                &polylogue_model::Usage {
+fn fixture() -> WriterArchive {
+    written(
+        [("a", "east", 1), ("b", "east", 3), ("c", "west", 5)]
+            .into_iter()
+            .map(|(id, repo, tokens)| {
+                let session = format!("claude-code:{id}");
+                let mut response = message_in(
+                    &session,
+                    &format!("claude-code:m-{id}"),
+                    Role::Assistant,
+                    1_000,
+                    vec![],
+                );
+                response.usage = polylogue_model::Usage {
                     input: Some(tokens),
                     ..Default::default()
-                },
-                None,
-            )
-            .unwrap();
-    }
-    fixture.derive().unwrap();
-    (directory, fixture)
+                };
+                let placed = Session {
+                    repo: Some(repo.into()),
+                    ..session_of(&session)
+                };
+                (placed, vec![response])
+            })
+            .collect(),
+    )
 }
 
-fn rows(fixture: &Fixture, text: &str) -> Vec<Value> {
+/// The message `id` of `session` (full IDs) in `role` at `at` ms, with no
+/// model and so no cost.
+fn plain(session: &str, id: &str, role: Role, at: i64) -> Message {
+    let mut message = message_in(session, id, role, at, vec![]);
+    message.model = None;
+    message
+}
+
+fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
     let program = compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
@@ -54,7 +51,7 @@ fn rows(fixture: &Fixture, text: &str) -> Vec<Value> {
 
 #[test]
 fn aliases_keep_row_identity_and_order_slots() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         rows(
             &fixture,
@@ -66,7 +63,7 @@ fn aliases_keep_row_identity_and_order_slots() {
 
 #[test]
 fn groups_aggregate_original_rows_after_field_selection() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         rows(
             &fixture,
@@ -78,7 +75,7 @@ fn groups_aggregate_original_rows_after_field_selection() {
 
 #[test]
 fn key_join_preserves_pair_multiplicity_and_projected_aliases() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let answer = rows(
         &fixture,
         "sessions | fields id as left_id, repo as region | join (sessions | fields id as right_id, repo as region) on region = region | fields left_id, match.right_id as right_id | sort by left_id, right_id",
@@ -97,7 +94,7 @@ fn key_join_preserves_pair_multiplicity_and_projected_aliases() {
 
 #[test]
 fn grouped_first_returns_the_selected_input_rows() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         rows(
             &fixture,
@@ -109,47 +106,13 @@ fn grouped_first_returns_the_selected_input_rows() {
 
 #[test]
 fn step_order_counts_every_call_before_filtering_and_ignores_message_sequence_gaps() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:steps",
-            ..Default::default()
-        })
-        .unwrap();
-    for (message_id, seq, commands) in [
-        ("claude-code:first", 1, vec!["first", "middle"]),
-        ("claude-code:last", 1000, vec!["last"]),
-    ] {
-        let message = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: message_id,
-                    role: "assistant",
-                    written_by: "model",
-                    seq: Some(seq),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        for command in commands {
-            fixture
-                .tool_call(
-                    session,
-                    message,
-                    CallFacts {
-                        tool: "Bash",
-                        action: "shell",
-                        command: Some(command),
-                        outcome: "ok",
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-        }
-    }
-    fixture.derive().unwrap();
+    // Prompts between the two calling messages leave a gap in message
+    // positions that holds no call.
+    let session = "claude-code:steps";
+    let mut messages = shell_turn(session, "claude-code:first", &["first", "middle"]);
+    messages.extend((0..3).map(|n| prompt_in(session, &format!("claude-code:gap-{n}"), 1_001)));
+    messages.extend(shell_turn(session, "claude-code:last", &["last"]));
+    let fixture = written(vec![(session_of(session), messages)]);
     assert_eq!(
         rows(
             &fixture,
@@ -176,7 +139,7 @@ fn step_order_counts_every_call_before_filtering_and_ignores_message_sequence_ga
 
 #[test]
 fn distinct_uses_row_identity_after_field_selection() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         rows(&fixture, "sessions | sort by id | fields repo | distinct"),
         [
@@ -189,7 +152,7 @@ fn distinct_uses_row_identity_after_field_selection() {
 
 #[test]
 fn diff_aligns_logical_values_when_the_two_queries_use_different_sql_slots() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let answer = rows(
         &fixture,
         "sessions | sort by id | limit 2 | fields id as label, input_tokens as n | diff (sessions | sort by id | offset 1 | fields input_tokens as n, id as label) | fields label, n, change, old_rank, new_rank",
@@ -223,7 +186,7 @@ fn historical_read_positions_refuse_without_substituting_current_membership() {
 
 #[test]
 fn selections_accept_the_full_unsigned_count_domain() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         rows(
             &fixture,
@@ -237,34 +200,26 @@ fn selections_accept_the_full_unsigned_count_domain() {
 
 #[test]
 fn explicit_pick_keeps_the_outer_row_and_its_order() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:outer",
-            ..Default::default()
-        })
-        .unwrap();
+    let session = "claude-code:outer";
+    let mut messages = vec![];
     for (id, role, at) in [
-        ("claude-code:early", "user", 1000),
-        ("claude-code:late", "user", 9000),
-        ("claude-code:outer-message", "assistant", 10000),
+        ("claude-code:early", Role::User, 1000),
+        ("claude-code:late", Role::User, 9000),
+        ("claude-code:outer-message", Role::Assistant, 10000),
     ] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role,
-                    written_by: "model",
-                    at: Some(at),
-                    cost_nusd: (id == "claude-code:early").then_some(1_000_000_000),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let mut message = plain(session, id, role, at);
+        if id == "claude-code:early" {
+            // 250 nano-USD an input token: one dollar.
+            message.model = Some("claude-3-haiku-20240307".into());
+            message.usage = polylogue_model::Usage {
+                input: Some(4_000_000),
+                output: Some(0),
+                ..Default::default()
+            };
+        }
+        messages.push(message);
     }
-    fixture.derive().unwrap();
+    let fixture = written(vec![(session_of(session), messages)]);
     assert_eq!(
         rows(
             &fixture,
@@ -308,52 +263,30 @@ fn explicit_pick_keeps_the_outer_row_and_its_order() {
 
 #[test]
 fn explicit_absolute_distance_choice_orders_by_exact_nanoseconds() {
-    use polylogue_model::{Precision, TimeAccuracy, TimeQuality, Timestamp};
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:precise",
-            ..Default::default()
-        })
-        .unwrap();
+    use polylogue_model::{Precision, TimeQuality, Timestamp};
+    let session = "claude-code:precise";
+    let mut messages = vec![];
     for (id, role, at) in [
-        ("claude-code:outer", "assistant", "1970-01-01T00:00:00Z"),
+        ("claude-code:outer", Role::Assistant, "1970-01-01T00:00:00Z"),
         (
             "claude-code:z-near",
-            "user",
+            Role::User,
             "9999-12-30T00:00:00.000000001Z",
         ),
         (
             "claude-code:a-far",
-            "user",
+            Role::User,
             "9999-12-30T00:00:00.000000002Z",
         ),
     ] {
-        let message = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role,
-                    written_by: "model",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        fixture
-            .message_time(
-                message,
-                Some(Timestamp::parse_rfc3339(at).unwrap()),
-                TimeAccuracy {
-                    quality: TimeQuality::Intrinsic,
-                    precision: Some(Precision::Instant),
-                    until: None,
-                },
-            )
-            .unwrap();
+        let mut message = plain(session, id, role, 0);
+        message.at = Some(Timestamp::parse_rfc3339(at).unwrap());
+        message.at_quality = TimeQuality::Intrinsic;
+        message.at_precision = Some(Precision::Instant);
+        message.at_until = None;
+        messages.push(message);
     }
-    fixture.derive().unwrap();
+    let fixture = written(vec![(session_of(session), messages)]);
     assert_eq!(
         rows(
             &fixture,
@@ -365,7 +298,7 @@ fn explicit_absolute_distance_choice_orders_by_exact_nanoseconds() {
 
 #[test]
 fn filters_read_a_grouped_join_column_from_its_materialized_slot() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         rows(
             &fixture,
@@ -377,34 +310,17 @@ fn filters_read_a_grouped_join_column_from_its_materialized_slot() {
 
 #[test]
 fn order_conditions_read_the_matching_input_row() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:outer",
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, role, at) in [
-        ("claude-code:prior", "user", 9000),
-        ("claude-code:a", "user", 8000),
-        ("claude-code:b", "user", 7000),
-        ("claude-code:outer-message", "assistant", 10000),
-    ] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role,
-                    written_by: "model",
-                    at: Some(at),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-    fixture.derive().unwrap();
+    let session = "claude-code:outer";
+    let messages = [
+        ("claude-code:prior", Role::User, 9000),
+        ("claude-code:a", Role::User, 8000),
+        ("claude-code:b", Role::User, 7000),
+        ("claude-code:outer-message", Role::Assistant, 10000),
+    ]
+    .into_iter()
+    .map(|(id, role, at)| plain(session, id, role, at))
+    .collect();
+    let fixture = written(vec![(session_of(session), messages)]);
     let initial = "sessions where id = claude-code:outer AND after(messages where id = claude-code:prior) within 20s";
     let a = "after(messages where id = claude-code:a) within 20s";
     let b = "after(messages where id = claude-code:b) within 20s";
@@ -438,46 +354,29 @@ fn order_conditions_read_the_matching_input_row() {
 
 #[test]
 fn projected_natural_matches_follow_the_bound_field_kind_and_unicode_case_rules() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    for (id, cwd) in [
-        ("claude-code:École-A", "/work/src"),
-        ("claude-code:ecole-B", "/work2/src"),
-        ("claude-code:third", "/work"),
-    ] {
-        let session = fixture
-            .session(SessionFacts {
+    let fixture = written(
+        [
+            ("claude-code:École-A", "/work/src"),
+            ("claude-code:ecole-B", "/work2/src"),
+            ("claude-code:third", "/work"),
+        ]
+        .into_iter()
+        .map(|(id, cwd)| {
+            let call = message_in(
                 id,
-                cwd: Some(cwd),
-                ..Default::default()
-            })
-            .unwrap();
-        let message = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: &format!("{id}-message"),
-                    role: "assistant",
-                    written_by: "model",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        fixture
-            .tool_call(
-                session,
-                message,
-                CallFacts {
-                    tool: "Bash",
-                    action: "shell",
-                    command: Some("cat"),
-                    outcome: "ok",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-    fixture.derive().unwrap();
+                &format!("{id}-message"),
+                Role::Assistant,
+                1_000,
+                vec![shell_block(&format!("{id}-call"), "cat")],
+            );
+            let placed = Session {
+                cwd: vec![cwd.into()],
+                ..session_of(id)
+            };
+            (placed, vec![call])
+        })
+        .collect(),
+    );
     assert_eq!(
         rows(
             &fixture,
@@ -563,33 +462,16 @@ fn projected_natural_matches_follow_the_bound_field_kind_and_unicode_case_rules(
 
 #[test]
 fn text_matches_read_the_input_alias_beside_order_row() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:outer",
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, role, at) in [
-        ("claude-code:prior", "user", 9000),
-        ("claude-code:next", "user", 8000),
-        ("claude-code:outer-message", "assistant", 10000),
-    ] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role,
-                    written_by: "model",
-                    at: Some(at),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-    fixture.derive().unwrap();
+    let session = "claude-code:outer";
+    let messages = [
+        ("claude-code:prior", Role::User, 9000),
+        ("claude-code:next", Role::User, 8000),
+        ("claude-code:outer-message", Role::Assistant, 10000),
+    ]
+    .into_iter()
+    .map(|(id, role, at)| plain(session, id, role, at))
+    .collect();
+    let fixture = written(vec![(session_of(session), messages)]);
     let initial = "sessions where id = claude-code:outer AND after(messages where id = claude-code:prior) within 20s | fields id, text(match.id) as prior";
     let order = "after(messages where id = claude-code:next) within 20s";
     for predicate in [
@@ -610,7 +492,7 @@ fn text_matches_read_the_input_alias_beside_order_row() {
 fn grouped_references_keep_metadata_not_row_targets() {
     use crate::selection::{RowIdentity, SelectionError};
     use std::ops::ControlFlow;
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for text in ["sessions | group by id", "sessions | agg min(id)"] {
@@ -645,52 +527,54 @@ fn grouped_references_keep_metadata_not_row_targets() {
 
 #[test]
 fn unit_aggregates_keep_child_rows_and_unknowns() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:aggregates",
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, cost, exits) in [
-        ("claude-code:one", Some(2_000_000_000), vec![Some(0), None]),
-        ("claude-code:two", None, vec![Some(1)]),
+    // A successful call records no exit code; failed calls record theirs.
+    let session = "claude-code:aggregates";
+    let mut messages = vec![];
+    for (id, priced, exits) in [
+        ("claude-code:one", true, vec![Some(2), None]),
+        ("claude-code:two", false, vec![Some(1)]),
     ] {
-        let message = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "assistant",
-                    written_by: "model",
-                    cost_nusd: cost,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        for exit_code in exits {
-            fixture
-                .tool_call(
-                    session,
-                    message,
-                    CallFacts {
-                        tool: "Bash",
-                        action: "shell",
-                        outcome: "ok",
-                        exit_code,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
+        let calls: Vec<_> = (0..exits.len()).map(|n| format!("{id}-{n}")).collect();
+        let mut call = plain(session, id, Role::Assistant, 1_000);
+        call.blocks = calls.iter().map(|c| shell_block(c, "make")).collect();
+        if priced {
+            // 250 nano-USD an input token: two dollars.
+            call.model = Some("claude-3-haiku-20240307".into());
+            call.usage = polylogue_model::Usage {
+                input: Some(8_000_000),
+                output: Some(0),
+                ..Default::default()
+            };
         }
+        let results = plain(session, &format!("{id}-results"), Role::User, 1_001);
+        let results = Message {
+            blocks: calls
+                .iter()
+                .zip(&exits)
+                .map(|(c, exit)| {
+                    let outcome = match exit {
+                        None => ToolOutcome::Ok,
+                        Some(code) => ToolOutcome::Error {
+                            reason: Some(polylogue_model::ErrorReason::ExitCode(*code)),
+                        },
+                    };
+                    result_block(c, outcome, "out")
+                })
+                .collect(),
+            ..results
+        };
+        messages.extend([call, results]);
     }
+    let fixture = written(vec![(session_of(session), messages)]);
     assert_eq!(
         rows(&fixture, "sessions | agg count(), sum(cost) as total"),
         [json!({"count":1, "total":2, "unknown_cost":0, "partial_cost":1})]
     );
     assert_eq!(
-        rows(&fixture, "messages | agg count(), sum(cost) as total"),
+        rows(
+            &fixture,
+            "messages where role:assistant | agg count(), sum(cost) as total"
+        ),
         [json!({"count":2, "total":2, "unknown_cost":1})]
     );
     assert_eq!(
@@ -698,7 +582,7 @@ fn unit_aggregates_keep_child_rows_and_unknowns() {
             &fixture,
             "tool_calls | sort by exit_code desc | limit 2 | agg count(), sum(exit_code) as total"
         ),
-        [json!({"count":2, "total":1, "unknown_exit_code":0})]
+        [json!({"count":2, "total":3, "unknown_exit_code":0})]
     );
     assert_eq!(
         rows(
@@ -706,7 +590,7 @@ fn unit_aggregates_keep_child_rows_and_unknowns() {
             "tool_calls | group by message | agg count(), sum(exit_code) as total | sort by message"
         ),
         [
-            json!({"message":"claude-code:one", "count":2, "total":0, "unknown_exit_code":1}),
+            json!({"message":"claude-code:one", "count":2, "total":2, "unknown_exit_code":1}),
             json!({"message":"claude-code:two", "count":1, "total":1, "unknown_exit_code":0})
         ]
     );
@@ -744,7 +628,7 @@ fn expression_lowering_does_not_slice_formatted_text_at_original_positions() {
         "(".repeat(24),
         ")".repeat(24)
     );
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         rows(&fixture, &text),
         [json!({"input_tokens":3}), json!({"input_tokens":1})]
@@ -753,7 +637,7 @@ fn expression_lowering_does_not_slice_formatted_text_at_original_positions() {
 
 #[test]
 fn aggregate_aliases_stay_visible_to_measures() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         rows(
             &fixture,
@@ -781,13 +665,9 @@ fn aggregate_aliases_stay_visible_to_measures() {
 
 #[test]
 fn annotation_aggregates_keep_the_selected_rowid_scope() {
-    let (_directory, mut fixture) = fixture();
-    fixture
-        .note("note", None, Some("one"), "session:claude-code:a")
-        .unwrap();
-    fixture
-        .note("note", None, Some("two"), "session:claude-code:b")
-        .unwrap();
+    let fixture = fixture();
+    fixture.note("note", None, Some("one"), "session:claude-code:a");
+    fixture.note("note", None, Some("two"), "session:claude-code:b");
     assert_eq!(
         rows(&fixture, "annotations where kind:note | agg count()"),
         [json!({"count":2})]

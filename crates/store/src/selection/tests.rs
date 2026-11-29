@@ -3,7 +3,8 @@ mod pages;
 mod plans;
 
 use super::*;
-use crate::fixture::{Fixture, MessageFacts, SessionFacts};
+use crate::fixture::writer::{WriterArchive, message_in, result_block, shell_block};
+use polylogue_model::{Block, Message, Role, Session, SessionKind, ToolOutcome};
 pub(super) fn options() -> Options {
     Options {
         page_size: Some(1),
@@ -16,41 +17,78 @@ pub(super) fn options() -> Options {
         )
     }
 }
-fn save_definition(f: &mut Fixture, name: &str, text: &str) -> String {
+fn save_definition(f: &WriterArchive, name: &str, text: &str) -> String {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let plan = reader.prepare_query_plan(text, &options()).unwrap();
     drop(reader);
-    f.saved_query(name, &plan).unwrap()
+    f.saved_query(name, &plan)
 }
-fn fixture() -> (tempfile::TempDir, Fixture) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    for (id, last) in [("test:one", 1), ("test:two", 2), ("test:three", 3)] {
-        let session = f
-            .session(SessionFacts {
-                id,
-                last: Some(last),
-                ..Default::default()
-            })
-            .unwrap();
-        f.message(
-            session,
-            MessageFacts {
-                id: &format!("{id}:m"),
-                role: "assistant",
-                written_by: "model",
-                text: Some("synthetic body"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+/// The session `id` (a full ID).
+pub(super) fn session_of(id: &str) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+}
+/// A message of `session` (full IDs) written at `at` ms with `text`;
+/// `None` leaves it untimed, a person's message being a prompt.
+pub(super) fn said(
+    session: &str,
+    id: &str,
+    role: Role,
+    at: Option<i64>,
+    text: Option<&str>,
+) -> Message {
+    let mut message = message_in(
+        session,
+        id,
+        role,
+        at.unwrap_or(0),
+        text.map(|text| Block::Text { text: text.into() })
+            .into_iter()
+            .collect(),
+    );
+    if at.is_none() {
+        message.at = None;
+        message.at_quality = polylogue_model::TimeQuality::Unknown;
+        message.at_precision = None;
     }
-    (dir, f)
+    message
+}
+/// The session `id` working in `cwd`, holding one prompt at `at` ms.
+pub(super) fn in_directory(id: &str, cwd: &str, at: i64) -> (Session, Vec<Message>) {
+    let mut session = session_of(id);
+    session.cwd = vec![cwd.into()];
+    (
+        session,
+        vec![said(
+            id,
+            &format!("{id}:p"),
+            Role::User,
+            Some(at),
+            Some("a prompt"),
+        )],
+    )
+}
+/// Three sessions, `test:one` to `test:three`, last active at 1, 2 and 3
+/// ms, each holding one model answer `<id>:m`.
+fn fixture() -> WriterArchive {
+    let mut f = WriterArchive::new();
+    for (id, last) in [("test:one", 1), ("test:two", 2), ("test:three", 3)] {
+        f.write_session(
+            session_of(id),
+            vec![said(
+                id,
+                &format!("{id}:m"),
+                Role::Assistant,
+                Some(last),
+                Some("synthetic body"),
+            )],
+        );
+    }
+    f
 }
 #[test]
 fn prepared_selection_streams_total_answer_and_stops_at_callback() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let prepared = reader.prepare_selection("sessions", &options()).unwrap();
@@ -105,7 +143,7 @@ fn targets(reader: &crate::Reader<'_>, text: &str, options: &Options) -> Vec<Str
 }
 #[test]
 fn latest_is_the_newest_session_and_its_identity_ignores_execution() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(
@@ -126,7 +164,7 @@ fn latest_is_the_newest_session_and_its_identity_ignores_execution() {
 }
 #[test]
 fn latest_excludes_the_calling_session() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut caller = options();
@@ -135,7 +173,7 @@ fn latest_excludes_the_calling_session() {
 }
 #[test]
 fn self_without_a_calling_session_is_not_found() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let refused = reader.prepare_selection("self", &options()).err().unwrap();
@@ -145,7 +183,7 @@ fn self_without_a_calling_session_is_not_found() {
 /// saved it, and the saved definition is the same for every caller.
 #[test]
 fn a_saved_self_is_each_callers_own_session() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut saver = options();
@@ -183,7 +221,7 @@ fn a_saved_self_is_each_callers_own_session() {
 }
 #[test]
 fn latest_respects_scope() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     // The newest session that also meets the other conditions, not the
@@ -201,7 +239,7 @@ fn latest_respects_scope() {
 }
 #[test]
 fn prepared_selection_keeps_block_reference() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let target = "block:test:one:m#0";
@@ -215,7 +253,7 @@ fn prepared_selection_keeps_block_reference() {
 
 #[test]
 fn selected_reference_survives_and_membership_keeps_offset() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -250,7 +288,7 @@ fn selected_reference_survives_and_membership_keeps_offset() {
 }
 #[test]
 fn group_identity_excludes_counts_and_unknown_observation_stays_unknown() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let prepared = reader
@@ -304,13 +342,17 @@ fn pure_bindings_preserve_closed_group_values_without_a_clock() {
 
 #[test]
 fn no_hook_or_activity_events_means_unknown_live_state() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    f.session(SessionFacts {
-        id: "test:timeless",
-        ..Default::default()
-    })
-    .unwrap();
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session_of("test:timeless"),
+        vec![said(
+            "test:timeless",
+            "test:timeless:m",
+            Role::User,
+            None,
+            Some("synthetic"),
+        )],
+    );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -321,9 +363,11 @@ fn no_hook_or_activity_events_means_unknown_live_state() {
 }
 #[test]
 fn saved_aliases_bind_to_definition_hashes_and_keep_revision_metadata() {
-    let (_dir, mut f) = fixture();
-    let first = save_definition(&mut f, "alpha", "sessions where origin:test");
-    let second = save_definition(&mut f, "beta", "sessions where origin:test");
+    let f = fixture();
+    // The writer resolves saved text against the archive's origins, among
+    // which the synthetic `test` is not; a condition on a directory serves.
+    let first = save_definition(&f, "alpha", "sessions where cwd:/work");
+    let second = save_definition(&f, "beta", "sessions where cwd:/work");
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let a = reader.prepare_selection("query:alpha", &options()).unwrap();
@@ -341,8 +385,8 @@ fn saved_aliases_bind_to_definition_hashes_and_keep_revision_metadata() {
 /// never changes what a prepared query runs.
 #[test]
 fn a_saved_query_used_as_a_condition_runs_the_body_its_plan_identity_hashed() {
-    let (_dir, mut f) = fixture();
-    let first = save_definition(&mut f, "mine", "sessions where id:test:one");
+    let f = fixture();
+    let first = save_definition(&f, "mine", "sessions where id:test:one");
     let ids = |reader: &crate::Reader<'_>, plan: &polylogue_query::plan::Plan| {
         let program = reader.lower_plan(plan, &options()).unwrap();
         let mut ids = reader
@@ -371,8 +415,8 @@ fn a_saved_query_used_as_a_condition_runs_the_body_its_plan_identity_hashed() {
             .prepare_query_plan("sessions where id:test:two", &options())
             .unwrap()
     };
-    f.saved_query_revision("mine", &revised, Some((&first, &first)))
-        .unwrap();
+    // Saving the name again revises its definition.
+    assert_ne!(f.saved_query("mine", &revised), first);
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let expected = [
@@ -392,45 +436,12 @@ fn a_saved_query_used_as_a_condition_runs_the_body_its_plan_identity_hashed() {
 
 #[test]
 fn model_authored_user_task_does_not_answer_a_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let s = f
-        .session(SessionFacts {
-            id: "test:turn",
-            ..Default::default()
-        })
-        .unwrap();
-    f.message(
-        s,
-        MessageFacts {
-            id: "test:turn:human",
-            role: "user",
-            written_by: "human",
-            prompt_kind: Some("prose"),
-            at: Some(1000),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    f.message(
-        s,
-        MessageFacts {
-            id: "test:turn:task",
-            role: "user",
-            written_by: "model",
-            prompt_kind: Some("model"),
-            at: Some(2000),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let conn = crate::archive::open_write(&f.archive.index_db(), 1).unwrap();
-    conn.execute(
-        "UPDATE message SET parent_id='test:turn:human' WHERE id='test:turn:task'",
-        [],
-    )
-    .unwrap();
-    drop(conn);
+    let mut f = WriterArchive::new();
+    let human = said("test:turn", "test:turn:human", Role::User, Some(1000), None);
+    let mut task = said("test:turn", "test:turn:task", Role::User, Some(2000), None);
+    task.prompt_kind = Some(polylogue_model::PromptKind::Model);
+    task.parent = Some(MessageId::parse("test:turn:human").unwrap());
+    f.write_session(session_of("test:turn"), vec![human, task]);
     let options = Options {
         fields: vec![
             "id".into(),
@@ -440,7 +451,7 @@ fn model_authored_user_task_does_not_answer_a_turn() {
         ],
         ..options()
     };
-    let read = |f: &Fixture| {
+    let read = |f: &WriterArchive| {
         let pool = f.reads().unwrap();
         let reader = pool.reader().unwrap();
         let mut rows = vec![];
@@ -463,24 +474,15 @@ fn model_authored_user_task_does_not_answer_a_turn() {
     assert!(before[0]["answer"].is_null());
     assert!(before[0]["latency"].is_null());
     assert_eq!(before[0]["attempts"], 0);
-    f.message(
-        s,
-        MessageFacts {
-            id: "test:turn:answer",
-            role: "assistant",
-            written_by: "model",
-            at: Some(3000),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let conn = crate::archive::open_write(&f.archive.index_db(), 1).unwrap();
-    conn.execute(
-        "UPDATE message SET parent_id='test:turn:human' WHERE id='test:turn:answer'",
-        [],
-    )
-    .unwrap();
-    drop(conn);
+    let mut answer = said(
+        "test:turn",
+        "test:turn:answer",
+        Role::Assistant,
+        Some(3000),
+        None,
+    );
+    answer.parent = Some(MessageId::parse("test:turn:human").unwrap());
+    f.write_session(session_of("test:turn"), vec![answer]);
     let after = read(&f);
     assert_eq!(after[0]["answer"], "test:turn:answer");
     assert_eq!(after[0]["latency"], 2000);
@@ -489,30 +491,36 @@ fn model_authored_user_task_does_not_answer_a_turn() {
 
 #[test]
 fn annotation_reference_keeps_its_family_and_revision() {
-    let (_dir, mut fixture) = fixture();
-    let first = fixture
-        .note("note", None, Some("first"), "session:test:one")
+    let fixture = fixture();
+    // Another archive's fork with no revises link, brought in through the
+    // restore path: both revisions of `first`'s family stay current.
+    let first = fixture.restore_note("note", None, Some("first"), "session:test:one");
+    let second = crate::user_writes::new_request_id();
+    fixture
+        .writer
+        .archive()
+        .restore_annotation(
+            polylogue_model::annotation::AnnotationFact {
+                id: second.clone(),
+                root: first.clone(),
+                kind: polylogue_model::annotation::AnnotationKind::Note,
+                key: None,
+                value: Some(Value::String("second".into())),
+                author: polylogue_model::Author::Operator,
+                via: polylogue_model::authorship::Channel::Cli,
+                machine: "another-machine".into(),
+                created_at: polylogue_model::Timestamp::from_unix_ms(2),
+                valid_until: None,
+                links: vec![polylogue_model::annotation::AnnotationLink {
+                    role: polylogue_model::annotation::LinkRole::About,
+                    reference: Reference::parse("session:test:one").unwrap(),
+                    seen_hash: None,
+                    quote: None,
+                }],
+            },
+            None,
+        )
         .unwrap();
-    let second = fixture
-        .note("note", None, Some("second"), "session:test:one")
-        .unwrap();
-    // A fork with no revises link: both revisions of `first`'s family stay
-    // current. The stored current-revision index is recomputed as a writer would.
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    crate::source::attach_writable(
-        &conn,
-        &fixture.archive.paths,
-        crate::source::ArchiveSchema::Authored,
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE authored.annotation SET root=?1 WHERE id=?2",
-        rusqlite::params![first, second],
-    )
-    .unwrap();
-    crate::annotations::current_revisions::recompute(&conn, [first.clone(), second.clone()].into())
-        .unwrap();
-    drop(conn);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -566,37 +574,26 @@ fn annotation_reference_keeps_its_family_and_revision() {
 
 #[test]
 fn direct_reads_keep_opaque_ids_and_ranges_whole() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:session",
-            ..Default::default()
-        })
-        .unwrap();
+    let mut fixture = WriterArchive::new();
     let opaque_id = "test:native with | sort by id\nquote\"slash\\tab\t";
     let body = "exact stored body\nquotes \"and\" slash\\ and Łódź";
-    for id in ["test:a", "test:b", opaque_id] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "user",
-                    written_by: "human",
-                    prompt_kind: Some("prose"),
-                    text: Some(body),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-    fixture.event(session, "synthetic", None).unwrap();
-    save_definition(
-        &mut fixture,
-        "literal-target",
-        "messages where message:test:a",
+    let mut synthetic = crate::fixture::writer::event("test:session", "synthetic", 0, None);
+    synthetic.at = None;
+    synthetic.at_quality = polylogue_model::TimeQuality::Unknown;
+    synthetic.at_precision = None;
+    fixture.events = vec![synthetic];
+    fixture.write_session(
+        session_of("test:session"),
+        ["test:a", "test:b", opaque_id]
+            .into_iter()
+            .map(|id| said("test:session", id, Role::User, None, Some(body)))
+            .collect(),
     );
+    let event_id = fixture.rows("SELECT id FROM event")[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    save_definition(&fixture, "literal-target", "messages where message:test:a");
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let options = options();
@@ -678,8 +675,13 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
     assert_eq!(saved_ids, ["message:test:a"]);
     let object = opaque.query_object().unwrap();
     polylogue_query::plan::validate_object(&object).unwrap();
-    let event = reader.prepare_selection("event:e4", &options).unwrap();
-    assert_eq!(event.direct_target(), Some(&ReadTarget::Event("e4".into())));
+    let event = reader
+        .prepare_selection(&format!("event:{event_id}"), &options)
+        .unwrap();
+    assert_eq!(
+        event.direct_target(),
+        Some(&ReadTarget::Event(event_id.clone().into()))
+    );
     assert_eq!(
         reader
             .prepare_selection("block:test:a#999", &options)
@@ -717,13 +719,9 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
 
 #[test]
 fn direct_authored_reference_uses_family_revision_membership() {
-    let (_dir, mut fixture) = fixture();
-    let first = fixture
-        .note("lesson", None, Some("first"), "session:test:one")
-        .unwrap();
-    let second = fixture
-        .note("lesson", None, Some("second"), "session:test:two")
-        .unwrap();
+    let fixture = fixture();
+    let first = fixture.note("lesson", None, Some("first"), "session:test:one");
+    let second = fixture.note("lesson", None, Some("second"), "session:test:two");
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let reference = format!("annotation:{first}@{first}");
@@ -797,11 +795,9 @@ fn event_read_target_uses_event_grain() {
 
 #[test]
 fn annotation_values_are_decoded_once_and_predicates_match_recorded_text() {
-    let (_dir, mut fixture) = fixture();
+    let fixture = fixture();
     for text in ["", "quoted \"body\"\nnext"] {
-        fixture
-            .note("note", None, Some(text), "session:test:one")
-            .unwrap();
+        fixture.note("note", None, Some(text), "session:test:one");
     }
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -835,7 +831,7 @@ fn annotation_values_are_decoded_once_and_predicates_match_recorded_text() {
 /// command shows must select the same rows for one query.
 #[test]
 fn selection_and_listing_agree_when_every_row_is_committed() {
-    let (_dir, f) = fixture();
+    let f = fixture();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -884,21 +880,15 @@ fn selection_and_listing_agree_when_every_row_is_committed() {
 /// `/`; and it matches whole path components.
 #[test]
 fn cwd_searches_recorded_directories_and_never_scans_sessions() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
+    let mut f = WriterArchive::new();
     for (id, cwd) in [
         ("test:here", "/work/morrow"),
         ("test:below", "/work/morrow/sub"),
         ("test:sibling", "/work/morrow-old"),
         ("test:elsewhere", "/elsewhere"),
     ] {
-        f.session(SessionFacts {
-            id,
-            cwd: Some(cwd),
-            last: Some(1),
-            ..Default::default()
-        })
-        .unwrap();
+        let (session, messages) = in_directory(id, cwd, 1);
+        f.write_session(session, messages);
     }
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -959,7 +949,7 @@ fn cwd_searches_recorded_directories_and_never_scans_sessions() {
 
 #[test]
 fn unseeded_random_windows_keep_rows_and_their_order() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -987,7 +977,7 @@ fn unseeded_random_windows_keep_rows_and_their_order() {
 
 #[test]
 fn matches_evaluate_selected_parents_once_and_keep_their_order() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -1024,49 +1014,35 @@ fn matches_evaluate_selected_parents_once_and_keep_their_order() {
 }
 
 /// Two sessions, each with two tool calls.
-fn sessions_with_calls() -> (tempfile::TempDir, Fixture) {
-    use crate::fixture::CallFacts;
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
+fn sessions_with_calls() -> WriterArchive {
+    let mut f = WriterArchive::new();
     for id in ["test:one", "test:two"] {
-        let s = f
-            .session(SessionFacts {
-                id,
-                last: Some(1),
-                ..Default::default()
-            })
-            .unwrap();
-        let m = f
-            .message(
-                s,
-                MessageFacts {
-                    id: &format!("{id}-m"),
-                    role: "assistant",
-                    written_by: "model",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        for _ in 0..2 {
-            f.tool_call(
-                s,
-                m,
-                CallFacts {
-                    tool: "Bash",
-                    action: "shell",
-                    outcome: "ok",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
+        let calls = message_in(
+            id,
+            &format!("{id}-m"),
+            Role::Assistant,
+            1,
+            (0..2)
+                .map(|n| shell_block(&format!("{id}-{n}"), "true"))
+                .collect(),
+        );
+        let results = message_in(
+            id,
+            &format!("{id}-r"),
+            Role::User,
+            1,
+            (0..2)
+                .map(|n| result_block(&format!("{id}-{n}"), ToolOutcome::Ok, ""))
+                .collect(),
+        );
+        f.write_session(session_of(id), vec![calls, results]);
     }
-    (dir, f)
+    f
 }
 
 #[test]
 fn session_field_uses_session_index() {
-    let (_dir, f) = sessions_with_calls();
+    let f = sessions_with_calls();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let program = crate::query::compile("tool_calls where session:test:one", &options()).unwrap();
@@ -1103,7 +1079,7 @@ fn session_field_uses_session_index() {
 
 #[test]
 fn session_field_and_reference_return_same_rows() {
-    let (_dir, f) = sessions_with_calls();
+    let f = sessions_with_calls();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -1128,7 +1104,7 @@ fn session_field_and_reference_return_same_rows() {
 fn fixed_populations_keep_zero_one_many_grains_and_cursor_order() {
     use crate::read::VisitFrom;
     use polylogue_model::query_objects::{ExecutionPresentation, QueryExecutionOptions};
-    let (_dir, fixture) = fixture();
+    let fixture = fixture();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for references in [

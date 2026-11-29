@@ -1,18 +1,52 @@
 use super::*;
-use crate::fixture::{
-    Fixture,
-    writer::{WriterArchive, prose, step},
-};
+use crate::fixture::writer::{WriterArchive, prose, step};
 
-/// Installs synthetic source or parser facts in one transaction, advancing
-/// the same position that a production write of those facts advances.
-fn edit(database: &std::path::Path, position: &str, sql: &str) {
-    let mut conn = Connection::open(database).unwrap();
-    let tx = conn.transaction().unwrap();
-    tx.execute_batch(sql).unwrap();
-    let commit = crate::archive::bump_counter(&tx).unwrap();
-    crate::meta_set(&tx, position, commit).unwrap();
-    tx.commit().unwrap();
+/// Stores `length` new bytes of `input` (origin `synthetic`) after its
+/// stored ones, without parsing them; the chain they are stored in.
+fn stored_bytes(stored: &WriterArchive, input: &str, from: u64, length: u64) -> i64 {
+    let mut raw = step(
+        input,
+        "synthetic",
+        &format!("/p/{input}"),
+        Default::default(),
+        from,
+        length - 1,
+    );
+    raw.parse.clear();
+    let bytes = vec![b'r'; usize::try_from(length).unwrap()];
+    let body = stored.archive.prepare_bytes(&bytes[..]).unwrap();
+    stored.writer.store_bytes(body, raw).unwrap().chain
+}
+
+/// Sends the parser's step `part` (at parser version v1) over the stored
+/// `length` bytes of `input`'s chain `chain`, and waits for it.
+fn parsed(
+    stored: &WriterArchive,
+    input: &str,
+    chain: i64,
+    length: u64,
+    mut part: crate::writer::ParsePart,
+) {
+    let mut batch = step(
+        input,
+        "synthetic",
+        &format!("/p/{input}"),
+        Default::default(),
+        0,
+        length - 1,
+    );
+    batch.change = crate::Change::Reparse { chain };
+    batch.observation = None;
+    part.parse_version = "v1".into();
+    batch.parse = vec![part];
+    stored.writer.send(batch).unwrap();
+    assert!(stored.writer.flush().unwrap().errors.is_empty());
+}
+
+/// A parse of the first `upto` of `length` stored bytes that read to their
+/// end: the rest is a record still being written.
+fn parsed_to(upto: u64) -> crate::writer::ParsePart {
+    crate::writer::ParsePart::new(Default::default(), Default::default(), 0..upto, true)
 }
 
 fn expected(origin: &str, version: &str) -> ParserContract {
@@ -119,21 +153,11 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
 
 #[test]
 fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
-    let root = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(root.path()).unwrap();
-    edit(
-        &fixture.archive.paths.inputs_db(),
-        "capture_commit",
-        "INSERT INTO input VALUES('waiting','synthetic');
-        INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES('waiting',1,'first',1,10,1);",
-    );
-    edit(
-        &fixture.archive.index_db(),
-        "parsing_position",
-        "INSERT INTO input_key(id,origin) VALUES('waiting','synthetic');
-        INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting)
-        SELECT pk,1,'v1','parsed',4,6 FROM input_key WHERE id='waiting';",
-    );
+    // The parser read 4 of 10 stored bytes to their end: 6 are a record
+    // still being written.
+    let fixture = WriterArchive::new();
+    let chain = stored_bytes(&fixture, "waiting", 0, 10);
+    parsed(&fixture, "waiting", chain, 10, parsed_to(4));
     let pool = fixture.reads().unwrap();
     let v1 = [expected("synthetic", "v1")];
     let reader = pool.reader().unwrap();
@@ -151,12 +175,8 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
     assert!(file_items(&reader.missing(&kept).unwrap()).is_empty());
     assert_eq!(files(&reader, &kept), one("synthetic", FileState::Side));
     drop(reader);
-    // The parser saw 9 bytes of the 10 stored.
-    edit(
-        &fixture.archive.index_db(),
-        "parsing_position",
-        "UPDATE parse_state SET waiting=5 WHERE parser_version='v1'",
-    );
+    // An eleventh byte the parser has not seen.
+    stored_bytes(&fixture, "waiting", 10, 1);
     assert_eq!(
         file_items(&pool.reader().unwrap().missing(&v1).unwrap()),
         [Missing::files(MissingKind::NewLinesNotRead, "synthetic", 1)]
@@ -164,19 +184,29 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
     // A failure at the stored length waits for new bytes or a new parser:
     // waiting does not end it, so the index is up to date beside it, and
     // the failure is counted by origin for status.
-    edit(
-        &fixture.archive.index_db(),
-        "parsing_position",
-        "UPDATE parse_state SET state='failed',waiting=6,failure_kind='refused',failure_detail='not a synthetic file'",
+    parsed(
+        &fixture,
+        "waiting",
+        chain,
+        11,
+        crate::writer::ParsePart::failed(
+            4..11,
+            polylogue_model::ChainFailure::refused("not a synthetic file"),
+        ),
     );
     let reader = pool.reader().unwrap();
     assert!(file_items(&reader.missing(&v1).unwrap()).is_empty());
     assert_eq!(files(&reader, &v1), one("synthetic", FileState::Refused));
     drop(reader);
-    edit(
-        &fixture.archive.index_db(),
-        "parsing_position",
-        "UPDATE parse_state SET failure_kind='malformed'",
+    parsed(
+        &fixture,
+        "waiting",
+        chain,
+        11,
+        crate::writer::ParsePart::failed(
+            4..11,
+            polylogue_model::ChainFailure::malformed("not a synthetic record"),
+        ),
     );
     let reader = pool.reader().unwrap();
     assert!(file_items(&reader.missing(&v1).unwrap()).is_empty());
@@ -187,24 +217,28 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
 /// their counts and origins, never as parsing behind.
 #[test]
 fn status_names_failed_and_refused_parses_and_not_lag() {
-    let root = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(root.path()).unwrap();
-    edit(
-        &fixture.archive.paths.inputs_db(),
-        "capture_commit",
-        "INSERT INTO input VALUES('broken','synthetic'),('foreign','synthetic');
-        INSERT INTO revision(input,number,kind,chain,length,commit_number)
-        VALUES('broken',1,'first',1,10,1),('foreign',1,'first',1,7,1);",
-    );
-    edit(
-        &fixture.archive.index_db(),
-        "parsing_position",
-        "INSERT INTO input_key(id,origin) VALUES('broken','synthetic'),('foreign','synthetic');
-        INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind,failure_detail)
-        SELECT pk,1,'v1','failed',0,10,'malformed','not a record' FROM input_key WHERE id='broken';
-        INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind,failure_detail)
-        SELECT pk,1,'v1','failed',0,7,'refused','no parser reads this path' FROM input_key WHERE id='foreign';",
-    );
+    let fixture = WriterArchive::new();
+    for (input, length, failure) in [
+        (
+            "broken",
+            10,
+            polylogue_model::ChainFailure::malformed("not a record"),
+        ),
+        (
+            "foreign",
+            7,
+            polylogue_model::ChainFailure::refused("no parser reads this path"),
+        ),
+    ] {
+        let chain = stored_bytes(&fixture, input, 0, length);
+        parsed(
+            &fixture,
+            input,
+            chain,
+            length,
+            crate::writer::ParsePart::failed(0..length, failure),
+        );
+    }
     let contracts = [expected("synthetic", "v1")];
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -564,14 +598,16 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
 
 #[test]
 fn an_empty_chain_is_done_without_a_parse_state() {
-    let root = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(root.path()).unwrap();
-    edit(
-        &fixture.archive.paths.inputs_db(),
-        "capture_commit",
-        "INSERT INTO input VALUES('empty','synthetic');
-        INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES('empty',1,'first',1,0,1);",
-    );
+    // An empty file seen once: a first revision of no bytes.
+    let fixture = WriterArchive::new();
+    fixture.store_step(crate::fixture::writer::SourceStep {
+        input: "empty",
+        format: "synthetic",
+        change: crate::Change::First,
+        observation: Some(crate::fixture::writer::seen("m", "/p/empty", 1)),
+        bytes: b"",
+        length: 0,
+    });
     let contracts = [expected("synthetic", "v1")];
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();

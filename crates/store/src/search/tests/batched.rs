@@ -1,46 +1,77 @@
 use super::*;
-use crate::fixture::{Fixture, MessageFacts, SessionFacts};
+use crate::fixture::writer::{WriterArchive, event, link, message_in};
+use polylogue_model::{Block, LinkKind, PromptKind, Role, Session, SessionId, SessionKind};
+
+/// A message of `session` (a full ID) holding `text`, written by `by`
+/// (`human`, `model` or `harness`).
+fn said(session: &str, id: &str, text: &str, by: &str) -> polylogue_model::Message {
+    let role = if by == "model" {
+        Role::Assistant
+    } else {
+        Role::User
+    };
+    let mut message = message_in(
+        session,
+        id,
+        role,
+        1_000,
+        vec![Block::Text { text: text.into() }],
+    );
+    if by == "harness" {
+        message.prompt_kind = Some(PromptKind::Harness);
+    }
+    message
+}
 
 #[test]
 fn batched_hits_keep_priority_scope_and_cyclic_ancestry() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let mut session = |id, kind| {
-        fixture
-            .session(SessionFacts {
-                id,
-                kind,
-                ..Default::default()
-            })
-            .unwrap()
-    };
-    let root = session("test:snippet-root", "main");
-    let leaf = session("test:snippet-leaf", "subagent");
-    let empty = session("test:snippet-empty", "main");
-    let mut message = |pk, id, text, written_by, on_active_path| {
-        fixture
-            .message(
-                pk,
-                MessageFacts {
-                    id,
-                    text: Some(text),
-                    written_by,
-                    on_active_path,
-                    prompt_kind: (written_by == "harness").then_some("harness"),
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-    };
-    let cedar = message(root, "cedar", "cedar", "human", Some(true));
-    let needle = message(leaf, "needle", "needle", "model", Some(true));
-    let inactive = message(leaf, "inactive", "cedar", "human", Some(false));
-    let harness = message(root, "harness", "cedar", "harness", Some(true));
-    fixture
-        .link("test:snippet-root", "test:snippet-leaf", "spawn", None)
-        .unwrap();
-    let write = crate::archive::open_write(&fixture.archive.index_db(), 1024).unwrap();
-    write.execute("INSERT INTO session_link(parent_id,child_id,kind,reason,evidence,input_pk) VALUES('test:snippet-leaf','test:snippet-root','spawn',NULL,'fixture',(SELECT pk FROM input_key LIMIT 1))",[]).unwrap();
+    let mut fixture = WriterArchive::new();
+    let session = |id: &str, kind| Session::new(SessionId::parse(id).unwrap(), kind);
+    let (root, leaf, empty) = (
+        "claude-code:snippet-root",
+        "claude-code:snippet-leaf",
+        "claude-code:snippet-empty",
+    );
+    fixture.write_session(
+        session(root, SessionKind::Main),
+        vec![
+            said(root, "claude-code:cedar", "cedar", "human"),
+            said(root, "claude-code:harness", "cedar", "harness"),
+        ],
+    );
+    // The leaf's source marks `needle` as its active leaf, which leaves
+    // `inactive` off the active path. The leaf also names the root as its
+    // own spawner: a cycle in the spawn links.
+    fixture.links = vec![
+        link(LinkKind::Spawn, root, leaf),
+        link(LinkKind::Spawn, leaf, root),
+    ];
+    fixture.events = vec![event(
+        leaf,
+        "active_leaf",
+        2_000,
+        Some("claude-code:needle"),
+    )];
+    fixture.write_session(
+        session(leaf, SessionKind::Subagent),
+        vec![
+            said(leaf, "claude-code:needle", "needle", "model"),
+            said(leaf, "claude-code:inactive", "cedar", "human"),
+        ],
+    );
+    // A session whose only message holds neither word.
+    fixture.write_session(
+        session(empty, SessionKind::Main),
+        vec![said(empty, "claude-code:empty-m", "unrelated", "human")],
+    );
+    let (root, empty) = (fixture.session_pk(root), fixture.session_pk(empty));
+    let [cedar, needle, inactive, harness] = [
+        "claude-code:cedar",
+        "claude-code:needle",
+        "claude-code:inactive",
+        "claude-code:harness",
+    ]
+    .map(|id| fixture.message_pk(id));
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let terms = [
@@ -80,13 +111,13 @@ fn batched_hits_keep_priority_scope_and_cyclic_ancestry() {
     assert_eq!(
         chosen,
         [
-            Some("cedar"),
-            Some("needle"),
+            Some("claude-code:cedar"),
+            Some("claude-code:needle"),
             None,
-            Some("inactive"),
+            Some("claude-code:inactive"),
             None,
-            Some("cedar"),
-            Some("cedar")
+            Some("claude-code:cedar"),
+            Some("claude-code:cedar")
         ]
     );
     assert_eq!(snippets[0], snippets[5]);
@@ -100,41 +131,29 @@ fn batched_hits_keep_priority_scope_and_cyclic_ancestry() {
 #[test]
 fn a_large_scope_uses_index_hits_and_preserves_unicode_prefixes_and_nested_index_terms() {
     use polylogue_query::search::SnippetTerms;
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:large-snippet",
-            kind: "main",
-            ..Default::default()
-        })
-        .unwrap();
-    for i in 0..300 {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: &format!("filler-{i}"),
-                    role: "user",
-                    written_by: "human",
-                    text: Some("ordinary filler"),
-                    ..Default::default()
-                },
+    let mut fixture = WriterArchive::new();
+    let id = "claude-code:large-snippet";
+    let mut messages: Vec<_> = (0..300)
+        .map(|i| {
+            said(
+                id,
+                &format!("claude-code:filler-{i}"),
+                "ordinary filler",
+                "human",
             )
-            .unwrap();
-    }
-    fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "unicode-hit",
-                role: "user",
-                written_by: "human",
-                text: Some("needle Łódźharbor"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        })
+        .collect();
+    messages.push(said(
+        id,
+        "claude-code:unicode-hit",
+        "needle Łódźharbor",
+        "human",
+    ));
+    fixture.write_session(
+        Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+        messages,
+    );
+    let session = fixture.session_pk(id);
     let terms = [SnippetTerms::All(vec![
         SnippetTerms::Word {
             text: "needle".into(),
@@ -169,7 +188,7 @@ fn a_large_scope_uses_index_hits_and_preserves_unicode_prefixes_and_nested_index
             .unwrap();
         assert_eq!(result[0], result[1]);
         let hit = result[0].as_ref().unwrap();
-        assert_eq!(hit.message, "unicode-hit");
+        assert_eq!(hit.message, "claude-code:unicode-hit");
         assert_eq!(hit.text, "needle Łódźharbor");
         assert_eq!(
             hit.marks

@@ -1,5 +1,4 @@
 use super::*;
-use crate::fixture::Fixture;
 
 #[test]
 fn closed_pools_refuse_new_readers_and_let_started_reads_finish() {
@@ -278,6 +277,7 @@ mod order;
 #[path = "tests/known_inputs.rs"]
 mod known_inputs;
 mod observations;
+mod stored_values;
 
 /// The reserved connection serves only the interactive lane, and readers in
 /// the background lane are held by one thread at a time; a thread that
@@ -356,14 +356,17 @@ fn lanes_decide_the_reserved_connection_and_one_background_holder() {
 
 #[test]
 fn status_counts_pending_search_text_up_to_a_bound() {
-    let f = crate::fixture::writer::WriterArchive::new();
-    let conn = rusqlite::Connection::open(f.archive.index_db()).unwrap();
-    conn.execute_batch(
-        "PRAGMA foreign_keys=OFF;
-         WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM n WHERE v<5)
-         INSERT INTO search_pending(text_id, fts_table) SELECT v, 1 FROM n;",
-    )
-    .unwrap();
+    // Five texts queued for search as the writer queues a new block's text,
+    // with the writer stopped first so its search threads leave the queue
+    // as it is.
+    let mut f = crate::fixture::writer::WriterArchive::new();
+    f.writer.stop();
+    let conn =
+        crate::archive::open_write(&f.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    for n in 0..5 {
+        let text = crate::text_rows::intern(&conn, &format!("queued text {n}")).unwrap();
+        crate::text_rows::mark_searched(&conn, text, 1).unwrap();
+    }
     assert_eq!(super::search_pending(&conn, 3).unwrap(), (3, true));
     assert_eq!(super::search_pending(&conn, 5).unwrap(), (5, false));
     assert_eq!(super::search_pending(&conn, 10).unwrap(), (5, false));
