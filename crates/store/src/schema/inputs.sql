@@ -117,13 +117,30 @@ CREATE INDEX observation_commit_number ON observation(commit_number);
 CREATE INDEX observation_path_bytes ON observation(machine, path_bytes, commit_number);
 CREATE INDEX observation_imported ON observation(input) WHERE kind = 'imported';
 
--- One observation of a container member: which container input holds it,
--- at which position and under which member path.
-CREATE TABLE container_member (
-  observation       TEXT PRIMARY KEY REFERENCES observation(id),
-  container_input   TEXT NOT NULL REFERENCES input(id),
-  position          INTEGER NOT NULL,
-  kind              TEXT NOT NULL,
-  path_bytes        BLOB NOT NULL
+-- One container file that was imported (an archive or a compressed file),
+-- recorded without its bytes: its members are stored as inputs of their own.
+-- Where and when it was imported is on its members' import observations.
+CREATE TABLE container (
+  hash          BLOB PRIMARY KEY,            -- BLAKE3 of the file's bytes
+  format        TEXT NOT NULL,               -- zip | tar | tgz | tar.zst | zstd
+  length        INTEGER NOT NULL,
+  member_count  INTEGER NOT NULL,
+  commit_number INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX container_member_input ON container_member(container_input);
+
+-- One member of a container, in the container's own order.
+CREATE TABLE container_member (
+  container     BLOB NOT NULL REFERENCES container(hash),
+  position      INTEGER NOT NULL,            -- 0, 1, ... in the container's order
+  path_bytes    BLOB NOT NULL,               -- the member's path inside the container
+  kind          TEXT NOT NULL,               -- file | directory | container
+  length        INTEGER,                     -- decoded; NULL for a directory
+  stored_length INTEGER,                     -- as packed in the container
+  checksum      TEXT,                        -- the container's own, as 'crc32:<hex>'; NULL when it has none
+  modified_at   INTEGER,                     -- Unix ms, as the container states it; NULL unknown
+  input         TEXT REFERENCES input(id),   -- the member's input; NULL for a directory or a nested container
+  nested        BLOB REFERENCES container(hash), -- kind container: the nested container's row
+  commit_number INTEGER NOT NULL,
+  PRIMARY KEY (container, position)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX container_member_input ON container_member(input) WHERE input IS NOT NULL;
