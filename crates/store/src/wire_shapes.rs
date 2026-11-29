@@ -1,6 +1,6 @@
 //! Wire shape observations from the parser's existing full-depth walk.
 //!
-//! A reading's coverage and counts commit with its parsed rows. The saved
+//! A parse's coverage and counts commit with its parsed rows. The saved
 //! cursor accepts each byte range once; a new parse version gets separate
 //! rows. Occurrences state order, identity and optional time.
 use crate::{OptionExt as _, ResultExt as _};
@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// The commit that confirmed the reading's source. Sequence is the inputs.db
+/// The commit that confirmed the parse's source. Sequence is the inputs.db
 /// commit order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ParseCommit {
@@ -76,7 +76,7 @@ pub struct PathShape {
     pub record_kind: String,
     pub path: String,
     pub table: Option<String>,
-    pub readings: u64,
+    pub parses: u64,
     pub types: BTreeMap<String, TypeObservation>,
     pub expected: Vec<String>,
     pub dynamic_map: bool,
@@ -117,7 +117,7 @@ polylogue_model::stored_names! {
 pub struct ParseTotals {
     pub format: String,
     pub parse_version: String,
-    pub readings: u64,
+    pub parses: u64,
     pub inputs: u64,
     pub current_parses: u64,
     pub states: BTreeMap<ParseStatus, u64>,
@@ -140,7 +140,7 @@ impl ParseTotals {
         }
     }
 }
-/// Reads the active readings of each chain by default; history is an explicit request.
+/// Reads the active parses of each chain by default; history is an explicit request.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Scope<'a> {
     pub format: Option<&'a str>,
@@ -220,17 +220,17 @@ struct ChainParse {
     export_cursor: Option<ExportCursor>,
     #[serde(default)]
     refused_export: bool,
-    /// The latest occurrence at which this reading, since its last reset,
+    /// The latest occurrence at which this parse, since its last reset,
     /// covered its whole source: a path counted now and first seen at or
-    /// before it was present in a complete reading.
+    /// before it was present in a complete parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed: Option<Occurrence>,
     /// The latest completion before the last reset: a path the reset left
-    /// uncounted and last seen at or before it was present in a complete reading.
+    /// uncounted and last seen at or before it was present in a complete parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed_before_reset: Option<Occurrence>,
 }
-/// The number of an occurrence among its reading's occurrences, numbered from 1 in
+/// The number of an occurrence among its parse's occurrences, numbered from 1 in
 /// the order they were first cited.
 fn occurrence_number(
     tx: &Connection,
@@ -253,7 +253,7 @@ fn occurrence_number(
 }
 
 impl ChainParse {
-    /// Records that the reading now covers its whole source.
+    /// Records that the parse now covers its whole source.
     fn complete(&mut self, source: Source<'_>, occurrence: &Occurrence) {
         self.completed = Some(if matches!(occurrence.covered, ReadRange::Bytes { .. }) {
             Occurrence::from(source)
@@ -275,7 +275,7 @@ impl ChainParse {
     }
 }
 
-/// The stored state of one chain's reading under a parse version.
+/// The stored state of one chain's parse under a parse version.
 fn stored_parse(tx: &Connection, source: Source<'_>, version: &str) -> Result<Option<ChainParse>> {
     let state: Option<String> = tx
         .prepare_cached(
@@ -367,9 +367,9 @@ fn apply_inner(
         .delivery
         .map_or(computed_hash, |delivery| delivery.body_hash.to_string());
     let previous = stored_parse(tx, source, &step.parse_version)?;
-    // The observations are of the reading's rows and follow them. A step
+    // The observations are of the parse's rows and follow them. A step
     // from the chain's first byte that ends before the observations do
-    // starts the reading again: the row writer drops the chain's rows and
+    // starts the parse again: the row writer drops the chain's rows and
     // takes its parse position back to this step's end, so the observations
     // start again here too. Taken as seen already, they would stay ahead of
     // the rows they describe.
@@ -406,7 +406,7 @@ fn apply_inner(
             let reaches_end = step.at_end && step.parsed_upto >= source.length;
             // A partial append can move the observed end without adding
             // a record. Keep the previous completion and update the length
-            // inspected by this reading, without letting a retry shrink it.
+            // inspected by this parse, without letting a retry shrink it.
             let inspected_more = at_checkpoint && step.at_end && source.length > old.length;
             if coverage_changed
                 || inspected_more
@@ -426,7 +426,7 @@ fn apply_inner(
         return Ok(());
     }
     let export_refusal = export_delivery && export::is_refusal(step);
-    let mut reading = ChainParse {
+    let mut chain_parse = ChainParse {
         input: source.input.to_owned(),
         parsed_to: step.parsed_upto,
         length: source.length,
@@ -483,30 +483,30 @@ fn apply_inner(
     if let Some(old) = &previous
         && !reset
     {
-        reading.unreadable = add(old.unreadable, reading.unreadable)?;
+        chain_parse.unreadable = add(old.unreadable, chain_parse.unreadable)?;
     }
     // A missing prefix is incomplete even if this suffix reached EOF.
     if previous.is_none() && step.start != 0 && !step.reset && !export_delivery {
-        reading.reached_end = false;
+        chain_parse.reached_end = false;
     }
-    if reading.status() == ParseStatus::Complete {
-        reading.complete(source, &occurrence);
+    if chain_parse.status() == ParseStatus::Complete {
+        chain_parse.complete(source, &occurrence);
     }
     tx.prepare_cached(
         "UPDATE field_shape_parse SET active=0 WHERE input_pk=?1 AND chain=?2 AND active=1",
     )?
     .execute(params![source.input_pk, source.chain])?;
-    tx.prepare_cached("INSERT INTO field_shape_parse(input_pk,chain,parser_version,origin,active,state) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(input_pk,chain,parser_version) DO UPDATE SET origin=excluded.origin,active=1,state=excluded.state")?.execute(params![source.input_pk,source.chain,step.parse_version,source.format,serde_json::to_string(&reading)?])?;
-    let reading_key = params![source.input_pk, source.chain, step.parse_version];
+    tx.prepare_cached("INSERT INTO field_shape_parse(input_pk,chain,parser_version,origin,active,state) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(input_pk,chain,parser_version) DO UPDATE SET origin=excluded.origin,active=1,state=excluded.state")?.execute(params![source.input_pk,source.chain,step.parse_version,source.format,serde_json::to_string(&chain_parse)?])?;
+    let parse_key = params![source.input_pk, source.chain, step.parse_version];
     if reset {
         // A reset replaces the counts; where each path was first and last
         // seen stays.
         tx.prepare_cached("UPDATE field_shape SET unknown_kinds=0,unknown_tables=0,unused=0 WHERE input_pk=?1 AND chain=?2 AND parser_version=?3")?
-            .execute(reading_key)?;
+            .execute(parse_key)?;
         tx.prepare_cached(
             "UPDATE field_shape_type SET count=0 WHERE input_pk=?1 AND chain=?2 AND parser_version=?3",
         )?
-        .execute(reading_key)?;
+        .execute(parse_key)?;
     }
     if step.counts.wire_shapes.is_empty() {
         return Ok(());

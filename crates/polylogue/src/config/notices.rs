@@ -58,7 +58,7 @@ impl NoticeDeployment {
             .unwrap_or_default();
         let base = path
             .parent()
-            .ok_or_else(|| Error::Invalid("signals path has no parent".into()))?;
+            .ok_or_else(|| Error::Invalid("notices path has no parent".into()))?;
         for (name, target) in &mut config.value_targets {
             valid_name(name)?;
             if target.path.as_os_str().is_empty() {

@@ -27,13 +27,13 @@ fn computes(pool: &polylogue_store::ReadPool, text: &str) -> bool {
 fn the_sixty_fifth_distinct_count_evicts_the_oldest() {
     let morrow = Morrow::build(MorrowSet::Main);
     let pool = morrow.reads();
-    let question = |n: u32| format!("sessions where messages >= {n}");
-    assert!(computes(&pool, &question(0)));
-    assert!(!computes(&pool, &question(0)), "asked again, it is reused");
+    let query = |n: u32| format!("sessions where messages >= {n}");
+    assert!(computes(&pool, &query(0)));
+    assert!(!computes(&pool, &query(0)), "asked again, it is reused");
     for n in 1..=64 {
-        assert!(computes(&pool, &question(n)), "{}", question(n));
+        assert!(computes(&pool, &query(n)), "{}", query(n));
     }
-    assert!(!computes(&pool, &question(64)), "the newest is kept");
-    assert!(!computes(&pool, &question(1)), "the second oldest is kept");
-    assert!(computes(&pool, &question(0)), "the oldest was evicted");
+    assert!(!computes(&pool, &query(64)), "the newest is kept");
+    assert!(!computes(&pool, &query(1)), "the second oldest is kept");
+    assert!(computes(&pool, &query(0)), "the oldest was evicted");
 }

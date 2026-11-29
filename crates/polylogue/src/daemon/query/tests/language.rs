@@ -27,7 +27,7 @@ fn options() -> Options {
         seen_marks_of: Some(polylogue_model::Author::Operator.to_string()),
         saved: Default::default(),
         fields: vec![],
-        kept: Default::default(),
+        saved_results: Default::default(),
         provider_catalog: None,
     }
 }
@@ -379,7 +379,7 @@ fn every_sort_key_holding_bytes_is_declared_as_bytes() {
     let opts = options();
     let mut checked = 0;
     for unit in polylogue_query::units::UNITS {
-        let questions = std::iter::once(unit.name.to_owned()).chain(
+        let queries = std::iter::once(unit.name.to_owned()).chain(
             polylogue_store::query::fields::FieldId::ALL
                 .iter()
                 .filter(|id| {
@@ -388,8 +388,8 @@ fn every_sort_key_holding_bytes_is_declared_as_bytes() {
                 })
                 .map(|id| format!("{} | sort by {}", unit.name, id.declaration().name)),
         );
-        for question in questions {
-            let Ok(program) = polylogue_store::query::compile(&question, &opts) else {
+        for query in queries {
+            let Ok(program) = polylogue_store::query::compile(&query, &opts) else {
                 continue;
             };
             if program.order.is_empty() {
@@ -425,8 +425,8 @@ fn every_sort_key_holding_bytes_is_declared_as_bytes() {
                         &params,
                     )
                 })
-                .unwrap_or_else(|e| panic!("{question}: {e}"));
-            assert_eq!(rows[0]["n"], 0, "{question}");
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            assert_eq!(rows[0]["n"], 0, "{query}");
             checked += 1;
         }
     }

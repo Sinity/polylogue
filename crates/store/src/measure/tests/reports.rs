@@ -155,11 +155,11 @@ fn independent_usage_is_measured_once_without_fabricating_response_or_missing_us
 fn delayed_rate_only_snapshots_preserve_state_without_provider_time_or_window_spend() {
     let mut fixture = WriterArchive::new();
     let hour = 3_600_000;
-    let reading: QuotaSample =
-        serde_json::from_value(reading("codex", 300, false, Some(12.0), T0 + hour, None)).unwrap();
+    let sample: QuotaSample =
+        serde_json::from_value(sample("codex", 300, false, Some(12.0), T0 + hour, None)).unwrap();
     let q = QuotaReport {
         report_id: "quota-state".into(),
-        reading,
+        sample,
         measured_at: None,
     };
     fixture.write_output(

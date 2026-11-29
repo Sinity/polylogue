@@ -174,7 +174,7 @@ fn run_card_reads_the_selected_record_and_offers_an_executable_question() {
         page.document.header.target
     );
     let Card::Run {
-        query_id: question,
+        query_id,
         read_position,
         author,
         count,
@@ -185,7 +185,7 @@ fn run_card_reads_the_selected_record_and_offers_an_executable_question() {
         panic!("run card")
     };
     assert_eq!(
-        question.as_ref().and_then(Reference::question_id),
+        query_id.as_ref().and_then(Reference::query_id),
         run.query_id
     );
     assert_eq!(read_position, &run.read_position);
@@ -449,11 +449,11 @@ fn object_read_runs_have_no_invented_question_or_followup() {
 fn a_listing_continuation_reuses_its_durable_original_run() {
     let mut daemon = test_daemon::start_over_morrow(&|_| {});
     daemon.pause_notices();
-    let save = |d: &Daemon, question: &str, request: &str| {
+    let save = |d: &Daemon, query_id: &str, request: &str| {
         crate::test_answers::step(
             Call::new(
                 "rows",
-                json!({"selection":question,"all":true,"steps":[{"verb":"save","name":"paging"}]}),
+                json!({"selection":query_id,"all":true,"steps":[{"verb":"save","name":"paging"}]}),
             )
             .id(request)
             .answer(d),

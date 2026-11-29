@@ -1,5 +1,5 @@
 //! Rows as typed structs. [`row!`] declares a row: plain data whose one field
-//! list gives the column names, the reading of a result row by position, the
+//! list gives the column names, the parse of a result row by position, the
 //! binding of an insert, and a compact byte form for sorted files. The
 //! statements that read or insert a row are declared in the same [`row!`],
 //! and the every-statement test prepares each one against a fresh index and
@@ -37,7 +37,7 @@ use std::ops::ControlFlow;
 /// ```
 ///
 /// The struct derives `Debug`, `Clone` and `PartialEq`; further derives go
-/// in its attributes. A reading statement names its columns as the fields,
+/// in its attributes. A parse statement names its columns as the fields,
 /// in field order (`AS` where a column or expression is named otherwise); an
 /// inserting statement is `INSERT ... INTO table(fields...) ...` with one
 /// parameter per field, bound in field order. Each row type is listed in the
@@ -280,7 +280,7 @@ impl Rows for rusqlite::Connection {
     }
 }
 
-/// Whether a reading statement's columns are `R`'s fields in order.
+/// Whether a parse statement's columns are `R`'s fields in order.
 pub(crate) fn check_reads<R: Row>(
     name: &str,
     prepared: &rusqlite::Statement<'_>,

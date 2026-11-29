@@ -1,5 +1,5 @@
 //! How a reader asks the summary worker of its process for one session's
-//! summary and waits for it: a transcript read of a session that is due
+//! summary and waits for it: a transcript read of a session that is pending
 //! shows what the last commit wrote ([`crate::Reader::item_state`]).
 
 use crate::Result;
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// A session a reader waits for, and where the worker answers: `true` once
 /// it computed the session's summaries (applied, or refused because its
-/// rows changed meanwhile, which leaves it due), `false` when it was not
+/// rows changed meanwhile, which leaves it pending), `false` when it was not
 /// due where the worker reads or the worker cannot compute now.
 pub(crate) struct SummaryRequest {
     pub session: SessionId,

@@ -108,7 +108,7 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
     // CROSS JOIN keeps the session's inputs the outer loop; the planner
     // would otherwise scan every input of the format.
     // The session's stated IDs include the copies shown as it, whose
-    // readings name the copy.
+    // parses name the copy.
     let origin: Option<String> = conn
         .prepare_cached(
             "SELECT (SELECT r.origin FROM session_name x CROSS JOIN session_parse p ON p.session_id = x.stated_id
@@ -127,9 +127,9 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
         )?
         .query_map([session_pk], |r| <(i64, String, String)>::try_from(r))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // A copy's content-named message keeps the copy's ID in its readings.
+    // A copy's content-named message keeps the copy's ID in its parses.
     let mut ids = crate::writer::identity::Identities::new(conn);
-    let mut readings = conn.prepare_cached(
+    let mut candidates = conn.prepare_cached(
         "SELECT count(*), coalesce(sum(r.origin = ?2), 0)
          FROM message_parse s JOIN input_key r ON r.pk = s.input_pk WHERE s.message_id = ?1",
     )?;
@@ -141,11 +141,11 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
         let (mut sources, mut from_capture) = (0i64, 0i64);
         for stated in ids.stated_messages(&id)? {
             let (n, captures): (i64, i64) =
-                readings.query_row(params![stated, CAPTURE], |r| <(i64, i64)>::try_from(r))?;
+                candidates.query_row(params![stated, CAPTURE], |r| <(i64, i64)>::try_from(r))?;
             sources += n;
             from_capture += captures;
         }
-        // A message no reading states is not a turn of either arrival.
+        // A message no parse states is not a turn of either arrival.
         if sources == 0 {
             continue;
         }
@@ -269,12 +269,12 @@ fn hermes_pairs(
     snapshot: &[DuplicateCandidate],
     database: &[DuplicateCandidate],
 ) -> Vec<(usize, usize)> {
-    fn once(readings: &[DuplicateCandidate]) -> HashMap<&TextMessage, Option<usize>> {
+    fn once(candidates: &[DuplicateCandidate]) -> HashMap<&TextMessage, Option<usize>> {
         let mut seen = HashMap::new();
-        for (index, text) in readings
+        for (index, text) in candidates
             .iter()
             .enumerate()
-            .filter_map(|(index, reading)| Some((index, reading.text.as_ref()?)))
+            .filter_map(|(index, candidate)| Some((index, candidate.text.as_ref()?)))
         {
             seen.entry(text)
                 .and_modify(|i| *i = None)

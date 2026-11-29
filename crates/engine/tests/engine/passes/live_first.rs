@@ -79,10 +79,10 @@ fn a_spool_file_arriving_mid_pass_is_stored_before_the_backlog_ends() {
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let behind = sessions(&w);
+    let parsed_sessions = sessions(&w);
     assert!(
-        behind <= i64::from(HELD_AT) + POOL + GROUP,
-        "the hook event waited behind {behind} of {BACKLOG} backlog sessions"
+        parsed_sessions <= i64::from(HELD_AT) + POOL + GROUP,
+        "the hook event waited behind {parsed_sessions} of {BACKLOG} backlog sessions"
     );
     let done = pass.join().unwrap().unwrap();
     assert!(done.errors.is_empty(), "{:?}", done.errors);

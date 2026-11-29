@@ -129,11 +129,11 @@ fn usage_at(u: &Value, indent: &str) -> String {
     out
 }
 
-fn recorded_usage(reading: &Value, indent: &str) -> String {
-    let Some(n) = reading["observations"].as_u64().filter(|n| *n > 0) else {
+fn recorded_usage(usage: &Value, indent: &str) -> String {
+    let Some(n) = usage["observations"].as_u64().filter(|n| *n > 0) else {
         return String::new();
     };
-    let known = &reading["known_usage"];
+    let known = &usage["known_usage"];
     let count = |value: &Value| {
         value
             .as_u64()
@@ -142,18 +142,18 @@ fn recorded_usage(reading: &Value, indent: &str) -> String {
     };
     let mut text = format!(
         "{indent}{n} recorded usage observations ({} measured completion observations, {} unconfirmed); {} have unknown spend time\n{indent}recorded known tokens: input {}, cached {}, output {}, reasoning {}\n",
-        reading["measured_completion_observations"],
-        reading["unconfirmed_observations"],
-        reading["untimed_observations"],
+        usage["measured_completion_observations"],
+        usage["unconfirmed_observations"],
+        usage["untimed_observations"],
         count(&known["input"]),
         count(&known["cached_input"]),
         count(&known["output"]),
         count(&known["reasoning"])
     );
-    if let Some(usd) = amount(&reading["known_api_cost"]) {
+    if let Some(usd) = amount(&usage["known_api_cost"]) {
         text.push_str(&format!(
             "{indent}recorded known API-equivalent {usd} ({} unpriced observations)\n",
-            reading["unpriced_observations"]
+            usage["unpriced_observations"]
         ));
     }
     text
@@ -185,11 +185,11 @@ fn quota_text(o: &Value) -> String {
                 "  {n} stale readings ignored (reset earlier than the reading)\n"
             ));
         }
-        for reading in t["unplaced"].as_array().into_iter().flatten() {
+        for usage in t["unplaced"].as_array().into_iter().flatten() {
             out.push_str(&format!(
                 "  {}: {} recorded use; provider time and reset unknown\n",
-                reading["limit"].as_str().unwrap_or(""),
-                reading["used_percent"]
+                usage["limit"].as_str().unwrap_or(""),
+                usage["used_percent"]
                     .as_f64()
                     .map_or_else(|| "unknown".into(), |p| format!("{p:.1}%"))
             ));

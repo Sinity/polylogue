@@ -16,7 +16,7 @@
 //! The number depends on the chain's earlier records, so a parser does not
 //! write it: it names the message by its content and the position of its
 //! record (`<session>~<role>-<hash>@<position>`), and the number is settled
-//! when the chain's reading is formed ([`crate::chain_names`]).
+//! when the chain's parse is formed ([`crate::chain_names`]).
 
 /// Version of the rows this module produces.
 pub const VERSION: u32 = 1;
@@ -26,7 +26,7 @@ parser_modules! {}
 use polylogue_model::{MessageId, Role, SessionId};
 use serde::Serialize;
 
-/// The BLAKE3 of a value's canonical JSON, as the untagged hash text. Readings
+/// The BLAKE3 of a value's canonical JSON, as the untagged hash text. Parses
 /// and messages cite it as an identity, so its bytes carry no tag.
 pub(crate) fn untagged_hash(value: &impl Serialize) -> String {
     polylogue_model::BlobHash::of(

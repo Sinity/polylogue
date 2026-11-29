@@ -50,7 +50,7 @@ pub struct Output {
     /// The containing input still owns the local bytes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub imported_events: BTreeMap<usize, crate::bundle::ImportedEventIdentity>,
-    /// Event identities already derived from the original complete reading.
+    /// Event identities already derived from the original complete parse.
     /// Interpretations keep these identities when earlier source values are hidden.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub event_ids: BTreeMap<usize, String>,

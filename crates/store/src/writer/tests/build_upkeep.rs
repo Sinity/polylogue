@@ -285,11 +285,11 @@ fn a_session_that_loses_its_last_line_reads_like_one_that_never_had_one() {
         .unwrap()
         .chain;
     lost.writer.derive().unwrap();
-    let mut reading = Replacement::new().unwrap();
+    let mut parse = Replacement::new().unwrap();
     let mut replacement = moved.clone();
-    reading.push(&mut replacement.parse[0]).unwrap();
+    parse.push(&mut replacement.parse[0]).unwrap();
     lost.writer
-        .replace_chain(replacement.input, chain, replacement.length, reading)
+        .replace_chain(replacement.input, chain, replacement.length, parse)
         .unwrap();
     let after_loss = read(&lost);
     // Never had one: the same reading from the start.

@@ -30,7 +30,7 @@ const KNOWN: &[(&str, &[QuotaLimit])] = &[
 ];
 
 /// A quota reading of one window, as a parser stores it.
-fn reading(
+fn sample(
     limit: &str,
     minutes: i64,
     from_first_response: bool,
@@ -170,7 +170,7 @@ fn unpriced_models_stay_unknown_and_credits_stay_apart() {
             &tokens(1_000_000, 0, Some(0), 0),
         )],
     );
-    let mut credits = reading("codex", 10_080, false, Some(10.0), T0 + DAY, None);
+    let mut credits = sample("codex", 10_080, false, Some(10.0), T0 + DAY, None);
     credits["plan"] = json!("pro");
     credits["credits"] = json!("38816.6156015000");
     w.write_session(
@@ -300,12 +300,12 @@ fn quota_reads_reported_windows_and_projects_exhaustion() {
                 "gpt-5",
                 T0 + i as i64 * 3_600_000,
                 &tokens(10, 0, None, 10),
-                reading("codex", 300, false, Some(pct), reset, None),
+                sample("codex", 300, false, Some(pct), reset, None),
             )
         })
         .collect();
     w.write_session(session("codex:s"), codex);
-    let rejected = reading(
+    let rejected = sample(
         "seven_day",
         10_080,
         false,
@@ -395,7 +395,7 @@ fn the_five_hour_block_phase_follows_the_chain_start() {
     );
 }
 
-/// A reading whose reset is earlier than the reading is ignored and counted;
+/// A sample whose reset is earlier than the sample is ignored and counted;
 /// the window shows the last good reading.
 #[test]
 fn a_stale_reading_is_counted_and_never_shown() {
@@ -414,7 +414,7 @@ fn a_stale_reading_is_counted_and_never_shown() {
             "gpt-5",
             at,
             &tokens(10, 0, None, 10),
-            reading("codex", 300, false, Some(pct), reset, None),
+            sample("codex", 300, false, Some(pct), reset, None),
         )
     })
     .collect();
@@ -442,7 +442,7 @@ fn quota_projects_exhaustion_before_the_reset() {
                 "gpt-5",
                 T0 + i as i64 * half_hour,
                 &tokens(10, 0, None, 10),
-                reading("codex", 300, false, Some(pct), reset, None),
+                sample("codex", 300, false, Some(pct), reset, None),
             )
         })
         .collect();
@@ -811,12 +811,12 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
                 "gpt-5",
                 at,
                 &tokens(1, 0, None, 1),
-                reading("codex", 300, false, Some(used), T0 + 2 * hour, None),
+                sample("codex", 300, false, Some(used), T0 + 2 * hour, None),
             )
         })
         .collect();
     w.write_session(session("codex:s"), codex);
-    let rejected = reading(
+    let rejected = sample(
         "seven_day",
         10_080,
         false,
@@ -848,7 +848,7 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
         "five_hour",
         300,
         CurrentUse::NotMeasured {
-            reason: NotMeasured::NoReading,
+            reason: NotMeasured::NoSample,
         },
     );
     let seven_day = window(
@@ -907,14 +907,14 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
                 "claude-code".to_owned(),
                 "five_hour".to_owned(),
                 CurrentUse::NotMeasured {
-                    reason: NotMeasured::NoReading
+                    reason: NotMeasured::NoSample
                 }
             ),
             (
                 "claude-code".to_owned(),
                 "seven_day".to_owned(),
                 CurrentUse::NotMeasured {
-                    reason: NotMeasured::NoReading
+                    reason: NotMeasured::NoSample
                 }
             ),
         ]

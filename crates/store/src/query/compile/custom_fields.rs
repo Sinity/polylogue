@@ -305,7 +305,7 @@ pub(crate) fn seen_by(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Stri
         }
         // A session's counts, cost, times and title as they stood then
         // would each need recomputing from those rows; the rows of that
-        // time answer the question instead.
+        // time answer the query instead.
         other => {
             return Err(QueryError::Invalid {
                 message: format!(
@@ -715,7 +715,7 @@ pub(crate) fn connected(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<St
 pub(crate) fn family(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let s = x.s();
     let value = x.value()?;
-    // From a subagent, `family:self` is the question this field answers.
+    // From a subagent, `family:self` is the query this field answers.
     let reference = if value == "self" {
         let me = c
             .opts

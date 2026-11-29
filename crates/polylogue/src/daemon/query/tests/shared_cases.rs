@@ -40,7 +40,7 @@ fn options(fields: Vec<String>) -> Options {
         seen_marks_of: None,
         saved: Default::default(),
         fields,
-        kept: Default::default(),
+        saved_results: Default::default(),
         provider_catalog: None,
     }
 }

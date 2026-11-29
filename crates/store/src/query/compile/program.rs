@@ -16,7 +16,7 @@ struct SelectionSql<'s> {
     matched: Option<MatchRel>,
     measure: Option<Measure>,
     explicit_order: Option<Vec<String>>,
-    reading: RowPurpose,
+    purpose: RowPurpose,
     /// A `| measure` stage reads this selection: its population keeps the
     /// sessions a default would hide.
     measured: bool,
@@ -65,9 +65,9 @@ impl<'a> Compiler<'a> {
         selection: &Selection,
         stages: &[Transform],
         preset: Option<MatchRel>,
-        reading: RowPurpose,
+        purpose: RowPurpose,
     ) -> Result<Program, QueryError> {
-        let mut parts = self.selection_sql(selection, preset, reading)?;
+        let mut parts = self.selection_sql(selection, preset, purpose)?;
         let defaults: Vec<_> = parts.applied.iter().map(|(id, _)| *id).collect();
         if defaults.contains(&units::DefaultId::LogicalSessions) {
             let filtered = parts.where_sql.len() > parts.defaults_only.len();
@@ -109,7 +109,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         selection: &'s Selection,
         preset: Option<MatchRel>,
-        reading: RowPurpose,
+        purpose: RowPurpose,
     ) -> Result<SelectionSql<'s>, QueryError> {
         let measured = selection.measured;
         let alternates = (selection.unit == Unit::Messages)
@@ -142,7 +142,7 @@ impl<'a> Compiler<'a> {
             .flatten();
         let scope = RowContext::plain(selection.unit);
         let similar = match &selection.semantic {
-            Some(semantic) if !reading.similar => {
+            Some(semantic) if !purpose.similar => {
                 return Err(custom_fields::similar_misplaced(semantic.span));
             }
             Some(semantic) => Some((
@@ -170,13 +170,13 @@ impl<'a> Compiler<'a> {
             .collect();
         let mut where_sql: Vec<String> = applied.iter().map(|(_, sql)| sql.clone()).collect();
         let defaults_only = where_sql.clone();
-        if let Some(input) = &reading.within {
+        if let Some(input) = &purpose.within {
             let key = scope.a.expand(units::spec(scope.unit).key);
             where_sql.push(format!("{key} IN (SELECT _pk FROM ({input}))"));
         }
         let top_level = ranking::TopLevel {
             index: selection.search.rank,
-            plans: reading.answer && !measured && similar.is_none(),
+            plans: purpose.answer && !measured && similar.is_none(),
             ranking: Default::default(),
         };
         let cx = LoweringContext {
@@ -207,7 +207,7 @@ impl<'a> Compiler<'a> {
             matched: preset,
             measure: None,
             explicit_order: None,
-            reading,
+            purpose,
             measured,
             // A later stage orders the rows; no similarity is computed for them.
             similar: similar.filter(|_| selection.order != Order::Sorted),
@@ -459,7 +459,7 @@ impl<'a> Compiler<'a> {
         // Only the answer's own rows are read by search plans.
         let search = ranking
             .and_then(Ranking::leg)
-            .filter(|_| parts.reading.answer && parts.measure.is_none())
+            .filter(|_| parts.purpose.answer && parts.measure.is_none())
             .map(|leg| {
                 self.search_plans(scope, leg, parts.search_scope.as_ref(), |with, batch| {
                     let wh = match batch {
@@ -716,7 +716,7 @@ impl<'a> Compiler<'a> {
             scope,
             measure,
             ranking,
-            reading,
+            purpose,
             ..
         } = parts;
         let RowStatements {
@@ -742,7 +742,7 @@ impl<'a> Compiler<'a> {
         // Only the answer's own rows are read key first; a stage or a
         // combination over them reads them whole.
         let statements = match (keyed, row_count) {
-            (Some((keys, rows)), Some(count)) if reading.answer => Statements::Keyed(KeyedRows {
+            (Some((keys, rows)), Some(count)) if purpose.answer => Statements::Keyed(KeyedRows {
                 keys,
                 rows,
                 count,

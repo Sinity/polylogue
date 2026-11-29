@@ -173,15 +173,15 @@ pub(crate) fn capture(
     counter: i64,
     effect: &mut AuthoredEffect,
 ) -> Result<Vec<String>> {
-    if let polylogue_model::user::UserWrite::SignalCommit(commit) = &request.write {
-        effect.signal_checkpoints.push(
+    if let polylogue_model::user::UserWrite::NoticeCommit(commit) = &request.write {
+        effect.notice_checkpoints.push(
             checkpoint(conn, &commit.checkpoint.owner)?
                 .ok_or_else(|| StoreError::internal("signal checkpoint missing after commit"))?,
         );
     }
     let ids:Vec<String>=conn.prepare("SELECT DISTINCT delivery FROM authored.notice_event WHERE commit_number=?1 ORDER BY delivery")?.query_map([counter],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
     for id in &ids {
-        effect.signal_events.extend(events(conn, id)?);
+        effect.notice_events.extend(events(conn, id)?);
     }
     Ok(ids)
 }
@@ -192,11 +192,11 @@ pub(crate) fn apply(
     historical: bool,
 ) -> Result<()> {
     if !historical {
-        for checkpoint in &effect.signal_checkpoints {
+        for checkpoint in &effect.notice_checkpoints {
             store_checkpoint(conn, checkpoint, counter)?;
         }
     }
-    for event in &effect.signal_events {
+    for event in &effect.notice_events {
         insert_event(conn, event, counter)?;
     }
     Ok(())
@@ -213,7 +213,7 @@ pub(crate) fn validate(prepared: &polylogue_model::authored::PreparedRequest) ->
             }
         }
     }
-    for event in &effect.signal_events {
+    for event in &effect.notice_events {
         let id = event.event.delivery_id();
         if event.request.is_empty() || !identities.insert((&event.request, event.request_position))
         {
@@ -234,14 +234,14 @@ pub(crate) fn validate(prepared: &polylogue_model::authored::PreparedRequest) ->
         }
     }
     match &prepared.request.write {
-        polylogue_model::user::UserWrite::SignalCommit(commit) => {
-            if effect.signal_checkpoints.as_slice() != [commit.checkpoint.clone()] {
+        polylogue_model::user::UserWrite::NoticeCommit(commit) => {
+            if effect.notice_checkpoints.as_slice() != [commit.checkpoint.clone()] {
                 return Err(StoreError::internal(
                     "signal checkpoint differs from recorded request",
                 ));
             }
             for (request_position, event) in commit.events.iter().enumerate() {
-                if !effect.signal_events.iter().any(|e| {
+                if !effect.notice_events.iter().any(|e| {
                     e.request == prepared.request.id
                         && e.request_position == request_position as u64
                         && &e.event == event
@@ -252,7 +252,7 @@ pub(crate) fn validate(prepared: &polylogue_model::authored::PreparedRequest) ->
                 }
             }
             if effect
-                .signal_events
+                .notice_events
                 .iter()
                 .filter(|e| e.request == prepared.request.id)
                 .count()
@@ -275,9 +275,9 @@ pub(crate) fn validate(prepared: &polylogue_model::authored::PreparedRequest) ->
             }
         }
         _ => {
-            if !effect.signal_checkpoints.is_empty()
+            if !effect.notice_checkpoints.is_empty()
                 || effect
-                    .signal_events
+                    .notice_events
                     .iter()
                     .any(|e| e.request == prepared.request.id)
             {

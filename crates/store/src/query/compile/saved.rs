@@ -53,27 +53,30 @@ impl Compiler<'_> {
         } = &query.source
         else {
             return Err(QueryError::Invalid {
-                message: "a kept source is required".into(),
+                message: "a saved result source is required".into(),
                 position: 0,
             });
         };
         if condition.is_some() || !query.attach.is_empty() {
             return Err(QueryError::Invalid {
-                message: "A kept result takes transforms, not conditions or attached rows".into(),
+                message: "A saved result takes transforms, not conditions or attached rows".into(),
                 position: 0,
             });
         }
         let id = reference.strip_prefix("result:").unwrap_or(reference);
         let opts = self.opts;
-        let kept = opts.kept.get(id).ok_or_else(|| QueryError::Unavailable {
-            reason: format!("kept result {id:?} is unavailable"),
-        })?;
+        let saved_result = opts
+            .saved_results
+            .get(id)
+            .ok_or_else(|| QueryError::Unavailable {
+                reason: format!("saved result {id:?} is unavailable"),
+            })?;
         let matched = *part == ResultPart::Matches;
         let part = if matched { "matches" } else { "rows" };
         let columns = if matched {
-            &kept.match_columns
+            &saved_result.match_columns
         } else {
-            &kept.columns
+            &saved_result.columns
         };
         if matched && columns.is_empty() {
             return Err(QueryError::Invalid {
@@ -81,19 +84,22 @@ impl Compiler<'_> {
                 position: 0,
             });
         }
-        let unit = Unit::from_name(&kept.unit).ok_or_else(|| QueryError::Unavailable {
-            reason: format!("kept result {id:?} has unknown unit {:?}", kept.unit),
+        let unit = Unit::from_name(&saved_result.unit).ok_or_else(|| QueryError::Unavailable {
+            reason: format!(
+                "saved result {id:?} has unknown unit {:?}",
+                saved_result.unit
+            ),
         })?;
         let named_unit = Some(unit);
         let shape = if matched {
             Shape::Matches
         } else {
-            kept.shape.unwrap_or(Shape::Rows)
+            saved_result.shape.unwrap_or(Shape::Rows)
         };
         let id_param = self.text_param(id);
         let mut select = vec![
             "j.ordinal AS _pk".into(),
-            format!("json_array({id_param}, '{part}') AS _kept_source"),
+            format!("json_array({id_param}, '{part}') AS _saved_source"),
         ];
         let mut slots = std::collections::BTreeMap::new();
         let mut time_text_columns = std::collections::BTreeSet::new();
@@ -118,7 +124,7 @@ impl Compiler<'_> {
             }
         }
         let native_unit =
-            named_unit.filter(|_| !matched && kept.row_identity && shape == Shape::Rows);
+            named_unit.filter(|_| !matched && saved_result.row_identity && shape == Shape::Rows);
         let row_kind = if let Some(unit) = native_unit {
             let mut identity = vec![];
             let count = units::spec(unit).identity.len();
@@ -135,7 +141,7 @@ impl Compiler<'_> {
             }
         } else {
             RowKind::Distinct {
-                columns: vec!["_kept_source".into(), "_pk".into()],
+                columns: vec!["_saved_source".into(), "_pk".into()],
             }
         };
         let program = Program {

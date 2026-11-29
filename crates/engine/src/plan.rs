@@ -150,7 +150,7 @@ pub(crate) struct Plan {
 
 impl Plan {
     /// A plan that parses bytes the archive stored, from `parse_pos`, and
-    /// stores nothing: an index behind its archive (a rebuild, a file that
+    /// stores nothing: an index pending against its archive (a rebuild, a file that
     /// moved or went, an import).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stored(
@@ -287,8 +287,8 @@ impl Plan {
             self.storing_started = true;
         }
         if d.restart {
-            // Without the reading it continues, the chain is read again
-            // from its first byte, which gives the same reading.
+            // Without the parse it continues, the chain is read again
+            // from its first byte, which gives the same parse.
             self.parse_pos = 0;
             self.read_to = 0;
             self.parser_state = None;

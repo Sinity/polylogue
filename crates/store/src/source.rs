@@ -278,7 +278,7 @@ pub(crate) fn parse_commit(
     through: u64,
 ) -> Result<crate::wire_shapes::ParseCommit> {
     let sequence = committed_through(conn, input, chain, through)?
-        .ok_or_else(|| StoreError::internal("a reading has no committed source prefix"))?;
+        .ok_or_else(|| StoreError::internal("a parse has no committed source prefix"))?;
     let sequence = i64::try_from(sequence).map_err(|_| {
         StoreError::internal("source commit position exceeds SQLite's integer range")
     })?;

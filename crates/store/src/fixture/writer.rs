@@ -392,7 +392,7 @@ impl WriterArchive {
             };
             batch.observation = None;
             self.positions.insert(batch.input.id.clone(), stored.length);
-            self.writer.send(batch).expect("send the reading");
+            self.writer.send(batch).expect("send the parse");
         }
         let report = self.writer.flush().expect("flush");
         assert!(report.errors.is_empty(), "{report:?}");
@@ -453,7 +453,7 @@ impl WriterArchive {
             chain: stored.chain,
         };
         batch.observation = None;
-        self.writer.send(batch).expect("send the reading");
+        self.writer.send(batch).expect("send the parse");
         let report = if derive {
             self.writer.flush()
         } else {

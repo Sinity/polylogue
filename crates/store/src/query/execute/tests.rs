@@ -472,7 +472,7 @@ fn delivery_filters_read_string_refs_and_structured_omissions_without_reparsing_
 }
 
 /// The count cache keeps its newest 64 answers at one read position and
-/// every count still comes from its own question.
+/// every count still comes from its own query.
 #[test]
 fn the_count_cache_holds_at_most_64_answers() {
     let fixture = archive_of(vec![one_prompt("test:a")]);

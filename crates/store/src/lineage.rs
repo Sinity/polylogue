@@ -55,7 +55,7 @@ pub fn link_reads() -> u64 {
     LINK_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// One stored link between two sessions, as the reading needs it.
+/// One stored link between two sessions, as the parse needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLink {
     pub parent: String,

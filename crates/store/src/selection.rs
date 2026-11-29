@@ -1,4 +1,4 @@
-//! Prepared questions and streaming rows bound to one Reader and access scope.
+//! Prepared queries and streaming rows bound to one Reader and access scope.
 pub use crate::query::{Param, Program, RowKind};
 use crate::{ReadScopeToken, Reader, SqlValue, StoreError};
 use polylogue_model::read::ReadTarget;
@@ -103,8 +103,8 @@ impl PreparedSelection<'_> {
     pub fn direct_target(&self) -> Option<&ReadTarget> {
         self.direct.as_ref()
     }
-    pub fn question_id(&self) -> QuestionId {
-        self.plan.question_id()
+    pub fn query_id(&self) -> QuestionId {
+        self.plan.query_id()
     }
     pub fn bound_query(&self) -> &BoundQuery {
         self.plan.bound_query()
@@ -227,7 +227,7 @@ impl Reader<'_> {
     }
 
     /// Resolve names and references once against this pinned read. Incoming
-    /// saved/kept maps are replaced with the Reader snapshot.
+    /// saved query and saved result maps are replaced with the Reader snapshot.
     pub fn prepare_selection<'read>(
         &'read self,
         target: &str,
@@ -251,7 +251,7 @@ impl Reader<'_> {
         let mut options = options.clone();
         let named = self.selection_definitions(target, &options.origins)?;
         options.saved = named.saved;
-        options.kept = named.kept;
+        options.saved_results = named.saved_results;
         let direct = match Reference::parse(target)
             .ok()
             .filter(|reference| reference_unit(reference).is_some())
@@ -367,13 +367,13 @@ impl Reader<'_> {
                 "catalog".into(),
                 polylogue_query::plan::catalog_fingerprint().to_owned(),
             ),
-            ("definitions".into(), plan.question_id().to_string()),
+            ("definitions".into(), plan.query_id().to_string()),
         ]);
         if program.near.is_some() {
             versions.insert("ranking".into(), crate::vectors::writes().to_string());
         }
         let mut context = CursorContext {
-            question: plan.question_id(),
+            question: plan.query_id(),
             clock: options.clock.clone(),
             resolved_times: program.resolved_times.clone(),
             random_seed: options.random_seed.unwrap_or(0),
@@ -772,7 +772,10 @@ impl Reader<'_> {
     pub fn lower_plan(&self, plan: &Plan, options: &Options) -> Result<Program, SelectionError> {
         let conn = self.conn()?;
         let mut options = options.clone();
-        options.kept = saved_results_named(conn, plan.bindings().kept.keys().map(String::as_str))?;
+        options.saved_results = saved_results_named(
+            conn,
+            plan.bindings().saved_results.keys().map(String::as_str),
+        )?;
         self.conn()?;
         Ok(crate::query::lower(plan, &options)?)
     }
@@ -810,7 +813,7 @@ pub(crate) fn saved_results_named<'a>(
                 .get::<_, String>(column)
                 .map_err(|error| damaged(field, &error))?)
         };
-        let kept = polylogue_query::SavedResultSource {
+        let source = polylogue_query::SavedResultSource {
             unit: row.get(1)?,
             shape,
             columns: serde_json::from_str(&json(3, "columns_json")?)
@@ -821,7 +824,7 @@ pub(crate) fn saved_results_named<'a>(
                 .map_err(|error| damaged("output_json", &error))?,
             row_identity: row.get(6)?,
         };
-        values.insert(id, kept);
+        values.insert(id, source);
     }
     Ok(values)
 }
@@ -862,7 +865,7 @@ pub(crate) struct SavedRow {
 /// `saved_result_row` store.
 #[derive(Debug)]
 pub(crate) struct SavedParts {
-    pub(crate) kept: polylogue_query::SavedResultSource,
+    pub(crate) source: polylogue_query::SavedResultSource,
     pub(crate) rows: Vec<SavedRow>,
     pub(crate) matches: Vec<SavedRow>,
     /// What the reply said it was missing, JSON (`[]` when complete).
@@ -881,7 +884,7 @@ pub(crate) fn decode_saved_result_body(id: &str, body: &str) -> crate::Result<Sa
         })
     };
     if !body.trim_start().starts_with('{') {
-        return Err(damaged("rows_json", &"a kept body must be an object"));
+        return Err(damaged("rows_json", &"a saved body must be an object"));
     }
     let mut parser = serde_json::Deserializer::from_str(body);
     parser.disable_recursion_limit();
@@ -952,7 +955,7 @@ pub(crate) fn decode_saved_result_body(id: &str, body: &str) -> crate::Result<Sa
             .map(|row| stored(row, None))
             .collect(),
         coverage,
-        kept: polylogue_query::SavedResultSource {
+        source: polylogue_query::SavedResultSource {
             output_metadata,
             shape,
             row_identity,
