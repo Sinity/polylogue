@@ -46,8 +46,8 @@ function scratchParent(archive) {
     return parent;
 }
 
-async function waitUntil(check, failure) {
-    const until = performance.now() + 15000;
+async function waitUntil(check, failure, timeoutMs = 15000) {
+    const until = performance.now() + timeoutMs;
     do {
         const value = await check();
         if (value) return value;
@@ -323,8 +323,12 @@ async function runArm(corpus, build, surface) {
         daemon = spawn(build.path, [...shared, 'daemon', '--no-sources',
             ...(listen ? ['--listen', '127.0.0.1:' + listen, '--auth-token-file', tokenFile] : [])],
             { env, stdio: 'ignore' });
-        await waitUntil(() => daemon.exitCode === null && existsSync(join(home, 'daemon.sock')),
-                        'isolated daemon did not serve its archive');
+        await waitUntil(() => {
+            if (daemon.exitCode !== null || daemon.signalCode) {
+                throw Error(`isolated daemon exited before opening its socket (${daemon.signalCode ?? daemon.exitCode})`);
+            }
+            return existsSync(join(home, 'daemon.sock'));
+        }, 'isolated daemon did not open its socket within 120 s', 120000);
         const startupMs = elapsed(started);
         const processPath = '/proc/' + daemon.pid;
         const scope = scopeThread(daemon.pid);
