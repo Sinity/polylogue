@@ -263,7 +263,7 @@ impl std::fmt::Debug for InFlight {
     schemars::JsonSchema,
 )]
 pub struct ArchiveWriteWork {
-    /// Prepared encodings delivered to the byte writer, including duplicates.
+    /// Encodings delivered to the byte writer, once per preparation.
     pub blobs_prepared: u64,
     pub decoded_bytes_prepared: u64,
     pub blob_preparation_seconds: f64,
@@ -297,7 +297,7 @@ impl ArchiveWriteWork {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.blobs_prepared == 0 && self.capture_commits == 0
+        self.blobs_prepared == 0 && self.blob_catalog_lookups == 0 && self.capture_commits == 0
     }
 }
 

@@ -280,7 +280,7 @@ fn run(
         let mut waiting = vec![first];
         waiting.extend(requests.try_iter());
         let _busy = crate::timing::start_stage(crate::timing::Stage::Writer);
-        let answers: Vec<Result<Put>> = match put_group(&mut conn, &mut home, &mut waiting) {
+        let answers: Vec<Result<Put>> = match put_group(&mut conn, &mut home, &waiting) {
             Ok(answers) => {
                 let mut recent = recent.locked();
                 for answer in &answers {
@@ -299,10 +299,13 @@ fn run(
                 answers
             }
         };
-        // A put returns once its staged encodings are gone: the bytes are
-        // in the home and the archive knows them, so nothing of the put is
-        // left behind for its caller to see.
-        for (Request { blobs, reply }, answer) in waiting.into_iter().zip(answers) {
+        // A put releases its staged encodings before it answers.
+        for (Request { blobs, reply }, mut answer) in waiting.into_iter().zip(answers) {
+            if let Ok(put) = &mut answer {
+                for blob in &blobs {
+                    blob.record_preparation(&mut put.work);
+                }
+            }
             drop(blobs);
             let _ = reply.send(answer);
         }
@@ -312,33 +315,25 @@ fn run(
 /// Stores every blob of `waiting` with one sync and commits their rows. A
 /// blob the archive holds already is not stored again, and a put of only
 /// such blobs writes and syncs nothing.
-fn put_group(
-    conn: &mut Connection,
-    home: &mut impl Home,
-    waiting: &mut [Request],
-) -> Result<Vec<Put>> {
+fn put_group(conn: &mut Connection, home: &mut impl Home, waiting: &[Request]) -> Result<Vec<Put>> {
     let mut answers: Vec<Put> = vec![Put::default(); waiting.len()];
     let lookup = Instant::now();
     let mut prepared = Vec::new();
     let mut owners = Vec::new();
     let mut seen = HashSet::new();
-    for (n, request) in waiting.iter_mut().enumerate() {
-        for blob in request.blobs.drain(..) {
-            let work = &mut answers[n].work;
-            work.blobs_prepared += 1;
-            work.decoded_bytes_prepared += blob.len();
-            work.blob_preparation_seconds += blob.preparation.as_secs_f64();
+    for (n, request) in waiting.iter().enumerate() {
+        for blob in &request.blobs {
             let hash = blob.hash();
             if !seen.insert(hash) {
                 answers[n].deduplicated += 1;
                 continue;
             }
-            work.blob_catalog_lookups += 1;
+            answers[n].work.blob_catalog_lookups += 1;
             if crate::blobs::load_extent(conn, "", &hashed_blobs::Hash(hash.0))?.is_some() {
                 answers[n].deduplicated += 1;
                 continue;
             }
-            prepared.push(blob);
+            prepared.push(blob.clone());
             owners.push(n);
         }
     }

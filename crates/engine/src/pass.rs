@@ -2215,17 +2215,17 @@ impl Engine {
                 polylogue_model::ChainFailure::refused(reason),
                 pass,
             );
-            self.finish_plan(plan);
+            self.finish_plan(plan, pass);
             return Ok(None);
         }
         if let Err(error) = self.restore_captured_authored(&plan, pass) {
             self.chain_failed(&mut plan, "authored restoration", error, pass);
-            self.finish_plan(plan);
+            self.finish_plan(plan, pass);
             return Ok(None);
         }
         if let Err(error) = self.observe_local_references(&plan, pass, None) {
             self.chain_failed(&mut plan, "local references", error, pass);
-            self.finish_plan(plan);
+            self.finish_plan(plan, pass);
             return Ok(None);
         }
         Ok(Some(plan))
@@ -2251,7 +2251,7 @@ impl Engine {
                             .doing("read"),
                     );
                     plan.failed = true;
-                    self.finish_plan(plan);
+                    self.finish_plan(plan, pass);
                     return Ok(None);
                 }
                 PlannedFile::Changed => {}
@@ -2398,7 +2398,7 @@ impl Engine {
                             .doing("store before re-parse"),
                     );
                     plan.failed = true;
-                    self.finish_plan(plan);
+                    self.finish_plan(plan, pass);
                     continue;
                 }
             }
@@ -2464,7 +2464,7 @@ impl Engine {
             }
             Err(error) => self.chain_failed(&mut plan, "parse", error, pass),
         }
-        self.finish_plan(plan);
+        self.finish_plan(plan, pass);
         Ok(())
     }
 
@@ -2763,7 +2763,7 @@ impl Engine {
                         continue 'work;
                     }
                     if plan.finished() {
-                        self.finish_plan(plan);
+                        self.finish_plan(plan, pass);
                         continue;
                     }
                     // Leave the loop free to take a writer reply or notice a
@@ -2779,7 +2779,7 @@ impl Engine {
                         continue;
                     }
                     if plan.finished() {
-                        self.finish_plan(plan);
+                        self.finish_plan(plan, pass);
                         continue;
                     }
                     let (start, end) = plan.next_range();
@@ -2928,7 +2928,7 @@ impl Engine {
                 }
                 plan.apply(d, parsed);
                 if plan.finished() {
-                    self.finish_plan(plan);
+                    self.finish_plan(plan, pass);
                 } else {
                     // The next part of the same input keeps its place.
                     waiting.push_front(plan);
@@ -2941,7 +2941,7 @@ impl Engine {
             pass.record_writes(self.flush_writes()?);
             for (mut plan, failure) in refused {
                 self.record_failure(&mut plan, failure, pass);
-                self.finish_plan(plan);
+                self.finish_plan(plan, pass);
             }
             for (plan, parser) in exports {
                 if self.archive.stop().is_cancelled() || self.yielding() {
@@ -2986,7 +2986,7 @@ impl Engine {
         match written {
             Ok(Some(written)) => {
                 pass.messages_written += written;
-                self.finish_plan(plan);
+                self.finish_plan(plan, pass);
             }
             Ok(None) | Err(EngineError::Stopped) => {}
             Err(error) => {
@@ -3006,13 +3006,13 @@ impl Engine {
     }
 
     /// Finished inputs keep their cursors; an append restores the committed checkpoint.
-    pub(crate) fn finish_plan(&mut self, plan: Plan) {
+    pub(crate) fn finish_plan(&mut self, plan: Plan, pass: &mut Pass) {
         // A parse that failed before the plan stored the rest of the file
         // fails at the length the plan left stored: reading those bytes
         // again would meet the same failure.
         if let Some((failure, at)) = plan.failed_at.clone()
             && plan.stored_upto > at
-            && let Err(error) = self.send_failure(&plan, failure)
+            && let Err(error) = self.send_failure(&plan, failure, pass)
         {
             polylogue_store::log!(
                 warning,
