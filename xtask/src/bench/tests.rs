@@ -1459,3 +1459,25 @@ fn the_shipped_binary_s_discovery_lists_a_population_and_marks_databases() {
     assert!(by_rel["home/.hermes/state.db"].database);
     assert!(!by_rel["home/.claude/projects/-w/s1.jsonl"].database);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_home_that_links_elsewhere_keeps_its_paths_under_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, root, _) = population();
+    let linked = temp.path().join("linked");
+    fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(root.join("home"), linked.join("home")).unwrap();
+    let session = root.join("home/.claude/projects/-w/s1.jsonl");
+    let shell = env::var("SHELL").unwrap();
+    let binary = temp.path().join("polylogue");
+    // Discovery prints the resolved home's paths.
+    fs::write(&binary, format!(
+        "#!{shell}\necho '{{\"path\":\"{}\",\"origin\":\"claude-code\",\"bytes\":1,\"kind\":\"file\"}}'\n",
+        session.display()
+    )).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let rows = inventory::list(&linked, &inventory::Lister::Discover(binary), &[]).unwrap();
+    assert_eq!(rows[0].rel, "home/.claude/projects/-w/s1.jsonl");
+    assert_eq!(rows[0].group, "home/.claude/projects/-w/s1");
+}
