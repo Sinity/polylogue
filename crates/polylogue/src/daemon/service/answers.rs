@@ -183,6 +183,7 @@ pub(crate) fn advisory_silence() -> Answer<crate::brief::BriefReply> {
         crate::brief::BriefReply {
             delivery: None,
             prepared: crate::advisory::empty(),
+            coverage: None,
         },
         false,
     )
@@ -215,6 +216,7 @@ pub(crate) fn context(
                     crate::brief::BriefReply {
                         delivery: None,
                         prepared: crate::advisory::empty(),
+                        coverage: None,
                     },
                     false,
                 );
@@ -275,14 +277,25 @@ pub(crate) fn context(
             &reader,
             provider.as_ref().ok().and_then(Option::as_ref),
         );
-        let prepared_position = reader
+        let position = reader
             .change_position()
-            .map_err(|e| Box::new(store_error(&e)))?
-            .archive;
+            .map_err(|e| Box::new(store_error(&e)))?;
+        let prepared_position = position.archive;
+        let coverage = matches!(ask, Ask::SessionStart { .. })
+            .then(|| {
+                d.freshness(&reader)
+                    .map(|freshness| brief::ArchiveCoverage {
+                        position,
+                        freshness,
+                    })
+            })
+            .transpose()
+            .map_err(|e| Box::new(store_error(&e)))?;
         let prepared = brief::prepare(
             crate::brief::BriefContext {
                 reader: &reader,
                 pending_deliveries: &pending_deliveries,
+                coverage: coverage.as_ref(),
                 delivery_id: &request_id,
                 context: operation,
                 ranking_identity: ranking_identity.as_deref(),
@@ -305,7 +318,7 @@ pub(crate) fn context(
             }
             _ => Box::new(store_error(&e)),
         })?;
-        Ok((prepared, prepared_position))
+        Ok((prepared, prepared_position, coverage))
     };
     let prepared = match &brief_limit {
         Some(limit) => limit.scope(prepare),
@@ -316,7 +329,7 @@ pub(crate) fn context(
     // selection changed under it, answers with nothing on every surface. A
     // store failure is reported, never read as an empty advisory.
     let silent = advisory_silence;
-    let (prepared, prepared_position) = match prepared {
+    let (prepared, prepared_position, coverage) = match prepared {
         Ok(prepared) => prepared,
         Err(answer)
             if is_advisory
@@ -401,7 +414,14 @@ pub(crate) fn context(
         }
         delivery = Some(request_id);
     }
-    crate::protocol::written(crate::brief::BriefReply { delivery, prepared }, false)
+    crate::protocol::written(
+        crate::brief::BriefReply {
+            delivery,
+            prepared,
+            coverage,
+        },
+        false,
+    )
 }
 
 /// Queues what happened to a delivery and answers at once: the writer

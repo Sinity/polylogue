@@ -1648,6 +1648,7 @@ pub(crate) fn briefing(
         crate::brief::BriefContext {
             reader: &reader,
             pending_deliveries: &[],
+            coverage: None,
             delivery_id: c.request_id,
             context: &operation,
             ranking_identity: None,

@@ -109,6 +109,7 @@ fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
         crate::brief::BriefContext {
             reader: &reader,
             pending_deliveries: &[],
+            coverage: None,
             delivery_id: "d1",
             context: &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
             ranking_identity: None,
@@ -174,6 +175,7 @@ fn recall_with_no_exact_hit_says_semantic_search_is_off() {
         BriefContext {
             reader: &reader,
             pending_deliveries: &[],
+            coverage: None,
             delivery_id: "d1",
             context: &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
             ranking_identity: None,
@@ -370,6 +372,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
             crate::brief::BriefContext {
                 reader: &reader,
                 pending_deliveries: &[],
+                coverage: None,
                 delivery_id: "d1",
                 context: &fixture_context(now),
                 ranking_identity: None,
@@ -510,6 +513,7 @@ fn recall_pages_continue_by_cursor() {
             crate::brief::BriefContext {
                 reader: &reader,
                 pending_deliveries: &[],
+                coverage: None,
                 delivery_id: "d",
                 context: &fixture_context(now),
                 ranking_identity: None,
@@ -547,6 +551,7 @@ fn recall_pages_continue_by_cursor() {
             crate::brief::BriefContext {
                 reader: &reader,
                 pending_deliveries: &[],
+                coverage: None,
                 delivery_id: "d",
                 context: &fixture_context(now),
                 ranking_identity: None,
@@ -683,6 +688,7 @@ fn briefs_at_each_directory(
                 crate::brief::BriefContext {
                     reader: &reader,
                     pending_deliveries: &[],
+                    coverage: None,
                     delivery_id: "d1",
                     context: &fixture_context(now),
                     ranking_identity: None,
@@ -722,6 +728,7 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
             crate::brief::BriefContext {
                 reader: &reader,
                 pending_deliveries: &[],
+                coverage: None,
                 delivery_id: "d1",
                 context: &fixture_context(Timestamp::from_unix_ms(T0 + 3_600_000).unwrap()),
                 ranking_identity: None,
@@ -845,6 +852,7 @@ fn takeover_prompt_times_match_records() {
         BriefContext {
             reader: &reader,
             pending_deliveries: &[],
+            coverage: None,
             delivery_id: "synthetic-takeover-times",
             context: &context,
             ranking_identity: None,
@@ -918,6 +926,7 @@ fn named_context_default_budgets_and_tight_budgets_fit() {
         crate::brief::BriefContext {
             reader: &reader,
             pending_deliveries: &[],
+            coverage: None,
             delivery_id: "tight",
             context: &fixture_context(Timestamp::from_unix_ms(T0 + 3_600_000).unwrap()),
             ranking_identity: None,
@@ -981,6 +990,7 @@ fn numeric_default_and_unlimited_budgets_keep_distinct_meanings() {
             crate::brief::BriefContext {
                 reader: &reader,
                 pending_deliveries: &[],
+                coverage: None,
                 delivery_id: "budget-example",
                 context: &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
                 ranking_identity: None,
@@ -1096,6 +1106,7 @@ fn startup_manual_and_compaction_prompts_fit_whole() {
             crate::brief::BriefContext {
                 reader: &reader,
                 pending_deliveries: &[],
+                coverage: None,
                 delivery_id: "protected",
                 context: &fixture_context(Timestamp::from_unix_ms(T0 + 3600000).unwrap()),
                 ranking_identity: None,
@@ -1142,6 +1153,7 @@ fn older_observed_claims_remain_visible_without_claiming_external_state() {
         crate::brief::BriefContext {
             reader: &reader,
             pending_deliveries: &[],
+            coverage: None,
             delivery_id: "old-claim",
             context: &fixture_context(Timestamp::from_unix_ms(T0 + 40 * 86400000).unwrap()),
             ranking_identity: None,
@@ -1366,6 +1378,7 @@ fn latest_human_correction_is_shown_before_the_older_model_answer() {
         crate::brief::BriefContext {
             reader: &reader,
             pending_deliveries: &[],
+            coverage: None,
             delivery_id: "latest-request",
             context: &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
             ranking_identity: None,
@@ -1590,6 +1603,7 @@ fn a_morrow_brief_names_an_unloaded_scope_and_an_unrecorded_directory() {
             BriefContext {
                 reader: &reader,
                 pending_deliveries: &[],
+                coverage: None,
                 delivery_id: "d1",
                 context: &context,
                 ranking_identity: None,
