@@ -417,3 +417,32 @@ fn codex_s_database_root_follows_codex_s_own_rule() {
             .any(|(variable, _)| *variable == "CODEX_SQLITE_HOME")
     );
 }
+
+/// A conversation URL with a numeric account prefix names the same session
+/// as the URL without it; a prefix that is not digits names none.
+#[test]
+fn a_numeric_account_prefix_names_the_same_session() {
+    for (with, without, session) in [
+        (
+            "https://aistudio.google.com/u/2/prompts/demo",
+            "https://aistudio.google.com/prompts/demo",
+            "ai-studio:demo",
+        ),
+        (
+            "https://gemini.google.com/u/0/app/demo",
+            "https://gemini.google.com/app/demo",
+            "gemini-app:demo",
+        ),
+    ] {
+        let expected = Some(polylogue_model::SessionId::parse(session).unwrap());
+        assert_eq!(conversation_session(with), expected, "{with}");
+        assert_eq!(conversation_session(without), expected, "{without}");
+    }
+    for url in [
+        "https://aistudio.google.com/u/two/prompts/demo",
+        "https://gemini.google.com/u/account/app/demo",
+        "https://gemini.google.com/u/0x1/app/demo",
+    ] {
+        assert_eq!(conversation_session(url), None, "{url}");
+    }
+}

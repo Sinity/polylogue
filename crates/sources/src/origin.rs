@@ -1296,15 +1296,17 @@ pub fn conversation_catalog() -> std::sync::Arc<references::Catalog> {
         let mut patterns = Vec::new();
         for origin in ORIGINS {
             let Some(web) = &origin.web else { continue };
-            let mut paths = vec![format!("/{}/{{id}}", web.path)];
-            paths.extend(
-                web.prefixes
-                    .iter()
-                    .map(|prefix| format!("/{}/{{account}}/{}/{{id}}", prefix.path, web.path)),
-            );
+            // Each path, and whether its account segment is digits only.
+            let mut paths = vec![(format!("/{}/{{id}}", web.path), false)];
+            paths.extend(web.prefixes.iter().map(|prefix| {
+                (
+                    format!("/{}/{{account}}/{}/{{id}}", prefix.path, web.path),
+                    prefix.numeric,
+                )
+            }));
             for host in web.hosts {
                 for host in [host.to_string(), format!("www.{host}")] {
-                    for path in &paths {
+                    for (path, numeric) in &paths {
                         for path in [path.to_string(), format!("{path}/")] {
                             patterns.push(
                                 UrlPattern::new(
@@ -1314,6 +1316,13 @@ pub fn conversation_catalog() -> std::sync::Arc<references::Catalog> {
                                     &format!("session:{}:{{id}}", origin.name),
                                 )
                                 .and_then(|pattern| pattern.with_literal_capture("id"))
+                                .and_then(|pattern| {
+                                    if *numeric {
+                                        pattern.with_numeric_capture("account")
+                                    } else {
+                                        Ok(pattern)
+                                    }
+                                })
                                 .expect("origin conversation URL declarations are valid"),
                             );
                         }
