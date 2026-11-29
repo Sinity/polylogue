@@ -49,6 +49,56 @@ impl Items {
     fn push(&mut self, page: &ReadPage) {
         let before = self.bytes;
         for item in &page.document.items {
+            // A text cut at a page bound: join its pieces; the item is the
+            // piece's source with the whole text.
+            if let ItemKind::TextPiece {
+                text,
+                position,
+                until,
+                total,
+            } = &item.kind
+            {
+                let key = (position.selection, position.item, position.item_hash);
+                assert!(
+                    !self.completed.contains(&key),
+                    "a completed item was repeated"
+                );
+                let pending = self.pending.entry(key).or_insert_with(|| PartialItem {
+                    total: *total,
+                    ..Default::default()
+                });
+                assert_eq!(pending.total, *total, "text piece total changed");
+                assert_eq!(position.character, pending.characters, "text piece gap");
+                assert!(
+                    *until > position.character,
+                    "empty text piece cannot advance"
+                );
+                assert_eq!(*until - position.character, text.chars().count() as u64);
+                pending.text.push_str(text);
+                pending.characters = *until;
+                self.bytes += text.len();
+                if until == total {
+                    let complete = self.pending.remove(&key).unwrap();
+                    let item = ReadItem {
+                        source: item.source.clone(),
+                        kind: ItemKind::Text {
+                            text: complete.text,
+                        },
+                    };
+                    assert_eq!(
+                        BlobHash::of(item_json(&page.document.header, &item).as_bytes()),
+                        position.item_hash,
+                        "complete text item digest"
+                    );
+                    assert!(
+                        !self.values.contains(&item),
+                        "duplicate reconstructed layout item"
+                    );
+                    self.values.push(item);
+                    self.completed.insert(key);
+                }
+                continue;
+            }
             let ItemKind::Fragment {
                 text,
                 position,
@@ -266,6 +316,32 @@ impl AllItems {
                     text,
                     &source[boundaries[from]..boundaries[until]],
                     "independently streamed fragment bytes"
+                );
+            } else if let ItemKind::TextPiece {
+                text,
+                position,
+                until,
+                total,
+            } = &item.kind
+            {
+                let (source, _) = self
+                    .encoded
+                    .get(&position.item_hash)
+                    .expect("text piece belongs to streamed source");
+                let source: ReadItem = serde_json::from_str(source).unwrap();
+                let ItemKind::Text { text: whole } = &source.kind else {
+                    panic!("a text piece is cut from a text item")
+                };
+                assert_eq!(source.source, item.source, "a text piece keeps its source");
+                let characters: Vec<char> = whole.chars().collect();
+                assert_eq!(*total, characters.len() as u64, "text total");
+                let from = usize::try_from(position.character).unwrap();
+                let until = usize::try_from(*until).unwrap();
+                assert!(from < until && until <= characters.len());
+                assert_eq!(
+                    text,
+                    &characters[from..until].iter().collect::<String>(),
+                    "independently streamed text piece"
                 );
             } else {
                 let text = item_json(&page.document.header, item);

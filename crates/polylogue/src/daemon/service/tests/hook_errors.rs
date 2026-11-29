@@ -31,6 +31,21 @@ impl Items {
                     self.values.push(complete);
                     self.pending.clear();
                 }
+            } else if let ItemKind::TextPiece {
+                text, until, total, ..
+            } = &item.kind
+            {
+                // A text cut at a page bound: the item is its source with the
+                // joined text.
+                self.pending.push_str(text);
+                if until == total {
+                    self.values.push(ReadItem {
+                        source: item.source.clone(),
+                        kind: ItemKind::Text {
+                            text: std::mem::take(&mut self.pending),
+                        },
+                    });
+                }
             } else {
                 assert!(
                     self.pending.is_empty(),

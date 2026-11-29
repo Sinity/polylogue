@@ -403,6 +403,33 @@ describe("the in-page panel", () => {
     }
     window.close();
   });
+
+  it("puts the chip above ChatGPT's Usage button, and in the corner where a provider names no place", () => {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "capture_state.js", "wording.js", "content/panel.js"], {
+      html: `<nav><button aria-label="Usage"></button><button aria-label="Open profile menu"></button></nav><main></main>`,
+    });
+    const doc = window.document;
+    const usage = doc.querySelector('button[aria-label="Usage"]');
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    usage.getBoundingClientRect = () => ({ left: 8, top: 700, width: 36, height: 36 });
+    expect(window.polylogueProvider.chipPlace(doc)).toEqual({ left: 8, bottom: 108 });
+    // A rail that is not laid out gives the fixed place beside where it would be.
+    usage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+    expect(window.polylogueProvider.chipPlace(doc)).toEqual({ left: 8, bottom: 96 });
+
+    const runtime = { sendMessage: async () => ({}) };
+    doc.getElementById("polylogue-panel")?.remove();
+    const { mount } = window.polylogueTestHooks.panel;
+    const corner = mount({ doc, runtime, provider: { ...window.polylogueProvider, chipPlace: undefined } });
+    corner.render({});
+    expect([corner.shell.style.right, corner.shell.style.bottom, corner.shell.classList.contains("left")]).toEqual(["16px", "16px", false]);
+    corner.stop();
+    const rail = mount({ doc, runtime, provider: window.polylogueProvider });
+    rail.render({});
+    expect([rail.shell.style.left, rail.shell.style.bottom, rail.shell.classList.contains("left")]).toEqual(["8px", "96px", true]);
+    rail.stop();
+    window.close();
+  });
 });
 
 it.each(["message IDs", "search wrappers"])("confirms a new ChatGPT turn through the DOM with %s", async (layout) => {

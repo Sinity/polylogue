@@ -617,8 +617,17 @@ impl<'a> Compiler<'a> {
                 reference: *reference,
             })
             .collect();
+        // A field a top-level comparison tests is shown beside the row as a
+        // convenience; it never takes a name an attached list has, since
+        // only a shown column the query asks for is refused for that
+        // (docs/query.md, attached rows).
+        let attached: Vec<&str> = selection
+            .attach
+            .iter()
+            .filter_map(|child| child.rows.as_ref().ok().map(|rows| rows.unit.name()))
+            .collect();
         for (name, expression, kind, reference) in std::mem::take(&mut self.shown) {
-            if !columns.iter().any(|c| c.name == name) {
+            if !columns.iter().any(|c| c.name == name) && !attached.contains(&name.as_str()) {
                 columns.push(Column {
                     name: name.clone(),
                     kind,

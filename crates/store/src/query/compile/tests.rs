@@ -780,3 +780,34 @@ fn a_random_seed_that_is_not_a_number_is_a_bad_value() {
     assert_eq!(refusal.kind(), polylogue_model::Code::BadValue);
     assert!(refusal.to_string().contains("alpha"), "{refusal}");
 }
+
+/// A field a top-level comparison tests is shown beside the rows, but never
+/// under an attached list's name: only a column the query asks for by that
+/// name is refused (docs/query.md, attached rows).
+#[test]
+fn a_tested_field_never_takes_an_attached_lists_name() {
+    let names = |program: &Program| -> Vec<String> {
+        program
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect()
+    };
+    assert!(names(&c("sessions where messages >= 0")).contains(&"messages".to_owned()));
+    let attached = c(
+        "sessions where kind:* ((origin:claude-code AND messages >= 0)) with messages(id)[role:assistant]",
+    );
+    assert!(!names(&attached).contains(&"messages".to_owned()));
+    assert_eq!(
+        attached
+            .attach
+            .iter()
+            .map(|list| list.name.as_str())
+            .collect::<Vec<_>>(),
+        ["messages"]
+    );
+    assert!(
+        compile_err("sessions with messages(id) | fields id, title as messages")
+            .contains("has the name of the attached messages list")
+    );
+}

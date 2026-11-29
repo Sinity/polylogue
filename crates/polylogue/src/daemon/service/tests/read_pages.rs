@@ -161,6 +161,11 @@ impl Text {
                     self.push(&original);
                 }
             }
+            // A text cut at a page bound reads as its text.
+            ItemKind::TextPiece { text, .. } => {
+                assert!(self.item.is_empty(), "an item interrupted a JSON fragment");
+                self.value.push_str(text);
+            }
             _ => assert!(self.item.is_empty(), "an item interrupted a JSON fragment"),
         }
     }

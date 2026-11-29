@@ -4,7 +4,7 @@
 
 Enter with `nix develop`, or run `direnv allow` to load the same shell. Keep local settings in the ignored `.envrc.local`. Cargo uses `target/` unless `CARGO_TARGET_DIR` is set or the shell selects a per-checkout target through `sinnix-cargo-target`. The shell supplies the check tools, SQLite, the time zone database, and coverage and fuzzing tools. `nix develop .#format` supplies just the pinned toolchain, Git and diff. Both shells select `.githooks` if Git has no hooks path. Rustup, the shells and the package take Rust and its components from `rust-toolchain.toml`. Change the compiler in polylogue-sinex-common and both products together.
 
-With `SCCACHE_DIR` and `XDG_RUNTIME_DIR` set and no custom Rust compiler wrapper, the development shell uses sccache. The host target helper can set the cache location beside the checkout targets. Set `SCCACHE_CACHE_SIZE` to override the 4 GB default. Checkouts share cached compilations and have separate server sockets. Look for hits, misses and uncacheable compilations in the xtask summary.
+Where the host runs a shared sccache server (it exports `SCCACHE_DIR` and `SCCACHE_SERVER_UDS`, and the socket exists) and no custom Rust compiler wrapper is set, the development shell compiles through it; it never starts or stops a server, and without one builds run uncached. Checkouts, jobs and interactive shells share cached compilations. The xtask summary gives the server's hits, misses and uncacheable compilations during the run (other builds running at the same time count too), or says the cache did not serve the run.
 
 ## While writing
 

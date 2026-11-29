@@ -410,14 +410,10 @@ impl Drop for Pool {
     }
 }
 
-/// Jobs a worker groups under one blob commit, by bytes read.
-const GROUP_BYTES: u64 = 64 << 20;
-
-/// A bounded worker group whose prepared files stay private until the writer
-/// stores them.
+/// What a worker has finished and not yet handed to the writer: at most the
+/// file it just parsed, handed over before its next task.
 struct Group {
     waiting: Vec<(Option<PreparedBatch>, Done, u64)>,
-    bytes: u64,
 }
 
 impl Shared {
@@ -452,7 +448,6 @@ fn work(
     let _worker = polylogue_store::timing::worker();
     let mut group = Group {
         waiting: Vec::new(),
-        bytes: 0,
     };
     loop {
         let task = {
@@ -517,7 +512,6 @@ fn work(
         match task {
             Task::Range(job, queued) => {
                 let size = job.bytes();
-                let live = job.priority == Priority::Live;
                 let started = Instant::now();
                 let (batch, mut result) = run(*job, archive, store, true, None);
                 if result.native_file {
@@ -526,10 +520,10 @@ fn work(
                     result.capture.worker_seconds = started.elapsed().as_secs_f64();
                 }
                 group.waiting.push((batch, result, size));
-                group.bytes += size;
-                if (live || group.bytes >= GROUP_BYTES)
-                    && !flush(&mut group, shared, writer, acknowledge)
-                {
+                // Each finished file goes to the writer before the next task,
+                // so a long parse after it never keeps it unreadable; the
+                // store's capture thread merges what waits into one commit.
+                if !flush(&mut group, shared, writer, acknowledge) {
                     return;
                 }
             }
@@ -849,7 +843,6 @@ fn flush(
     }
     let queued_at = Instant::now();
     let results = hand_over(writer, batches);
-    group.bytes = 0;
     let waiting = waiting.into_iter().map(|(_, result, _)| result).collect();
     acknowledge
         .send(Pending::Group(PendingGroup {

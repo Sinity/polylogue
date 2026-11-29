@@ -616,22 +616,17 @@ fn package_preflight_releases_refused_members() {
         .read_to_end(&mut restored)
         .unwrap();
     assert_eq!(restored, asset);
-    // Every named private file is an encoded preparation. No expanded asset or
-    // tar stream is written as a second plaintext scratch representation.
+    // Small members are encoded in memory: nothing is staged on disk, no
+    // expanded asset or tar stream either.
     let parts = archive.staging_dir();
-    let files: Vec<_> = std::fs::read_dir(&parts).unwrap().collect();
-    assert_eq!(files.len(), 2);
-    for file in files {
-        let file = std::fs::File::open(file.unwrap().path()).unwrap();
-        let prepared = hashed_blobs::Prepared::inspect(file, None, Default::default()).unwrap();
-        assert!(prepared.stored_len() < 64 * 1024);
-    }
+    let staged_files = || std::fs::read_dir(&parts).map_or(0, |entries| entries.count());
+    assert_eq!(staged_files(), 0);
     drop(members);
-    assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 0);
+    assert_eq!(staged_files(), 0);
     let broken = root.path().join("broken.zip");
     std::fs::write(&broken, b"PK\x03\x04broken synthetic archive").unwrap();
     assert!(staged(&broken, &archive, None).is_err());
-    assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 0);
+    assert_eq!(staged_files(), 0);
 }
 
 /// Run only by `package_import_respects_a_bounded_descriptor_window`.
@@ -642,12 +637,6 @@ fn descriptor_window_child() {
     if std::env::var_os("POLYLOGUE_PACKAGE_FD_CHILD").is_none() {
         return;
     }
-    // This resource limit applies only to the synthetic child process.
-    let limit = libc::rlimit {
-        rlim_cur: 128,
-        rlim_max: 128,
-    };
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
     let home = polylogue_testkit::ClaudeHome::new();
     let source = home.dir.path().join("many.zip");
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&source).unwrap());
@@ -667,10 +656,26 @@ fn descriptor_window_child() {
     }
     zip.finish().unwrap();
     let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    // The store opens its connections and search files on first use: a
+    // small import first leaves the engine with what it holds at rest.
+    let warm = home.dir.path().join("conversations.json");
+    std::fs::write(&warm, CHAT).unwrap();
+    assert!(engine.import(&[warm]).unwrap().pass.errors.is_empty());
+    // The package import may open at most this many descriptors beyond
+    // that. The limit applies only to this child process.
+    let at_rest = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
+    eprintln!("descriptors open with the engine at rest: {at_rest}");
+    let limit = libc::rlimit {
+        rlim_cur: at_rest + 64,
+        rlim_max: at_rest + 64,
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
     let report = engine.import(&[source]).unwrap();
     assert!(report.refused.is_empty(), "{:?}", report.refused);
     assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
-    assert_eq!(report.imported.len(), 513);
+    // The zip's conversations hold the warm-up's bytes: stored already.
+    assert_eq!(report.imported.len(), 512);
+    assert_eq!(report.already_stored.len(), 1);
 }
 
 #[test]

@@ -149,6 +149,8 @@ struct WriterQueue {
     bytes: Arc<dyn crate::bytes::Bytes>,
     /// The archive position the index has taken in, for [`WriterSender::followed`].
     published: Arc<Published>,
+    /// The capture thread groups handed over wait in ([`capture`]).
+    capture: Arc<capture::CaptureQueue>,
 }
 
 /// How far the open writer has followed the archive, and whether it has
@@ -292,7 +294,9 @@ impl Writer {
             archive: archive_writer.sender(),
             bytes,
             published: Arc::default(),
+            capture: Arc::default(),
         };
+        capture::CaptureQueue::start(&queue)?;
         let follow = {
             let wake = queue.wake.clone();
             commits.subscribe_with_wake(
@@ -373,6 +377,8 @@ impl Writer {
     /// writer after what it was sent, so the index takes in every archive
     /// commit before it stops; later calls fail with [`StoreError::WriterGone`].
     pub fn stop(&mut self) {
+        // Groups handed to the capture thread need the archive writer.
+        self.sender.0.capture.stop();
         if let Some(mut archive) = self.archive.take() {
             archive.stop();
         }
@@ -601,6 +607,9 @@ impl WriterSender {
     /// The archive's queued groups commit first, so a report covers every
     /// write handed over before the flush.
     fn flush_at(&self, search: Option<SearchReply>) -> Result<WriteReport> {
+        // Groups still with the capture thread are part of what was handed
+        // over before the flush.
+        self.0.capture.wait_handed_on();
         self.0.archive.flush()?;
         self.0.ask(|reply| Msg::Flush(reply, search))
     }

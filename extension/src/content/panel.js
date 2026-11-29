@@ -40,16 +40,20 @@
     .root { --bg: #fff; --panel: #f5f7f8; --ink: #172026; --muted: #5f6b76; --line: #d7dde2;
       --accent: #325d8f; --ok: #14764e; --warn: #9a5b00; --bad: #ad2f2f; --neutral: #64748b;
       position: fixed; right: 16px; bottom: 16px; z-index: 2147483646; pointer-events: none;
+      display: flex; flex-direction: column; align-items: flex-end;
       font: 14px/1.45 system-ui, sans-serif; color: var(--ink); }
+    .root[hidden] { display: none; }
+    .root.left { align-items: flex-start; }
     button, textarea { font: inherit; }
-    .chip { pointer-events: auto; float: right; display: inline-flex; align-items: center; gap: 8px;
-      min-height: 40px; padding: 8px 11px; border: 1px solid var(--line); border-radius: 999px;
-      color: var(--ink); background: var(--bg); box-shadow: 0 8px 28px rgba(0,0,0,.18); cursor: pointer; }
+    .chip { pointer-events: auto; position: relative; display: grid; place-items: center;
+      width: 36px; height: 36px; padding: 0; border: 1px solid var(--line); border-radius: 999px;
+      color: var(--ink); background: var(--bg); box-shadow: 0 4px 14px rgba(0,0,0,.18); cursor: pointer; }
+    .chip .dot { position: absolute; right: 1px; top: 1px; box-shadow: 0 0 0 2px var(--bg); }
     .mark { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px;
       color: #fff; background: var(--accent); font-weight: 700; }
     .dot { width: 9px; height: 9px; border-radius: 999px; background: var(--neutral); }
     .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
-    .panel { pointer-events: auto; width: min(340px, calc(100vw - 24px)); max-height: calc(100vh - 84px);
+    .panel { pointer-events: auto; width: min(340px, calc(100vw - 24px)); max-height: calc(100vh - var(--below, 16px) - 68px);
       margin-bottom: 10px; overflow: auto; border: 1px solid var(--line); border-radius: 12px;
       background: var(--bg); box-shadow: 0 18px 54px rgba(0,0,0,.24); }
     .panel[hidden] { display: none; }
@@ -136,11 +140,23 @@
     let saving = false;
     let timer = null;
 
+    // Where the chip sits: a provider names a place clear of its page's own
+    // controls (its composer, its account buttons); without one, the corner.
+    function place() {
+      const at = provider.chipPlace?.(doc) || { right: 16, bottom: 16 };
+      shell.classList.toggle("left", at.left !== undefined);
+      shell.style.left = at.left === undefined ? "auto" : `${at.left}px`;
+      shell.style.right = at.right === undefined ? "auto" : `${at.right}px`;
+      shell.style.bottom = `${at.bottom}px`;
+      shell.style.setProperty("--below", `${at.bottom}px`);
+    }
+
     function render(page) {
       if (page?.panel === false) {
         stop();
         return;
       }
+      place();
       const said = root.polylogueWording.conversation(page);
       label.textContent = said.label;
       detail.textContent = said.detail;
@@ -218,6 +234,7 @@
       root.clearInterval(timer);
       doc.removeEventListener("selectionchange", updateSelection);
       doc.removeEventListener("keydown", toggle);
+      root.removeEventListener("resize", place);
       host.remove();
     }
 
@@ -243,9 +260,10 @@
     });
     doc.addEventListener("selectionchange", updateSelection);
     doc.addEventListener("keydown", toggle);
+    root.addEventListener("resize", place);
     timer = root.setInterval(refresh, REFRESH_MS);
     void refresh();
-    return { host, shadow, refresh, stop, open, close, render };
+    return { host, shadow, shell, refresh, stop, open, close, render };
   }
 
   root.polylogueTestHooks = { ...root.polylogueTestHooks, panel: { mount, selectionNote } };
