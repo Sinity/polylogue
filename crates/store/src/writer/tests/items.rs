@@ -892,6 +892,9 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
         .unwrap();
         let report = w.writer.flush().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
+        // The summary worker runs on its own after each commit: settle the
+        // history's summaries so the window below counts only the append's.
+        w.writer.derive().unwrap();
         let before = stored(&w, "s");
 
         let settled = polylogue_model::batch::BackgroundUpdate {
@@ -910,8 +913,12 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
         next.at = Timestamp::from_unix_ms(100_000);
         let mut append = batch("i1", Route::Live, 100, vec![row(110, next)], &["s"]);
         append.parse[0].output.background.push(settled.clone());
-        w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
-        let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+        let (report, counted) = lines_counted(|| {
+            w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
+            let report = w.writer.flush().unwrap();
+            w.writer.derive().unwrap();
+            report
+        });
         assert!(report.errors.is_empty(), "{report:?}");
         // The settled call's message is reached, so the session's rows from
         // it are placed again; only the new message is read from its
@@ -1101,6 +1108,8 @@ fn an_append_reads_no_event_rows_of_stored_history() {
         w.store_reading(side, Some(&SOURCE_RECORD)).unwrap();
         let report = w.writer.flush().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
+        // As above: the window counts only the append's summary work.
+        w.writer.derive().unwrap();
         let before = stored(&w, "s");
 
         let mut appended = message("next", Role::User, "one more question");
@@ -1110,8 +1119,12 @@ fn an_append_reads_no_event_rows_of_stored_history() {
             .output
             .events
             .push(hook_event(5_005, (115, 116)));
-        w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
-        let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+        let (report, counted) = lines_counted(|| {
+            w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
+            let report = w.writer.flush().unwrap();
+            w.writer.derive().unwrap();
+            report
+        });
         assert!(report.errors.is_empty(), "{report:?}");
         counts.push([counted[0], counted[2], counted[3]]);
 
