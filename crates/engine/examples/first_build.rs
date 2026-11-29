@@ -18,6 +18,8 @@
 //!
 //! `--from-record` stores the corpus first, unmeasured, and removes the
 //! index; the measured pass then builds the index from the stored record.
+//! Input rates use the bytes prepared for that run. A pass over an existing
+//! archive reports its work and elapsed time without a cold-build input rate.
 //!
 //! `--generate-mb` writes a corpus shaped like the operator's, with prose
 //! from a vocabulary large enough for the search index to be real. Then one
@@ -578,12 +580,14 @@ fn dir_size(p: &Path) -> u64 {
         .sum()
 }
 
-fn input_size(config: &Config) -> u64 {
-    polylogue_engine::collect::scan(config)
-        .0
+fn input_size(config: &Config) -> Option<u64> {
+    let (files, unreadable) = polylogue_engine::collect::scan(config);
+    if !unreadable.is_empty() {
+        return None;
+    }
+    files
         .iter()
-        .filter_map(|f| fs::metadata(&f.path).ok())
-        .map(|m| m.len())
+        .map(|f| fs::metadata(&f.path).ok().map(|m| m.len()))
         .sum()
 }
 
@@ -640,22 +644,17 @@ fn main() {
         return;
     }
     let from_record = args.iter().any(|arg| arg == "--from-record");
-    if from_record {
-        capture_only(&home, &dir.join("archive"), allowance.memory_budget()).unwrap();
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = fs::remove_file(dir.join(format!("archive/index.db{suffix}")));
-        }
-    }
+    let root = dir.join("archive");
+    let requested_workers = arg("--workers").map(|value| value.parse().expect("--workers N"));
+    let mut config = measurement_config(home, allowance, requested_workers);
+    let input = prepare_benchmark_input(&config, &root, from_record).unwrap();
     let io_before = fs::read_to_string("/proc/self/io").ok();
     let cpu_before = fs::read_to_string("/proc/self/stat").ok();
     let started = Instant::now();
-    let root = dir.join("archive");
     let (archive, _lock) = Archive::open_or_create(&root).unwrap();
-    let requested_workers = arg("--workers").map(|value| value.parse().expect("--workers N"));
-    let mut config = measurement_config(home, allowance, requested_workers);
     // The stored corpus is the record; its files are not discovered again.
     config.reads_sources = !from_record;
-    let input = input_size(&config);
+    let denominator = input.filter(|bytes| *bytes > 0).map(|bytes| bytes as f64);
     let workers = config.workers;
     let memory_budget_bytes = config.memory_budget.total();
     let mut engine = Engine::new(config, archive.clone()).unwrap();
@@ -729,7 +728,7 @@ fn main() {
             "workers": workers,
             "memory_budget_bytes": memory_budget_bytes,
             "inputs": pass.inputs_changed,
-            "input_mb": input as f64 / 1e6,
+            "input_mb": input.map(|bytes| bytes as f64 / 1e6),
             "seconds": secs,
             "setup_seconds": setup_seconds,
             "ingest_seconds": ingest_seconds,
@@ -737,20 +736,20 @@ fn main() {
             "checkpoint_seconds": checkpoint_seconds,
             "databases": databases,
             "cpu_ticks": cpu_ticks,
-            "mb_per_s": input as f64 / 1e6 / secs,
+            "mb_per_s": denominator.map(|bytes| bytes / 1e6 / secs),
             "messages_written": pass.messages_written,
             "bytes_read": pass.bytes_read,
             "bytes_stored": pass.bytes_stored,
             "unreadable_root_count": pass.unreadable_roots.len(),
             "index_mb": index as f64 / 1e6,
-            "index_over_input": index as f64 / input.max(1) as f64,
+            "index_over_input": denominator.map(|bytes| index as f64 / bytes),
             "stored_mb": stored as f64 / 1e6,
             "disk_read_mb": read_bytes.map(|n|n as f64 / 1e6),
             "disk_written_mb": write_bytes.map(|n|n as f64 / 1e6),
             "cancelled_write_mb": cancelled_write_bytes.map(|n|n as f64 / 1e6),
             "written_over_kept": write_bytes.map(|n|n as f64 / (index + stored).max(1) as f64),
             "written_mb": wchar.map(|n|n as f64 / 1e6),
-            "written_over_input": wchar.map(|n|n as f64 / input.max(1) as f64),
+            "written_over_input": wchar.zip(denominator).map(|(written, bytes)| written as f64 / bytes),
             "peak_rss_mb": peak_rss_mb,
             "sqlite_memory_peak_bytes": polylogue_store::timing::sqlite_memory_peak(),
             // Seconds per stage; pool stages are thread-seconds.
@@ -781,8 +780,33 @@ fn main() {
     }
 }
 
+/// The input size of a fresh run. An existing archive can contain additional
+/// inputs or completed work from another attempt.
+fn prepare_benchmark_input(
+    config: &Config,
+    root: &Path,
+    from_record: bool,
+) -> polylogue_store::Result<Option<u64>> {
+    let existing = root.join("archive.db").try_exists()?;
+    if from_record {
+        let bytes = capture_only(&config.home, root, config.memory_budget)?;
+        for suffix in ["", "-wal", "-shm"] {
+            match fs::remove_file(root.join(format!("index.db{suffix}"))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok((!existing).then_some(bytes))
+    } else if existing {
+        Ok(None)
+    } else {
+        Ok(input_size(config))
+    }
+}
+
 /// Prepare a stored corpus without paying for an initial parse before measuring a rebuild.
-fn capture_only(home: &Path, root: &Path, budget: MemoryBudget) -> polylogue_store::Result<()> {
+fn capture_only(home: &Path, root: &Path, budget: MemoryBudget) -> polylogue_store::Result<u64> {
     use polylogue_store::{Batch, Change, InputKey, Observation, Writer};
     use std::os::unix::ffi::OsStrExt as _;
     let (archive, _lock) = Archive::open_or_create(root)?;
@@ -838,7 +862,7 @@ fn capture_only(home: &Path, root: &Path, budget: MemoryBudget) -> polylogue_sto
         "{}",
         serde_json::json!({"stored_inputs":inputs, "stored_bytes":bytes})
     );
-    Ok(())
+    Ok(bytes)
 }
 
 /// The `.jsonl` files under `dir`, recursively, in name order; none when
