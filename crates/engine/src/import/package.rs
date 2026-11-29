@@ -132,7 +132,7 @@ impl PendingMember {
 /// and its hash, a container by its own bytes), then each member.
 pub(super) enum Walked {
     Top(Vec<(PathBuf, polylogue_model::BlobHash)>),
-    Member(Member),
+    Member(Box<Member>),
 }
 
 /// Walks the files of `path` and hands each member to `sink` as soon as it
@@ -216,7 +216,7 @@ pub(super) fn stage(
     let mut members = Vec::new();
     let refused = walk(path, archive, origin, &mut |walked| {
         if let Walked::Member(member) = walked {
-            members.push(member);
+            members.push(*member);
         }
         Ok(())
     })?;
@@ -234,7 +234,7 @@ fn hand_on_files(
         .collect::<std::io::Result<Vec<_>>>()?;
     super::bundle::preflight(&mut members)?;
     for member in members {
-        sink(Walked::Member(member))?;
+        sink(Walked::Member(Box::new(member)))?;
     }
     Ok(())
 }
@@ -387,13 +387,13 @@ fn expand(
                     .expect("prepared")
             }
         };
-        return sink(Walked::Member(Member {
+        return sink(Walked::Member(Box::new(Member {
             path,
             bytes,
             origin: member_origin,
             in_container,
             refusal,
-        }));
+        })));
     };
     // The container's bytes: its own file when it was given directly, else
     // its prepared member bytes. Neither is stored.
@@ -654,7 +654,7 @@ fn hand_on_zip(
             ));
         }
         child.origin = member_role(&child.path, alone, place.package, place.recognized);
-        sink(Walked::Member(child.into_member()?))?;
+        sink(Walked::Member(Box::new(child.into_member()?)))?;
     }
     Ok(())
 }
