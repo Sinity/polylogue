@@ -29,11 +29,11 @@ fn an_import_answers_after_its_bytes_commit_and_catch_up_reads_the_rest() {
         )
         .unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert_eq!(report.imported, [file.clone()]);
+    assert_eq!(report.imported, std::slice::from_ref(&file));
     assert!(report.position.inputs > 0, "{report:?}");
     match &report.readable {
         polylogue_engine::Readable::Incomplete { pending, failed } => {
-            assert_eq!(pending, &[file.clone()]);
+            assert_eq!(pending, std::slice::from_ref(&file));
             assert!(failed.is_empty());
         }
         readable => panic!("parsed before the reply: {readable:?}"),

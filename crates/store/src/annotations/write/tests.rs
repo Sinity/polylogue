@@ -59,9 +59,7 @@ use polylogue_model::user::UserWrite;
 use serde_json::json;
 
 fn db() -> Connection {
-    let conn = crate::authored_records::test_db::archive();
-
-    conn
+    crate::authored_records::test_db::archive()
 }
 fn reference(value: &str) -> Reference {
     Reference::parse(value).unwrap()

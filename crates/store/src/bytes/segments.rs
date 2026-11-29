@@ -206,8 +206,8 @@ fn open_checked(paths: &HomePaths, number: u32, end: u64) -> Result<hashed_blobs
 
 fn open_writer(paths: &HomePaths, number: u32, end: u64) -> Result<hashed_blobs::SegmentWriter> {
     Ok(hashed_blobs::SegmentWriter::open(
-        &paths.archive_dir(),
-        &segment_name(number),
+        paths.archive_dir(),
+        segment_name(number),
         end,
         &[],
         0o600,

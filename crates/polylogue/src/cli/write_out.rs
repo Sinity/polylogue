@@ -515,14 +515,13 @@ fn write_read_stream(
                 if sink.is_some() {
                     return Err(invalid("the read repeated its header"));
                 }
-                let header: ReadHeader =
-                    serde_json::from_str(&frame.data).map_err(|error| invalid(error))?;
+                let header: ReadHeader = serde_json::from_str(&frame.data).map_err(invalid)?;
                 let (Some(snapshot), Some(options)) = (&header.snapshot, &header.options) else {
                     return Err(invalid(
                         "the read stream's header has no snapshot or options",
                     ));
                 };
-                options.validate().map_err(|error| invalid(error))?;
+                options.validate().map_err(invalid)?;
                 if !snapshot.incomplete.is_empty()
                     || polylogue_model::missing::degrades(&snapshot.missing)
                 {
@@ -536,27 +535,24 @@ fn write_read_stream(
                             package_format.ok_or_else(|| invalid("directory format missing"))?,
                             true,
                         )
-                        .map_err(|error| invalid(error))?,
+                        .map_err(invalid)?,
                     ))
                 } else {
                     Sink::Encoded {
                         header: Box::new(header),
-                        items: Box::new(ExportItems::new().map_err(|error| invalid(error))?),
+                        items: Box::new(ExportItems::new().map_err(invalid)?),
                         received: Counts::default(),
                         ordinal: 0,
                     }
                 });
             }
             "record" => {
-                let record: ReadRecord =
-                    serde_json::from_str(&frame.data).map_err(|error| invalid(error))?;
+                let record: ReadRecord = serde_json::from_str(&frame.data).map_err(invalid)?;
                 match sink
                     .as_mut()
                     .ok_or_else(|| invalid("the read omitted its header"))?
                 {
-                    Sink::Directory(bundle) => {
-                        bundle.push(record).map_err(|error| invalid(error))?
-                    }
+                    Sink::Directory(bundle) => bundle.push(record).map_err(invalid)?,
                     Sink::Encoded {
                         items,
                         received,
@@ -564,7 +560,7 @@ fn write_read_stream(
                         ..
                     } => {
                         if let Some(record) = record.record() {
-                            record.validate().map_err(|error| invalid(error))?;
+                            record.validate().map_err(invalid)?;
                             count_record(received, record)?;
                         }
                         items
@@ -574,7 +570,7 @@ fn write_read_stream(
                                 None,
                                 frame.data.as_bytes(),
                             )
-                            .map_err(|error| invalid(error))?;
+                            .map_err(invalid)?;
                         *ordinal = ordinal
                             .checked_add(1)
                             .ok_or_else(|| invalid("read transfer count overflow"))?;
@@ -582,26 +578,24 @@ fn write_read_stream(
                 }
             }
             "blob" => {
-                let chunk: ReadBlobChunk =
-                    serde_json::from_str(&frame.data).map_err(|error| invalid(error))?;
+                let chunk: ReadBlobChunk = serde_json::from_str(&frame.data).map_err(invalid)?;
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(chunk.base64)
-                    .map_err(|error| invalid(error))?;
+                    .map_err(invalid)?;
                 match sink
                     .as_mut()
                     .ok_or_else(|| invalid("blob preceded the read header"))?
                 {
                     Sink::Directory(bundle) => bundle
                         .blob_chunk(chunk.hash, chunk.offset, &bytes)
-                        .map_err(|error| invalid(error))?,
+                        .map_err(invalid)?,
                     Sink::Encoded { .. } => {
                         return Err(invalid("blob transfer requires directory delivery"));
                     }
                 }
             }
             "complete" => {
-                let footer: ReadFooter =
-                    serde_json::from_str(&frame.data).map_err(|error| invalid(error))?;
+                let footer: ReadFooter = serde_json::from_str(&frame.data).map_err(invalid)?;
                 if footer.coverage.iter().any(|coverage| coverage.omitted > 0) {
                     code = 5;
                 }
@@ -613,7 +607,7 @@ fn write_read_stream(
                     .ok_or_else(|| invalid("the read completed before its header"))?;
                 match finished_sink {
                     Sink::Directory(bundle) => {
-                        let summary = bundle.finish(footer).map_err(|error| invalid(error))?;
+                        let summary = bundle.finish(footer).map_err(invalid)?;
                         if json {
                             written(
                                 serde_json::json!({"written":summary.destination,"counts":summary.counts,"previous":summary.previous}),
@@ -806,10 +800,10 @@ fn encode(
         },
         output,
     )?;
-    while let Some(mut item) = items.next_item().map_err(|error| invalid(error))? {
+    while let Some(mut item) = items.next_item().map_err(invalid)? {
         let mut raw = Vec::new();
         item.reader.read_to_end(&mut raw)?;
-        let record: ReadRecord = serde_json::from_slice(&raw).map_err(|error| invalid(error))?;
+        let record: ReadRecord = serde_json::from_slice(&raw).map_err(invalid)?;
         for part in record.parts() {
             if let ReadPart::Item(item) = part {
                 encoder.push(item)?;

@@ -83,7 +83,7 @@ fn tables(group: &str) -> Vec<&'static str> {
         .sql
         .lines()
         .filter_map(|line| line.strip_prefix("CREATE TABLE "))
-        .map(|rest| rest.split(|c: char| c == ' ' || c == '(').next().unwrap())
+        .map(|rest| rest.split([' ', '(']).next().unwrap())
         .collect()
 }
 

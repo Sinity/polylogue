@@ -113,7 +113,7 @@ fn import_receipt_names_a_stored_original_only_for_a_file_imported_alone() {
     assert!(first.pass.errors.is_empty(), "{first:?}");
     assert_eq!(first.packages[0].original, None);
     let member = PathBuf::from(format!("{}!/conversations.json", path.display()));
-    assert_eq!(first.imported, [member.clone()]);
+    assert_eq!(first.imported, std::slice::from_ref(&member));
     assert_eq!(
         home.count(&format!(
             "SELECT count(*) AS n FROM inputs.container WHERE hash = x'{container}'"
