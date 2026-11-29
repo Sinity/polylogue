@@ -61,6 +61,9 @@ struct ImportRun {
     executed: BTreeSet<String>,
     /// Members handed on, refused ones included.
     members: usize,
+    /// Members kept as their bytes because they could not be read as the
+    /// archive they look like, with the reader's reason.
+    not_expanded: BTreeMap<PathBuf, String>,
 }
 
 /// Most members of one import committed in one group.
@@ -292,6 +295,7 @@ impl Engine {
             executed: BTreeSet::new(),
             original_stored: false,
             members: 0,
+            not_expanded: BTreeMap::new(),
         }
     }
 
@@ -324,6 +328,7 @@ impl Engine {
         // A damaged archive kept as its bytes is said so, with the reader's
         // reason: a person learns their download is broken.
         if let Some(reason) = &member.not_expanded {
+            run.not_expanded.insert(member.path.clone(), reason.clone());
             if let Some(classification) = report.members.last_mut() {
                 classification.class = "kept as a file, not expanded".into();
                 classification.reason = Some(reason.clone());
@@ -399,7 +404,39 @@ impl Engine {
             .chain(&report.already_stored[stored_before..])
             .any(|stored| *stored == run.path);
         run.executed.extend(executed);
+        // A damaged archive kept as its bytes keeps why as its chain's
+        // refusal: status counts it with the other inputs refused.
+        for member in &stored {
+            if let Some(reason) = run.not_expanded.remove(&member.path) {
+                self.record_not_expanded(member, reason)?;
+            }
+        }
         run.stored.extend(stored);
+        Ok(())
+    }
+
+    /// Records a kept archive's refusal on the chain its bytes are in.
+    fn record_not_expanded(
+        &mut self,
+        member: &StoredImport,
+        reason: String,
+    ) -> Result<(), EngineError> {
+        let mut step = polylogue_store::ParsePart::failed(
+            0..0,
+            polylogue_model::ChainFailure::refused(reason),
+        );
+        step.reset = false;
+        step.parse_version = member.origin.parse_version();
+        step.prepare();
+        let mut batch = crate::plan::batch(
+            crate::plan::input_key(member.stored.input.clone(), member.origin, true),
+            Change::Reparse {
+                chain: member.stored.chain,
+            },
+            member.stored.length,
+        );
+        batch.parse = vec![step];
+        self.writer.send(batch)?;
         Ok(())
     }
 
