@@ -216,6 +216,9 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
 
 #[test]
 fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
+    use polylogue_model::read::{
+        Card, Format, ItemKind, ReadBudget, ReadDelivery, ReadOptions, View,
+    };
     use serde_json::json;
     use std::fs::{File, FileTimes};
     use std::time::UNIX_EPOCH;
@@ -319,6 +322,39 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
     );
     let position = reader.change_position().unwrap();
     drop(reader);
+    let tree = crate::test_answers::read(
+        crate::test_daemon::read_call(polylogue_reading::ReadRequest {
+            start: Default::default(),
+            references: None,
+            target: format!("session:{codex_new}"),
+            options: ReadOptions {
+                view: View::Tree,
+                ..ReadOptions::default()
+            },
+            delivery: ReadDelivery::Page,
+            format: Format::Json,
+            budget: ReadBudget::Tokens(60),
+            alternates: Vec::new(),
+            cursor: None,
+        })
+        .answer(&runtime.daemon),
+    );
+    assert_eq!(
+        tree.snapshot.read_position.index_instance,
+        position.index_instance
+    );
+    assert!(!tree.snapshot.freshness.up_to_date());
+    assert!(tree.document.items.iter().any(|item| matches!(
+        &item.kind, ItemKind::Card { card } if matches!(
+            card.as_ref(),
+            Card::LinkNode { reference, lineage: None, .. } if reference == "session:codex:codex-old"
+        )
+    )));
+    let next_tree_page = tree
+        .document
+        .footer
+        .next
+        .expect("the fork is on the next page");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let reply = crate::test_daemon::call(
@@ -418,6 +454,26 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
         );
         std::thread::yield_now();
     }
+    // Filling the already recorded parent's transcript updates lineage without
+    // moving the fork's position in the tree.
+    let resumed = crate::test_answers::read(
+        crate::test_daemon::Call::from_request(&next_tree_page.request).answer(&runtime.daemon),
+    );
+    assert_eq!(
+        resumed.snapshot.read_position.index_instance,
+        position.index_instance
+    );
+    assert!(resumed.snapshot.read_position.index > tree.snapshot.read_position.index);
+    assert_eq!(resumed.document.footer.position, Some(1));
+    assert!(resumed.document.items.iter().any(|item| matches!(
+        &item.kind, ItemKind::Card { card } if matches!(
+            card.as_ref(),
+            Card::LinkNode { reference, lineage: Some(lineage), .. }
+                if reference == "session:codex:codex-new"
+                    && lineage.root.as_ref() == Some(&codex_old)
+                    && !lineage.root_pending
+        )
+    )));
     runtime.shutdown().unwrap();
     fault::clear();
 }
