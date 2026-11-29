@@ -16,6 +16,8 @@ fn row(rel: &str, origin: &str, era: &str, bytes: u64) -> Row {
         compression: inventory::compression_of(rel),
         modified_unix: 0,
         provider: None,
+        messages: None,
+        import_origin: None,
     }
 }
 
@@ -1069,6 +1071,16 @@ fn import_items_and_a_recorded_listing_make_a_population_without_a_lister() {
     .unwrap();
     let imports = inventory::read_import_list(&list).unwrap();
     assert_eq!(imports.len(), 2);
+    assert!(imports.iter().all(|(_, origin)| origin.is_none()));
+    fs::write(
+        temp.path().join("named.txt"),
+        format!("hook-spool={}\n", outside.display()),
+    )
+    .unwrap();
+    assert_eq!(
+        inventory::read_import_list(&temp.path().join("named.txt")).unwrap(),
+        [(outside.clone(), Some("hook-spool".to_owned()))]
+    );
     fs::write(temp.path().join("relative.txt"), "sessions\n").unwrap();
     assert!(inventory::read_import_list(&temp.path().join("relative.txt")).is_err());
     let rows = inventory::list(
@@ -1310,4 +1322,140 @@ fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
         }
         .summarized()
     );
+}
+
+#[test]
+fn files_take_their_session_s_message_count_and_the_draw_stratifies_by_length() {
+    assert_eq!(
+        inventory::native_session(
+            "home/.claude/projects/-w/0a1b2c3d-0000-0000-0000-000000000001.jsonl",
+            "claude-code"
+        ),
+        Some((
+            "claude-code".into(),
+            "0a1b2c3d-0000-0000-0000-000000000001".into()
+        ))
+    );
+    assert_eq!(
+        inventory::native_session(
+            "home/.claude/projects/-w/s/subagents/agent-a12.jsonl",
+            "claude-code"
+        ),
+        Some(("claude-code".into(), "agent-a12".into()))
+    );
+    assert_eq!(
+        inventory::native_session(
+            "home/.codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-019bafe9-1a57-7e80-bd46-45ce31157904.jsonl.zst",
+            "codex-compressed"
+        ),
+        Some((
+            "codex".into(),
+            "019bafe9-1a57-7e80-bd46-45ce31157904".into()
+        ))
+    );
+    assert_eq!(
+        inventory::native_session("home/.codex/sessions/x.jsonl", "codex"),
+        None
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let tsv = dir.path().join("counts.tsv");
+    fs::write(
+        &tsv,
+        "claude-code\ts1\t40\nclaude-code\ts1~side-x\t2\ncodex\tlong\t20000\n",
+    )
+    .unwrap();
+    let counts = inventory::read_message_counts(&tsv).unwrap();
+    assert_eq!(counts[&("claude-code".to_owned(), "s1".to_owned())], 42);
+    fs::write(&tsv, "claude-code\ts1\n").unwrap();
+    assert!(inventory::read_message_counts(&tsv).is_err());
+
+    let mut rows = vec![
+        row(
+            "home/.claude/projects/-w/s1.jsonl",
+            "claude-code",
+            "2026H1",
+            1_000_000,
+        ),
+        row(
+            "home/.claude/projects/-w/s1/subagents/agent-a.jsonl",
+            "claude-code",
+            "2026H1",
+            10_000,
+        ),
+        row(
+            "home/.codex/sessions/rollout-2026-01-02T00-00-00-019bafe9-1a57-7e80-bd46-45ce31157904.jsonl",
+            "codex",
+            "2026H1",
+            50_000_000,
+        ),
+        row(
+            "home/.codex/sessions/rollout-2026-01-03T00-00-00-019bafe9-1a57-7e80-bd46-45ce31157905.jsonl",
+            "codex",
+            "2026H1",
+            2_000_000,
+        ),
+    ];
+    let counts: BTreeMap<(String, String), u64> = [
+        (("claude-code".to_owned(), "s1".to_owned()), 40),
+        (("claude-code".to_owned(), "agent-a".to_owned()), 5),
+        (
+            (
+                "codex".to_owned(),
+                "019bafe9-1a57-7e80-bd46-45ce31157904".to_owned(),
+            ),
+            20_000,
+        ),
+        (
+            (
+                "codex".to_owned(),
+                "019bafe9-1a57-7e80-bd46-45ce31157905".to_owned(),
+            ),
+            300,
+        ),
+    ]
+    .into();
+    inventory::apply_message_counts(&mut rows, &counts);
+    let groups = inventory::groups(&rows);
+    let by_key: BTreeMap<&str, &inventory::Group> =
+        groups.iter().map(|g| (g.key.as_str(), g)).collect();
+    assert_eq!(by_key["home/.claude/projects/-w/s1"].messages, Some(45));
+    assert_eq!(
+        by_key["home/.claude/projects/-w/s1"].stratum(),
+        "claude-code@11-100@2026"
+    );
+    let long = groups.iter().find(|g| g.messages == Some(20_000)).unwrap();
+    assert_eq!(long.stratum(), "codex@over-10000@2026");
+    // The longest session is the tail, though under 64 MiB.
+    let drawn = sample::draw(&rows, 1_000_000_000, 1, &BTreeSet::new());
+    assert!(drawn.chosen.contains(&(Part::Tail, long.key.clone())));
+    assert!(
+        drawn
+            .chosen
+            .iter()
+            .filter(|(p, _)| *p == Part::Body)
+            .count()
+            >= 2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_shipped_binary_s_discovery_lists_a_population_and_marks_databases() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, root, _) = population();
+    let db = root.join("home/.hermes/state.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, b"SQLite format 3\0").unwrap();
+    let session = root.join("home/.claude/projects/-w/s1.jsonl");
+    let shell = env::var("SHELL").unwrap();
+    let binary = temp.path().join("polylogue");
+    fs::write(&binary, format!(
+        "#!{shell}\n[ \"$1 $2\" = \"dev discover\" ] || exit 2\necho '{{\"path\":\"{}\",\"origin\":\"hermes\",\"bytes\":16,\"kind\":\"tool_database\"}}'\necho '{{\"path\":\"{}\",\"origin\":\"claude-code\",\"bytes\":1,\"kind\":\"file\"}}'\n",
+        db.display(), session.display()
+    )).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let rows = inventory::list(&root, &inventory::Lister::Discover(binary), &[]).unwrap();
+    let by_rel: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.rel.as_str(), r)).collect();
+    assert!(by_rel["home/.hermes/state.db"].database);
+    assert!(!by_rel["home/.claude/projects/-w/s1.jsonl"].database);
 }

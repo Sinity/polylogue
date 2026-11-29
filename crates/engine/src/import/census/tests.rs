@@ -75,7 +75,7 @@ fn a_census_counts_copies_across_cumulative_exports_and_a_long_session_in_its_ba
     .unwrap();
     let census = census(
         std::slice::from_ref(&home.home),
-        &[first.clone(), second.clone()],
+        &[first.clone().into(), second.clone().into()],
         &base,
         2,
     )
@@ -304,4 +304,29 @@ fn a_compressed_rollout_counts_as_its_plain_rollout() {
     assert_eq!(compressed.rows.messages, plain.rows.messages);
     assert_eq!(compressed.rows.events, plain.rows.events);
     assert_eq!(compressed.sessions.count, plain.sessions.count);
+}
+
+#[test]
+fn an_import_item_can_be_read_as_a_named_origin() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let transcript = home.dir.path().join("kept-outside.jsonl");
+    let lines: String = (0..3)
+        .map(|n| polylogue_testkit::claude_user(&format!("outside-{n}"), "outside", "named origin"))
+        .collect();
+    std::fs::write(&transcript, lines).unwrap();
+    let plain = census(&[], &[transcript.clone().into()], &config(&home), 1).unwrap();
+    assert!(
+        plain
+            .origins
+            .get("claude-code")
+            .is_none_or(|o| o.rows.messages == 0)
+    );
+    assert_eq!(plain.refused.len(), 1, "{:?}", plain.refused);
+    let named = ImportItem {
+        path: transcript,
+        origin: Some("claude-code".into()),
+    };
+    let census = census(&[], &[named], &config(&home), 1).unwrap();
+    assert!(census.refused.is_empty(), "{:?}", census.refused);
+    assert_eq!(census.origins["claude-code"].rows.messages, 3);
 }
