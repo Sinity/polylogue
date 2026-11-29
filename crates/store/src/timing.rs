@@ -14,6 +14,9 @@ polylogue_model::stored_names! {
     pub enum Stage {
         /// Reading input bytes from files or stored blobs (pool threads).
         Read => "read",
+        /// Reading archive chain and blob locations, included in read or writer time
+        /// when those paths look them up.
+        BlobCatalog => "blob_catalog",
         /// Reading and comparing tool-database rows.
         Database => "database",
         /// Hashing and compressing bytes and packing rows for the writer (pool).
@@ -47,7 +50,12 @@ impl Stage {
     pub fn parallel(self) -> bool {
         matches!(
             self,
-            Stage::Read | Stage::Store | Stage::Parse | Stage::Database | Stage::SearchIndex
+            Stage::Read
+                | Stage::BlobCatalog
+                | Stage::Store
+                | Stage::Parse
+                | Stage::Database
+                | Stage::SearchIndex
         )
     }
 

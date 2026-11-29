@@ -136,6 +136,40 @@ fn independent_sequential_and_range_readers_preserve_shared_slices_and_short_rea
 }
 
 #[test]
+fn a_chain_captured_on_a_read_snapshot_detects_later_extent_changes() {
+    let w = Fixture::new(6);
+    w.add(0, 3, 0, b"abc");
+    w.add(3, 3, 0, b"def");
+    let before = w.load(6);
+    let snapshot = Connection::open_in_memory().unwrap();
+    snapshot
+        .execute(
+            "ATTACH DATABASE ?1 AS a",
+            [w.source().path.to_str().unwrap()],
+        )
+        .unwrap();
+    crate::source::views(&snapshot).unwrap();
+    snapshot.execute_batch("BEGIN").unwrap();
+    snapshot
+        .query_row("SELECT count(*) FROM source_extent", [], |r| {
+            r.get::<_, u64>(0)
+        })
+        .unwrap();
+    w.conn
+        .execute("DELETE FROM extent WHERE offset=3", [])
+        .unwrap();
+
+    let captured =
+        StoredChain::load_on(&snapshot, "source_", &w.source(), "input", 1, 0..6).unwrap();
+    assert_eq!(captured.extent_fingerprint(), before.extent_fingerprint());
+    drop(snapshot);
+    assert!(matches!(
+        captured.read_range(&w.store, 0, 6),
+        Err(StoreError::Internal(message)) if message == "stored extents changed since the chain was loaded"
+    ));
+}
+
+#[test]
 fn many_segment_blobs_stay_compressed_and_clones_share_one_extent_view() {
     let w = Fixture::new(512 * 16384);
     let bytes: Vec<_> = (0u64..512)
@@ -275,6 +309,25 @@ fn large_segment_blobs_refuse_changed_catalog_size_before_exposing_ranges() {
 }
 
 #[test]
+fn a_selected_blob_descriptor_must_name_the_extent_hash() {
+    let w = Fixture::new(6);
+    let selected = w.add(0, 3, 0, b"abc");
+    let other = w.add(3, 3, 0, b"def");
+    w.conn
+        .execute(
+            "UPDATE blob SET storage=(SELECT storage FROM blob WHERE hash=?1) WHERE hash=?2",
+            params![other.0.as_slice(), selected.0.as_slice()],
+        )
+        .unwrap();
+    let chain = w.load(6);
+    assert_eq!(chain.read_range(&w.store, 3, 6).unwrap(), b"def");
+    assert!(matches!(
+        chain.read_range(&w.store, 0, 3),
+        Err(StoreError::BlobCorrupt(hash)) if hash == selected
+    ));
+}
+
+#[test]
 fn single_file_blob_is_some_only_for_a_complete_single_blob() {
     let w = Fixture::new(64 << 10);
     let bytes = vec![b'x'; 64 << 10];
@@ -400,6 +453,9 @@ fn chain_read_creates_no_database() {
     reader.read_to_end(&mut last).unwrap();
     assert_eq!(last.len(), 1);
     assert!(chain.extents.as_ref().unwrap().connection().is_none());
+    // Each of the 32,768 selections has the descriptor already. The
+    // standalone hash reader did no extra catalog queries.
+    assert!(!w.store.catalog_open());
 }
 
 /// The result of a truncating checkpoint on the fixture's archive: whether a

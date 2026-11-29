@@ -33,24 +33,32 @@ pub(super) struct ExtentList {
 pub(super) struct Extent {
     pub offset: u64,
     pub length: u64,
-    pub hash: BlobHash,
+    pub hash: hashed_blobs::Hash,
     pub blob_offset: u64,
     pub size: u64,
+    pub storage: hashed_blobs::Extent,
 }
 
 macro_rules! select_extents {
     (at $prefix:literal) => {
-        select_extents!($prefix, "e.offset<=?3 ORDER BY e.offset DESC LIMIT 1")
+        select_extents!(
+            $prefix,
+            "e.offset<=?3 ORDER BY e.offset DESC LIMIT 1",
+            "b.storage"
+        )
     };
     (range $prefix:literal) => {
         select_extents!(
             $prefix,
-            "e.offset<?3 AND e.offset+e.length>?4 ORDER BY e.offset"
+            "e.offset<?3 AND e.offset+e.length>?4 ORDER BY e.offset",
+            "NULL AS storage"
         )
     };
-    ($prefix:literal, $condition:literal) => {
+    ($prefix:literal, $condition:literal, $storage:literal) => {
         concat!(
-            "SELECT e.offset,e.length,e.blob,e.blob_offset,b.size FROM ",
+            "SELECT e.offset,e.length,e.blob,e.blob_offset,b.size,",
+            $storage,
+            " FROM ",
             $prefix,
             "extent e JOIN ",
             $prefix,
@@ -68,6 +76,7 @@ row! {
         blob: [u8; 32],
         blob_offset: u64,
         size: u64,
+        storage: Option<Vec<u8>>,
     }
     statements {
         const AT = select_extents!(at "");
@@ -88,21 +97,21 @@ impl ExtentList {
         *self.loaded.as_bytes()
     }
 
-    /// Checks the extents covering `start..length` once: bounds within their
+    /// Checks the extents covering the range once: bounds within their
     /// blobs and no overlaps, so a read never selects a different source by
-    /// its position. The handle is closed again before this returns.
+    /// its position. The loaded view retains neither the caller's handle
+    /// nor its snapshot.
     pub fn capture(
+        conn: &Connection,
+        prefix: &str,
         source: &ChainSource,
         input: &str,
         chain: i64,
-        start: u64,
-        length: u64,
+        range: Range<u64>,
     ) -> Result<(Self, Option<BlobHash>)> {
-        let conn = open(source)?;
-        conn.execute_batch("BEGIN")?;
-        let checked = check(&conn, source.table_prefix, input, chain, start, length)?;
-        conn.execute_batch("COMMIT")?;
-        drop(conn);
+        let _timing = crate::timing::start_stage(crate::timing::Stage::BlobCatalog);
+        let Range { start, end: length } = range;
+        let checked = check(conn, prefix, input, chain, start, length)?;
         Ok((
             Self {
                 conn: Mutex::new(None),
@@ -133,6 +142,7 @@ impl ExtentList {
 
     /// The extent holding byte `at`.
     pub fn select(&self, at: u64) -> Result<Extent> {
+        let _timing = crate::timing::start_stage(crate::timing::Stage::BlobCatalog);
         let mut conn = self
             .conn
             .lock()
@@ -157,9 +167,12 @@ impl ExtentList {
         let extent = Extent {
             offset: row.offset,
             length: row.length,
-            hash: BlobHash(row.blob),
+            hash: hashed_blobs::Hash(row.blob),
             blob_offset: row.blob_offset,
             size: row.size,
+            storage: hashed_blobs::Extent::decode(
+                &row.storage.or_stored("missing blob storage descriptor")?,
+            )?,
         };
         if extent
             .offset
@@ -195,7 +208,7 @@ impl ExtentList {
 
 /// A read-only handle on the extents' database, under the reading request's
 /// limit when there is one.
-fn open(source: &ChainSource) -> Result<Connection> {
+pub(super) fn open(source: &ChainSource) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         &source.path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -239,6 +252,7 @@ fn check(
              blob,
              blob_offset,
              size,
+             storage: _,
          }| {
             if len == 0
                 || offset.checked_add(len).is_none()

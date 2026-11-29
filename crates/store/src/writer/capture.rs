@@ -291,7 +291,14 @@ impl WriterSender {
             // no agreement is the lower bound that is always true.
             let agreement = recorded.agreement(latest, |chain, from| {
                 let length = lengths.get(&chain).copied().unwrap_or(0);
-                let stored = crate::blobs::StoredChain::load(&source, &b.input.id, chain, length)?;
+                let stored = crate::blobs::StoredChain::load_on(
+                    conn,
+                    "source_",
+                    &source,
+                    &b.input.id,
+                    chain,
+                    0..length,
+                )?;
                 let found = crate::archive::writer::agreement::first_difference(
                     new_bytes()?,
                     stored.reader(Arc::clone(store)),

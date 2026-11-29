@@ -1,6 +1,6 @@
 //! Product hash lookup over immutable extents in the shared segment container.
-use crate::ConnExt as _;
 use crate::ResultExt as _;
+use crate::row::Rows as _;
 use crate::{Result, StoreError};
 use polylogue_model::BlobHash;
 use rusqlite::{Connection, OpenFlags};
@@ -53,11 +53,17 @@ impl Blobs {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn catalog_open(&self) -> bool {
+        self.connection.lock().unwrap().is_some()
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
 
     pub fn extent(&self, hash: &hashed_blobs::Hash) -> Result<hashed_blobs::Extent> {
+        let _timing = crate::timing::start_stage(crate::timing::Stage::BlobCatalog);
         let mut slot = self
             .connection
             .lock()
@@ -68,13 +74,7 @@ impl Blobs {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?);
         }
-        let bytes: Option<Vec<u8>> = slot.as_ref().expect("opened catalog").scalar_optional(
-            "SELECT storage FROM blob WHERE hash=?1",
-            [hash.0.as_slice()],
-        )?;
-        bytes
-            .map(|bytes| hashed_blobs::Extent::decode(&bytes).map_err(StoreError::from))
-            .transpose()?
+        load_extent(slot.as_ref().expect("opened catalog"), "", hash)?
             .ok_or_else(|| StoreError::NotFound(format!("blob {}", BlobHash(hash.0))))
     }
 
@@ -115,8 +115,20 @@ impl Blobs {
         expected: u64,
         check: impl FnMut() -> hashed_blobs::Result<()> + Send + 'static,
     ) -> Result<super::BlobReader> {
-        let extent = self.extent(hash)?;
-        if extent.kind != hashed_blobs::Kind::Plain || extent.decoded_len != expected {
+        self.read_plain_extent(self.extent(hash)?, hash, expected, check)
+    }
+
+    pub(super) fn read_plain_extent(
+        &self,
+        extent: hashed_blobs::Extent,
+        hash: &hashed_blobs::Hash,
+        expected: u64,
+        check: impl FnMut() -> hashed_blobs::Result<()> + Send + 'static,
+    ) -> Result<super::BlobReader> {
+        if &extent.hash != hash
+            || extent.kind != hashed_blobs::Kind::Plain
+            || extent.decoded_len != expected
+        {
             return Err(StoreError::BlobCorrupt(BlobHash(hash.0)));
         }
         Ok(
@@ -158,10 +170,12 @@ pub(crate) fn load_extent(
     table_prefix: &str,
     hash: &hashed_blobs::Hash,
 ) -> Result<Option<hashed_blobs::Extent>> {
-    let bytes: Option<Vec<u8>> = conn.scalar_optional(
-        &format!("SELECT storage FROM {table_prefix}blob WHERE hash=?1"),
-        [hash.0.as_slice()],
-    )?;
+    let sql = match table_prefix {
+        "" => "SELECT storage FROM blob WHERE hash=?1",
+        "source_" => "SELECT storage FROM source_blob WHERE hash=?1",
+        _ => return Err(StoreError::internal("invalid blob catalog prefix")),
+    };
+    let bytes: Option<Vec<u8>> = conn.value(sql, [hash.0.as_slice()])?;
     bytes
         .map(|bytes| hashed_blobs::Extent::decode(&bytes).map_err(StoreError::from))
         .transpose()
