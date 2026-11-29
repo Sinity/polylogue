@@ -294,7 +294,7 @@ impl Archive {
 
     fn open_configured(
         archive: Self,
-        install_for_catch_up: bool,
+        serving: bool,
         mut step: impl FnMut(&'static str),
     ) -> Result<(Self, ArchiveLock)> {
         step("locking the archive");
@@ -304,12 +304,19 @@ impl Archive {
         metadata::create(&archive)?;
         fs::create_dir_all(archive.blobs_dir())?;
         step("opening the archive register");
-        let source = open_write(&archive.archive_db(), cache::SETUP)?;
+        let source = if serving {
+            let source = open_runtime_writer(&archive.archive_db(), cache::SETUP)?;
+            // Schema setup commits outside the runtime's synced write path.
+            source.pragma_update(None, "synchronous", "full")?;
+            source
+        } else {
+            open_write(&archive.archive_db(), cache::SETUP)?
+        };
         step("checking the archive register schema");
         let schema_lock = crate::write_lock::hold(&source)?;
         schema::ensure_archive(&source)?;
         drop(schema_lock);
-        archive.finish_open(install_for_catch_up, &mut step)?;
+        archive.finish_open(serving, &mut step)?;
         step("closing the archive setup connection");
         drop(source);
         Ok((archive, lock))
@@ -564,8 +571,8 @@ pub(crate) fn writer_settings(conn: &Connection, cache_mib: i64) -> Result<()> {
 }
 
 /// Pipeline writers checkpoint between turns. Closing them must not start a
-/// potentially large WAL copy during shutdown; committed frames remain readable.
-/// Setup connections keep their usual checkpoint-on-close behavior.
+/// potentially large WAL copy. Committed frames remain readable.
+/// Offline setup connections keep the usual checkpoint-on-close behavior.
 pub(crate) fn open_runtime_writer(path: &Path, cache_mib: i64) -> Result<Connection> {
     let conn = open_write(path, cache_mib)?;
     conn.set_db_config(
