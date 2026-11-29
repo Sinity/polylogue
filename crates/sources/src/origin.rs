@@ -1,6 +1,7 @@
 //! The origin table: one declaration per origin, naming where its files
 //! live, how a file is recognized and which parser reads it.
 
+use crate::locations::{SideFile, SideKind};
 use crate::parse::Parse;
 use polylogue_model::{QuotaLimit, Route};
 use std::path::{Path, PathBuf};
@@ -446,7 +447,13 @@ pub struct OriginSpec {
     /// The origin whose parser reads this origin's files once decoded, when
     /// they are its files compressed (a `.zst` Codex rollout).
     pub compressed_form_of: Option<&'static str>,
+    /// What this origin's files are when they are side files (stored, not
+    /// read as sessions), from the path they were found at.
+    pub side_file: Option<SideFileOf>,
 }
+
+/// The side file at a path, or `None` when the file there is not one.
+pub type SideFileOf = fn(&Path) -> Option<crate::locations::SideFile>;
 
 /// Fetches an origin's files into its spool before the loop reads it.
 pub struct Collector {
@@ -619,6 +626,7 @@ const LIVE: OriginSpec = OriginSpec {
     import: Import::LAYOUT,
     local_references: None,
     compressed_form_of: None,
+    side_file: None,
 };
 
 /// The fields most imported origins share: an export the operator brings
@@ -657,6 +665,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         locations: crate::claude_code::side::SIDE_LOCATIONS,
         recognize: crate::claude_code::side::recognize_side,
         open: crate::claude_code::side::open_side,
+        side_file: Some(crate::locations::claude_code_side_file),
         ..LIVE
     },
     OriginSpec {
@@ -670,6 +679,12 @@ pub static ORIGINS: &[OriginSpec] = &[
         locations: crate::claude_code::side::HISTORY_LOCATIONS,
         recognize: crate::claude_code::side::recognize_history,
         open: crate::claude_code::side::open_history,
+        side_file: Some(|_| {
+            Some(SideFile::unlinked(
+                crate::claude_code::ORIGIN,
+                SideKind::PromptHistory,
+            ))
+        }),
         ..LIVE
     },
     OriginSpec {
@@ -837,6 +852,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         name: TOOL_CONTEXT,
         support: Support::NoParser,
         recognize: recognizes_all,
+        side_file: Some(crate::locations::tool_side_file),
         ..LIVE
     },
     OriginSpec {
@@ -845,6 +861,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         support: Support::NoParser,
         capture: Capture::RowDump { is_input: |_| true },
         recognize: recognizes_all,
+        side_file: Some(crate::locations::tool_side_file),
         ..LIVE
     },
     OriginSpec {
@@ -852,6 +869,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         name: "codex-local-file",
         support: Support::Kept,
         recognize: recognizes_all,
+        side_file: Some(|_| Some(SideFile::unlinked("codex", SideKind::LocalFile))),
         ..LIVE
     },
     OriginSpec {
@@ -861,6 +879,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         support: Support::Kept,
         input_identity: InputIdentity::ProviderId(crate::codex::ROLLOUT_ID),
         recognize: recognizes_all,
+        side_file: Some(crate::locations::tool_side_file),
         ..LIVE
     },
     OriginSpec {
@@ -897,6 +916,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         name: "export-file",
         support: Support::Kept,
         route: Route::Copy,
+        side_file: Some(|_| Some(SideFile::unlinked("export-file", SideKind::ExportAsset))),
         ..IMPORTED
     },
     OriginSpec {
