@@ -63,7 +63,7 @@ pub(crate) fn render(status: &Answer, problems: &[String], view: &View<'_>) -> S
             if building {
                 Vec::new()
             } else {
-                reading(status, view)
+                reading(status)
             },
         ),
         ("INDEX", index(status, view)),
@@ -323,12 +323,11 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
 }
 
 /// The chain states other than `done`, in the order the view lists them.
-const PARSE_STATES: [ChainStatusName; 6] = [
+const PARSE_STATES: [ChainStatusName; 5] = [
     ChainStatusName::Parsing,
     ChainStatusName::Waiting,
     ChainStatusName::Refused,
     ChainStatusName::Failed,
-    ChainStatusName::NoParser,
     ChainStatusName::Repeated,
 ];
 
@@ -339,50 +338,72 @@ fn parse_state_words(state: ChainStatusName) -> &'static str {
         ChainStatusName::Waiting => "waiting to grow",
         ChainStatusName::Refused => "refused",
         ChainStatusName::Failed => "failed",
-        ChainStatusName::NoParser => "without a parser",
+        ChainStatusName::NoParser => "stored without a parser",
         ChainStatusName::Repeated => "repeated",
         ChainStatusName::Done => "read",
     }
 }
 
-fn reading(status: &Answer, view: &View<'_>) -> Vec<String> {
+fn reading(status: &Answer) -> Vec<String> {
     let Some(store) = &status.store else {
         return Vec::new();
     };
     let mut lines = Vec::new();
-    let total: u64 = store.parse_states.values().sum();
-    if total > 0 {
-        let done = store.parse_states.get("done").copied().unwrap_or(0);
+    let local = &status.freshness.local;
+    let parsed = store.parse_states.get("done").copied().unwrap_or(0);
+    if parsed > 0 {
         lines.push(format!(
-            "{}  {}   {} of {} files read",
-            view.bar(done, total),
-            percent(done, total),
-            count(done),
-            count(total)
+            "{} saved file {} parsed",
+            count(parsed),
+            if parsed == 1 { "copy" } else { "copies" },
         ));
-        let mut others: Vec<String> = PARSE_STATES
-            .iter()
-            .filter_map(|state| {
-                store
-                    .parse_states
-                    .get(state.as_str())
-                    .map(|n| format!("{} {}", count(*n), parse_state_words(*state)))
-            })
-            .collect();
-        others.extend(
+    }
+    let mut others: Vec<String> = PARSE_STATES
+        .iter()
+        .filter_map(|state| {
             store
                 .parse_states
-                .iter()
-                .filter(|(state, _)| {
-                    *state != "done" && !PARSE_STATES.iter().any(|known| known.as_str() == *state)
-                })
-                .map(|(state, n)| format!("{} {}", count(*n), clean(state))),
-        );
-        if !others.is_empty() {
-            lines.push(others.join(" · "));
-        }
+                .get(state.as_str())
+                .filter(|n| **n > 0)
+                .map(|n| format!("{} {}", count(*n), parse_state_words(*state)))
+        })
+        .collect();
+    others.extend(
+        store
+            .parse_states
+            .iter()
+            .filter(|(state, n)| {
+                **n > 0
+                    && *state != "done"
+                    && *state != "no_parser"
+                    && !PARSE_STATES.iter().any(|known| known.as_str() == *state)
+            })
+            .map(|(state, n)| format!("{} {}", count(*n), clean(state))),
+    );
+    if !others.is_empty() {
+        lines.push(others.join(" · "));
     }
-    let local = &status.freshness.local;
+    let unparsed = store.parse_states.get("no_parser").copied().unwrap_or(0);
+    match (local.kept_chains, local.raw_only_chains) {
+        (Some(kept), Some(raw)) if kept.saturating_add(raw) == unparsed => {
+            let mut stored = Vec::new();
+            if kept > 0 {
+                stored.push(format!("{} kept as supporting data", count(kept)));
+            }
+            if raw > 0 {
+                stored.push(format!("{} stored as bytes only", count(raw)));
+            }
+            if !stored.is_empty() {
+                lines.push(stored.join(" · "));
+            }
+        }
+        _ if unparsed > 0 => lines.push(format!(
+            "{} {}",
+            count(unparsed),
+            parse_state_words(ChainStatusName::NoParser)
+        )),
+        _ => {}
+    }
     let mut words = Vec::new();
     for (name, dimension) in [
         ("parsing", &local.parsing),
@@ -599,7 +620,7 @@ fn index(status: &Answer, view: &View<'_>) -> Vec<String> {
     } else if !progress.to_come.is_empty() {
         let n = progress.to_come.len();
         lines.push(format!(
-            "whole build: time left known once the last step runs ({n} {} to come)",
+            "whole build: no estimate yet ({n} {} to come)",
             if n == 1 { "step" } else { "steps" },
         ));
     }
