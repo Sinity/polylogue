@@ -70,7 +70,7 @@ pub fn kind(product: &Product) -> &'static str {
     }
 }
 
-/// Source copies remain separate readings of one natural record. This keeps
+/// Source copies remain separate parses of one natural record. This keeps
 /// every source rank and provider attribute when another copy arrives.
 pub fn key(product: &Product) -> Result<String> {
     let natural = match product {
@@ -96,7 +96,7 @@ pub fn key(product: &Product) -> Result<String> {
         Product::PrefixMember { facts, .. } => json!([facts]),
         Product::Background { facts, .. } => json!([facts.session, facts.task_id]),
         Product::Repository { facts, .. } => json!([facts.path]),
-        Product::ParseProgress { reading, .. } => json!([reading.start]),
+        Product::ParseProgress { parse, .. } => json!([parse.start]),
         Product::Request(request) => json!([request.request.id]),
         Product::RestoredRequest { prepared } => json!([prepared.request.id]),
         Product::RestoredAnnotation { fact, import } => match import {
@@ -108,19 +108,19 @@ pub fn key(product: &Product) -> Result<String> {
         Product::QueryRunOutcome { outcome } => json!([outcome.run]),
         Product::Coverage(coverage) => json!([coverage.machine]),
     };
-    let source = product.reading().map(|reading| match &reading.delivery {
+    let source = product.parse().map(|parse| match &parse.delivery {
         Some(delivery) => json!([
-            reading.input.id,
-            reading.chain,
+            parse.input.id,
+            parse.chain,
             [
                 "export_delivery",
                 delivery.version,
                 delivery.ordinal,
                 delivery.prefix_hash,
-                reading.source_length
+                parse.source_length
             ]
         ]),
-        None => json!([reading.input.id, reading.chain]),
+        None => json!([parse.input.id, parse.chain]),
     });
     Ok(
         blake3::hash(&serde_json::to_vec(&(kind(product), source, natural))?)
@@ -269,13 +269,13 @@ pub fn payload(product: &Product) -> Result<Value> {
         Product::Coverage(_) => json!({}),
         Product::Input { rows, .. } => json!({"input": rows.input}),
         Product::Blob(material) => json!({"blob": material.hash}),
-        Product::ParseProgress { reading, counts } => json!({
-            "input": reading.input.id, "counts": counts,
+        Product::ParseProgress { parse, counts } => json!({
+            "input": parse.input.id, "counts": counts,
         }),
     };
     payload["record_key"] = key(product)?.into();
-    if let Some(reading) = product.reading() {
-        payload["source"] = serde_json::to_value(reading)?;
+    if let Some(parse) = product.parse() {
+        payload["source"] = serde_json::to_value(parse)?;
         payload["interpretation"] =
             serde_json::to_value(SourceRecord::of(product)?.expect("source fact identity"))?;
     } else {
@@ -320,34 +320,34 @@ pub fn decode(event_kind: &sinex_model::KindRef, payload: Value) -> Result<Produ
     }
     let event_type = event_kind.name.as_str();
     if source_kind(event_type) {
-        let reading: ParseSource = serde_json::from_value(payload["source"].clone())?;
+        let parse: ParseSource = serde_json::from_value(payload["source"].clone())?;
         let record: SourceRecord = serde_json::from_value(payload["interpretation"].clone())?;
-        if reading.chain < 1
-            || reading.input.id.is_empty()
-            || reading.input.format.is_empty()
-            || reading.parse_version.is_empty()
-            || reading.start > reading.parsed_upto
-            || reading
+        if parse.chain < 1
+            || parse.input.id.is_empty()
+            || parse.input.format.is_empty()
+            || parse.parse_version.is_empty()
+            || parse.start > parse.parsed_upto
+            || parse
                 .source_length
-                .is_some_and(|length| reading.parsed_upto > length)
+                .is_some_and(|length| parse.parsed_upto > length)
             || record.family != event_type.trim_start_matches("polylogue.")
             || record.reference.is_empty()
             || record.start > record.end
-            || record.end > reading.parsed_upto
+            || record.end > parse.parsed_upto
         {
             return Err(Error::invalid(
                 "parsed event differs from its original source",
             ));
         }
-        if let Some(delivery) = &reading.delivery {
+        if let Some(delivery) = &parse.delivery {
             delivery
                 .validate()
                 .map_err(|error| Error::invalid(error.to_string()))?;
-            if reading.source_length.is_none() {
-                return Err(Error::invalid("export reading has no actual source length"));
+            if parse.source_length.is_none() {
+                return Err(Error::invalid("export parse has no actual source length"));
             }
         }
-        return Ok(Product::Interpreted { reading, record });
+        return Ok(Product::Interpreted { parse, record });
     }
     let product: Product =
         serde_json::from_value(payload.get("record").cloned().ok_or_else(|| {
@@ -528,10 +528,7 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
                     .expect("source contribution schema");
                 let fields = schema["properties"].as_object_mut().expect("domain fields");
                 fields.insert("record_key".into(), json!({"type":"string","minLength":1}));
-                fields.insert(
-                    "source".into(),
-                    interpreted["properties"]["reading"].clone(),
-                );
+                fields.insert("source".into(), interpreted["properties"]["parse"].clone());
                 fields.insert(
                     "interpretation".into(),
                     interpreted["properties"]["record"].clone(),
@@ -658,7 +655,7 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
                             "fragment" => 7,
                             "query_run" => 13,
                             "tool_call" | "prefix_copy" | "prefix_member" => 5,
-                            "query" => 4,
+                            "query" => 5,
                             "query_run_outcome" => 2,
                             "coverage" => 4,
                             "restored_history" => 1,

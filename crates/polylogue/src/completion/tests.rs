@@ -180,7 +180,7 @@ fn saved_and_kept_names_are_runnable_source_suggestions_at_the_first_word() {
             query_language::ast::Source::Result { reference, part: ResultPart::Rows, .. }
                 if reference == "result:kept-id")
         })
-        .expect("the kept result suggests its runnable stored result source");
+        .expect("the saved result suggests its runnable stored result source");
     let formatted = query_language::format::format_query(&query, &catalog).unwrap();
     assert_eq!(
         query_language::parse::parse(&formatted, &catalog)

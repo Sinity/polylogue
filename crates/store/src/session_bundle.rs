@@ -210,7 +210,7 @@ impl Reader<'_> {
             events.push((event, input, chain));
             Ok(ControlFlow::Continue(()))
         })?;
-        // What a reading left in the stored bytes is shown from them.
+        // What a parse left in the stored bytes is shown from them.
         Ok(events
             .into_iter()
             .map(|(mut event, input, chain)| {

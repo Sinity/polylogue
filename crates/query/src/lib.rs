@@ -56,7 +56,7 @@ pub enum QueryError {
     #[error("{message}")]
     Invalid { message: String, position: usize },
     /// A stored execution was bound to declarations that have since changed
-    /// meaning; the question must be run again.
+    /// meaning; the query must be run again.
     #[error("{reason}")]
     StaleCursor { reason: String },
     /// Valid, but the part it needs is not built yet.

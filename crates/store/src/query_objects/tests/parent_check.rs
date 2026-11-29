@@ -7,7 +7,7 @@ fn a_parent_cancelled_after_queueing_cannot_store_the_question_or_begin() {
     let archive = WriterArchive::new();
     let sender = archive.writer.sender();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let object = question("sessions where title:guarded");
+    let object = sample_object("sessions where title:guarded");
     let cancellation = crate::cancellation::Cancellation::default();
     let parent = ParentLifetime::capture(None, cancellation.clone());
     let pause = sender
@@ -29,7 +29,7 @@ fn a_parent_cancelled_after_queueing_cannot_store_the_question_or_begin() {
             .unwrap()
             .is_none()
     );
-    // Store the question independently, then exercise the closed Begin alternate.
+    // Store the query independently, then exercise the closed Begin alternate.
     sender.archive().query_object(object.clone(), None).unwrap();
     let expected = run(
         &object,
@@ -61,7 +61,7 @@ fn checked_begin_finishes_after_parent_cancellation() {
     let archive = WriterArchive::new();
     let sender = archive.writer.sender();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let object = question("sessions where title:owned");
+    let object = sample_object("sessions where title:owned");
     sender.archive().query_object(object.clone(), None).unwrap();
     let expected = run(
         &object,
@@ -99,7 +99,7 @@ fn checked_begin_finishes_after_parent_cancellation() {
 #[test]
 fn a_preexpired_parent_cannot_even_replay_an_existing_question() {
     let archive = WriterArchive::new();
-    let object = question("sessions");
+    let object = sample_object("sessions");
     archive
         .writer
         .archive()

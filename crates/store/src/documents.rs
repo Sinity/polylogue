@@ -33,7 +33,7 @@ row! {
 }
 
 row! {
-    /// A reading of a document: its input, byte range and version, and
+    /// A parse of a document: its input, byte range and version, and
     /// whether it is the shown one.
     struct DocumentParse {
         input: String,
@@ -164,21 +164,21 @@ impl DocumentRead<'_, '_> {
     pub fn sources(&self) -> Result<Vec<DocumentSource>> {
         let conn = self.reader.conn()?;
         let mut out = Vec::new();
-        for reading in conn.all(&DocumentParse::OF_DOCUMENT, [self.pk])? {
+        for parse in conn.all(&DocumentParse::OF_DOCUMENT, [self.pk])? {
             let locations = conn
-                .all(&InputLocation::OF_INPUT, [&reading.input])?
+                .all(&InputLocation::OF_INPUT, [&parse.input])?
                 .into_iter()
                 .map(|seen| {
                     serde_json::json!({"machine": seen.machine, "path": String::from_utf8_lossy(&seen.path_bytes), "seen_at_ms": seen.seen_at})
                 })
                 .collect();
             out.push(DocumentSource {
-                input: reading.input,
-                chain: reading.chain,
-                start: reading.source_start,
-                end: reading.source_end,
-                version: hex(&reading.hash),
-                shown: reading.shown,
+                input: parse.input,
+                chain: parse.chain,
+                start: parse.source_start,
+                end: parse.source_end,
+                version: hex(&parse.hash),
+                shown: parse.shown,
                 locations,
             });
         }

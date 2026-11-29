@@ -170,7 +170,7 @@ impl Records {
                 ("timestamp", Rule::Read(T::StringOrNumber)),
             ],
         );
-        // Each declaration has a kind of its own: a reading declares one
+        // Each declaration has a kind of its own: a parse declares one
         // shape per kind and path.
         static PAYLOAD: Fields = Fields::new(
             "event_payload",

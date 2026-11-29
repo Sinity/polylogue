@@ -111,7 +111,7 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
         let (batch, done) = crate::pool::run(first, &engine.archive, &engine.blobs, true, None);
         assert!(done.error.is_none());
         let mut batch = batch.unwrap();
-        // A stored source reading whose parser control is unavailable.
+        // A stored source parse whose parser control is unavailable.
         batch.batch.parse.last_mut().unwrap().resume = None;
         let result = engine.writer.store_group(vec![batch]).unwrap();
         assert_eq!(result.len(), 1);
@@ -134,7 +134,7 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
     let progress = reader.latest_chain(&input).unwrap().unwrap();
     assert_eq!(progress.stored, prefix + suffix.len() as u64);
     // docs/archive.md, Parse versions: without its carried state the
-    // chain is read from its start, which gives the same reading.
+    // chain is read from its start, which gives the same parse.
     assert_eq!(progress.state.parsed_to(), prefix + suffix.len() as u64);
     assert_eq!(
         reader
@@ -442,7 +442,7 @@ fn a_response_growing_across_appends_is_joined_from_the_chains_rows() {
             ),
         ]
     );
-    // The earlier readings of the growing response leave.
+    // The earlier parses of the growing response leave.
     assert_eq!(
         index
             .query_row(
@@ -528,7 +528,7 @@ fn an_append_continues_an_earlier_response_and_resolves_its_alias() {
         here: None,
         seen_marks_of: None,
         saved: Default::default(),
-        kept: Default::default(),
+        saved_results: Default::default(),
         fields: vec!["id".into()],
         provider_catalog: None,
     };
@@ -646,7 +646,7 @@ fn lost_parser_state_reads_again_keeping_message_sessions() {
     );
 }
 
-/// docs/archive.md, Readings: equal content-named messages are numbered in
+/// docs/archive.md, Parses: equal content-named messages are numbered in
 /// chain order, and an append numbers its messages after the committed ones.
 #[test]
 fn an_append_numbers_equal_content_named_messages_after_the_committed_ones() {

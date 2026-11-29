@@ -190,8 +190,8 @@ fn a_lower_reading_restarts_the_burn() {
         resets_at: None,
         status: None,
     };
-    let readings = [o(0, 10.0), o(1, 50.0), o(2, 20.0), o(3, 40.0)];
-    let inside: Vec<&Observation> = readings.iter().collect();
+    let observations = [o(0, 10.0), o(1, 50.0), o(2, 20.0), o(3, 40.0)];
+    let inside: Vec<&Observation> = observations.iter().collect();
     // From the 20% reading: 20 points in one hour.
     assert_eq!(percent_burn(&inside[..]), Some(10.0 * 2.0));
 }

@@ -15,7 +15,7 @@ pub struct Runtime {
     pub daemon: Arc<Daemon>,
     /// Ends the signal worker: a child of the archive's stop request.
     pub(super) signals_stop: Option<polylogue_store::cancellation::Cancellation>,
-    pub(super) signals: Option<JoinHandle<std::io::Result<()>>>,
+    pub(super) notice_worker: Option<JoinHandle<std::io::Result<()>>>,
     live_events_stop: Option<Sender<()>>,
     live_events: Option<JoinHandle<std::io::Result<()>>>,
     /// Records hosted-connection outcomes and runs resumes.
@@ -40,7 +40,7 @@ impl Runtime {
         let stopped = stop.clone();
         let daemon = Arc::clone(&self.daemon);
         let worker_events = self.worker_events.clone();
-        let worker = polylogue_model::spawn_named("polylogue-signals", move || {
+        let worker = polylogue_model::spawn_named("polylogue-notices", move || {
             let _exit = crate::daemon::lifecycle::WorkerExit::new(
                 worker_events,
                 "signal worker terminated",
@@ -53,7 +53,7 @@ impl Runtime {
             result
         })?;
         self.signals_stop = Some(stop);
-        self.signals = Some(worker);
+        self.notice_worker = Some(worker);
         Ok(())
     }
 
@@ -70,7 +70,7 @@ impl Runtime {
         if let Some(stop) = self.signals_stop.take() {
             stop.cancel();
         }
-        if let Some(worker) = self.signals.take() {
+        if let Some(worker) = self.notice_worker.take() {
             worker
                 .join()
                 .map_err(|_| std::io::Error::other("signal worker panicked"))??;
@@ -155,9 +155,9 @@ impl Runtime {
                 failure.get_or_insert_with(|| std::io::Error::other("acts worker panicked"));
             }
         }
-        if let Some(signals) = self.signals.take() {
+        if let Some(notice_worker) = self.notice_worker.take() {
             steps.next("signal worker");
-            let result = signals
+            let result = notice_worker
                 .join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("signal worker panicked")));
             if let Err(error) = result {
@@ -303,7 +303,7 @@ pub fn start(
         captures_sources: settings.reads_sources,
         started: Instant::now(),
         state_dir: settings.state_dir(),
-        signals: Mutex::new(serde_json::Value::Null),
+        notice_rules: Mutex::new(serde_json::Value::Null),
         idle_gate: crate::daemon::idle::IdleGate::default(),
     });
     let worker_events = tokio::sync::watch::channel(None).0;
@@ -329,7 +329,7 @@ pub fn start(
     let mut runtime = Runtime {
         daemon,
         signals_stop: None,
-        signals: None,
+        notice_worker: None,
         live_events_stop: None,
         live_events: None,
         acts: Some(acts_worker),

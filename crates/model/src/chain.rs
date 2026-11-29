@@ -1,5 +1,5 @@
 //! A chain's state in the index, what the archive says of it, and the one
-//! answer to whether it is due and how it is shown. The index stores the
+//! answer to whether it is pending and how it is shown. The index stores the
 //! state (`parse_state`); the facts are read from the archive and never
 //! copied into the index, so no reader judges a chain from a second copy.
 
@@ -144,7 +144,7 @@ pub enum ParseNeed {
     Remove,
 }
 
-/// The one answer to whether a chain is due. A chain is read when its
+/// The one answer to whether a chain is pending. A chain is read when its
 /// stored length or its parser's version differs from what its state
 /// names, and for no other cause; a repeated chain has no parse.
 pub fn parse_need(state: &ChainState, facts: &ChainFacts) -> ParseNeed {

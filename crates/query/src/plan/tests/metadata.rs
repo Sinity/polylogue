@@ -37,7 +37,7 @@ fn saved_outputs_ignore_parser_atoms() {
         assert!(!String::from_utf8_lossy(&bytes).contains("match_patterns"));
         let decoded = serde_json::from_slice(&bytes).unwrap();
         let restored = rerun(&decoded).unwrap();
-        assert_eq!(restored.question_id(), plan.question_id());
+        assert_eq!(restored.query_id(), plan.query_id());
         assert_eq!(
             restored.output_schema().unwrap(),
             plan.output_schema().unwrap()

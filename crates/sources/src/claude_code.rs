@@ -791,7 +791,7 @@ impl ClaudeCode {
         }
 
         // Each record of a response is a row of its own, carrying the key
-        // that ties the records together; the reading joins them into one
+        // that ties the records together; the sample joins them into one
         // message. Runtime notices keep their own record identity.
         let response = (role == Role::Assistant && !harness)
             .then(|| {

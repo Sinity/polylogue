@@ -11,22 +11,22 @@ fn every_kind_has_one_plain_sentence() {
     let cases = [
         (
             left(Missing::files(FilesNotRead, "codex", 21), [540, 540]),
-            "21 codex files are stored but not read yet; they are being read now, newest first (about 9 min left)",
+            "21 codex files are stored but not parsed yet; they are being parsed now, newest first (about 9 min left)",
         ),
         (
             Missing::files(FilesNotRead, "codex", 1),
-            "1 codex file is stored but not read yet; it is being read now, newest first",
+            "1 codex file is stored but not parsed yet; it is being parsed now, newest first",
         ),
         (
             left(
                 Missing::files(FilesReadAgain, "claude-code", 1204),
                 [300, 720],
             ),
-            "1,204 claude-code files are being read again by the updated claude-code reader; until then they show what the earlier reader found (5 to 12 min left)",
+            "1,204 claude-code files are being parsed again by the updated claude-code reader; until then they show what the earlier reader found (5 to 12 min left)",
         ),
         (
             Missing::files(NewLinesNotRead, "hook-spool", 2),
-            "2 hook event logs have new lines not read yet; they are read within seconds",
+            "2 hook event logs have new lines not parsed yet; they are parsed within seconds",
         ),
         (
             Missing::new(FoldersBeingChecked),

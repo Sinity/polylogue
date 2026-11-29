@@ -38,7 +38,7 @@ pub struct Daemon {
     /// and the Drive credential.
     pub(crate) state_dir: std::path::PathBuf,
     /// The signal rules in force and the ones refused, for `status`.
-    pub(crate) signals: Mutex<serde_json::Value>,
+    pub(crate) notice_rules: Mutex<serde_json::Value>,
     pub(in crate::daemon) idle_gate: crate::daemon::idle::IdleGate,
 }
 

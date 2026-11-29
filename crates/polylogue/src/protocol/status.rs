@@ -59,7 +59,7 @@ pub struct Answer {
     /// This binary's version and the parser version of every origin.
     pub version: Version,
     /// What the archive's figures in this reply come from.
-    pub figures_from: AnswersFrom,
+    pub figures_from: FiguresFrom,
     /// Changes to what status reports since the daemon started: the loop's
     /// work, and the snapshot read after a commit.
     pub changes: u64,
@@ -122,14 +122,14 @@ pub struct Answer {
     pub session_starts_without_context: Option<MissingContext>,
     #[serde(flatten)]
     pub loop_status: polylogue_engine::LoopStatus,
-    pub signals: Option<NoticeRules>,
+    pub notice_rules: Option<NoticeRules>,
     /// Absent until a snapshot is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notices: Option<Notices>,
     /// Absent until a snapshot is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<RunningSessions>,
-    pub warm: Warm,
+    pub cache: CacheSummary,
     /// The daemon's latest log records, oldest first: the last
     /// [`RECENT_LOG`], or every kept one with `--log`.
     #[serde(default)]
@@ -180,7 +180,7 @@ impl Version {
 /// What a status reply's archive figures come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum AnswersFrom {
+pub enum FiguresFrom {
     /// The status snapshot read at `read_at`.
     Snapshot { read_at: polylogue_model::Timestamp },
     /// No snapshot has been read since `since`.
@@ -197,7 +197,7 @@ polylogue_model::stored_names! {
     }
 }
 
-impl AnswersFrom {
+impl FiguresFrom {
     /// The one wording of a reply without figures, used by the reply's note,
     /// the view's headline and `--line`; none for a snapshot.
     pub fn words(&self) -> Option<&'static str> {
@@ -290,10 +290,10 @@ pub struct Notice {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Warm {
+pub struct CacheSummary {
     /// Whether the map of sessions by directory briefs answer from has been read since the
     /// daemon started.
-    pub scope_index_loaded: bool,
+    pub sessions_by_directory_loaded: bool,
     pub vectors: Option<Vectors>,
     pub vector_loads: u64,
     pub query_vectors_reused: u64,
@@ -382,7 +382,7 @@ pub struct Store {
     /// The count stopped at its bound. More texts are waiting when this is true.
     pub search_pending_is_minimum: bool,
     /// Sessions whose titles, counts and transcript lines are not computed yet.
-    pub summaries_due: u64,
+    pub summaries_pending: u64,
     /// The latest confirmed full discovery walk from each source machine.
     pub file_walks: Vec<MachineScan>,
     /// Why this index started empty, as its creation recorded.
@@ -440,7 +440,7 @@ impl Store {
             capture_faults: store.capture_faults,
             search_pending: store.search_pending,
             search_pending_is_minimum: store.search_pending_is_minimum,
-            summaries_due: store.summaries_due,
+            summaries_pending: store.summaries_pending,
             file_walks: store
                 .file_walks
                 .into_iter()

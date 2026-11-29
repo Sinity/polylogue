@@ -192,8 +192,8 @@ fn read_again(first_time: i64, again: i64, expected: [&str; 4]) {
             ("last", Some(3_000)),
         ],
     );
-    // A later input's reading of the untimed turn places it again from the
-    // stored readings, so the computed order time must be stored too.
+    // A later input's parse of the untimed turn places it again from the
+    // stored parses, so the computed order time must be stored too.
     let third = step("c", Route::Capture, 0, &[("untimed", Some(2_500))]);
     assert_eq!(order(&store(&[&whole, &other, &third])), expected);
     for steps in [
@@ -270,7 +270,7 @@ fn timeline() -> impl Strategy<Value = Timeline> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
-    /// Every arrival order of two inputs' readings, one of them appended in
+    /// Every arrival order of two inputs' parses, one of them appended in
     /// two steps, gives one session order, with timed turns in time order.
     #[test]
     fn arrival_order_gives_one_session_order(timeline in timeline()) {

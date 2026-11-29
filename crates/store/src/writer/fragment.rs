@@ -64,7 +64,7 @@ impl PreparedFragments {
         for (prepared, row) in self.0.iter().zip(&output.fragments) {
             if &prepared.row != row {
                 return Err(StoreError::internal(
-                    "prepared fragment differs from its reading",
+                    "prepared fragment differs from its parse",
                 ));
             }
         }
@@ -104,7 +104,7 @@ impl PreparedFragments {
     }
 }
 
-/// Replacing a reading retracts its membership, not captured bytes or a
+/// Replacing a parse retracts its membership, not captured bytes or a
 /// different input's stated fragment. Unreferenced values belong to the derived cache.
 pub(crate) fn retract(conn: &Connection, input: i64, chain: i64) -> Result<()> {
     conn.execute(

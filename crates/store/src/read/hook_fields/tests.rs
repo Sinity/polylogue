@@ -125,10 +125,10 @@ fn unauthenticated_hook_field_stays_unknown() {
         );
         injections
     };
-    let mut reading = crate::writer::Replacement::new().unwrap();
-    reading.push(&mut step).unwrap();
+    let mut replacement = crate::writer::Replacement::new().unwrap();
+    replacement.push(&mut step).unwrap();
     w.writer
-        .replace_chain(input, chain, length, reading)
+        .replace_chain(input, chain, length, replacement)
         .unwrap();
     assert_eq!(
         pool.reader()

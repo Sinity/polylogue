@@ -152,8 +152,8 @@ impl Source for Fixture {
         );
         Ok(())
     }
-    fn shown(&self, question: &str, rows: &[Candidate]) -> Result<()> {
-        self.emit(json!({"shown":rows.iter().map(|row| &row.reference).collect::<Vec<_>>(),"question":question,"since_open_us":self.started.elapsed().as_micros()}));
+    fn shown(&self, selection: &str, rows: &[Candidate]) -> Result<()> {
+        self.emit(json!({"shown":rows.iter().map(|row| &row.reference).collect::<Vec<_>>(),"question":selection,"since_open_us":self.started.elapsed().as_micros()}));
         Ok(())
     }
 }
@@ -174,7 +174,7 @@ fn terminal_child() {
     });
     let selection = if case == "ambiguous" {
         Selection::Ambiguous {
-            question: "codex".into(),
+            selection: "codex".into(),
             candidates: source.rows(),
         }
     } else {
@@ -489,11 +489,11 @@ fn picker_preview_drops_stale_reply() {
     terminal.send(b"\r");
     let (result, output, events) = terminal.finish();
     assert_eq!(result, json!({"choice":["session:codex:Beta"]}));
-    let readings: Vec<_> = lines(&output)
+    let shown: Vec<_> = lines(&output)
         .into_iter()
         .filter(|line| line.starts_with("overview:"))
         .collect();
-    assert_eq!(readings, vec!["overview: Beta at 99 columns"]);
+    assert_eq!(shown, vec!["overview: Beta at 99 columns"]);
     let requests: Vec<_> = events
         .iter()
         .filter(|event| event.get("preview").is_some())
@@ -679,11 +679,11 @@ fn archived_controls_are_escaped_in_preview() {
     terminal.until("overview:");
     terminal.send(b"\r");
     let (_, output, _) = terminal.finish();
-    let readings: Vec<_> = lines(&output)
+    let shown: Vec<_> = lines(&output)
         .into_iter()
         .filter(|line| line.starts_with("overview:"))
         .collect();
-    assert_eq!(readings, vec!["overview: \\x1b[2J\\x07\\u{202e}\\ttext"]);
+    assert_eq!(shown, vec!["overview: \\x1b[2J\\x07\\u{202e}\\ttext"]);
 }
 
 #[test]

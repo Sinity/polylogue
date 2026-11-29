@@ -133,7 +133,7 @@ fn fragment_preparation_binds_ranges_and_never_uses_sender_commit() {
     assert!(prepared.validate(&output).is_err());
     output.fragments[0].record.commit = 900;
     prepared.validate(&output).unwrap();
-    // The row ends at 9, beyond a reading that ends at 8; nothing is written.
+    // The row ends at 9, beyond a parse that ends at 8; nothing is written.
     let before: i64 = conn
         .query_row("SELECT count(*) FROM text_fragment_source", [], |r| {
             r.get(0)
@@ -285,10 +285,10 @@ fn streamed_chain_scratch_keeps_stated_fragments() {
     ));
     let expected = output.clone();
     let mut step = crate::ParsePart::new(output, Default::default(), 0..9, true);
-    let mut reading = crate::writer::Replacement::new().unwrap();
-    reading.push(&mut step).unwrap();
+    let mut replacement = crate::writer::Replacement::new().unwrap();
+    replacement.push(&mut step).unwrap();
     let mut visits = 0;
-    reading
+    replacement
         .visit_source(|step| {
             assert_eq!(step.complete_output()?, expected);
             visits += 1;

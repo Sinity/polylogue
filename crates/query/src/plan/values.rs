@@ -1,6 +1,6 @@
 //! Comparison values are checked against their field's declared kind when a
-//! question is prepared, so a value no row can be compared with is refused
-//! before the question has an identity, is saved, or runs.
+//! query is prepared, so a value no row can be compared with is refused
+//! before the query has an identity, is saved, or runs.
 use crate::{QueryError, ast::*, fields::Kind};
 use query_language::{
     catalog::FieldKind,

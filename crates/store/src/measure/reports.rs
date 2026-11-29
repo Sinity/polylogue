@@ -1,10 +1,10 @@
-//! Usage and quota readings in a measure's selection. The writer stores each
+//! Usage and quota parses in a measure's selection. The writer stores each
 //! reading once per origin, so a copy in another input is not read twice.
 use super::Selection;
 use crate::{Reader, Result};
 use serde::de::DeserializeOwned;
 
-/// Visits every reading of `kind` in `selection`, in time order, with its
+/// Visits every parse of `kind` in `selection`, in time order, with its
 /// session's origin and the event time.
 pub(super) fn visit<T: DeserializeOwned>(
     reader: &Reader<'_>,

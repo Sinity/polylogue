@@ -568,7 +568,7 @@ fn drive_and_takeout_copy_give_one_session() {
             assert_eq!(
                 w.count("SELECT COUNT(DISTINCT input_pk) AS n FROM message_parse"),
                 2,
-                "both copies are readings of the one session"
+                "both copies are parses of the one session"
             );
             // The copy's settings are the session's settings, read twice.
             assert_eq!(
@@ -602,14 +602,14 @@ fn ai_studio_rows(w: &ClaudeHome) -> serde_json::Value {
         "sessions": rows("SELECT id FROM session WHERE origin='ai-studio' ORDER BY id"),
         "messages": rows(
             "SELECT s.id AS session, m.id AS message,
-                    (SELECT COUNT(*) FROM composed_message_parse v WHERE v.message_pk=m.pk) AS readings
+                    (SELECT COUNT(*) FROM composed_message_parse v WHERE v.message_pk=m.pk) AS parses
              FROM message m JOIN session s ON s.pk=m.session_pk ORDER BY s.id, m.id"
         ),
         "events": rows(
             "SELECT s.id AS session, e.kind, e.id,
                     (SELECT COUNT(*) FROM event_parse x JOIN session_name st ON st.stated_id=x.session_id
                      WHERE st.session_pk=e.session_pk AND x.kind=e.kind AND x.hash=(SELECT y.hash FROM event_parse y
-                     WHERE y.event_id=e.id AND y.input_pk=e.input_pk AND y.chain=e.source_chain)) AS readings
+                     WHERE y.event_id=e.id AND y.input_pk=e.input_pk AND y.chain=e.source_chain)) AS parses
              FROM event e JOIN session s ON s.pk=e.session_pk ORDER BY s.id, e.kind, e.id"
         ),
         "calls": rows(

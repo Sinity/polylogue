@@ -12,12 +12,12 @@ fn continuation_refuses_the_pre_logical_session_compiler() {
     let reader = pool.reader().unwrap();
     let request = ask(text);
     let opts = options(&reader, &request, 1).unwrap();
-    let question = polylogue_query::compile(text, &opts).unwrap().question_id();
+    let query_id = polylogue_query::compile(text, &opts).unwrap().query_id();
     let seal = CursorSeal::new(reader.cursor_key().unwrap());
     let mut cursor = page::open(
         first["next"].as_str().unwrap(),
         &seal,
-        question,
+        query_id,
         &reader.read_position().unwrap(),
         reader.index_identity().unwrap(),
         &opts,
@@ -99,15 +99,15 @@ fn count_execution_plans_do_not_change_page_cursor_binding() {
     let pool = w.fx.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut opts = options(&reader, &request, 1).unwrap();
-    let question = reader
+    let query_id = reader
         .prepare_query_plan(request.text, &opts)
         .unwrap()
-        .question_id();
+        .query_id();
     let seal = CursorSeal::new(reader.cursor_key().unwrap());
     let cursor = page::open(
         first["next"].as_str().unwrap(),
         &seal,
-        question,
+        query_id,
         &reader.read_position().unwrap(),
         reader.index_identity().unwrap(),
         &opts,
@@ -128,7 +128,7 @@ fn count_execution_plans_do_not_change_page_cursor_binding() {
     let other = reader
         .prepare_query_plan("messages where parser | limit 1", &opts)
         .unwrap();
-    assert_ne!(question, other.question_id());
+    assert_ne!(query_id, other.query_id());
 }
 
 #[test]
@@ -502,14 +502,14 @@ fn random_selection_count_rows_and_pages_use_one_resolved_seed() {
         let reader = pool.reader().unwrap();
         let request = ask(query);
         let options = options(&reader, &request, 0).unwrap();
-        let question = polylogue_query::compile(query, &options)
+        let query_id = polylogue_query::compile(query, &options)
             .unwrap()
-            .question_id();
+            .query_id();
         let seal = CursorSeal::new(reader.cursor_key().unwrap());
         let seed = page::open(
             first["next"].as_str().unwrap(),
             &seal,
-            question,
+            query_id,
             &reader.read_position().unwrap(),
             reader.index_identity().unwrap(),
             &options,

@@ -196,7 +196,7 @@ fn a_message_reads_while_the_record_holding_its_value_is_not_at_hand() {
         result.unwrap();
     }
     w.writer.flush().unwrap();
-    // The reading names a record beyond its chain's stored bytes.
+    // The parse names a record beyond its chain's stored bytes.
     let far = polylogue_model::StoredField {
         block: Some(0),
         field: "/signature".into(),

@@ -285,13 +285,13 @@ fn an_equal_length_change_to_a_staged_file_is_refused_at_append() {
         .unwrap();
 }
 
-fn reading(input: &str, chain: i64, length: u64) -> PreparedBatch {
+fn prepared(input: &str, chain: i64, length: u64) -> PreparedBatch {
     PreparedBatch {
         batch: Batch {
             input: InputKey {
                 id: input.into(),
                 // An imported input can keep export-file as its register
-                // format while its reading uses the recognized provider.
+                // format while its parse uses the recognized provider.
                 format: "claude-code".into(),
                 route: polylogue_model::Route::Live,
             },
@@ -338,7 +338,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     }))
     .unwrap();
     for (chain, length) in [(1, 0), (2, 0), (2, 100), (2, 200), (4, 10)] {
-        let stored = stored_parses(&conn, &[reading("input", chain, length)])
+        let stored = stored_parses(&conn, &[prepared("input", chain, length)])
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -352,12 +352,12 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
         );
     }
     for item in [
-        reading("other", 2, 100),
-        reading("input", 3, 0),
-        reading("input", 2, 201),
-        reading("input", 4, 200),
-        reading("input", 1, 1),
-        reading("input", 1, u64::MAX),
+        prepared("other", 2, 100),
+        prepared("input", 3, 0),
+        prepared("input", 2, 201),
+        prepared("input", 4, 200),
+        prepared("input", 1, 1),
+        prepared("input", 1, u64::MAX),
     ] {
         assert!(matches!(
             stored_parses(&conn, &[item]),
@@ -407,7 +407,7 @@ fn validation_steps(revisions: usize) -> usize {
         }),
     )
     .unwrap();
-    let stored = stored_parses(&conn, &[reading("input", 1, revisions as u64)])
+    let stored = stored_parses(&conn, &[prepared("input", 1, revisions as u64)])
         .unwrap()
         .unwrap();
     assert_eq!(stored[0].length, revisions as u64);

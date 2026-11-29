@@ -334,8 +334,8 @@ fn now(status: &Answer, view: &View<'_>) -> Vec<String> {
         if let Some(reached) = stage.reached {
             let date = view.date(reached.unix_ms());
             lines.push(view.dim(&match stage.name.as_str() {
-                stages::READING => format!(
-                    "read back to {date}: sessions since then are complete; older ones appear as they are read"
+                stages::PARSING => format!(
+                    "parsed back to {date}: sessions since then are complete; older ones appear as they are parsed"
                 ),
                 stages::SEARCH => format!("searchable back to {date}; a search says when it may miss older matches"),
                 _ => format!("done back to {date}"),
@@ -554,7 +554,7 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
     lines
 }
 
-/// What happened to every stored file: read into sessions, being read, the
+/// What happened to every stored file: parsed into sessions, being read, the
 /// side files tools write beside their sessions by origin and kind, files
 /// of tools with no reader yet, and those that could not be read.
 fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
@@ -576,11 +576,11 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
     }
     lines.push(first);
     let read = total(FileState::Read) + total(FileState::Growing) + total(FileState::Repeated);
-    let reading =
+    let parsing =
         total(FileState::NotRead) + total(FileState::ReadAgain) + total(FileState::NewLines);
-    let mut parts = vec![format!("{} read into sessions", count_words(read))];
-    if reading > 0 {
-        parts.push(format!("{} being read", count_words(reading)));
+    let mut parts = vec![format!("{} parsed into sessions", count_words(read))];
+    if parsing > 0 {
+        parts.push(format!("{} being parsed", count_words(parsing)));
     }
     lines.push(parts.join(" · "));
     // Side files by origin and kind, from the links made when they were
@@ -654,7 +654,7 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
         total(FileState::Failed) + total(FileState::Refused) + total(FileState::UnknownOrigin);
     if failed > 0 {
         lines.push(view.warning_text(&format!(
-            "{} could not be read (PROBLEMS says which)",
+            "{} could not be parsed (PROBLEMS says which)",
             count_words(failed)
         )));
     }
@@ -775,10 +775,10 @@ fn notices(status: &Answer, view: &View<'_>) -> Vec<String> {
     }
 }
 
-/// The signal rules in force, the ones refused and the signals held.
+/// The notice rules in force, the ones refused and the notices held.
 fn rules(status: &Answer, view: &View<'_>) -> Vec<String> {
     use crate::protocol::status::NoticeRules;
-    let (rules, unusable, held) = match &status.signals {
+    let (rules, unusable, held) = match &status.notice_rules {
         Some(NoticeRules::Observed {
             rules,
             unusable,
@@ -813,7 +813,7 @@ fn rules(status: &Answer, view: &View<'_>) -> Vec<String> {
     );
     lines.extend(
         held.iter()
-            .map(|signal| view.warning(&format!("signals held: {}", signal.reason))),
+            .map(|signal| view.warning(&format!("notices held: {}", signal.reason))),
     );
     lines
 }
@@ -880,7 +880,7 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
         lines.push(parts.join(" · "));
         if view.details {
             lines.extend(
-                pass.phases.iter().map(|(stage, seconds)| {
+                pass.stages.iter().map(|(stage, seconds)| {
                     view.dim(&format!("  {} s {stage}", decimal(*seconds)))
                 }),
             );

@@ -149,13 +149,13 @@ fn the_whole_is_the_longest_kind() {
         words: String::new(),
     };
     let both = TimeLeft::of(vec![
-        kind(WorkKind::Reading, Some([600, 900])),
+        kind(WorkKind::Parsing, Some([600, 900])),
         kind(WorkKind::Search, Some([720, 800])),
     ]);
     assert_eq!(both.left_seconds, Some([720, 900]));
     assert_eq!(both.words, "about 12 to 15 min left in all");
     let unknown = TimeLeft::of(vec![
-        kind(WorkKind::Reading, Some([600, 900])),
+        kind(WorkKind::Parsing, Some([600, 900])),
         kind(WorkKind::Search, None),
     ]);
     assert_eq!(unknown.left_seconds, None);
@@ -217,7 +217,7 @@ fn unread_files_are_estimated_in_messages() {
     unknown.record(start, none);
     let left = unknown.time_left(start);
     assert!(
-        only(&left).words.contains("not enough read yet"),
+        only(&left).words.contains("not enough parsed yet"),
         "{left:?}"
     );
 }

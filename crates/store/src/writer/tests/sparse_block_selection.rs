@@ -275,7 +275,7 @@ fn sparse_distinct_source_versions_keep_the_existing_selection_rule() {
     );
     let mut different = message.clone();
     different.blocks[3] = Block::Text {
-        text: "another source reading".into(),
+        text: "another source parse".into(),
     };
     let second = selected(&different, &[3]);
     let mut batch = projected_batch("other", second.0, second.1);

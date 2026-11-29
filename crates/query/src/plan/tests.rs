@@ -36,11 +36,11 @@ fn origin_prefixed_session_reference_replays_as_a_canonical_reference() {
     };
     let compact = prepare("codex:019d0f2a", &options, |_| Ok(())).unwrap();
     let typed = prepare("session:codex:019d0f2a", &options, |_| Ok(())).unwrap();
-    assert_eq!(compact.question_id(), typed.question_id());
+    assert_eq!(compact.query_id(), typed.query_id());
 
     let stored = compact.query_object().unwrap();
     let replayed = rerun(&stored).unwrap();
-    assert_eq!(replayed.question_id(), typed.question_id());
+    assert_eq!(replayed.query_id(), typed.query_id());
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn saved_object_replays_names_and_shapes_without_a_clock() {
         ["origin", "count"]
     );
     let restored = rerun(&object).unwrap();
-    assert_eq!(restored.question_id(), plan.question_id());
+    assert_eq!(restored.query_id(), plan.query_id());
     assert_eq!(
         identity::normal_form(restored.expanded_query().query(), restored.catalog()).unwrap(),
         identity::normal_form(plan.expanded_query().query(), plan.catalog()).unwrap()
@@ -211,7 +211,7 @@ fn saved_outputs_expose_only_defined_columns() {
 #[test]
 fn kept_replay_keeps_its_typed_columns() {
     let mut bindings = Bindings::default();
-    bindings.kept.insert(
+    bindings.saved_results.insert(
         "kept-one".into(),
         crate::SavedResultSource {
             output_metadata: Default::default(),
@@ -244,11 +244,11 @@ fn kept_replay_keeps_its_typed_columns() {
     // The saved object stores the schema the rows were read with; a kept
     // result without a declaration reads with its physical column types, so
     // replay restores that schema as the declaration.
-    let mut expected = bindings.kept.clone();
-    let kept = expected.get_mut("kept-one").unwrap();
-    kept.output_metadata.rows = Some(kept.output_schema(ResultPart::Rows));
-    assert_eq!(restored.bindings().kept, expected);
-    assert_eq!(restored.question_id(), plan.question_id());
+    let mut expected = bindings.saved_results.clone();
+    let saved_result = expected.get_mut("kept-one").unwrap();
+    saved_result.output_metadata.rows = Some(saved_result.output_schema(ResultPart::Rows));
+    assert_eq!(restored.bindings().saved_results, expected);
+    assert_eq!(restored.query_id(), plan.query_id());
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn typed_addresses_bind_in_their_row_domains() {
         };
         assert_eq!(unit, expected);
         let object = plan.query_object().unwrap();
-        assert_eq!(rerun(&object).unwrap().question_id(), plan.question_id());
+        assert_eq!(rerun(&object).unwrap().query_id(), plan.query_id());
     }
     let plan = prepare(
         "deliveries where event:session_start",
@@ -300,13 +300,13 @@ fn saved_names_keep_their_dependencies_after_renames() {
         .add_saved("project", &changed, "new-revision", "root-a")
         .unwrap();
     let after = prepare("query:nested | where count > 1", &original, |_| Ok(())).unwrap();
-    assert_eq!(before.question_id(), after.question_id());
+    assert_eq!(before.query_id(), after.query_id());
     assert_eq!(
         before.query_object().unwrap(),
         after.query_object().unwrap()
     );
     let mut forged = original;
-    forged.saved.get_mut("nested").unwrap()[0].hash = changed.question_id();
+    forged.saved.get_mut("nested").unwrap()[0].hash = changed.query_id();
     assert!(
         prepare("query:nested", &forged, |_| Ok(()))
             .unwrap_err()
@@ -359,16 +359,16 @@ fn denominator_classification_and_reference_use_the_pure_validated_plan() {
         );
     }
     let plan = prepare("sessions", &Bindings::default(), |_| Ok(())).unwrap();
-    let reference = format!("query:{}", plan.question_id());
+    let reference = format!("query:{}", plan.query_id());
     assert_eq!(
         query_id_from_reference(&reference).unwrap(),
-        plan.question_id()
+        plan.query_id()
     );
     for malformed in [
-        plan.question_id().to_string(),
+        plan.query_id().to_string(),
         "query:abc".into(),
-        format!("QUERY:{}", plan.question_id()),
-        format!("query:{}", plan.question_id().to_string().to_uppercase()),
+        format!("QUERY:{}", plan.query_id()),
+        format!("query:{}", plan.query_id().to_string().to_uppercase()),
     ] {
         assert_eq!(
             query_id_from_reference(&malformed).unwrap_err(),
@@ -385,7 +385,7 @@ fn denominator_classification_and_reference_use_the_pure_validated_plan() {
 fn object_requirements_follow_typed_sources_not_scalar_spelling() {
     let id = prepare("sessions", &Bindings::default(), |_| Ok(()))
         .unwrap()
-        .question_id();
+        .query_id();
     for text in [
         format!("query:{id} | where repo:morrow"),
         format!("sessions where query:{id}"),
@@ -448,7 +448,7 @@ fn recorded_definitions_do_not_reinterpret_live_search_words() {
     for words in ["\"annotations\"", "links", "changes"] {
         let before = prepare(words, &Bindings::default(), |_| Ok(())).unwrap();
         let after = prepare(words, &loaded, |_| Ok(())).unwrap();
-        assert_eq!(before.question_id(), after.question_id(), "{words}");
+        assert_eq!(before.query_id(), after.query_id(), "{words}");
         assert_eq!(
             identity::normal_form(before.expanded_query().query(), before.catalog()).unwrap(),
             identity::normal_form(after.expanded_query().query(), after.catalog()).unwrap(),
@@ -549,7 +549,7 @@ fn human_reference_spellings_bind_the_existing_stored_question_identity() {
         let old = query_language::parse::parse(stored, &catalog).unwrap();
         let expected =
             query_language::identity::question_id(&old, &catalog, &BTreeMap::new()).unwrap();
-        assert_eq!(plan.question_id(), expected, "{surface}");
+        assert_eq!(plan.query_id(), expected, "{surface}");
         let object = plan.query_object().unwrap();
         let restored = rerun(&object).unwrap();
         assert_eq!(restored.query_object().unwrap(), object);
@@ -646,7 +646,7 @@ fn annotation_history_roots_bind_natural_references_to_the_stored_family_identit
         "annotations where root:annotation:first@revision withdrawn:*",
     ] {
         let reference = prepare(text, &Bindings::default(), |_| Ok(())).unwrap();
-        assert_eq!(reference.question_id(), bare.question_id(), "{text}");
+        assert_eq!(reference.query_id(), bare.query_id(), "{text}");
     }
     for root in ["session:claude-code:first", "alternate:opaque"] {
         let opaque = prepare(

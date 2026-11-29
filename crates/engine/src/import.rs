@@ -670,13 +670,13 @@ impl Engine {
         }
         let reader = self.import_reads.reader()?;
         let state = reader.chain_state(&input.id, stored.chain)?;
-        let due = polylogue_model::chain::parse_need(&state, &import_chain_facts(origin, stored));
-        if due == ParseNeed::No {
+        let need = polylogue_model::chain::parse_need(&state, &import_chain_facts(origin, stored));
+        if need == ParseNeed::No {
             return Ok(None);
         }
         let parser = (origin.open)(path);
         // A line import interrupted at a record boundary goes on from there.
-        let resume_from = match due {
+        let resume_from = match need {
             ParseNeed::Extend { from }
                 if matches!(parser.as_ref(), Some(polylogue_sources::Parse::Lines(_)))
                     && (1..size).contains(&from) =>

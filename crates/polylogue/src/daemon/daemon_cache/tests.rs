@@ -172,10 +172,10 @@ fn two_requests_for_newer_vectors_load_them_once() {
     let loading = VectorLoad::start(&daemon);
     let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
     let answer = std::thread::scope(|scope| {
-        let reading = scope.spawn(|| vector_query().within(&limit).answer(&daemon.daemon));
+        let query = scope.spawn(|| vector_query().within(&limit).answer(&daemon.daemon));
         wait_for_vector_wait(&limit);
         crate::test_answers::ok(crate::test_answers::listing(loading.finish()));
-        reading.join().unwrap()
+        query.join().unwrap()
     });
     let rows = crate::test_answers::ok(crate::test_answers::listing(answer));
     assert_eq!(rows["rows"][0]["id"], "claude-code:u1");
@@ -186,8 +186,8 @@ fn two_requests_for_newer_vectors_load_them_once() {
         "status",
         json!({}),
     ));
-    assert_eq!(status["warm"]["vector_loads"], 1);
-    assert_eq!(status["warm"]["vectors"]["vectors"], 2);
+    assert_eq!(status["cache"]["vector_loads"], 1);
+    assert_eq!(status["cache"]["vectors"]["vectors"], 2);
 }
 
 #[test]
@@ -240,7 +240,7 @@ fn similar_query_on_morrow_keeps_its_rows_after_vectors_are_extended() {
         "status",
         json!({}),
     ));
-    assert_eq!(status["warm"]["vector_loads"], 1);
+    assert_eq!(status["cache"]["vector_loads"], 1);
 }
 
 #[test]
@@ -351,14 +351,14 @@ fn clearing_during_a_load_does_not_publish_its_vectors() {
         "status",
         json!({}),
     ));
-    assert_eq!(status["warm"]["vectors"], serde_json::Value::Null);
+    assert_eq!(status["cache"]["vectors"], serde_json::Value::Null);
     crate::test_answers::listing(vector_query().answer(&daemon.daemon));
     let status = crate::test_answers::ok(crate::test_daemon::call(
         &daemon.daemon,
         "status",
         json!({}),
     ));
-    assert_eq!(status["warm"]["vector_loads"], 2);
+    assert_eq!(status["cache"]["vector_loads"], 2);
 }
 
 #[test]
@@ -494,8 +494,8 @@ fn summary_does_not_wait_for_a_load() {
         "status",
         json!({}),
     ));
-    assert_eq!(status["warm"]["vector_loads"], 1);
-    assert_eq!(status["warm"]["vectors"], serde_json::Value::Null);
+    assert_eq!(status["cache"]["vector_loads"], 1);
+    assert_eq!(status["cache"]["vectors"], serde_json::Value::Null);
     crate::test_answers::ok(crate::test_answers::listing(loading.finish()));
 }
 

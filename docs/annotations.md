@@ -78,8 +78,8 @@ Kinds are one closed declaration in the `model` crate. Each states the key's mea
 | `judgment` | `accepted`, `rejected` or `deferred` | optional reason | one per about and author | exactly one annotation at an exact revision | `judge` | — |
 | `comparison` | dimension | `{verdict, blind?}` | many | two or more references | `judge` | — |
 | `rubric` | name | `{instructions, unit_query, fields, abstain, confidence, rationale}` | one per name | — | `import` | — |
-| `pass` | — | `{rubric, population: result:<id>, counts}` | many | — | `import` | — |
-| `rubric_value` | a rubric field, or `abstain` | `{value, confidence?, rationale?}`: the field's value, or the reason for abstaining | one per (about, rubric revision, key, author) | one row of the pass's population | `import` | `::rubric_value(rubric=…, pass=…, key=…)` |
+| `rubric_run` | — | `{rubric, population: result:<id>, counts}` | many | — | `import` | — |
+| `rubric_value` | a rubric field, or `abstain` | `{value, confidence?, rationale?}`: the field's value, or the reason for abstaining | one per (about, rubric revision, key, author) | one row of the rubric run's population | `import` | `::rubric_value(rubric=…, pass=…, key=…)` |
 | `memory` | path | file text | one per (scope, key) | — (`scope` link) | `note --as memory`, the memory-tool adapter | — |
 | `method` | name | `{inputs, conditions: [{name, check}], steps, expected, stop}` | one per name | — (optional scope) | `import` | — |
 | `seen` | the target's reference | `{position}` | one per (key, author) | — | reads shown to their reader ([reading.md](reading.md#ranges)) | — |
@@ -92,11 +92,11 @@ Kinds are one closed declaration in the `model` crate. Each states the key's mea
 | `withdrawal` | — | optional reason | many | — (`withdraws` links) | `withdraw` | — |
 | `setting` | setting name | `{machine, value}` ([installing.md](installing.md#configuration)) | one per (name, host) for a host-scoped key, one per name for an archive-scoped key | — | `set` | — |
 
-- **Kinds keyed by name** (`rubric`, `method`, `role`, `pass`) have a name as their identity and come in through `import` of annotation lines ([Annotation lines](#annotation-lines)); names are keys, never selections. Pages are written by verbs (`note`, `save`, `edit`) and by `import` of a working copy: the page's name comes from its `page:NAME` reference or the working copy's header, and a member's alias is the note's text, so names stay keys there too ([pages.md](pages.md#writing)).
+- **Kinds keyed by name** (`rubric`, `method`, `role`, `rubric_run`) have a name as their identity and come in through `import` of annotation lines ([Annotation lines](#annotation-lines)); names are keys, never selections. Pages are written by verbs (`note`, `save`, `edit`) and by `import` of a working copy: the page's name comes from its `page:NAME` reference or the working copy's header, and a member's alias is the note's text, so names stay keys there too ([pages.md](pages.md#writing)).
 - **Settings.** A setting's `machine` is its target host for a host-scoped key and null for an archive-scoped key; `value` has the catalog's type for that key. The machine that wrote the setting stays the annotation's own `machine`. Two current revisions for one key and host are a conflict, shown with both references; the default does not resolve it.
 - **Marks.** Starring and other marks are tags: starring is `tag star`.
 - **`hidden`** takes a session and its rows out of default listings, search results, briefs and the `unfinished` list; `hidden:true` or `hidden:*` brings them back. Measures and population counts still include hidden sessions and say how many ("includes 3 hidden sessions"), because a display preference never changes a measured population. It is written with `note 'why' --as hidden` and taken back with `withdraw`.
-- **A summary is an alternate,** not a kind ([alternates](#alternates)). A pass is the one way to group bulk annotation.
+- **A summary is an alternate,** not a kind ([alternates](#alternates)). A rubric run is the one way to group bulk annotation.
 
 Seen marks contain `{position: {item, at}}`, where `item` is the last displayed item's reference or null, and `at` is the captured read position (`INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES`). A mark belongs to one target and computed author. Within the current index instance it advances by the archive files' commit numbers, then the index's, then the actual item's reading order. Repeating or moving backward writes no request or mark. A mark from the current index instance replaces one from an earlier instance; a late write from an earlier instance is refused. Reading marks provide no undo command and are omitted from normal annotation and feed listings. Displaying readers submit them; a read that merely writes a pipe or file does not.
 
@@ -107,7 +107,7 @@ Seen marks contain `{position: {item, at}}`, where `item` is the last displayed 
 | `about` | what the annotation is about (one or more): the selected row | — |
 | `evidence` | what supports it, kept apart from what it is about | `--evidence` |
 | `scope` | where it applies (`repo:`, `cwd:`) | `--scope` |
-| `origin` | where it came from: the message a marker was in, the pass or import it belongs to | — |
+| `origin` | where it came from: the message a marker was in, the rubric run or import it belongs to | — |
 | `revises` | it is a new revision of the named revision | written by `edit` |
 | `withdraws` | it withdraws the named revision, root, alternate or withdrawal | written by `withdraw` |
 | `replies_to`, `challenges`, `supports`, `qualifies`, `corrects`, `derived_from`, `blocks` | typed relations between annotations; `replies_to` may also name the `delivery:` of a sent message | `--replies-to`, `--challenges`, `--supports`, `--qualifies`, `--corrects`, `--derived-from`, `--blocks` |
@@ -408,7 +408,7 @@ Harness variable names are harness internals. A test pins the variables seen by 
 - "Operator" means exactly `operator`; `agent:*`, `script:*` and `unattributed` are best-effort attributions.
 - Readers show author and `via` on every record. Query fields: `author` (`author:operator` is exactly `operator`; `author:unattributed`), `agent` (any `agent:*`), `via`. Unattributed records are labelled "author unknown", never shown as the operator's.
 - **Making a record one's own.** The operator makes an unattributed or mis-attributed record their own by a revision authored `operator`. The original stays in history; there is no re-attribution verb.
-- Briefs and signals read the author: how briefs treat agents' annotations is [agent-context.md](agent-context.md#the-brief-for-a-directory); which rules may interrupt is [operations.md](operations.md#notices).
+- Briefs and notice rules read the author: how briefs treat agents' annotations is [agent-context.md](agent-context.md#the-brief-for-a-directory); which rules may interrupt is [operations.md](operations.md#notices).
 
 ### MCP completeness
 
