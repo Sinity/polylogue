@@ -444,6 +444,7 @@ pub(crate) fn text(body: &[u8], start: i64, length: i64) -> Result<String> {
 }
 
 pub(crate) fn decode(body: &[u8]) -> Result<Vec<u8>> {
+    crate::writer::content_decoded();
     crate::encoding::unpack_bytes(body)
         .map_err(|error| StoreError::stored(0, format!("a content group does not decode: {error}")))
 }

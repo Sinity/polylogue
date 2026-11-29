@@ -10,6 +10,9 @@
 use super::*;
 use std::sync::mpsc::{Sender, channel};
 
+/// The summary thread's name.
+pub(super) const THREAD: &str = "polylogue-derive";
+
 /// Who waits for a derive pass.
 pub(super) enum Waiting {
     /// [`WriterSender::derive`]: the sessions summarized.
@@ -63,7 +66,7 @@ impl DeriveThread {
             conn: None,
             unreported: Unreported::default(),
         };
-        let handle = polylogue_model::spawn_named("polylogue-derive", move || thread.run(&rx))?;
+        let handle = polylogue_model::spawn_named(THREAD, move || thread.run(&rx))?;
         Ok(Self {
             requests: Some(requests),
             stopping,
