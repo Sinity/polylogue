@@ -265,7 +265,7 @@ fn a_container_inside_its_own_bytes_is_refused() {
         ancestors: vec![hash],
         ..Expansion::default()
     };
-    let error = expand(pending, &archive, None, &mut seen, &mut Vec::new()).unwrap_err();
+    let error = expand(pending, &archive, None, &mut seen, &mut |_| Ok(())).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
 
@@ -627,6 +627,85 @@ fn package_preflight_releases_refused_members() {
     std::fs::write(&broken, b"PK\x03\x04broken synthetic archive").unwrap();
     assert!(staged(&broken, &archive, None).is_err());
     assert_eq!(staged_files(), 0);
+}
+
+/// A ZIP export's members are stored as they are read: its conversation is
+/// readable while its attachments are still being read, and scratch never
+/// holds the whole archive. The attachments are incompressible, so scratch
+/// holds about their own size; at most one group of them is held at once.
+#[test]
+fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
+    use polylogue_store::fault::{self, Action};
+    const ATTACHMENTS: u64 = 160;
+    const SIZE: usize = 1 << 20;
+    let home = polylogue_testkit::ClaudeHome::new();
+    let source = home.dir.path().join("export.zip");
+    let conversation = serde_json::json!([{
+        "id": "streamed", "conversation_id": "streamed", "title": "Streamed",
+        "current_node": "m1", "create_time": 1_700_000_000.0,
+        "mapping": {"m1": {"id": "m1", "parent": null, "children": [], "message": {
+            "id": "m1", "author": {"role": "user"}, "create_time": 1_700_000_000.0,
+            "content": {"content_type": "text", "parts": ["read before its attachments"]},
+            "status": "finished_successfully", "recipient": "all", "metadata": {}
+        }}}
+    }]);
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&source).unwrap());
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    writer.start_file("conversations.json", stored).unwrap();
+    writer
+        .write_all(&serde_json::to_vec(&conversation).unwrap())
+        .unwrap();
+    // A small generator of incompressible bytes, different for each member.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for index in 0..ATTACHMENTS {
+        writer
+            .start_file(format!("file-Synthetic{index}.bin"), stored)
+            .unwrap();
+        let mut body = vec![0u8; SIZE];
+        for chunk in body.chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
+        }
+        writer.write_all(&body).unwrap();
+    }
+    writer.finish().unwrap();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    fault::clear();
+    // Held at the hundredth attachment of the second pass.
+    fault::arm("import.member", "", Action::Hold, 99, 1);
+    let report = std::thread::scope(|scope| {
+        let importing = scope.spawn(|| engine.import(std::slice::from_ref(&source)));
+        assert!(
+            fault::wait_held_within(std::time::Duration::from_secs(60)),
+            "the import never reached its hundredth attachment"
+        );
+        let session = home.count("SELECT count(*) AS n FROM session WHERE id = 'chatgpt:streamed'");
+        let attachments =
+            home.count("SELECT count(*) AS n FROM inputs.input WHERE origin = 'export-file'");
+        fault::release();
+        let report = importing.join().unwrap().unwrap();
+        assert_eq!(
+            session, 1,
+            "the conversation is readable before the attachments end"
+        );
+        assert!(
+            attachments > 0 && (attachments as u64) < ATTACHMENTS,
+            "{attachments} attachments stored while the archive was being read"
+        );
+        report
+    });
+    fault::clear();
+    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert_eq!(report.imported.len() as u64, ATTACHMENTS + 1);
+    let whole = ATTACHMENTS * SIZE as u64;
+    assert!(
+        report.scratch_peak < whole / 2,
+        "scratch held {} of {whole} bytes at once",
+        report.scratch_peak
+    );
 }
 
 /// Run only by `package_import_respects_a_bounded_descriptor_window`.
