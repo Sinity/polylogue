@@ -856,13 +856,6 @@ struct SessionWrite {
     folded: Option<(Key, Vec<fold::Kept>)>,
 }
 
-impl Write {
-    /// The sessions it holds.
-    pub(crate) fn len(&self) -> usize {
-        self.sessions.len()
-    }
-}
-
 /// Applies one wave in one transaction of `index`: each session's outputs
 /// and summary versions, only while its token is the one its inputs were
 /// read under. Returns, per session, whether it was applied; one that was
@@ -954,31 +947,6 @@ fn apply_output(tx: &Transaction<'_>, pk: i64, output: &Output, counter: i64) ->
         lines::apply(tx, pk, lines)?;
     }
     Ok(())
-}
-
-/// Whether no summary is behind: no session is due and the stored versions
-/// are the current ones.
-pub(crate) fn caught_up(conn: &Connection) -> Result<bool> {
-    let due: bool = conn.scalar(
-        // CROSS JOIN keeps the due marks the outer loop: an empty
-        // `summary_due` answers without visiting any session.
-        "SELECT EXISTS(SELECT 1 FROM summary_pending d CROSS JOIN session s ON s.pk = d.session_pk WHERE s.has_transcript = 1)",
-        [])?;
-    if due {
-        return Ok(false);
-    }
-    let sessions: bool = conn.exists("SELECT EXISTS(SELECT 1 FROM session)", [])?;
-    if !sessions {
-        return Ok(true);
-    }
-    let stored: Option<String> = crate::meta_get(conn, "summary_versions")?;
-    let Some(stored) = stored else {
-        return Ok(false);
-    };
-    let stored: BTreeMap<String, String> = serde_json::from_str(&stored)?;
-    Ok(current_versions()?
-        .iter()
-        .all(|(name, version)| stored.get(name) == Some(version)))
 }
 
 #[cfg(test)]

@@ -186,14 +186,6 @@ pub(crate) fn read(conn: &Connection, id: i64) -> Result<String> {
     crate::content::text(&text.body, text.start, text.length)
 }
 
-pub(super) fn slice_decoded(group: &[u8], start: i64, length: i64) -> Result<String> {
-    let bytes = group
-        .get(crate::content::range(start, length)?)
-        .ok_or_else(|| StoreError::stored(0, "a stored text lies outside its group"))?;
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| StoreError::stored(0, "a stored text is not valid UTF-8"))
-}
-
 #[cfg(test)]
 mod tests;
 

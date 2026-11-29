@@ -6,7 +6,7 @@
 use super::*;
 
 /// The queue the open path leaves: group names, in group order.
-const QUEUE_KEY: &str = "recompute_queue";
+const QUEUE_KEY: &str = crate::schema::groups::RECOMPUTE_QUEUE;
 /// Where the group at the head of the queue stands: a JSON value owned by
 /// that group's step.
 const CURSOR_KEY: &str = "recompute_cursor";
@@ -25,6 +25,20 @@ struct InputCursor {
     observed_at: i64,
     input: String,
     done: u64,
+}
+
+/// Appends `group` to the recompute queue unless it waits there already.
+/// The caller holds the index's transaction.
+pub(crate) fn queue_recompute(conn: &Connection, group: &str) -> Result<()> {
+    let mut queue: Vec<String> = match crate::meta_get(conn, QUEUE_KEY)? {
+        Some(json) => serde_json::from_str(&json)?,
+        None => Vec::new(),
+    };
+    if !queue.iter().any(|queued| queued == group) {
+        queue.push(group.to_owned());
+        crate::meta_set(conn, QUEUE_KEY, serde_json::to_string(&queue)?)?;
+    }
+    Ok(())
 }
 
 impl Inner {
@@ -49,7 +63,7 @@ impl Inner {
             "summary" => (true, mark_every_session(&tx, None)?),
             "live" => (true, replay_live(&tx)?),
             "capture_facts" => retake_capture_facts(&tx, cursor.as_deref(), budget)?,
-            "search" => (true, refill_search(&tx)?),
+            "search" => (true, crate::search::files::refill(&tx)?),
             // `parse` recomputes by itself: with `parse_state` empty every
             // chain is pending, and catch-up parses it again.
             _ => (true, 0),
@@ -200,24 +214,4 @@ fn retake_capture_facts(
     super::capture::take_in_inputs(tx, after, through)?;
     crate::meta_set(tx, CURSOR_KEY, through.to_string())?;
     Ok((through >= kept, through))
-}
-
-/// The search group: every text the shown blocks hold is queued for its
-/// full-text file again, the trigram index is rebuilt from `tool_call`, and
-/// the alternate search is refilled from authored.db.
-fn refill_search(tx: &Transaction<'_>) -> Result<u64> {
-    shown::mark_searched_texts(tx)?;
-    let queued = tx.execute(
-        "INSERT OR IGNORE INTO search_pending(text_id, fts_table)
-         SELECT id, 1 FROM text WHERE indexed & 1 <> 0
-         UNION ALL SELECT id, 2 FROM text WHERE indexed & 2 <> 0",
-        [],
-    )?;
-    tx.execute(
-        "INSERT INTO tool_call_trigram(tool_call_trigram) VALUES('rebuild')",
-        [],
-    )?;
-    tx.execute("DELETE FROM alternate_indexed", [])?;
-    crate::alternates::project(tx)?;
-    Ok(queued as u64)
 }

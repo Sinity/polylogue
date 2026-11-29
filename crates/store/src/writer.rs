@@ -54,6 +54,7 @@ mod search;
 pub(crate) mod shown;
 pub use chain::Replacement;
 pub use recompute::RecomputeProgress;
+pub(crate) use recompute::queue_recompute;
 
 use crate::archive::writer::Position;
 use crate::archive::writer::captured::stored_reading_chain;

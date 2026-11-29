@@ -421,10 +421,10 @@ pub(crate) fn take_in_inputs(tx: &Transaction<'_>, after: u64, through: u64) -> 
         )?
         .execute(params![
             input,
-            origin,
-            side.kind,
-            side.session_native_id
-                .map(|native| format!("{origin}:{native}")),
+            // The tool whose file it is: `tool-context` holds every tool's.
+            side.tool,
+            side.kind.as_str(),
+            side.session.as_ref().map(SessionId::to_string),
         ])?;
     }
     Ok(())

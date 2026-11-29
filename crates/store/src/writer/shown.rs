@@ -602,7 +602,7 @@ impl<'c> Work<'_, 'c> {
     /// Composes one shown message from its readings and writes its rows;
     /// returns the session it is shown in, if any.
     fn compose_message(&mut self, shown: &str) -> Result<Option<String>> {
-        let mut readings = self.shown_message_parses(shown)?;
+        let readings = self.shown_message_parses(shown)?;
         let stored: Option<(i64, i64)> = self
             .tx()
             .prepare_cached("SELECT pk,session_pk FROM message WHERE id=?1")?
@@ -2055,24 +2055,6 @@ static INSERT_MESSAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
             .join(",")
     )
 });
-
-/// Marks each text the shown blocks and document blocks hold as a member of
-/// the search indexes their kinds name (search_triggers.sql), for a build,
-/// whose composition runs before those triggers exist.
-pub(crate) fn mark_searched_texts(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute(
-        "UPDATE text SET indexed = b.bits
-         FROM (SELECT text_id, max(bit) | min(bit) AS bits FROM (
-                   SELECT text_id, iif(kind IN ('tool_result','tool_call'), 2, 1) AS bit
-                   FROM block WHERE text_id IS NOT NULL
-                   UNION ALL
-                   SELECT text_id, 1 FROM document_block WHERE text_id IS NOT NULL)
-               GROUP BY text_id) b
-         WHERE text.id = b.text_id AND text.indexed <> b.bits",
-        [],
-    )?;
-    Ok(())
-}
 
 pub(crate) fn outcome_columns(o: &ToolOutcome) -> (&'static str, Option<String>, Option<i64>) {
     let (reason, exit) = match o {

@@ -71,13 +71,13 @@ in
     };
     cpuWeight = mkOption {
       type = types.ints.between 1 10000;
-      default = 100;
-      description = "Relative CPU weight. Interactive work normally has weight 100; the daemon answers requests and catches up on equal terms unless this is lowered.";
+      default = 20;
+      description = "Relative CPU weight. Interactive work normally has weight 100.";
     };
     ioWeight = mkOption {
       type = types.ints.between 1 10000;
-      default = 100;
-      description = "Relative I/O weight, on equal terms with interactive work (100) unless changed. No memory limit is imposed.";
+      default = 20;
+      description = "Relative I/O weight. No memory limit is imposed.";
     };
   };
   assertions =
@@ -124,6 +124,7 @@ in
     KillMode = "process";
     CPUWeight = cfg.cpuWeight;
     IOWeight = cfg.ioWeight;
+    IOSchedulingClass = "idle";
   };
   wrapper = settings.wrapper;
   browserHostManifest =

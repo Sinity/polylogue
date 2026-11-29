@@ -127,6 +127,28 @@ pub(crate) fn create(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Gives the index `conn` has open (writable, with no transaction open) a
+/// new empty full-text set in place of one that is missing or does not
+/// match it, and queues the `search` group's recompute, which fills the new
+/// set (layout/OPEN.md step 6): the index's other groups keep serving. The
+/// old set is removed by the next [`sweep`]. Attaches the new files.
+pub(crate) fn replace(conn: &Connection) -> Result<()> {
+    for n in 0..FILES {
+        let name = schema(n);
+        if conn.exists(
+            "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name=?1)",
+            [&name],
+        )? {
+            conn.execute("DETACH DATABASE ?1", [&name])?;
+        }
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    create(&tx)?;
+    crate::writer::queue_recompute(&tx, "search")?;
+    tx.commit()?;
+    attach(conn)
+}
+
 /// Checks the files attached to an index against the set it created.
 pub(crate) fn verify_identity(conn: &Connection) -> Result<()> {
     let id = crate::meta_get(conn, ID)?
