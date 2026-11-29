@@ -1,6 +1,32 @@
 use super::*;
 use polylogue_store::fault::{self, Action};
 
+#[test]
+fn an_append_is_readable_before_newly_discovered_history_is_admitted() {
+    fault::clear();
+    let home = ClaudeHome::new();
+    home.append("live.jsonl", &claude_user("u1", "live", "first"));
+    let (mut engine, _lock) = home.engine(1 << 20);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+    home.append("live.jsonl", &claude_user("u2", "live", "new message"));
+    home.append("old.jsonl", &claude_user("u3", "old", "older history"));
+
+    fault::arm("pass.admit", "old.jsonl", Action::Hold, 0, 1);
+    let (paused, live, pass) = std::thread::scope(|scope| {
+        let running = scope.spawn(|| engine.run_pass());
+        let paused = fault::wait_held_within(Duration::from_secs(60));
+        // The hold is released even if a reader cannot open the archive.
+        let live = polylogue_model::caught(|| home.texts("live"));
+        fault::release();
+        (paused, live, running.join().unwrap().unwrap())
+    });
+    fault::clear();
+    assert!(paused, "discovered history reached admission");
+    assert_eq!(live.unwrap(), ["first", "new message"]);
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert_eq!(home.texts("old"), ["older history"]);
+}
+
 /// Runs `pass` on its own thread, holds it as it admits the plan of
 /// `grows.jsonl`, appends `record` to that file, and lets the pass go on.
 /// The pass's errors, or the error that ended it.

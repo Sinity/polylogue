@@ -800,19 +800,48 @@ impl Engine {
             self.refresh_import_assets(&mut pass, None)?;
         }
 
-        // Files no earlier pass stored are planned and stored first. Their
-        // chains are new, so nothing the catch-up of stored chains reads
-        // decides them, and capturing them never waits for that backlog.
-        // Known files are planned after the catch-up, from the state it leaves.
         let mut seen = HashSet::new();
         let (fresh, found): (Vec<_>, Vec<_>) = found
             .into_iter()
             .partition(|f| !self.inputs.contains_key(&f.path));
-        let mut fresh = self.plan_found(fresh, &mut pass, &mut seen)?;
         if building {
+            let fresh = self.plan_found(fresh, Priority::Bulk, &mut pass, &mut seen)?;
             seen.extend(found.into_iter().map(|f| f.path));
             return self.store_for_build(fresh, pass, seen, progress);
         }
+        // Give already watched files that changed a turn before a discovery
+        // backlog. Unchanged paths are planned after stored catch-up, from
+        // the checkpoints it leaves.
+        let (changed_known, found): (Vec<_>, Vec<_>) = found.into_iter().partition(|f| {
+            self.inputs
+                .get(&f.path)
+                .is_some_and(|st| changed_since_read(&f.path, st))
+        });
+        let mut changed_plans =
+            self.plan_found(changed_known, Priority::Live, &mut pass, &mut seen)?;
+        let mut planned = HashSet::new();
+        changed_plans.retain(|plan| planned.insert(plan.input.id.clone()));
+        let mut changed_inputs = (changed_plans.len() + self.rollout_captures.len()) as u64;
+        if !changed_plans.is_empty() || !self.rollout_captures.is_empty() {
+            self.log_build_step(
+                "storing and reading changed files",
+                format_args!(
+                    "{} files to store, {} rollouts to capture",
+                    changed_plans.len(),
+                    self.rollout_captures.len()
+                ),
+            );
+            progress.enter("storing and reading changed files");
+            self.execute(changed_plans, &mut pass)?;
+        }
+        if self.yielding() {
+            seen.extend(fresh.into_iter().chain(found).map(|file| file.path));
+            pass.inputs_changed = changed_inputs;
+            pass.capture_pending = true;
+            return Ok((pass, seen));
+        }
+        progress.enter("planning file reads");
+        let mut fresh = self.plan_found(fresh, Priority::Bulk, &mut pass, &mut seen)?;
         // These paths have no captured observation yet. Their modification
         // times order discovery work, not the sessions inside the files.
         if walked {
@@ -824,7 +853,7 @@ impl Engine {
             });
             fresh = collect::interleave_origins(fresh, |plan| plan.origin.name);
         }
-        let mut changed_inputs = (fresh.len() + self.rollout_captures.len()) as u64;
+        changed_inputs += (fresh.len() + self.rollout_captures.len()) as u64;
         if !fresh.is_empty() || !self.rollout_captures.is_empty() {
             self.log_build_step(
                 "storing and reading new files",
@@ -836,31 +865,6 @@ impl Engine {
             );
             progress.enter("storing and reading new files");
             self.execute_plans(fresh, &mut pass, walked)?;
-            progress.enter("planning file reads");
-        }
-        // Known files that changed since they were read (sessions being
-        // written) are read next, before the catch-up of stored chains;
-        // unchanged ones are planned after it, from the state it leaves.
-        let (changed_known, found): (Vec<_>, Vec<_>) = found.into_iter().partition(|f| {
-            self.inputs
-                .get(&f.path)
-                .is_some_and(|st| changed_since_read(&f.path, st))
-        });
-        let mut changed_plans = self.plan_found(changed_known, &mut pass, &mut seen)?;
-        let mut planned = HashSet::new();
-        changed_plans.retain(|plan| planned.insert(plan.input.id.clone()));
-        if !changed_plans.is_empty() || !self.rollout_captures.is_empty() {
-            changed_inputs += (changed_plans.len() + self.rollout_captures.len()) as u64;
-            self.log_build_step(
-                "storing and reading changed files",
-                format_args!(
-                    "{} files to store, {} rollouts to capture",
-                    changed_plans.len(),
-                    self.rollout_captures.len()
-                ),
-            );
-            progress.enter("storing and reading changed files");
-            self.execute(changed_plans, &mut pass)?;
         }
         let mut live_waiting = false;
         if self.readings_pending && !self.yielding() && !self.archive.stop().is_cancelled() {
@@ -883,7 +887,7 @@ impl Engine {
             return Ok((pass, seen));
         }
         progress.enter("planning file reads");
-        let mut plans = self.plan_found(found, &mut pass, &mut seen)?;
+        let mut plans = self.plan_found(found, Priority::Bulk, &mut pass, &mut seen)?;
         // Keep stored parsing reachable when a provider disappears.
         let unseen: std::collections::BTreeSet<PathBuf> = if !sources {
             Default::default()
@@ -1079,6 +1083,7 @@ impl Engine {
     fn plan_found(
         &mut self,
         found: Vec<collect::Found>,
+        priority: Priority,
         pass: &mut Pass,
         seen: &mut HashSet<PathBuf>,
     ) -> Result<Vec<Plan>, EngineError> {
@@ -1094,9 +1099,12 @@ impl Engine {
             pass.inputs_seen += 1;
             let now = FileFacts::of(&meta);
             if compressed::is_rollout(&f) {
-                match self.rollout_step(&f, now, Priority::Bulk) {
+                match self.rollout_step(&f, now, priority) {
                     Ok(compressed::RolloutStep::Planned(Some(plan))) => {
-                        let plan = *plan;
+                        let mut plan = *plan;
+                        if priority == Priority::Live {
+                            plan.priority = Priority::Live;
+                        }
                         if let Some(&previous) = rollouts.get(&plan.input.id) {
                             plans[previous] = plan;
                         } else {
@@ -1117,7 +1125,10 @@ impl Engine {
             if !self.track(&f) {
                 continue;
             }
-            if let Some(plan) = self.plan_observed_file(&f.path, now, pass)? {
+            if let Some(mut plan) = self.plan_observed_file(&f.path, now, pass)? {
+                if priority == Priority::Live {
+                    plan.priority = Priority::Live;
+                }
                 self.planned.insert(f.path.clone());
                 plans.push(plan);
             }
@@ -2312,7 +2323,19 @@ impl Engine {
                     .then_with(|| (&a.input.id, &a.path).cmp(&(&b.input.id, &b.path)))
             });
         } else if !recent_first {
-            plans.sort_by_key(|p| (p.priority == Priority::Bulk, std::cmp::Reverse(p.size)));
+            plans.sort_by_key(|plan| {
+                let source_mtime = plan
+                    .facts
+                    .filter(|_| {
+                        plan.priority == Priority::Live && matches!(plan.source, pool::Bytes::File)
+                    })
+                    .map(|facts| facts.mtime_ns);
+                (
+                    plan.priority == Priority::Bulk,
+                    std::cmp::Reverse(source_mtime),
+                    std::cmp::Reverse(plan.size),
+                )
+            });
         }
         let mut pooled = Vec::new();
         let mut replacements = Vec::new();
@@ -2491,13 +2514,6 @@ impl Engine {
             let mut live_chains = 0;
             let mut ranges_since_chain = 0;
             let mut running: HashMap<PathBuf, Plan> = HashMap::new();
-            // Inputs whose first job this run queued. An input holds its parser
-            // state between jobs until its last finishes, so a new input starts
-            // only when its first range can be queued at once; otherwise the
-            // loop would wait inside `submit` with a new input while finished
-            // ranges of started ones wait in `done_rx`, and every large input of
-            // a pass would end up started, each holding its state.
-            let mut started: HashSet<PathBuf> = HashSet::new();
             // Plans whose range the writer refused for its content; their
             // failures are recorded once the pool's writes are flushed.
             let mut refused: Vec<(Plan, polylogue_model::ChainFailure)> = Vec::new();
@@ -2708,23 +2724,26 @@ impl Engine {
                         self.finish_plan(plan);
                         continue;
                     }
-                    let first = !started.contains(&plan.path);
-                    if first {
-                        let (start, end) = plan.next_range();
-                        if outstanding > 0 && !pool.has_room(end - start) {
-                            waiting.insert(index, plan);
-                            break;
-                        }
-                        started.insert(plan.path.clone());
+                    // Leave the loop free to take a writer reply or notice a
+                    // changed path whenever another range occupies the memory.
+                    // This also applies to later ranges of an already started
+                    // file, whose next record may be larger than the last.
+                    let (start, end) = plan.next_range();
+                    if outstanding > 0 && !pool.has_room(end - start) {
+                        waiting.insert(index, plan);
+                        break;
                     }
-                    // Stored bytes are loaded as their plan starts, so a pass
-                    // over every stored input holds only the running plans'.
                     if !self.load_stored(&mut plan)? {
                         continue;
                     }
                     if plan.finished() {
                         self.finish_plan(plan);
                         continue;
+                    }
+                    let (start, end) = plan.next_range();
+                    if outstanding > 0 && !pool.has_room(end - start) {
+                        waiting.insert(index, plan);
+                        break;
                     }
                     let mut job = plan.next_job();
                     if matches!(job.source, pool::Bytes::File) {
