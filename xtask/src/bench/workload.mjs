@@ -170,12 +170,13 @@ async function browserClient(child, profile, base) {
             });
             if (!admitted.success) throw Error('browser rejected the archive cookie');
         },
-        async read(scenario) {
+        async read(scenario, beforeTurn) {
             const initial = await evaluate('performance.timeOrigin');
             await connection.request('Page.navigate', { url: new URL(scenario.web, base).href });
             const first = await opened(initial);
             if (scenario.page === 2) {
                 const firstOrigin = await evaluate('performance.timeOrigin');
+                beforeTurn();
                 const started = performance.now();
                 const clicked = await evaluate(`(() => {
                     const next = document.querySelector('main a[rel="next"]');
@@ -235,6 +236,41 @@ function cache(index) {
     }
 }
 
+function processCounters(path) {
+    if (!path) return null;
+    try {
+        const io = Object.fromEntries(readFileSync(join(path, 'io'), 'utf8').trim().split('\n')
+            .map(line => line.split(':').map(part => part.trim())));
+        const stat = readFileSync(join(path, 'stat'), 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        return {
+            readBytes: Number(io.read_bytes), writeBytes: Number(io.write_bytes),
+            readCharacters: Number(io.rchar), writtenCharacters: Number(io.wchar),
+            cpuTicks: Number(fields[11]) + Number(fields[12]),
+        };
+    } catch {
+        return null;
+    }
+}
+
+function scopeThread(pid) {
+    const tasks = '/proc/' + pid + '/task';
+    for (const tid of readdirSync(tasks)) {
+        const path = join(tasks, tid);
+        try {
+            if (readFileSync(join(path, 'comm'), 'utf8').trim() === 'polylogue-scope') return path;
+        } catch {
+            // An unrelated worker can leave while its name is being read.
+        }
+    }
+    return null;
+}
+
+function counterDelta(before, after) {
+    if (!before || !after) return null;
+    return Object.fromEntries(Object.keys(before).map(key => [key, after[key] - before[key]]));
+}
+
 async function runArm(corpus, build, surface) {
     const scratch = mkdtempSync(join(scratchParent(corpus.archive), 'pl-w-'));
     const home = join(scratch, 'a');
@@ -290,6 +326,10 @@ async function runArm(corpus, build, surface) {
         await waitUntil(() => daemon.exitCode === null && existsSync(join(home, 'daemon.sock')),
                         'isolated daemon did not serve its archive');
         const startupMs = elapsed(started);
+        const processPath = '/proc/' + daemon.pid;
+        const scope = scopeThread(daemon.pid);
+        const counters = () => ({ daemon: processCounters(processPath), scope: processCounters(scope) });
+        const initialCounters = counters();
         if (web) {
             const began = performance.now();
             await waitUntil(async () => {
@@ -324,6 +364,7 @@ async function runArm(corpus, build, surface) {
 
         const arm = { corpus: corpus.name, build: build.name, surface, startupMs, beforeStart,
                       clientSetupMs, segmentBytes,
+                      scopeThread: scope ? 'polylogue-scope' : null, initialCounters,
                       indexBytes: statSync(index).size,
                       indexWalBytes: existsSync(indexWal) ? statSync(indexWal).size : 0, cases: [] };
         report.results.push(arm);
@@ -333,11 +374,12 @@ async function runArm(corpus, build, surface) {
             arm.cases.push(result);
             const steps = scenario.kind === 'read' ? [{ verb: 'read', budget: scenario.tokens ?? 4000 }] : undefined;
             for (let round = 0; round <= Number(warmCount); round++) {
+                let io = counters();
                 let started = performance.now();
                 try {
                     let payload, measured;
                     if (web) {
-                        ({ payload, ms: measured } = await web.read(scenario));
+                        ({ payload, ms: measured } = await web.read(scenario, () => { io = counters(); }));
                     } else {
                         const args = { selection: scenario.selection, ...(steps ? { steps } : {}) };
                         const request = () => tool ? tool(args) : cli(args.selection, args.steps);
@@ -346,18 +388,25 @@ async function runArm(corpus, build, surface) {
                             const next = payload.next?.arguments;
                             const cursor = next?.steps?.[0]?.cursor;
                             if (!cursor) throw Error('first page returned no continuation');
+                            io = counters();
                             started = performance.now();
                             payload = selectReply(await (tool ? tool(next) : cli(args.selection, args.steps, cursor)));
                         }
                     }
                     const ms = measured ?? elapsed(started);
+                    const after = counters();
                     const hash = verifyContent(scenario, payload, surface, corpus.name);
                     result.samples.push({ ms, hash, outcome: payload.outcome, round,
                         records: payload.content?.length, renderedReferences: payload.refs?.length,
-                        missing: payload.missing });
+                        missing: payload.missing,
+                        daemonIO: counterDelta(io.daemon, after.daemon),
+                        scopeIO: counterDelta(io.scope, after.scope) });
                 } catch (error) {
-                    result.samples.push({ ms: elapsed(started), error: error.message,
-                                          errorKind: error.kind, round });
+                    const took = elapsed(started);
+                    const after = counters();
+                    result.samples.push({ ms: took, error: error.message, errorKind: error.kind,
+                        round, daemonIO: counterDelta(io.daemon, after.daemon),
+                        scopeIO: counterDelta(io.scope, after.scope) });
                 }
                 if (result.samples.length >= 2 && result.samples.slice(-2).every(sample => sample.error)) break;
             }
@@ -366,6 +415,22 @@ async function runArm(corpus, build, surface) {
             result.warmP95Ms = warm[Math.ceil(warm.length * 0.95) - 1];
             result.warmMisses = result.samples.filter(row => row.round > 0 && (row.error || row.ms > budgetMs)).length;
             result.firstProcessRequest = arm.cases.length === 1 && scenario.page !== 2;
+        }
+        const finalCounters = counters();
+        arm.daemonIO = counterDelta(initialCounters.daemon, finalCounters.daemon);
+        arm.scopeIO = counterDelta(initialCounters.scope, finalCounters.scope);
+        try {
+            const status = await command(build.path, [...shared, 'status', '--log', '--json'], options).catch(error => {
+                if (error.code === 5 && error.stdout) return error;
+                throw error;
+            });
+            const value = JSON.parse(status.stdout).value;
+            arm.scopeStatements = value.slow_statements?.filter(row => row.thread === 'polylogue-scope')
+                .map(row => ({ sqlDigest: digest(row.sql), count: row.count, elapsedSeconds: row.seconds,
+                               longestSeconds: row.longest_seconds, operation: row.operation }));
+            arm.statusFigures = value.answers_from?.kind;
+        } catch {
+            arm.statusFigures = null;
         }
     } finally {
         web?.close();
@@ -381,6 +446,7 @@ try {
         throw Error('at least one measured warm request is required');
     }
     const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
+    report.clockTicksPerSecond = Number(execFileSync('getconf', ['CLK_TCK'], { timeout: 5000 }).toString());
     const builds = buildArguments.map(value => {
         const split = value.indexOf('=');
         if (split < 1) throw Error('build must be LABEL=PATH');
