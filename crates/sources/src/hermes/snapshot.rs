@@ -59,9 +59,10 @@ struct Snapshot {
     session: Option<SessionId>,
     model: Option<String>,
     occurrences: HashMap<String, u64>,
+    next: u64,
 }
 
-const ROOT: Fields = Fields::new(
+static ROOT: Fields = Fields::new(
     "snapshot",
     &[
         ("session_id", Rule::Read(T::String)),
@@ -83,6 +84,28 @@ const ROOT: Fields = Fields::new(
     ],
 );
 
+static MESSAGE: Fields = Fields::new(
+    "snapshot message",
+    &[
+        ("role", Rule::Read(T::String)),
+        ("content", Rule::Read(T::StringOrArray)),
+        ("message_id", Rule::Read(T::String)),
+        ("platform_message_id", Rule::Read(T::String)),
+        ("tool_calls", Rule::Read(T::Array)),
+        ("tool_call_id", Rule::Read(T::String)),
+        ("tool_name", Rule::Read(T::String)),
+        ("reasoning", Rule::Read(T::StringOrArray)),
+        ("reasoning_content", Rule::Read(T::StringOrArray)),
+        ("reasoning_details", Rule::Read(T::Array)),
+        ("codex_reasoning_items", Rule::Read(T::Array)),
+        ("codex_message_items", Rule::Read(T::Array)),
+        ("timestamp", Rule::Read(T::StringOrNumber)),
+        ("finish_reason", Rule::Read(T::String)),
+        ("token_count", Rule::Read(T::Number)),
+        ("_db_persisted", Rule::Kept("Hermes' internal write marker")),
+    ],
+);
+
 impl ExportParser for Snapshot {
     fn scan(
         &mut self,
@@ -97,6 +120,7 @@ impl ExportParser for Snapshot {
         self.session = None;
         self.model = None;
         self.occurrences.clear();
+        self.next = 0;
         Ok(stats)
     }
 
@@ -156,6 +180,7 @@ impl ExportParser for Snapshot {
             return Ok(());
         };
         let raw: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        sink.records.fields("messages", &raw, &MESSAGE);
         let Some(row) = raw.as_object() else {
             sink.records.record(
                 "messages",
@@ -196,7 +221,10 @@ impl ExportParser for Snapshot {
                     return Ok(());
                 }
             };
-        let position = sink.position();
+        // Each export item has a new sink. Give provisional content IDs the
+        // snapshot's item order so a repeated message can name its predecessor.
+        let position = self.next;
+        self.next += 1;
         let (id, id_kind) = match super::message::native_seed(&row) {
             Some(seed) => {
                 let number = self.occurrences.entry(seed.clone()).or_default();

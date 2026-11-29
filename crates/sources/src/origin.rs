@@ -835,7 +835,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         compressed_form_of: None,
         local_references: None,
         name: crate::hermes::snapshot::ORIGIN,
-        modules: modules!(crate::hermes::snapshot),
+        modules: modules!(crate::hermes::snapshot, crate::hermes),
         support: Support::Parsed,
         arrival: Arrival::Live,
         route: Route::Capture,

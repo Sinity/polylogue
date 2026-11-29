@@ -1,0 +1,44 @@
+{
+  "counts": {
+    "records": 2,
+    "skipped": {},
+    "unread_fields": {},
+    "unreadable": {},
+    "used": {
+      "messages": 1,
+      "snapshot": 1
+    }
+  },
+  "output": {
+    "background": [],
+    "blobs": [],
+    "events": [],
+    "links": [],
+    "messages": [
+      {
+        "end": 102,
+        "message": {
+          "at_quality": "unknown",
+          "blocks": [
+            {
+              "text": "open the sample file",
+              "type": "text"
+            }
+          ],
+          "id": "hermes:s0@profile-sample:platform:sample1",
+          "prompt_kind": "prose",
+          "role": "user",
+          "session": "hermes:s0@profile-sample"
+        },
+        "offset": 31
+      }
+    ],
+    "sessions": [
+      {
+        "id": "hermes:s0@profile-sample",
+        "kind": "main",
+        "started_quality": "unknown"
+      }
+    ]
+  }
+}
