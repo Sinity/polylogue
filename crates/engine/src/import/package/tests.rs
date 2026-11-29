@@ -13,6 +13,18 @@ fn zip(path: &Path, files: &[(&str, &[u8])]) {
     zip.finish().unwrap();
 }
 
+/// The members `stage` finds, refusing the whole import on any refusal.
+fn staged(path: &Path, archive: &Archive, origin: Option<&str>) -> std::io::Result<Vec<Member>> {
+    let staged = stage(path, archive, origin)?;
+    if let Some((file, reason)) = staged.refused.first() {
+        return Err(std::io::Error::other(format!(
+            "{}: {reason}",
+            file.display()
+        )));
+    }
+    Ok(staged.members)
+}
+
 /// The origin of the member whose path ends in `suffix`.
 fn origin_of(members: &[Member], suffix: &str) -> Option<&'static str> {
     members
@@ -43,7 +55,7 @@ fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
             ("asset.dat", b"asset"),
         ],
     );
-    let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
     let names: Vec<_> = members.iter().map(|m| m.origin.map(|o| o.name)).collect();
     assert_eq!(
         names,
@@ -57,7 +69,7 @@ fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
     let unknown = scratch.path().join("unknown.jsonl");
     std::fs::write(&unknown, "{\"type\":\"user\",\"message\":{}}\n").unwrap();
     assert!(
-        stage(
+        staged(
             &unknown,
             &Archive::at(&scratch.path().join("encoded")),
             None
@@ -67,7 +79,7 @@ fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
             .is_none()
     );
     assert_eq!(
-        stage(
+        staged(
             &unknown,
             &Archive::at(&scratch.path().join("encoded")),
             Some("claude-code")
@@ -131,7 +143,7 @@ fn nested_tar_and_compressed_tar_keep_originals_and_decoded_members() {
             ("account/conversations.json", CHAT.as_bytes()),
         ],
     );
-    let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
     // Only files are members; the zip and the tar inside it are records.
     assert_eq!(members.len(), 2);
     let nested = members
@@ -153,6 +165,22 @@ fn nested_tar_and_compressed_tar_keep_originals_and_decoded_members() {
         (within.format.as_str(), within.kind.as_str()),
         ("zip", "container")
     );
+}
+
+/// In a directory import a corrupt file is refused alone; the directory's
+/// other files are staged.
+#[test]
+fn a_corrupt_file_of_a_directory_is_refused_alone() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("exports");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("conversations.json"), CHAT).unwrap();
+    std::fs::write(source.join("broken.zip"), b"not a zip archive").unwrap();
+    let staged = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    assert_eq!(staged.members.len(), 1);
+    assert!(staged.members[0].path.ends_with("conversations.json"));
+    assert_eq!(staged.refused.len(), 1);
+    assert!(staged.refused[0].0.ends_with("broken.zip"));
 }
 
 #[test]
@@ -181,7 +209,7 @@ fn a_repeated_container_is_expanded_once() {
     let inner = std::fs::read(&inner).unwrap();
     let source = scratch.path().join("outer.zip");
     zip(&source, &[("a/inner.zip", &inner), ("b/inner.zip", &inner)]);
-    let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
     assert_eq!(members.len(), 1);
     assert!(members.iter().all(|member| member.origin.is_some()));
 }
@@ -260,7 +288,7 @@ fn a_zip_member_larger_than_its_declared_size_is_refused() {
     std::fs::write(&source, bytes).unwrap();
 
     let archive = Archive::at(&scratch.path().join("encoded"));
-    let Err(error) = stage(&source, &archive, None) else {
+    let Err(error) = staged(&source, &archive, None) else {
         panic!("member larger than its declaration was accepted");
     };
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -278,7 +306,7 @@ fn a_corrupt_member_refuses_the_whole_container() {
             ("broken.tar.zst", b"not a compressed tar"),
         ],
     );
-    assert!(stage(&source, &Archive::at(&scratch.path().join("encoded")), None).is_err());
+    assert!(staged(&source, &Archive::at(&scratch.path().join("encoded")), None).is_err());
 }
 
 #[test]
@@ -292,7 +320,7 @@ fn takeout_routes_only_declared_products() {
             ("Takeout/Mail/message.json", CHAT.as_bytes()),
         ],
     );
-    let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
     assert_eq!(members.len(), 2);
     assert_eq!(
         origin_of(&members, "NotebookLM/data.bin"),
@@ -311,7 +339,7 @@ fn structure_checks_field_types_and_reads_past_long_values() {
     )
     .unwrap();
     assert!(
-        stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
+        staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
             .origin
             .is_none()
     );
@@ -324,7 +352,7 @@ fn structure_checks_field_types_and_reads_past_long_values() {
     )
     .unwrap();
     assert_eq!(
-        stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
+        staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
             .origin
             .unwrap()
             .name,
@@ -332,7 +360,7 @@ fn structure_checks_field_types_and_reads_past_long_values() {
     );
     std::fs::write(&source, br#"{"uuid":"one","chat_messages":[]}"#).unwrap();
     assert_eq!(
-        stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
+        staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
             .origin
             .unwrap()
             .name,
@@ -358,7 +386,7 @@ fn sibling_packages_route_only_their_declared_origin() {
             ),
         ],
     );
-    let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
     assert_eq!(
         origin_of(&members, "chatgpt/conversations.json"),
         Some("chatgpt")
@@ -385,19 +413,19 @@ fn aider_requires_its_declared_pair_and_codex_cloud_keeps_its_namespace() {
         )],
     );
     assert!(
-        stage(&source, &Archive::at(&scratch.path().join("encoded")), None)
+        staged(&source, &Archive::at(&scratch.path().join("encoded")), None)
             .unwrap()
             .iter()
             .all(|member| member.origin.is_none())
     );
     zip(&source,&[(".aider.llm.history",b"TO LLM 2026-01-01T10:00:00\n-------\nUSER hello\nLLM RESPONSE 2026-01-01T10:00:01\nASSISTANT hi\n"),(".aider.chat.history.md",b"# aider chat started at 2026-01-01 10:00:00\n")]);
-    let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
     assert_eq!(origin_of(&members, ".aider.llm.history"), Some("aider"));
     assert_eq!(origin_of(&members, ".aider.chat.history.md"), Some("aider"));
     let cloud = scratch.path().join("codex.json");
     std::fs::write(&cloud,br#"[{"id":"task_e_one","turns":[{"id":"task_e_one~usertrn_e_one","role":"user","input_items":[]}]}]"#).unwrap();
     assert_eq!(
-        stage(&cloud, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
+        staged(&cloud, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
             .origin
             .unwrap()
             .name,
@@ -430,7 +458,7 @@ fn non_utf8_container_names_keep_distinct_original_bytes() {
     }
     tar.finish().unwrap();
     drop(tar);
-    let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
     assert_eq!(path_bytes(&members[1]), Some(vec![b'a', 0xff]));
     assert_eq!(path_bytes(&members[2]), Some(vec![b'a', 0xfe]));
     assert_ne!(members[1].path, members[2].path);
@@ -452,7 +480,7 @@ fn member_names_are_never_filesystem_paths() {
             ("/absolute/conversations.json", CHAT.as_bytes()),
         ],
     );
-    let members = stage(&source, &Archive::at(&scratch), None).unwrap();
+    let members = staged(&source, &Archive::at(&scratch), None).unwrap();
     let mut names: Vec<_> = members.iter().filter_map(path_bytes).collect();
     names.sort();
     assert_eq!(
@@ -478,7 +506,7 @@ fn member_names_are_never_filesystem_paths() {
     }
     tar.finish().unwrap();
     drop(tar);
-    let members = stage(&source, &Archive::at(&scratch), None).unwrap();
+    let members = staged(&source, &Archive::at(&scratch), None).unwrap();
     assert_eq!(members.len(), 2);
     assert_eq!(
         path_bytes(&members[0]),
@@ -507,7 +535,7 @@ fn package_preflight_releases_refused_members() {
             ("asset.bin", &asset),
         ],
     );
-    let members = stage(&source, &archive, None).unwrap();
+    let members = staged(&source, &archive, None).unwrap();
     assert_eq!(members.len(), 2);
     let mut restored = Vec::new();
     members
@@ -534,7 +562,7 @@ fn package_preflight_releases_refused_members() {
     assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 0);
     let broken = root.path().join("broken.zip");
     std::fs::write(&broken, b"PK\x03\x04broken synthetic archive").unwrap();
-    assert!(stage(&broken, &archive, None).is_err());
+    assert!(staged(&broken, &archive, None).is_err());
     assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 0);
 }
 

@@ -387,6 +387,20 @@ impl InputRows {
                     nested,
                     seq,
                 ])?;
+                for directory in &c.directories {
+                    tx.prepare_cached(
+                        "INSERT OR IGNORE INTO inputs.container_member(container, position,
+                             path_bytes, kind, modified_at, commit_number)
+                         VALUES (?1, ?2, ?3, 'directory', ?4, ?5)",
+                    )?
+                    .execute(params![
+                        c.container.0.as_slice(),
+                        directory.position as i64,
+                        directory.path_bytes,
+                        directory.modified_at,
+                        seq,
+                    ])?;
+                }
                 member = c.within.as_deref().map(|within| {
                     (
                         Some(within),

@@ -92,9 +92,11 @@ impl Engine {
                 failed: false,
             });
         }
-        let stage = polylogue_store::activity::StageHandle::start("parsing stored files")
-            .unit(polylogue_store::activity::Unit::Files)
-            .newest_first();
+        let stage = polylogue_store::activity::StageHandle::start(
+            polylogue_model::missing::stages::READING,
+        )
+        .unit(polylogue_store::activity::Unit::Files)
+        .newest_first();
         loop {
             if self.archive.stop().is_cancelled() || self.poll_request() {
                 return Ok(false);

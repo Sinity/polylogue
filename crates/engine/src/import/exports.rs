@@ -240,10 +240,14 @@ pub(crate) fn deliver_export(
     writer: &polylogue_store::WriterSender,
     yielding: &std::sync::atomic::AtomicBool,
 ) -> Result<ExportRead, EngineError> {
-    let stage = polylogue_store::activity::StageHandle::start("parsing an export")
-        .unit(polylogue_store::activity::Unit::Bytes);
+    let stage =
+        polylogue_store::activity::StageHandle::start(polylogue_model::missing::stages::IMPORT)
+            .unit(polylogue_store::activity::Unit::Bytes);
     stage.subject(plan.path.display().to_string());
     stage.total(plan.size);
+    let items = stage
+        .child("items")
+        .unit(polylogue_store::activity::Unit::Records);
     let mut pending = ExportBatch::default();
     let mut read = parse_export(plan, parser, blobs, |mut item| {
         // A request or an import's deadline stops the export after its last
@@ -262,6 +266,7 @@ pub(crate) fn deliver_export(
         let done = item.done;
         pending.bytes += item.source_bytes();
         stage.add(item.source_bytes());
+        items.add(1);
         let (mut parse, cursor) = item.into_parse(plan, blobs)?;
         parse.prepare();
         pending.steps.push(parse);

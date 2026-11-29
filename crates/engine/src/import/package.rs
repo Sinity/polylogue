@@ -4,7 +4,7 @@
 //! and records where it sits in its container ([`polylogue_store::InContainer`]).
 //! Payload memory is bounded by stream buffers.
 use super::*;
-use polylogue_store::InContainer;
+use polylogue_store::{ContainerDirectory, InContainer};
 use std::io::{Read, Seek};
 
 pub(super) struct Member {
@@ -75,34 +75,57 @@ impl PendingMember {
     }
 }
 
+/// What staging an import found: the members to store, and the files of a
+/// directory import refused on their own.
+pub(super) struct Staged {
+    pub members: Vec<Member>,
+    pub refused: Vec<(PathBuf, String)>,
+}
+
+/// Stages the files of `path`. In a directory, a file that cannot be read,
+/// or a container that is corrupt or encrypted, is refused alone and the
+/// other files are staged; inside a container, such a member refuses its
+/// container (docs/capture.md, import).
 pub(super) fn stage(
     path: &Path,
     archive: &Archive,
     origin: Option<&str>,
-) -> std::io::Result<Vec<Member>> {
+) -> std::io::Result<Staged> {
     let mut paths = Vec::new();
-    let root = if path.is_dir() {
+    let directory = path.is_dir();
+    let root = if directory {
         files_under(path, &mut paths)?;
         path
     } else {
         paths.push(path.to_path_buf());
         path.parent().unwrap_or(Path::new(""))
     };
-    let pending = paths
-        .into_iter()
-        .map(|path| prepare_source(path, archive))
-        .collect::<std::io::Result<_>>()?;
+    let mut refused = Vec::new();
+    let mut pending = Vec::new();
+    for path in paths {
+        match prepare_source(path.clone(), archive) {
+            Ok(file) => pending.push(file),
+            Err(error) if directory => refused.push((path, error.to_string())),
+            Err(error) => return Err(error),
+        }
+    }
     let mut members = Vec::new();
-    expand_members(
-        pending,
-        root,
-        archive,
-        origin,
-        &mut Expansion::default(),
-        &mut members,
-    )?;
+    let mut seen = Expansion::default();
+    classify(&mut pending, root, origin)?;
+    for file in pending {
+        let path = file.path.clone();
+        let before = members.len();
+        match expand(file, archive, origin, &mut seen, &mut members) {
+            Ok(()) => {}
+            Err(error) if directory => {
+                members.truncate(before);
+                refused.push((path, error.to_string()));
+            }
+            Err(error) => return Err(error),
+        }
+    }
     super::bundle::preflight(&mut members)?;
-    Ok(members)
+    Ok(Staged { members, refused })
 }
 
 fn expand_members(
@@ -286,6 +309,8 @@ fn expand(
     });
     let root = PathBuf::from(format!("{}!", path.display()));
     let mut children = Vec::new();
+    // The container's directory entries, recorded with its first member.
+    let mut directories = Vec::new();
     let member_count;
     let display = |name: &[u8]| {
         String::from_utf8(name.to_vec())
@@ -298,6 +323,13 @@ fn expand(
         let mut declared = 0u64;
         for i in 0..zip.len() {
             let member = zip.by_index_raw(i).map_err(std::io::Error::other)?;
+            if member.is_dir() {
+                directories.push(ContainerDirectory {
+                    position: i as u64,
+                    path_bytes: member.name_raw().to_vec(),
+                    modified_at: member.last_modified().and_then(zip_time),
+                });
+            }
             if !member.is_file() {
                 continue;
             }
@@ -358,6 +390,18 @@ fn expand(
         for (i, entry) in tar.entries()?.enumerate() {
             count += 1;
             let mut entry = entry?;
+            if entry.header().entry_type().is_dir() {
+                directories.push(ContainerDirectory {
+                    position: i as u64,
+                    path_bytes: entry.path()?.as_os_str().as_encoded_bytes().to_vec(),
+                    modified_at: entry
+                        .header()
+                        .mtime()
+                        .ok()
+                        .and_then(|seconds| i64::try_from(seconds).ok())
+                        .and_then(|seconds| seconds.checked_mul(1000)),
+                });
+            }
             if !entry.header().entry_type().is_file() {
                 continue;
             }
@@ -409,6 +453,7 @@ fn expand(
             checksum: listed.checksum,
             modified_at: listed.modified_at,
             within: within.clone(),
+            directories: std::mem::take(&mut directories),
         });
         pending.push(child);
     }

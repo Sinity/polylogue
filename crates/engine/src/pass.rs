@@ -15,7 +15,8 @@ struct PassProgress {
     phase: &'static str,
     began: Instant,
     doing: Doing,
-    /// The running stage's record in `status.work`.
+    /// The pass's record in `status.work` and its running part.
+    pass_stage: activity::StageHandle,
     stage: activity::StageHandle,
     phases: Vec<(&'static str, Duration)>,
 }
@@ -23,11 +24,13 @@ struct PassProgress {
 impl PassProgress {
     fn new() -> Self {
         let phase = "preparing the pass";
+        let pass_stage = activity::StageHandle::start(polylogue_model::missing::stages::CHECKING);
         Self {
             phase,
             began: Instant::now(),
             doing: activity::doing(phase),
-            stage: activity::StageHandle::start(phase),
+            stage: pass_stage.child(phase),
+            pass_stage,
             phases: Vec::new(),
         }
     }
@@ -37,7 +40,7 @@ impl PassProgress {
             self.record(Instant::now());
             self.phase = phase;
             self.doing = activity::doing(phase);
-            self.stage = activity::StageHandle::start(phase);
+            self.stage = self.pass_stage.child(phase);
         }
     }
 
@@ -1323,8 +1326,16 @@ impl Engine {
                 return Ok(false);
             };
             let stage = stage.get_or_insert_with(|| {
-                polylogue_store::activity::StageHandle::start(format!("recomputing {}", step.group))
-                    .newest_first()
+                use polylogue_model::missing::stages;
+                let name = match step.group.as_str() {
+                    "session" => stages::SESSIONS_AGAIN.to_owned(),
+                    "live" => stages::LIVE_STATES.to_owned(),
+                    "capture_facts" => stages::CAPTURE_FACTS.to_owned(),
+                    group => format!("recomputing the {group} tables"),
+                };
+                let stage = polylogue_store::activity::StageHandle::start(name).newest_first();
+                stage.reason("the rules for these tables changed in this version");
+                stage
             });
             stage.set_done(step.done);
             if let Some(total) = step.total {
@@ -2672,7 +2683,13 @@ impl Engine {
             summary.passes += 1;
             summary.work.add(finished.clone());
             finished.errors = self.failure_log.errors();
+            // The counts since the start, without the failures each pass
+            // reports, which `last_pass` carries while they last.
+            let mut counted = finished.clone();
+            counted.errors.clear();
+            counted.unreadable_roots.clear();
             status.update(|s| {
+                s.since_start.add(counted);
                 s.full_scans += finished.full_scans;
                 if finished.full_scans > 0
                     || finished.inputs_seen > 0

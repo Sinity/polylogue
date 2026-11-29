@@ -75,7 +75,12 @@ impl Engine {
         let mut stored_packages = Vec::new();
         for path in paths {
             let members = match package::stage(path, &self.archive, options.origin.as_deref()) {
-                Ok(members) => members,
+                Ok(staged) => {
+                    for (file, reason) in staged.refused {
+                        recognition::refuse(&mut report, &file, reason);
+                    }
+                    staged.members
+                }
                 Err(error) => {
                     recognition::refuse(&mut report, path, error.to_string());
                     continue;

@@ -492,6 +492,9 @@ pub struct LoopStatus {
     /// Passes finished since the loop started.
     pub passes: u64,
     pub last_pass: Pass,
+    /// Every pass's work added together since the loop started.
+    #[serde(default)]
+    pub since_start: Pass,
     /// When `last_pass` ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_pass_at: Option<polylogue_model::Timestamp>,

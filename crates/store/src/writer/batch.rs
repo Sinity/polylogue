@@ -91,6 +91,18 @@ pub struct InContainer {
     pub modified_at: Option<i64>,
     /// Where the container itself sits when it is a member of another.
     pub within: Option<Box<InContainer>>,
+    /// The container's directory entries, carried by one of its members.
+    pub directories: Vec<ContainerDirectory>,
+}
+
+/// A directory entry of a container: recorded in `inputs.container_member`
+/// with no input, so the container's listing is whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerDirectory {
+    pub position: u64,
+    pub path_bytes: Vec<u8>,
+    /// Unix ms, as the container states it.
+    pub modified_at: Option<i64>,
 }
 
 /// One parse step's rows and where they sit in the input's chain.

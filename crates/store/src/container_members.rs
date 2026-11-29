@@ -17,7 +17,12 @@ pub(crate) fn check_shape(container: &InContainer) -> Result<InContainer> {
         ]
         .into_iter()
         .chain(container.stored_length)
-        {
+        .chain(
+            container
+                .directories
+                .iter()
+                .map(|directory| directory.position),
+        ) {
             i64::try_from(value).map_err(|_| {
                 StoreError::Internal("a container position or length exceeds SQLite's range".into())
             })?;

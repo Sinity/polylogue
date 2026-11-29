@@ -61,8 +61,8 @@ use crate::archive::writer::captured::stored_reading_chain;
 use crate::encoding::{PreparedDocument, PreparedMessage, block_text, unpack_block};
 use crate::index::file::{AUTHORED_COMMIT, INPUTS_COMMIT, index_position};
 pub use batch::{
-    ArchiveWriteWork, Batch, DatabaseLog, ImportMember, InContainer, InFlight, InputKey,
-    Observation, ParsePart, WriteReport,
+    ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
+    InputKey, Observation, ParsePart, WriteReport,
 };
 use search::*;
 

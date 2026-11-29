@@ -22,7 +22,7 @@ fn routes(
         std::fs::write(at, bytes).unwrap();
     }
     let archive = Archive::at(&scratch.path().join("encoded"));
-    let members = stage(&scratch.path().join(entry), &archive, named)?;
+    let members = staged(&scratch.path().join(entry), &archive, named)?;
     Ok(members
         .iter()
         .map(|member| {

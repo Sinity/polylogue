@@ -101,8 +101,8 @@ pub use scope_index::{
     NearbySession, OpenBead, ScopeChanges, ScopeIndex, ScopeSession, ScopedLiveSession,
 };
 pub use writer::{
-    ArchiveWriteWork, Batch, DatabaseLog, ImportMember, InContainer, InFlight, InputKey,
-    Observation, ParsePart, WriteReport, Writer, WriterSender,
+    ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
+    InputKey, Observation, ParsePart, WriteReport, Writer, WriterSender,
 };
 
 #[derive(Debug, thiserror::Error)]

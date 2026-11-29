@@ -1,7 +1,7 @@
 use super::*;
 use crate::staging::PreparedBatch;
 use crate::writer::{InFlight, InputKey};
-use crate::{Archive, Change, ImportMember, NewBlob, Observation, Writer};
+use crate::{Archive, Change, ContainerDirectory, ImportMember, NewBlob, Observation, Writer};
 use polylogue_model::BlobHash;
 use std::sync::Arc;
 
@@ -23,6 +23,7 @@ fn in_zip(container: &[u8], position: u64, name: &str) -> InContainer {
         checksum: Some("crc32:00000000".into()),
         modified_at: Some(1),
         within: None,
+        directories: Vec::new(),
     }
 }
 
@@ -142,6 +143,38 @@ fn linked_duplicate_bytes_keep_every_observation_and_member_position() {
 
 #[cfg(feature = "faults")]
 mod durability;
+
+#[test]
+fn a_containers_directory_entries_are_recorded_without_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let writer = Writer::start(&archive).unwrap();
+    let mut member = stage(&archive, MEMBER, "one", "first.dat", None);
+    let mut place = in_zip(ORIGINAL, 1, "folder/first.dat");
+    place.directories = vec![ContainerDirectory {
+        position: 0,
+        path_bytes: b"folder/".to_vec(),
+        modified_at: Some(1),
+    }];
+    member.batch.observation.as_mut().unwrap().container = Some(place);
+    let outcomes = writer.store_group(vec![member]).unwrap();
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
+    let rows: Vec<(i64, String, Option<String>)> = db
+        .prepare("SELECT position, kind, input FROM container_member ORDER BY position")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (0, "directory".to_owned(), None),
+            (1, "file".to_owned(), Some(BlobHash::of(MEMBER).to_string()))
+        ]
+    );
+}
 
 #[test]
 fn a_container_in_one_import_can_be_a_real_member_in_another() {

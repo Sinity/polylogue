@@ -428,6 +428,7 @@ impl RolloutCapture {
                 checksum: None,
                 modified_at: i64::try_from(facts.mtime_ns / 1_000_000).ok(),
                 within: None,
+                directories: Vec::new(),
             });
         }
         let change = if shorter.is_some() {
