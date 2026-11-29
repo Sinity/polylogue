@@ -9,7 +9,7 @@ use polylogue_model::{
 use std::collections::{BTreeMap, BTreeSet};
 
 row! {
-    /// A reading of a message: its input and byte range, whether it is the
+    /// A parse of a message: its input and byte range, whether it is the
     /// shown one, and its chain's parse standing.
     struct TraceSource {
         input: String,
@@ -233,10 +233,10 @@ impl Reader<'_> {
 }
 
 fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Vec<TraceStep>> {
-    let mut readings = BTreeMap::<(&str, u64, u64), BTreeSet<i64>>::new();
+    let mut parse_ranges = BTreeMap::<(&str, u64, u64), BTreeSet<i64>>::new();
     for source in sources {
         if source.source_end > source.source_start {
-            readings
+            parse_ranges
                 .entry((&source.input, source.source_start, source.source_end))
                 .or_default()
                 .insert(source.chain);
@@ -244,7 +244,7 @@ fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Ve
     }
     let mut by_input = BTreeMap::new();
     let mut steps = Vec::new();
-    for ((input, start, end), read_chains) in readings {
+    for ((input, start, end), read_chains) in parse_ranges {
         let agreements = match by_input.entry(input) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {

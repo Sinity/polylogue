@@ -359,7 +359,7 @@ fn wire_shape_parse_versions_and_input_chains_keep_their_history() {
     let history = read(&conn, Scope::history(Some("fixture"), Some("v1"))).unwrap();
     assert_eq!(at(&history, "/old").types.len(), 1);
     assert_eq!(at(&history, "/old").types["number"].count, 1);
-    assert_eq!(history.coverage[0].readings, 2);
+    assert_eq!(history.coverage[0].parses, 2);
     assert_eq!(history.coverage[0].current_parses, 1);
 }
 #[test]
@@ -401,8 +401,8 @@ fn reset_replaces_counts_keeping_complete_presence() {
 /// A file tailed to each end it had, then read again from its first byte in
 /// ranges that end elsewhere, starts its observations again with its rows:
 /// the row writer takes the chain's parse position back to the first range's
-/// end, so the reading's position goes back with it and the range that
-/// passes the earlier end continues the reading.
+/// end, so the parse's position goes back with it and the range that
+/// passes the earlier end continues the parse.
 #[test]
 fn a_chain_read_again_from_its_start_in_other_ranges_starts_its_observations_again() {
     let mut conn = database();
@@ -437,7 +437,7 @@ fn a_chain_read_again_from_its_start_in_other_ranges_starts_its_observations_aga
     assert_eq!(at(&report, "/first").first.commit_number, 1);
 }
 
-/// The row writer decides whether a step continues its chain's reading; the
+/// The row writer decides whether a step continues its chain's parse; the
 /// observations never refuse a step it took. Where they already reach past
 /// the step's start (an index whose observations were left ahead of its
 /// rows), the step is counted and the chain's coverage says its earlier part
@@ -658,7 +658,7 @@ fn wire_shape_sql_aggregation_returns_schema_rows_and_exact_counts() {
     }
     let report = read(&conn, Scope::current(Some("fixture"))).unwrap();
     assert_eq!(report.shapes.len(), 2);
-    assert_eq!(report.coverage[0].readings, 200);
+    assert_eq!(report.coverage[0].parses, 200);
     assert_eq!(report.coverage[0].inputs, 200);
     assert_eq!(report.coverage[0].parsed_bytes, 2000);
     assert_eq!(report.drift.len(), 1);
@@ -850,7 +850,7 @@ fn complete_chain_replacement_rebuilds_chunk_counts_and_rolls_back_overlaps() {
     let before = report();
     let original_occurrence = at(&before, "").first.clone();
     let replacement = |tail_start, at_end| {
-        let mut reading = crate::writer::Replacement::new().unwrap();
+        let mut replacement = crate::writer::Replacement::new().unwrap();
         let mut first = step(
             "v1",
             0..2,
@@ -863,9 +863,9 @@ fn complete_chain_replacement_rebuilds_chunk_counts_and_rolls_back_overlaps() {
             at_end,
             vec![root(), shape("/new", "boolean", &["boolean"])],
         );
-        reading.push(&mut first).unwrap();
-        reading.push(&mut tail).unwrap();
-        reading
+        replacement.push(&mut first).unwrap();
+        replacement.push(&mut tail).unwrap();
+        replacement
     };
     let sender = archive.writer.sender();
     sender
@@ -913,16 +913,16 @@ fn wire_coverage_survives_parser_status_changes() {
         let mut conn = database();
         let version = "v1";
         let end = if wire == ParseStatus::Partial { 0 } else { 10 };
-        let mut reading = step(version, 0..end, end == 10, vec![]);
-        reading.counts = RecordCounts::default();
+        let mut replacement = step(version, 0..end, end == 10, vec![]);
+        replacement.counts = RecordCounts::default();
         if wire == ParseStatus::Unreadable {
-            reading.counts.records = 1;
-            reading.counts.add(
+            replacement.counts.records = 1;
+            replacement.counts.add(
                 "record",
                 &polylogue_model::RecordOutcome::unreadable("stored source diagnostic"),
             );
         }
-        store(&mut conn, source(1, 1, 10, 1), &reading);
+        store(&mut conn, source(1, 1, 10, 1), &replacement);
         let original: String = conn
             .query_row("SELECT state FROM field_shape_parse", [], |row| row.get(0))
             .unwrap();
@@ -969,7 +969,7 @@ fn wire_coverage_survives_parser_status_changes() {
         }
     }
 }
-/// A reading's shapes cite its occurrences by number, each occurrence stored once
+/// A parse's shapes cite its occurrences by number, each occurrence stored once
 /// (docs/archive.md, format drift): two ranges of one chain over five paths
 /// store the two ranges' occurrences and the whole chain's, and a read gives
 /// every shape its own occurrences back.
@@ -1028,7 +1028,7 @@ fn occurrences_are_stored_once_and_read_back_whole() {
 }
 
 /// A live append writes shape and type rows only for the paths its records
-/// held; the reading's other paths keep their rows untouched.
+/// held; the parse's other paths keep their rows untouched.
 #[test]
 fn live_append_writes_only_observed_paths() {
     let mut conn = database();

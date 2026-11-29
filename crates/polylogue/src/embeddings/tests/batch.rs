@@ -267,7 +267,7 @@ fn refused_credentials_reject_no_text_and_a_corrected_build_embeds_both() {
         build(&clock, &reader, &provider, None),
         Err(EmbedError::Config(_))
     ));
-    // Nothing was recorded against the texts: both chunks are still due.
+    // Nothing was recorded against the texts: both chunks are still pending.
     let due = preview(&reader, &provider, None).unwrap();
     assert_eq!((due.texts, due.chunks), (1, 2));
     let built = build(&clock, &reader, &provider, None).unwrap();

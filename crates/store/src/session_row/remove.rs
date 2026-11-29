@@ -47,7 +47,7 @@ pub(crate) fn remove(i: &Transaction<'_>, pk: i64, id: &str, counter: i64) -> Re
             i.execute(&format!("DELETE FROM {table} WHERE session_pk = ?1"), [pk])?;
         }
     }
-    // Links stay: a link is shown while a reading states it, whether or
+    // Links stay: a link is shown while a parse states it, whether or
     // not the sessions it names are in the index, and leaves with its
     // statements when links are composed.
     i.execute("DELETE FROM message WHERE session_pk = ?1", [pk])?;

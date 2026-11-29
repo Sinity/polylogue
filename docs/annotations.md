@@ -408,7 +408,7 @@ Harness variable names are harness internals. A test pins the variables seen by 
 - "Operator" means exactly `operator`; `agent:*`, `script:*` and `unattributed` are best-effort attributions.
 - Readers show author and `via` on every record. Query fields: `author` (`author:operator` is exactly `operator`; `author:unattributed`), `agent` (any `agent:*`), `via`. Unattributed records are labelled "author unknown", never shown as the operator's.
 - **Making a record one's own.** The operator makes an unattributed or mis-attributed record their own by a revision authored `operator`. The original stays in history; there is no re-attribution verb.
-- Briefs and signals read the author: how briefs treat agents' annotations is [agent-context.md](agent-context.md#the-brief-for-a-directory); which rules may interrupt is [operations.md](operations.md#notices).
+- Briefs and notice rules read the author: how briefs treat agents' annotations is [agent-context.md](agent-context.md#the-brief-for-a-directory); which rules may interrupt is [operations.md](operations.md#notices).
 
 ### MCP completeness
 

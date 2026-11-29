@@ -59,14 +59,14 @@ impl Compiler<'_> {
         };
         if condition.is_some() || !query.attach.is_empty() {
             return Err(QueryError::Invalid {
-                message: "A kept result takes transforms, not conditions or attached rows".into(),
+                message: "A saved result takes transforms, not conditions or attached rows".into(),
                 position: 0,
             });
         }
         let id = reference.strip_prefix("result:").unwrap_or(reference);
         let opts = self.opts;
         let kept = opts.kept.get(id).ok_or_else(|| QueryError::Unavailable {
-            reason: format!("kept result {id:?} is unavailable"),
+            reason: format!("saved result {id:?} is unavailable"),
         })?;
         let matched = *part == ResultPart::Matches;
         let part = if matched { "matches" } else { "rows" };
@@ -82,7 +82,7 @@ impl Compiler<'_> {
             });
         }
         let unit = Unit::from_name(&kept.unit).ok_or_else(|| QueryError::Unavailable {
-            reason: format!("kept result {id:?} has unknown unit {:?}", kept.unit),
+            reason: format!("saved result {id:?} has unknown unit {:?}", kept.unit),
         })?;
         let named_unit = Some(unit);
         let shape = if matched {

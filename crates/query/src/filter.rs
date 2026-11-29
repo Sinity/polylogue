@@ -30,7 +30,7 @@ pub struct Binder<'a> {
     pub origins: &'a [String],
     pub clock: &'a Clock,
     pub provider_catalog: Option<&'a references::Catalog>,
-    /// The saved definitions this question resolved, by name and by hash.
+    /// The saved definitions this query resolved, by name and by hash.
     pub saved: &'a std::collections::BTreeMap<String, Vec<crate::SavedQuery>>,
     pub catalog: &'a query_language::catalog::Catalog,
     /// The saved queries whose bodies are being bound around this
@@ -41,7 +41,7 @@ pub struct Binder<'a> {
     pub fields: &'a [String],
     /// Kept results by ID: the unit a kept source's rows are.
     pub kept: &'a std::collections::BTreeMap<String, crate::SavedResultSource>,
-    /// The shared binder's typing of the question whose text this binds,
+    /// The shared binder's typing of the query whose text this binds,
     /// which types the queries nested in it.
     pub typing: Option<&'a crate::bound::QueryTyping<'a>>,
 }
@@ -463,7 +463,7 @@ impl Binder<'_> {
     }
 
     /// A query inside this one, standing at `at`, after its inherited unit
-    /// was bound. The question's typing types it; a query outside that
+    /// was bound. The query's typing types it; a query outside that
     /// typing (in a saved body) is bound on its own, and so are the
     /// queries inside it.
     pub fn nested_query(

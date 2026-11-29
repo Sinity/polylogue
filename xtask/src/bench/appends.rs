@@ -388,13 +388,13 @@ pub fn run(
     let replay_started = Instant::now();
     let mut writes = Vec::new();
     let mut appended = 0u64;
-    let mut behind: f64 = 0.0;
+    let mut lag: f64 = 0.0;
     for event in &plan.events {
         let due = Duration::from_secs_f64(event.t / args.speed);
         if let Some(wait) = due.checked_sub(replay_started.elapsed()) {
             thread::sleep(wait);
         }
-        behind = behind.max(replay_started.elapsed().as_secs_f64() - due.as_secs_f64());
+        lag = lag.max(replay_started.elapsed().as_secs_f64() - due.as_secs_f64());
         let last = polls
             .lock()
             .expect("polls")
@@ -460,7 +460,7 @@ pub fn run(
         detail: json!({
             "run_directory": run.dir, "changes_replayed": plan.events.len(),
             "changes_left_out": plan.left_out, "never_read": delays.len() - seen.len(),
-            "appended_bytes": appended, "most_behind_schedule_seconds": behind,
+            "appended_bytes": appended, "most_behind_schedule_seconds": lag,
             "exports": "not imported: this workload measures watched files",
         }),
     };

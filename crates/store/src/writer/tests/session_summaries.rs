@@ -11,7 +11,7 @@ fn connection() -> Connection {
     c
 }
 /// Writes `b`'s rows in one transaction, then computes the summaries of
-/// the sessions it marked due; each session's stored counts then equal
+/// the sessions it marked pending; each session's stored counts then equal
 /// those computed from all its rows.
 fn apply(c: &mut Connection, b: Batch) {
     let step = b.parse[0].clone();
@@ -112,7 +112,7 @@ fn counts_follow_script_calls_and_late_results() {
 
 /// An event moved to another session, or removed, outside a re-parse:
 /// what the change summary records of it before the change marks both
-/// sessions due from where it was.
+/// sessions pending from where it was.
 #[test]
 fn a_moved_or_removed_compaction_is_counted_where_it_is() {
     for remove in [false, true] {

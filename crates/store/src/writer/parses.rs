@@ -1,22 +1,22 @@
-//! A chain's reading in the reading tables (schema/index.sql, readings):
-//! writing the rows a parse step states, and deleting a reading. Every row
+//! A chain's parse in the parse tables (schema/index.sql, parses):
+//! writing the rows a parse step states, and deleting a parse. Every row
 //! carries its input and chain and holds what the chain's records say about
-//! one thing, so writing or deleting a reading touches no other reading.
+//! one thing, so writing or deleting a parse touches no other parse.
 //! What a step changed is collected in [`ChangedNames`]; the session rows of those
-//! things are computed afterwards from the readings present
+//! things are computed afterwards from the parses present
 //! ([`super::shown`]).
 use super::*;
 use polylogue_model::{FinishState, IdKind, Route};
 use rusqlite::types::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The things whose readings a transaction changed, by the names their
-/// readings give them.
+/// The things whose parses a transaction changed, by the names their
+/// parses give them.
 #[derive(Debug, Default)]
 pub(crate) struct ChangedNames {
-    /// Sessions whose readings changed, as stated.
+    /// Sessions whose parses changed, as stated.
     pub sessions: BTreeSet<String>,
-    /// Sessions to compose whole: a reading of theirs was replaced, or which
+    /// Sessions to compose whole: a parse of theirs was replaced, or which
     /// session a copy's name names may have changed.
     pub whole: BTreeSet<String>,
     /// Messages, as (stated session, stated message ID).
@@ -28,12 +28,12 @@ pub(crate) struct ChangedNames {
     pub documents: BTreeSet<String>,
     /// Calls whose background outcomes changed: (stated session, call ID).
     pub calls: BTreeSet<(String, String)>,
-    /// Text rows a deleted reading row held; those no reading holds any
+    /// Text rows a deleted reading row held; those no parse holds any
     /// more leave before the commit.
     pub released_texts: BTreeSet<i64>,
     /// Content groups a deleted or replaced reading row named; those nothing
     /// names any more leave before the commit, once the session rows name the
-    /// readings present.
+    /// parses present.
     pub released_groups: BTreeSet<i64>,
 }
 
@@ -105,7 +105,7 @@ fn position(value: u64) -> Result<i64> {
         .map_err(|_| StoreError::Invalid("a source position exceeds SQLite's integer range".into()))
 }
 
-/// The reading tables, and the per-chain tables that are part of a reading.
+/// The parse tables, and the per-chain tables that are part of a parse.
 const READING_TABLES: &[&str] = &[
     "session_parse",
     "session_alias",
@@ -124,7 +124,7 @@ const READING_TABLES: &[&str] = &[
     "repository",
 ];
 
-/// Deletes a chain's reading: its rows in every reading table. What they
+/// Deletes a chain's parse: its rows in every parse table. What they
 /// stated is recorded in `touched` so the session rows are computed again, and
 /// the texts they held are released.
 pub(crate) fn delete(
@@ -223,8 +223,8 @@ pub(crate) fn delete(
     Ok(())
 }
 
-/// The event readings before a chain is replaced. Compare them with the
-/// final readings so intermediate statements of the same event cannot
+/// The event parses before a chain is replaced. Compare them with the
+/// final parses so intermediate statements of the same event cannot
 /// invalidate its shown row or summaries.
 pub(crate) struct ReplacedEvents {
     format: Option<String>,
@@ -281,7 +281,7 @@ impl ReplacedEvents {
                     && same_piece_bytes(tx, &mut reader, before.content, after.content)?
                 {
                     // Keep the piece the shown row already names even when
-                    // the new reading packed the same event in another group.
+                    // the new parse packed the same event in another group.
                     tx.prepare_cached(
                         "UPDATE event_parse SET content_group=?4,content_start=?5
                          WHERE input_pk=?1 AND chain=?2 AND event_id=?3",
@@ -374,7 +374,7 @@ fn touch_event(
                 None => false,
             };
         if renamed {
-            // An old shown ID still needs composing after its reading leaves.
+            // An old shown ID still needs composing after its parse leaves.
             let event = read_event(tx, reader, facts.content)?;
             let (_, shown_id) = identities.event(&event, id)?;
             touched
@@ -402,7 +402,7 @@ fn touch_copy(tx: &Connection, alias: &str, touched: &mut ChangedNames) -> Resul
     Ok(())
 }
 
-/// One stored reading of a message, as far as a step continuing the chain
+/// One stored parse of a message, as far as a step continuing the chain
 /// needs it.
 struct StoredMessageParse {
     start: i64,
@@ -411,7 +411,7 @@ struct StoredMessageParse {
     group: i64,
 }
 
-/// Writes the rows one parse step states into its chain's reading.
+/// Writes the rows one parse step states into its chain's parse.
 pub(crate) fn write(
     tx: &Transaction<'_>,
     chain: &Chain<'_>,
@@ -598,7 +598,7 @@ fn write_sessions(
                 touch_copy(tx, alias, touched)?;
             }
         }
-        // The session's kind decides whether its messages' readings come from
+        // The session's kind decides whether its messages' parses come from
         // a main session and whether it was explicitly recorded.
         if stored
             .as_ref()
@@ -675,7 +675,7 @@ fn insert_rows(tx: &Connection, head: &str, width: usize, rows: &[Vec<Value>]) -
 }
 
 /// Whether a step's messages are all new to its chain: the chain holds no
-/// message reading yet (every chain of an empty index, every new file) and
+/// message parse yet (every chain of an empty index, every new file) and
 /// no message ID repeats within the step. Nothing stored is then compared,
 /// merged or cleaned up, and the rows go in with multi-row inserts
 /// ([`write_new_messages`]).
@@ -720,8 +720,8 @@ fn message_places(step: &ParsePart) -> Result<Vec<(i64, i64)>> {
 
 /// [`write_messages`] for messages all new to their chain
 /// ([`messages_are_new`]): each message's order time is computed here, as
-/// the latest source time of it and the readings before it in its session
-/// (what [`message_order_times`] keeps), and the readings and their texts
+/// the latest source time of it and the parses before it in its session
+/// (what [`message_order_times`] keeps), and the parses and their texts
 /// are inserted a hundred rows a statement.
 fn write_new_messages(
     tx: &Connection,
@@ -837,7 +837,7 @@ fn write_messages(
     // Messages one record holds share its offset; their order in the record
     // breaks the tie.
     let mut in_record = BTreeMap::<u64, i64>::new();
-    // The step's kept readings by session, with their places.
+    // The step's kept parses by session, with their places.
     let mut kept = BTreeMap::<String, Vec<(i64, i64)>>::new();
     for (i, (row, prepared)) in step
         .output
@@ -880,7 +880,7 @@ fn write_messages(
             }
         });
         // Statements of one version that each select some of its blocks
-        // are one reading holding every block any of them selected.
+        // are one parse holding every block any of them selected.
         let merged = match &stored {
             Some(stored)
                 if stored.hash == prepared.hash
@@ -889,7 +889,7 @@ fn write_messages(
                             != crate::encoding::message_layout(&prepared.block_selection)?) =>
             {
                 let previous = read_message(tx, chain.input_pk, chain.chain, &id)?
-                    .ok_or_else(|| StoreError::Invalid("a stored reading has no body".into()))?;
+                    .ok_or_else(|| StoreError::Invalid("a stored parse has no body".into()))?;
                 let mut incoming = row.message.clone();
                 let stored_value = step.prepared.message_value(i)?;
                 crate::writer::attachments::restore_values(
@@ -1007,13 +1007,13 @@ fn write_messages(
     Ok(())
 }
 
-/// Gives the chain's readings in `session` from `first` on their order
-/// times: the latest source time of each and the readings before it in the
+/// Gives the chain's parses in `session` from `first` on their order
+/// times: the latest source time of each and the parses before it in the
 /// chain and session. A step that restates whole conversations starts
-/// afresh; any other continues from the reading before its first, so an
+/// afresh; any other continues from the parse before its first, so an
 /// append reads only its own rows, and a step that reads an earlier message
 /// again with another time carries the change through the chain's later
-/// readings, as reading the chain in one step would.
+/// parses, as reading the chain in one step would.
 fn message_order_times(
     tx: &Connection,
     chain: &Chain<'_>,
@@ -1127,7 +1127,7 @@ fn write_documents(
             let stored_route = Route::from_name(stored_route)
                 .ok_or_else(|| StoreError::stored(0, "unknown stored route"))?;
             let stored_time = stored_time.and_then(Timestamp::from_unix_ms);
-            let readings = [
+            let parses = [
                 compose::DocumentParse {
                     input: chain.input,
                     time: stored_time,
@@ -1141,7 +1141,7 @@ fn write_documents(
                     hash: &prepared.hash,
                 },
             ];
-            if compose::document(&readings) == Some(0) && stored_hash.as_slice() != prepared.hash {
+            if compose::document(&parses) == Some(0) && stored_hash.as_slice() != prepared.hash {
                 continue;
             }
         }
@@ -1342,7 +1342,7 @@ pub(crate) fn merge_link(mut link: Link, other: Link) -> Link {
     link
 }
 
-/// A message reading as stored: its value with texts and structured values
+/// A message parse as stored: its value with texts and structured values
 /// restored, its block layout, and where each block's piece lies.
 pub(crate) struct StoredParse {
     pub message: Message,
@@ -1350,7 +1350,7 @@ pub(crate) struct StoredParse {
     pub pieces: Vec<crate::content::ContentPiece>,
 }
 
-/// A message reading's value and block layout, with its texts restored.
+/// A message parse's value and block layout, with its texts restored.
 pub(crate) fn read_message(
     conn: &Connection,
     input_pk: i64,
@@ -1367,7 +1367,7 @@ pub(crate) fn read_message(
     .map(|stored| (stored.message, stored.selection)))
 }
 
-/// A message reading as stored ([`StoredParse`]).
+/// A message parse as stored ([`StoredParse`]).
 pub(crate) fn read_parse(
     conn: &Connection,
     reader: &mut crate::content::Reader,
@@ -1425,7 +1425,7 @@ pub(crate) fn placed(
         .collect()
 }
 
-/// A document reading's body, with its texts restored.
+/// A document parse's body, with its texts restored.
 pub(crate) fn read_document(
     conn: &Connection,
     input_pk: i64,
@@ -1444,7 +1444,7 @@ pub(crate) fn read_document(
     .transpose()
 }
 
-/// The text keys of a reading's message or document body, by block.
+/// The text keys of a parse's message or document body, by block.
 pub(crate) fn text_ids(
     conn: &Connection,
     input_pk: i64,
@@ -1496,7 +1496,7 @@ pub(crate) fn remove_released_groups(tx: &Connection, released: &BTreeSet<i64>) 
     Ok(())
 }
 
-/// Removes the released texts no reading holds any more, with their search
+/// Removes the released texts no parse holds any more, with their search
 /// entries.
 pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -> Result<()> {
     for &id in released {
@@ -1513,7 +1513,7 @@ pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -
     Ok(())
 }
 
-/// The reading a shown message shows: its main reading's input, chain and
+/// The reading a shown message shows: its main parse's input, chain and
 /// the message's ID there (a copy's message is named otherwise in its
 /// session).
 pub(crate) fn main_parse(conn: &Connection, message_pk: i64) -> Result<Option<(i64, i64, String)>> {
@@ -1528,7 +1528,7 @@ pub(crate) fn main_parse(conn: &Connection, message_pk: i64) -> Result<Option<(i
         .optional()?)
 }
 
-/// The value a shown message shows: its version as its readings hold it.
+/// The value a shown message shows: its version as its parses hold it.
 pub(crate) fn session_message(
     conn: &Connection,
     message_pk: i64,
@@ -1551,9 +1551,9 @@ pub(crate) fn session_message(
     read_version(conn, &ids, &hash)
 }
 
-/// A message version as its readings hold it: readings of one version that
+/// A message version as its parses hold it: parses of one version that
 /// each hold some of its blocks (sparse exports) together hold every block
-/// any of them holds. `ids` are the message's IDs as its readings name it.
+/// any of them holds. `ids` are the message's IDs as its parses name it.
 pub(crate) fn read_version(
     conn: &Connection,
     ids: &[String],
@@ -1566,7 +1566,7 @@ pub(crate) fn read_version(
 }
 
 /// [`read_version`], with where each block's piece lies: each block is named
-/// in the content of a reading that holds it.
+/// in the content of a parse that holds it.
 pub(crate) fn read_version_parse(
     conn: &Connection,
     reader: &mut crate::content::Reader,
@@ -1651,7 +1651,7 @@ pub(crate) fn read_event(
     Ok(event)
 }
 
-/// One reading of a shown event, with its fields as shown.
+/// One parse of a shown event, with its fields as shown.
 pub(crate) struct EventParse {
     pub input: String,
     pub format: String,
@@ -1663,7 +1663,7 @@ pub(crate) struct EventParse {
     pub fields: Vec<u8>,
 }
 
-/// The readings a shown event shows: those naming its ID, and those of the
+/// The parses a shown event shows: those naming its ID, and those of the
 /// copies its session is shown for whose events take that ID there.
 pub(crate) fn event_parses(conn: &Connection, event_pk: i64) -> Result<Vec<EventParse>> {
     let (id, session): (String, Option<String>) = conn

@@ -224,7 +224,7 @@ pub(crate) fn recompose_inputs(
     rows::finish_summaries(tx, &changes, counter)
 }
 
-/// Marks every session (or those `only` names) due from its first row, newest
+/// Marks every session (or those `only` names) pending from its first row, newest
 /// activity first; returns how many.
 fn mark_every_session(tx: &Transaction<'_>, only: Option<&str>) -> Result<u64> {
     let filter = only.unwrap_or("true");

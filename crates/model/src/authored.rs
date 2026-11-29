@@ -42,9 +42,9 @@ pub struct PreparedRequest {
 pub struct AuthoredEffect {
     pub annotations: Vec<crate::annotation::AnnotationFact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub signal_checkpoints: Vec<crate::notice::Checkpoint>,
+    pub notice_checkpoints: Vec<crate::notice::Checkpoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub signal_events: Vec<crate::notice::EventRecord>,
+    pub notice_events: Vec<crate::notice::EventRecord>,
     pub alternates: crate::AlternateEffect,
     pub saved_rows: Vec<SavedResult>,
     pub deliveries: Vec<DeliveryChange>,

@@ -1,11 +1,11 @@
 //! The session rows (session, message, message_route, block, tool_call,
-//! event, link, document) computed from the readings present
+//! event, link, document) computed from the parses present
 //! (docs/architecture.md, composition). A transaction collects what its
-//! readings changed ([`ChangedNames`]); before it commits, the session rows of
+//! parses changed ([`ChangedNames`]); before it commits, the session rows of
 //! those things are computed again by the composition functions of
 //! [`super::compose`] and written where they differ from what is stored.
 //! Nothing is corrected by the difference a step made: each shown row is a
-//! function of the readings present, so it does not depend on the order or
+//! function of the parses present, so it does not depend on the order or
 //! division of the steps that brought them. Names stay as the source wrote
 //! them: a message's parent and a link's ends are joined when read, a tool
 //! result is joined to its call by call ID within the session, and an event
@@ -27,7 +27,7 @@ pub(crate) struct Context<'a> {
     pub changes: &'a ChangeSummary,
 }
 
-/// One chain's reading of a message.
+/// One chain's parse of a message.
 #[derive(Debug)]
 pub(crate) struct SessionMessageParse {
     pub input_pk: i64,
@@ -45,25 +45,25 @@ pub(crate) struct SessionMessageParse {
     pub completion: FinishState,
     pub content: bool,
     pub hash: Vec<u8>,
-    /// Where the reading's content is stored.
+    /// Where the parse's content is stored.
     pub stored: crate::content::ContentRange,
 }
 
-/// What composition takes from a reading's value: its message and where its
+/// What composition takes from a parse's value: its message and where its
 /// blocks' pieces are stored.
 #[derive(Debug)]
 pub(crate) struct ParsedMessage {
     pub message: Message,
     pub words: i64,
     pub selection: polylogue_model::bundle::ShownBlocks,
-    /// Each block's piece, in the content of a reading that holds it.
+    /// Each block's piece, in the content of a parse that holds it.
     pub pieces: Vec<crate::content::ContentPiece>,
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub texts: Vec<Option<[u8; 32]>>,
 }
 
 impl ParsedMessage {
-    /// The value of a message as its readings hold it, with its texts.
+    /// The value of a message as its parses hold it, with its texts.
     pub(crate) fn of(stored: parses::StoredParse) -> Result<Self> {
         let parses::StoredParse {
             message,
@@ -99,7 +99,7 @@ pub(crate) fn compose(context: &Context<'_>, touched: ChangedNames) -> Result<u6
     Ok(work.written)
 }
 
-/// A reading's content group and its start within the decoded group.
+/// A parse's content group and its start within the decoded group.
 type ContentPlace = (i64, i64);
 
 #[derive(Default)]
@@ -148,17 +148,17 @@ pub(crate) fn chain_recency(tx: &Connection, input_pk: i64, chain: i64) -> Resul
         .unwrap_or(chain))
 }
 
-/// Keeps, of each input's readings of one item, those of the most recent of
-/// its chains holding it ([`chain_recency`]); `key` gives a reading's input
+/// Keeps, of each input's parses of one item, those of the most recent of
+/// its chains holding it ([`chain_recency`]); `key` gives a parse's input
 /// key and chain.
 fn keep_newest_chains<T>(
     tx: &Connection,
-    readings: &mut Vec<T>,
+    parses: &mut Vec<T>,
     key: impl Fn(&T) -> (i64, i64),
 ) -> Result<()> {
     let mut recency = BTreeMap::<(i64, i64), i64>::new();
     let mut newest = BTreeMap::<i64, i64>::new();
-    for r in readings.iter() {
+    for r in parses.iter() {
         let (input, chain) = key(r);
         let rank = match recency.get(&(input, chain)) {
             Some(rank) => *rank,
@@ -171,14 +171,14 @@ fn keep_newest_chains<T>(
         let n = newest.entry(input).or_insert(rank);
         *n = (*n).max(rank);
     }
-    readings.retain(|r| {
+    parses.retain(|r| {
         let (input, chain) = key(r);
         newest.get(&input) == recency.get(&(input, chain))
     });
     Ok(())
 }
 
-/// Each input's reading of a shown message: that of the newest of its
+/// Each input's parse of a shown message: that of the newest of its
 /// chains holding it, without a content-named message an input's newer
 /// chain, read to its end, no longer holds (`gone` says whether it does).
 fn latest_parses(
@@ -229,7 +229,7 @@ struct Call {
     command_norm: Option<String>,
 }
 
-/// One chain's reading of an event.
+/// One chain's parse of an event.
 #[derive(Debug, Clone)]
 struct EventRow {
     input: String,
@@ -276,7 +276,7 @@ impl<'c> CompositionWork<'_, 'c> {
             released_groups,
         } = touched;
         // Sessions composed whole: every message, event and link their
-        // readings state, and every row they show now, are composed again.
+        // parses state, and every row they show now, are composed again.
         let mut shown_whole = BTreeSet::new();
         for stated in &whole {
             shown_whole.insert(stated.clone());
@@ -371,7 +371,7 @@ impl<'c> CompositionWork<'_, 'c> {
             shown.value.extend(stated);
         }
         for session in &whole_sessions {
-            // An event a session shows that no reading states any more.
+            // An event a session shows that no parse states any more.
             for id in self
                 .tx()
                 .prepare_cached(
@@ -471,11 +471,11 @@ impl<'c> CompositionWork<'_, 'c> {
 
     /// A session exists while some reading states it, under its own ID or
     /// a copy's; it is a stub while only events name it. Its own columns
-    /// are computed from its readings' facts by its session summary
+    /// are computed from its parses' facts by its session summary
     /// (`summary/session.rs`).
     fn settle_session(&mut self, session: &str) -> Result<()> {
         let stated = self.ids.stated(session)?;
-        // A session is a stub while only events name it: no reading states
+        // A session is a stub while only events name it: no parse states
         // its facts or a message of it.
         let mut own = false;
         let mut stated_at_all = false;
@@ -501,7 +501,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     [pk],
                 )? {
                     return Err(StoreError::Invalid(
-                        "a session without readings still shows rows".into(),
+                        "a session without parses still shows rows".into(),
                     ));
                 }
                 if self
@@ -542,7 +542,7 @@ impl<'c> CompositionWork<'_, 'c> {
         Ok(())
     }
 
-    /// Each input's reading of a shown message (see [`latest_parses`]).
+    /// Each input's parse of a shown message (see [`latest_parses`]).
     fn session_message_parses(&mut self, shown: &str) -> Result<Vec<SessionMessageParse>> {
         let mut all = Vec::new();
         for stated in self.ids.stated_messages(shown)? {
@@ -594,7 +594,7 @@ impl<'c> CompositionWork<'_, 'c> {
         })
     }
 
-    /// The kind its own chain states for a reading's session.
+    /// The kind its own chain states for a parse's session.
     fn parse_kind(&self, r: &SessionMessageParse) -> Result<Option<polylogue_model::SessionKind>> {
         let kind: Option<Option<String>> = self
             .tx()
@@ -611,8 +611,8 @@ impl<'c> CompositionWork<'_, 'c> {
             .transpose()
     }
 
-    /// A reading's value; a reading holding some of its version's blocks
-    /// shows every block the readings of that version hold.
+    /// A parse's value; a parse holding some of its version's blocks
+    /// shows every block the parses of that version hold.
     fn value(&mut self, r: &SessionMessageParse) -> Result<ParsedMessage> {
         let stored = parses::read_parse(
             self.context.tx,
@@ -621,7 +621,7 @@ impl<'c> CompositionWork<'_, 'c> {
             r.chain,
             &r.message,
         )?
-        .ok_or_else(|| StoreError::Invalid("a message reading has no body".into()))?;
+        .ok_or_else(|| StoreError::Invalid("a message parse has no body".into()))?;
         let stored = if stored.selection.block_count == stored.message.blocks.len() as u64 {
             stored
         } else {
@@ -635,38 +635,38 @@ impl<'c> CompositionWork<'_, 'c> {
         ParsedMessage::of(stored)
     }
 
-    /// Composes one shown message from its readings and writes its rows;
+    /// Composes one shown message from its parses and writes its rows;
     /// returns the session it is shown in, if any.
     fn compose_message(&mut self, shown: &str) -> Result<Option<String>> {
-        let readings = self.session_message_parses(shown)?;
+        let parses = self.session_message_parses(shown)?;
         let stored: Option<(i64, i64)> = self
             .tx()
             .prepare_cached("SELECT pk,session_pk FROM message WHERE id=?1")?
             .query_row([shown], |r| <(i64, i64)>::try_from(r))
             .optional()?;
-        if readings.is_empty() {
+        if parses.is_empty() {
             if let Some((pk, session_pk)) = stored {
                 self.remove_message(pk, session_pk, shown)?;
                 self.written += 1;
             }
             return Ok(None);
         }
-        if readings.len() == 1 && self.unchanged(&readings[0], stored)? {
-            return Ok(Some(self.ids.session(&readings[0].session)?));
+        if parses.len() == 1 && self.unchanged(&parses[0], stored)? {
+            return Ok(Some(self.ids.session(&parses[0].session)?));
         }
-        let (main, groups, mut value) = if readings.len() == 1 {
-            (0, Vec::new(), self.value(&readings[0])?)
+        let (main, groups, mut value) = if parses.len() == 1 {
+            (0, Vec::new(), self.value(&parses[0])?)
         } else {
-            let mut kinds = Vec::with_capacity(readings.len());
-            for r in &readings {
+            let mut kinds = Vec::with_capacity(parses.len());
+            for r in &parses {
                 kinds.push(self.parse_kind(r)?);
             }
-            let mut values = Vec::with_capacity(readings.len());
-            for r in &readings {
+            let mut values = Vec::with_capacity(parses.len());
+            for r in &parses {
                 values.push(Some(self.value(r)?));
             }
             let composed = {
-                let inputs: Vec<_> = readings
+                let inputs: Vec<_> = parses
                     .iter()
                     .zip(&values)
                     .zip(&kinds)
@@ -683,14 +683,14 @@ impl<'c> CompositionWork<'_, 'c> {
                     Ok(kinds[n]
                         .is_some_and(|kind| kind != polylogue_model::SessionKind::Compaction))
                 })?
-                .expect("readings are not empty")
+                .expect("parses are not empty")
             };
-            // The content and its word count are the main reading's.
+            // The content and its word count are the main parse's.
             let mut value = values[composed.main].take().expect("loaded");
             value.message = composed.message;
             (composed.main, composed.groups, value)
         };
-        let r = &readings[main];
+        let r = &parses[main];
         let session = self.ids.session(&r.session)?;
         let session_pk = self.session_row(&session)?;
         // A copy's message is shown in its session, under its name there.
@@ -702,10 +702,10 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         let in_progress = r.completion == FinishState::InProgress
             && !groups.iter().any(|(group, _)| *group == FieldGroup::Stop);
-        // The earliest place among the readings that know an order time, so
-        // the message stays before what follows it in each input; a reading
+        // The earliest place among the parses that know an order time, so
+        // the message stays before what follows it in each input; a parse
         // that knows none never pulls it to the session's start.
-        let order = readings
+        let order = parses
             .iter()
             .map(|m| {
                 (
@@ -715,10 +715,10 @@ impl<'c> CompositionWork<'_, 'c> {
             })
             .min()
             .map(|(_, order)| order)
-            .expect("readings are not empty");
+            .expect("parses are not empty");
         let mut routes: Vec<(FieldGroup, i64, i64)> = groups
             .iter()
-            .map(|(group, n)| (*group, readings[*n].input_pk, readings[*n].chain))
+            .map(|(group, n)| (*group, parses[*n].input_pk, parses[*n].chain))
             .collect();
         routes.sort();
         let layout = layout_column(&value.selection)?;
@@ -828,9 +828,9 @@ impl<'c> CompositionWork<'_, 'c> {
         Ok(Some(session))
     }
 
-    /// A message shown whole from one reading is unchanged when its row
-    /// already shows that reading, in its session and place, and its blocks
-    /// name that reading's stored content: nothing is read or written for it.
+    /// A message shown whole from one parse is unchanged when its row
+    /// already shows that parse, in its session and place, and its blocks
+    /// name that parse's stored content: nothing is read or written for it.
     fn unchanged(&mut self, r: &SessionMessageParse, stored: Option<(i64, i64)>) -> Result<bool> {
         let Some((pk, session_pk)) = stored else {
             return Ok(false);
@@ -846,7 +846,7 @@ impl<'c> CompositionWork<'_, 'c> {
             )?
             .query_row(params![r.input_pk, r.chain, r.message], |row| row.get(0))?;
         let selection = crate::encoding::message_block_selection(&r.hash, Some(&layout), 0)?;
-        // A reading holding some blocks shows blocks other readings hold.
+        // A parse holding some blocks shows blocks other parses hold.
         if selection.block_count != selection.block_ordinals.len() as u64 {
             return Ok(false);
         }
@@ -949,7 +949,7 @@ impl<'c> CompositionWork<'_, 'c> {
 
     /// The events placed after a message move with it: their place in the
     /// transcript changes, and those that take their place in the input
-    /// from the message's reading are composed again.
+    /// from the message's parse are composed again.
     fn events_after(&mut self, message: &str, placement: bool) -> Result<()> {
         let rows = self
             .tx()
@@ -1216,7 +1216,7 @@ impl<'c> CompositionWork<'_, 'c> {
         Ok(())
     }
 
-    /// The background outcome the readings of a session state for a call:
+    /// The background outcome the parses of a session state for a call:
     /// each input's newest chain's last statement, then route precedence,
     /// then the first input ID.
     fn background_outcome(
@@ -1257,12 +1257,12 @@ impl<'c> CompositionWork<'_, 'c> {
             .transpose()
     }
 
-    /// The ID an event is shown with, and the stated IDs whose readings may
+    /// The ID an event is shown with, and the stated IDs whose parses may
     /// show it.
     fn session_event_id(&mut self, stated: &str) -> Result<(String, BTreeSet<String>)> {
         let mut ids = BTreeSet::from([stated.to_owned()]);
         type StoredContentRef = (Option<String>, Option<String>, crate::content::ContentPiece);
-        let reading: Option<StoredContentRef> = self
+        let stored: Option<StoredContentRef> = self
             .tx()
             .prepare_cached(
                 "SELECT session_id,after_message_id,content_group,content_start,
@@ -1276,7 +1276,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 ))
             })
             .optional()?;
-        let Some((Some(session), after, piece)) = reading else {
+        let Some((Some(session), after, piece)) = stored else {
             return Ok((stated.to_owned(), ids));
         };
         // These coordinates are also stored in the body. Only a rewrite
@@ -1290,7 +1290,7 @@ impl<'c> CompositionWork<'_, 'c> {
         Ok((shown, ids))
     }
 
-    /// The readings stating an event under `id`.
+    /// The parses stating an event under `id`.
     fn event_rows(&mut self, id: &str) -> Result<Vec<EventRow>> {
         Ok(self
             .tx()
@@ -1316,7 +1316,7 @@ impl<'c> CompositionWork<'_, 'c> {
     }
 
     /// Composes one shown event: by route precedence, then value hash,
-    /// between each input's newest chain's reading.
+    /// between each input's newest chain's parse.
     fn compose_event(&mut self, shown: &str, stated: &BTreeSet<String>) -> Result<()> {
         struct EventParseCandidate {
             input: String,
@@ -1438,7 +1438,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 if same && before == piece {
                     return Ok(());
                 }
-                // The same reading's content stored again elsewhere moves the
+                // The same parse's content stored again elsewhere moves the
                 // row without changing what it shows.
                 let moved_only = same && self.same_bytes(before, piece)?;
                 if !moved_only {
@@ -1538,7 +1538,7 @@ impl<'c> CompositionWork<'_, 'c> {
     }
 
     /// Composes one shown link: the preferred reading's input, with the
-    /// evidence and copied-prefix observation merged over every reading.
+    /// evidence and copied-prefix observation merged over every parse.
     fn compose_link(&mut self, shown: &[u8], stated: &BTreeSet<Vec<u8>>) -> Result<()> {
         let mut found: Vec<(String, i64, i64, Route, Vec<u8>, Link)> = Vec::new();
         let mut statements = stated.clone();
@@ -1784,7 +1784,7 @@ impl<'c> CompositionWork<'_, 'c> {
             return Ok(());
         }
         let document: Document = parses::read_document(self.tx(), input_pk, chain, id)?
-            .ok_or_else(|| StoreError::Invalid("a document reading has no body".into()))?;
+            .ok_or_else(|| StoreError::Invalid("a document parse has no body".into()))?;
         let prepared = PreparedDocument::new(&document)?;
         let time = crate::encoding::TimeColumns::of(document.source_time, document.time_accuracy());
         let pk = match stored {
@@ -1826,7 +1826,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 .as_ref()
                 .map(|_| {
                     text_ids.get(&idx).copied().ok_or_else(|| {
-                        StoreError::Invalid("a document reading's text reference is missing".into())
+                        StoreError::Invalid("a document parse's text reference is missing".into())
                     })
                 })
                 .transpose()?;
@@ -1965,10 +1965,10 @@ impl ResultOutcome {
     }
 }
 
-/// The main reading of a shown message and what it is shown with.
+/// The main parse of a shown message and what it is shown with.
 struct MainRouteParse<'a> {
     session_pk: i64,
-    /// The words of the main reading's text blocks.
+    /// The words of the main parse's text blocks.
     words: i64,
     order: &'a [u8],
     input_pk: i64,
@@ -1982,7 +1982,7 @@ struct MainRouteParse<'a> {
 }
 
 /// The message columns composition writes. The first [`CONTENT_COLUMNS`]
-/// are its content and session; the rest are where its main reading is.
+/// are its content and session; the rest are where its main parse is.
 const MESSAGE_COLUMNS: &[&str] = &[
     "session_pk",
     "version_hash",

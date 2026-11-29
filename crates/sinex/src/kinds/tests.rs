@@ -4,7 +4,7 @@ use crate::products::{ParseSource, Product};
 use serde_json::json;
 mod ai;
 
-fn reading(input: &str, start: u64) -> ParseSource {
+fn parse(input: &str, start: u64) -> ParseSource {
     ParseSource {
         delivery: None,
         source_length: None,
@@ -22,12 +22,12 @@ fn reading(input: &str, start: u64) -> ParseSource {
     }
 }
 fn message(input: &str, start: u64) -> Product {
-    Product::Message {stated_fields:None,declared_injections:None,declared_attachment_bindings:None,reading:reading(input,start),order:Some(6),projection:None,facts:Box::new(serde_json::from_value(json!({"offset":50,"end":100,"message":{"id":"codex:m","session":"codex:s","role":"assistant","attrs":{"nested":{"citation":["source"]}},"production":{"phase":"final","server_tool_use":{"web_search_requests":0}},"blocks":[{"type":"tool_result","call_id":"native","outcome":{"kind":"ok"},"output":"done","reported_duration_ms":17}]}})).unwrap())}
+    Product::Message {stated_fields:None,declared_injections:None,declared_attachment_bindings:None,parse:parse(input,start),order:Some(6),projection:None,facts:Box::new(serde_json::from_value(json!({"offset":50,"end":100,"message":{"id":"codex:m","session":"codex:s","role":"assistant","attrs":{"nested":{"citation":["source"]}},"production":{"phase":"final","server_tool_use":{"web_search_requests":0}},"blocks":[{"type":"tool_result","call_id":"native","outcome":{"kind":"ok"},"output":"done","reported_duration_ms":17}]}})).unwrap())}
 }
 
 fn interpreted_record(product: &Product) -> Product {
     Product::Interpreted {
-        reading: product.reading().unwrap().clone(),
+        parse: product.parse().unwrap().clone(),
         record: crate::products::SourceRecord::of(product).unwrap().unwrap(),
     }
 }
@@ -87,7 +87,7 @@ fn richer_and_weaker_link_contributions_keep_their_own_retry_stable_keys() {
     weak.branch_point = None;
     weak.evidence = "agentId".into();
     let contribution = |facts, start| Product::Link {
-        reading: reading("subagent-source", start),
+        parse: parse("subagent-source", start),
         facts,
     };
     let rich = contribution(strong.clone(), 0);
@@ -174,7 +174,7 @@ fn declarations_guard_complete_records_and_reject_unknown_kind_names() {
                 "polylogue.annotation" => 4,
                 "polylogue.annotation_restore" => 3,
                 "polylogue.historical_restore" => 1,
-                "polylogue.query" => 4,
+                "polylogue.query" => 5,
                 "polylogue.tool_call" | "polylogue.prefix_copy" | "polylogue.prefix_member" => 5,
                 "polylogue.line_resolution" | "polylogue.line_resolution_restore" => 11,
                 "polylogue.line_save" | "polylogue.line_save_restore" => 7,
@@ -247,7 +247,7 @@ fn partial_fragment_has_its_own_kind_and_retains_the_receiving_record_range() {
     };
     record.validate().unwrap();
     let product = Product::Fragment {
-        reading: reading("input-fragment", 12),
+        parse: parse("input-fragment", 12),
         facts: Box::new(polylogue_model::batch::FragmentRow {
             offset: 12,
             end: 47,
@@ -288,7 +288,7 @@ fn sinex_message_keeps_numbers_and_source_identity() {
         stated_fields: None,
         declared_injections: None,
         declared_attachment_bindings: None,
-        reading: reading("input-a", 0),
+        parse: parse("input-a", 0),
         order: None,
         projection: None,
         facts: Box::new(facts),

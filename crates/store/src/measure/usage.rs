@@ -1,5 +1,5 @@
 //! Usage and API-equivalent cost over a selection's own model responses,
-//! plus recorded usage readings and per-session totals at the own and
+//! plus recorded usage parses and per-session totals at the own and
 //! with-parents grains.
 use super::{Selection, hidden_sessions};
 use crate::ConnExt as _;
@@ -277,7 +277,7 @@ pub struct Totals {
     /// Response total, unknown when source items lack response boundaries.
     pub messages: Option<u64>,
     pub known_response_messages: u64,
-    /// None with parents: readings not tied to a response cannot be
+    /// None with parents: parses not tied to a response cannot be
     /// assigned to inherited response history.
     pub recorded_usage: Option<RecordedUsage>,
     pub tokens: TokensByKind,
@@ -352,8 +352,8 @@ fn totals(reader: &Reader<'_>, cond: &str) -> Result<Totals> {
     })
 }
 
-/// Independent readings have their own denominator. Known sums cover only
-/// validated fresh measured reports; unconfirmed readings remain in Events.
+/// Independent parses have their own denominator. Known sums cover only
+/// validated fresh measured reports; unconfirmed parses remain in Events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RecordedUsage {
     pub observations: u64,

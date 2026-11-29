@@ -60,18 +60,18 @@ pub struct StoredSource {
 }
 
 /// Every chain of the archive by origin and by how it is shown, and the
-/// chains due with their stored bytes.
+/// chains pending with their stored bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChainCensus {
     pub chains: BTreeMap<(String, ChainStatusName), u64>,
-    /// Why the chains shown as `parsing` are due, counted by origin: never
+    /// Why the chains shown as `parsing` are pending, counted by origin: never
     /// parsed, parsed under another parser version, or stored further.
-    pub behind: BTreeMap<String, BTreeMap<MissingKind, u64>>,
+    pub pending: BTreeMap<String, BTreeMap<MissingKind, u64>>,
     /// The stored bytes of those chains, by origin and how they are shown;
     /// for a chain that grew, only the part not read yet.
     pub bytes: BTreeMap<(String, ChainStatusName), u64>,
     /// The bytes of the pending chains by origin and why they are pending.
-    pub behind_bytes: BTreeMap<String, BTreeMap<MissingKind, u64>>,
+    pub pending_bytes: BTreeMap<String, BTreeMap<MissingKind, u64>>,
 }
 
 impl ChainCensus {
@@ -89,7 +89,7 @@ impl ChainCensus {
 #[derive(Clone, Copy)]
 pub(super) struct ChainCount {
     name: ChainStatusName,
-    behind: Option<MissingKind>,
+    pending: Option<MissingKind>,
     /// Its stored bytes; for a chain that grew, the part not read yet.
     bytes: u64,
 }
@@ -107,16 +107,16 @@ impl ChainCount {
                 .entry((origin.to_owned(), self.name))
                 .or_default() += self.bytes;
         }
-        if let Some(why) = self.behind {
+        if let Some(why) = self.pending {
             *census
-                .behind
+                .pending
                 .entry(origin.to_owned())
                 .or_default()
                 .entry(why)
                 .or_default() += 1;
             if self.bytes > 0 {
                 *census
-                    .behind_bytes
+                    .pending_bytes
                     .entry(origin.to_owned())
                     .or_default()
                     .entry(why)
@@ -150,20 +150,20 @@ impl ChainCount {
             &(origin.to_owned(), self.name),
             self.bytes,
         );
-        if let Some(why) = self.behind {
-            if let Some(sums) = census.behind_bytes.get_mut(origin) {
+        if let Some(why) = self.pending {
+            if let Some(sums) = census.pending_bytes.get_mut(origin) {
                 subtract(sums, &why, self.bytes);
                 if sums.is_empty() {
-                    census.behind_bytes.remove(origin);
+                    census.pending_bytes.remove(origin);
                 }
             }
             let reasons = census
-                .behind
+                .pending
                 .get_mut(origin)
                 .expect("pending chains have a reason");
             remove(reasons, &why);
             if reasons.is_empty() {
-                census.behind.remove(origin);
+                census.pending.remove(origin);
             }
         }
     }
@@ -481,12 +481,12 @@ impl Reader<'_> {
                     _ => None,
                 });
             let name = status(&state, &facts(stored, parser, false)).name();
-            let behind = (name == ChainStatusName::Parsing).then(|| match state.version() {
+            let pending = (name == ChainStatusName::Parsing).then(|| match state.version() {
                 None => MissingKind::FilesNotRead,
                 Some(version) if parser != Some(version) => MissingKind::FilesReadAgain,
                 Some(_) => MissingKind::NewLinesNotRead,
             });
-            let bytes = if behind == Some(MissingKind::NewLinesNotRead) {
+            let bytes = if pending == Some(MissingKind::NewLinesNotRead) {
                 stored.saturating_sub(state.parsed_to())
             } else {
                 stored
@@ -496,7 +496,7 @@ impl Reader<'_> {
                 origin,
                 ChainCount {
                     name,
-                    behind,
+                    pending,
                     bytes,
                 },
             );

@@ -46,7 +46,7 @@ fn definition(name: &str, text: &str, plan: &polylogue_query::plan::Plan) -> New
         value: Some(
             serde_json::to_value(SavedQuery {
                 text: text.into(),
-                hash: BlobHash(plan.question_id().0),
+                hash: BlobHash(plan.query_id().0),
                 denominator: None,
             })
             .unwrap(),
@@ -89,7 +89,7 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
         let kept = reads
             .reader()
             .unwrap()
-            .query_object(&expected.question_id().to_string())
+            .query_object(&expected.query_id().to_string())
             .unwrap()
             .unwrap();
         assert_eq!(kept, expected.query_object().unwrap());
@@ -161,7 +161,7 @@ fn invalid_saved_batch_acks_no_objects_and_sends_no_assertions() {
     assert!(reader.user_request("invalid-batch").unwrap().is_none());
     assert!(
         reader
-            .query_object(&alpha.question_id().to_string())
+            .query_object(&alpha.query_id().to_string())
             .unwrap()
             .is_none()
     );
@@ -257,15 +257,15 @@ fn saved_figure_keeps_its_denominator_as_a_separate_question() {
         .unwrap()
         .unwrap();
     let value: SavedQuery = serde_json::from_value(annotation.fact.value.unwrap()).unwrap();
-    assert_eq!(value.hash, BlobHash(figure.question_id().0));
+    assert_eq!(value.hash, BlobHash(figure.query_id().0));
     assert_eq!(
         value.denominator,
-        Some(format!("query:{}", population.question_id()))
+        Some(format!("query:{}", population.query_id()))
     );
     for expected in [figure, population] {
         assert!(
             reader
-                .query_object(&expected.question_id().to_string())
+                .query_object(&expected.query_id().to_string())
                 .unwrap()
                 .is_some()
         );

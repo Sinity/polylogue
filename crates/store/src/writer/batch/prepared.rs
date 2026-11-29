@@ -93,7 +93,7 @@ impl PreparedRows {
                 source.input.is_empty() || source.chain < 1 || source.parse_version.is_empty()
             }) {
                 return Err(StoreError::Invalid(
-                    "copied-prefix member names no source reading".into(),
+                    "copied-prefix member names no source parse".into(),
                 ));
             }
         }
@@ -280,12 +280,12 @@ impl ParsePart {
     pub(crate) fn start_chain_part(&mut self, first: bool) -> Result<()> {
         if self.prepared != PreparedRows::default() {
             return Err(StoreError::Invalid(
-                "a chain reading needs complete parsed values".into(),
+                "a chain parse needs complete parsed values".into(),
             ));
         }
         if !self.output.blobs.is_empty() {
             return Err(StoreError::Invalid(
-                "decoded bytes must be stored before their chain reading".into(),
+                "decoded bytes must be stored before their chain parse".into(),
             ));
         }
         self.counts.check()?;
@@ -367,7 +367,7 @@ impl ParsePart {
         Ok(())
     }
 
-    /// Event identities are derived once from the complete reading. Portable
+    /// Event identities are derived once from the complete parse. Portable
     /// imports keep the IDs they were given.
     pub fn event_identities(&self, input: &str, chain: i64) -> Result<Vec<String>> {
         self.prepared.validate(&self.output)?;

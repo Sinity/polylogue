@@ -1,4 +1,4 @@
-//! Which session an ID names, decided from the readings present each time
+//! Which session an ID names, decided from the parses present each time
 //! sessions are composed (docs/sessions.md, sessions). A route that knows a
 //! session's own ID records the IDs its copies carry when they have no
 //! native ID; an ID exactly one session records names that session, and an

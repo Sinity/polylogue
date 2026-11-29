@@ -1,4 +1,4 @@
-//! A bound question keeps its source references instead of replacing identity with a plan hash.
+//! A bound query keeps its source references instead of replacing identity with a plan hash.
 use crate::{Bindings, QueryError, ast::*};
 use query_language::{
     bind::BoundQuery,
@@ -20,14 +20,14 @@ pub struct ResolvedDefinition {
     pub name: String,
     pub revision: String,
     pub root: String,
-    pub question_id: QuestionId,
+    pub query_id: QuestionId,
 }
 #[derive(Clone, Debug)]
 pub struct Plan {
     saved_object: Option<polylogue_model::query_objects::QueryObject>,
     original: BoundQuery,
     expanded: BoundQuery,
-    /// The text addressed by the expanded question's spans.
+    /// The text addressed by the expanded query's spans.
     expanded_text: String,
     text: String,
     identity: Query,
@@ -36,7 +36,7 @@ pub struct Plan {
     bindings: Bindings,
     saved_definitions: Vec<polylogue_model::query_objects::SavedQueryDefinition>,
     identity_catalog: Arc<Catalog>,
-    question_id: QuestionId,
+    query_id: QuestionId,
 }
 impl Plan {
     /// Clock-free output metadata from this plan's already resolved relation.
@@ -106,7 +106,7 @@ impl Plan {
     pub fn query_object(&self) -> Result<polylogue_model::query_objects::QueryObject, QueryError> {
         objects::from_plan(self)
     }
-    /// The expanded question bound whole for one execution: times resolved
+    /// The expanded query bound whole for one execution: times resolved
     /// against its clock, its columns, origins and provider catalog.
     pub fn bound(
         &self,
@@ -157,8 +157,8 @@ impl Plan {
     pub fn definitions(&self) -> &[ResolvedDefinition] {
         &self.definitions
     }
-    pub fn question_id(&self) -> QuestionId {
-        self.question_id
+    pub fn query_id(&self) -> QuestionId {
+        self.query_id
     }
     /// Figures declare the denominator of the root measurement, independently
     /// of count predicates used only to select rows.
@@ -281,7 +281,7 @@ fn prepare_inner(
                     name: name.clone(),
                     revision: definition.revision.clone(),
                     root: definition.root.clone(),
-                    question_id: definition.hash,
+                    query_id: definition.hash,
                 });
                 identities.insert(name, definition.hash);
                 continue;
@@ -289,7 +289,7 @@ fn prepare_inner(
             stack.push(name.clone());
             let nested = prepare_inner(definition.executable_text()?, options, resolve, stack)?;
             stack.pop();
-            if nested.question_id != definition.hash {
+            if nested.query_id != definition.hash {
                 return Err(QueryError::invalid(format!(
                     "saved query {name:?} differs from its declared hash"
                 )));
@@ -308,7 +308,7 @@ fn prepare_inner(
                 name: name.clone(),
                 revision: definition.revision.clone(),
                 root: definition.root.clone(),
-                question_id: nested.question_id,
+                query_id: nested.query_id,
             });
             for definition in nested.definitions {
                 if !definitions
@@ -318,7 +318,7 @@ fn prepare_inner(
                     definitions.push(definition);
                 }
             }
-            identities.insert(name, nested.question_id);
+            identities.insert(name, nested.query_id);
         }
         walk(
             &mut identity,
@@ -338,7 +338,7 @@ fn prepare_inner(
                 Ok(())
             },
         )?;
-        // Saved sources are named by their question identity; without one
+        // Saved sources are named by their query identity; without one
         // the identity catalog is the catalog itself.
         let mut identity_catalog = catalog.clone();
         if identity_catalog.source_outputs.iter().any(
@@ -352,7 +352,7 @@ fn prepare_inner(
                 }
             }
         }
-        let question_id =
+        let query_id =
             query_language::identity::question_id(&identity, &identity_catalog, &BTreeMap::new())
                 .map_err(|e| QueryError::language(e, text))?;
         let (expanded, expanded_text) = if splices_saved_source {
@@ -383,14 +383,14 @@ fn prepare_inner(
             bindings,
             saved_definitions,
             identity_catalog,
-            question_id,
+            query_id,
         })
     })
 }
 
-/// A question bound from its own canonical text, and that text. A plan pairs
+/// A query bound from its own canonical text, and that text. A plan pairs
 /// each tree it keeps with its spelling: the binder and compiler place
-/// refusals and search terms in the expanded text, and a saved question's
+/// refusals and search terms in the expanded text, and a saved query's
 /// body is placed in its stored syntax, by the tree's spans. Binding first
 /// gives the nodes substituted parameter values read as, which the text
 /// then spells.

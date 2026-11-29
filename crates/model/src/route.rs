@@ -6,7 +6,7 @@
 use crate::{Message, Role};
 
 stored_names! {
-    /// How an input's reading of a conversation reached the archive.
+    /// How an input's parse of a conversation reached the archive.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum Route {
         /// The tool's own file or database, where the tool writes it.
@@ -18,7 +18,7 @@ stored_names! {
         Recorded => "recorded",
         /// A provider export brought in with `polylogue import`.
         Export => "export",
-        /// A copy another program or archive made of a reading: an imported
+        /// A copy another program or archive made of a parse: an imported
         /// tool file, a Polylogue bundle, an older archive.
         Copy => "copy",
         /// Text read from the page instead of the provider's data: partial
@@ -60,7 +60,7 @@ stored_names! {
     pub enum FieldGroup {
         /// Role, prompt kind, blocks and the message's provider fields.
         /// The route that supplies them is the message's main route: its
-        /// version is the stored reading.
+        /// version is the stored parse.
         Content => "content",
         /// The provider time and its accuracy.
         Time => "time",
@@ -146,7 +146,7 @@ impl FieldGroup {
 }
 
 stored_names! {
-    /// Whether a reading's message is finished. Between two readings of the
+    /// Whether a parse's message is finished. Between two parses of the
     /// same route, a finished one wins over one of unknown completion, which
     /// wins over one still being produced.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

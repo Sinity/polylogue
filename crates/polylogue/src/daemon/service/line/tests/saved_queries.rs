@@ -106,9 +106,9 @@ fn shipped_query_resolves_and_withdrawing_an_authored_override_restores_it() {
 #[test]
 fn resaving_the_same_question_keeps_new_rows_without_a_definition_revision() {
     let d = two_sessions();
-    let question = "sessions where id:claude-code:s1";
-    let first = save(&d, "same-question-first", question, Some("focused"), false);
-    let second = save(&d, "same-question-second", question, Some("focused"), false);
+    let query = "sessions where id:claude-code:s1";
+    let first = save(&d, "same-question-first", query, Some("focused"), false);
+    let second = save(&d, "same-question-second", query, Some("focused"), false);
     let first_saved = first.saved.as_ref().unwrap();
     let second_saved = second.saved.as_ref().unwrap();
     assert!(first_saved.new_revision);

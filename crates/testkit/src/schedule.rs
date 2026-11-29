@@ -18,7 +18,7 @@ pub struct Schedule {
 pub enum ScheduleStep {
     /// Appends the file's bytes from where the last write ended up to `end`.
     Write { file: usize, end: usize },
-    /// Runs the engine until nothing is due.
+    /// Runs the engine until nothing is pending.
     Store,
     /// Drops the engine and starts another on the same archive.
     Restart,

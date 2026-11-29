@@ -36,7 +36,7 @@ fn empty_prompts_are_never_paired() {
 
 #[test]
 fn hermes_leaves_repeated_or_different_messages_unpaired() {
-    fn readings(messages: &[(&str, &[(&'static str, i64)])]) -> Vec<DuplicateCandidate> {
+    fn candidates(messages: &[(&str, &[(&'static str, i64)])]) -> Vec<DuplicateCandidate> {
         messages
             .iter()
             .enumerate()
@@ -50,14 +50,14 @@ fn hermes_leaves_repeated_or_different_messages_unpaired() {
             })
             .collect()
     }
-    let db = readings(&[
+    let db = candidates(&[
         ("user", &[("text", 1)]),
         ("user", &[("text", 8)]),
         ("user", &[("text", 8)]),
         ("assistant", &[("thinking", 2), ("text", 3)]),
         ("assistant", &[("text", 4)]),
     ]);
-    let snapshot = readings(&[
+    let snapshot = candidates(&[
         ("user", &[("text", 1)]),
         ("user", &[("text", 8)]),
         ("assistant", &[("text", 3), ("thinking", 2)]),

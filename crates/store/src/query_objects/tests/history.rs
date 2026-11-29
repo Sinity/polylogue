@@ -4,7 +4,7 @@ use super::*;
 fn completed_history_acknowledges_one_committed_record() {
     let archive = WriterArchive::new();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let object = question("sessions");
+    let object = sample_object("sessions");
     let expected = run(
         &object,
         "acknowledged-history",
@@ -69,7 +69,7 @@ fn completed_history_acknowledges_one_committed_record() {
 fn conflicting_history_rolls_back_its_question_and_run() {
     let archive = WriterArchive::new();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let object = question("sessions where since:7d");
+    let object = sample_object("sessions where since:7d");
     let expected = run(
         &object,
         "conflicting-history",

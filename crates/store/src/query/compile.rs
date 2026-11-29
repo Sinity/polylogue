@@ -368,14 +368,14 @@ pub fn lower_bound(
     captured.kept = plan.bindings().kept.clone();
     for (id, kept) in &mut captured.kept {
         let current = opts.kept.get(id).ok_or_else(|| QueryError::Unavailable {
-            reason: format!("kept result {id:?} is absent from this read"),
+            reason: format!("saved result {id:?} is absent from this read"),
         })?;
         if [ResultPart::Rows, ResultPart::Matches]
             .into_iter()
             .any(|part| kept.output_schema(part) != current.output_schema(part))
         {
             return Err(QueryError::Unavailable {
-                reason: format!("kept result {id:?} differs from its bound columns"),
+                reason: format!("saved result {id:?} differs from its bound columns"),
             });
         }
         *kept = current.clone();
@@ -558,11 +558,11 @@ impl<'a> Compiler<'a> {
         Aliases::suffixed(self.aliases)
     }
 
-    fn program(self, bound: &QueryBinding, reading: RowPurpose) -> Result<Program, QueryError> {
+    fn program(self, bound: &QueryBinding, purpose: RowPurpose) -> Result<Program, QueryError> {
         if matches!(bound.query.source, Source::Result { .. }) {
             self.saved_result_program(bound)
         } else {
-            self.program_with(bound, None, reading)
+            self.program_with(bound, None, purpose)
         }
     }
 

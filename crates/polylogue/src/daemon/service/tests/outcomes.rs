@@ -64,7 +64,7 @@ fn synthetic_context() -> polylogue_reading::operation::Context {
 fn current() -> Vec<Missing> {
     Vec::new()
 }
-fn behind() -> Vec<Missing> {
+fn pending() -> Vec<Missing> {
     vec![Missing::files(MissingKind::FilesNotRead, "codex", 4)]
 }
 
@@ -106,10 +106,10 @@ fn an_incomplete_query_is_degraded_and_names_the_missing_part() {
 #[test]
 fn a_query_over_an_index_that_is_behind_is_degraded_even_with_rows_or_none() {
     for outcome in [Outcome::Rows, Outcome::Empty, Outcome::Measure] {
-        let answer = query_outcome(query(outcome, &[]), &behind());
+        let answer = query_outcome(query(outcome, &[]), &pending());
         assert_eq!(answer.exit_code(), 5, "{outcome:?}");
         let (_, notes) = test_answers::degraded(answer);
-        assert_eq!(notes, [behind()[0].sentence()], "{outcome:?}");
+        assert_eq!(notes, [pending()[0].sentence()], "{outcome:?}");
     }
 }
 
@@ -143,8 +143,8 @@ fn answer_reports_pending_search_text_and_unread_files_with_counts_and_origins()
     assert_eq!(
         notes,
         [
-            "1 codex file has new lines not read yet; it is read within seconds",
-            "12 claude-code files are stored but not read yet; they are being read now, newest first",
+            "1 codex file has new lines not parsed yet; it is parsed within seconds",
+            "12 claude-code files are stored but not parsed yet; they are being parsed now, newest first",
             "40 texts are not in the search index yet, so a search can miss matches in them; search fills newest first",
         ]
     );

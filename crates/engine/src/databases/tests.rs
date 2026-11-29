@@ -366,7 +366,7 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
     assert!(!discovering.capture_pending);
     assert!(
         !engine.captures.pending(),
-        "confirmed bytes need their first reading"
+        "confirmed bytes need their first parse"
     );
     let plan = engine.stored_plan(&db).unwrap().unwrap();
     let mut parsed = Pass::default();

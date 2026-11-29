@@ -1,4 +1,4 @@
-//! Prepared questions and streaming rows bound to one Reader and access scope.
+//! Prepared queries and streaming rows bound to one Reader and access scope.
 pub use crate::query::{Param, Program, RowKind};
 use crate::{ReadScopeToken, Reader, SqlValue, StoreError};
 use polylogue_model::read::ReadTarget;
@@ -103,8 +103,8 @@ impl PreparedSelection<'_> {
     pub fn direct_target(&self) -> Option<&ReadTarget> {
         self.direct.as_ref()
     }
-    pub fn question_id(&self) -> QuestionId {
-        self.plan.question_id()
+    pub fn query_id(&self) -> QuestionId {
+        self.plan.query_id()
     }
     pub fn bound_query(&self) -> &BoundQuery {
         self.plan.bound_query()
@@ -367,13 +367,13 @@ impl Reader<'_> {
                 "catalog".into(),
                 polylogue_query::plan::catalog_fingerprint().to_owned(),
             ),
-            ("definitions".into(), plan.question_id().to_string()),
+            ("definitions".into(), plan.query_id().to_string()),
         ]);
         if program.near.is_some() {
             versions.insert("ranking".into(), crate::vectors::writes().to_string());
         }
         let mut context = CursorContext {
-            question: plan.question_id(),
+            question: plan.query_id(),
             clock: options.clock.clone(),
             resolved_times: program.resolved_times.clone(),
             random_seed: options.random_seed.unwrap_or(0),

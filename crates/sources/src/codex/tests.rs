@@ -204,7 +204,7 @@ fn a_turn_becomes_one_message_per_item() {
     assert_eq!(session.tool_version.as_deref(), Some("0.160.0"));
 }
 
-fn readings(step: &ParseStep) -> Vec<polylogue_model::UsageReport> {
+fn reports(step: &ParseStep) -> Vec<polylogue_model::UsageReport> {
     step.output
         .events
         .iter()
@@ -216,12 +216,12 @@ fn readings(step: &ParseStep) -> Vec<polylogue_model::UsageReport> {
 #[test]
 fn usage_is_independent_of_items_and_partial_counters_do_not_prove_completion() {
     let step = run(&rollout(), &mut ParserState::default(), &jsonl(&turn()), 0).unwrap();
-    let readings = readings(&step);
-    assert_eq!(readings.len(), 2);
-    assert_eq!(readings[0].usage.input, Some(400));
-    assert_eq!(readings[0].usage.output, Some(30));
-    assert_eq!(readings[1].usage.input, Some(200));
-    assert!(readings.iter().all(|r| r.response.is_none()
+    let reports = reports(&step);
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0].usage.input, Some(400));
+    assert_eq!(reports[0].usage.output, Some(30));
+    assert_eq!(reports[1].usage.input, Some(200));
+    assert!(reports.iter().all(|r| r.response.is_none()
         && r.measured_completion.is_none()
         && r.measured_at.is_none()));
     assert!(
@@ -253,7 +253,7 @@ fn rate_limits_are_stored_independently_when_they_change() {
     );
 }
 
-/// Rate limits that return to an earlier reading are a new report at their
+/// Rate limits that return to an earlier sample are a new report at their
 /// own time: A, B, A at three times are three reports, in order.
 #[test]
 fn a_reading_that_returns_is_a_new_report_in_its_place() {
@@ -273,7 +273,7 @@ fn a_reading_that_returns_is_a_new_report_in_its_place() {
         .events
         .iter()
         .filter(|e| e.kind == "quota_report")
-        .map(|e| (e.at.map(|at| at.unix_ms()), e.data["reading"].clone()))
+        .map(|e| (e.at.map(|at| at.unix_ms()), e.data["sample"].clone()))
         .collect();
     let at = |second: i64| Some(1_772_359_200_000 + second * 1_000);
     assert_eq!(
@@ -283,7 +283,7 @@ fn a_reading_that_returns_is_a_new_report_in_its_place() {
     assert_eq!(reports[0].1, reports[2].1);
     assert_ne!(reports[0].1, reports[1].1);
     // Each report is named by BLAKE3 of the hand-written canonical JSON of
-    // its record's time and its reading (`content_ids::untagged_hash`).
+    // its record's time and its sample (`content_ids::untagged_hash`).
     let named = |second: u32, used: &str| {
         blake3::hash(
             format!(
@@ -305,7 +305,7 @@ fn a_reading_that_returns_is_a_new_report_in_its_place() {
 }
 
 /// The quota report of the `turn-with-command` golden is named from its
-/// record's time and its reading, written out here by hand.
+/// record's time and its sample, written out here by hand.
 #[test]
 fn the_golden_quota_report_is_named_by_its_time_and_reading() {
     let input = include_bytes!("../../../../examples/sources/codex/turn-with-command/input.jsonl");
@@ -777,10 +777,10 @@ fn the_thread_settings_give_later_usage_its_service_tier() {
     );
     let mut parser_state = ParserState::default();
     let step = run(&rollout(), &mut parser_state, &jsonl(&records), 0).unwrap();
-    let readings = readings(&step);
-    assert_eq!(readings.len(), 2);
+    let reports = reports(&step);
+    assert_eq!(reports.len(), 2);
     assert!(
-        readings
+        reports
             .iter()
             .all(|m| m.usage.service_tier.as_deref() == Some("flex"))
     );
@@ -815,12 +815,12 @@ fn absent_quota_facts_remain_absent_and_extreme_resets_do_not_overflow() {
     assert!(quota(&json!({})).is_none());
     for field in ["resets_at", "resets_in_seconds"] {
         let q = json!({"primary": {"window_minutes": 300, field: i64::MAX}});
-        let reading = quota(&q).unwrap();
-        let window = &reading.windows[0];
+        let sample = quota(&q).unwrap();
+        let window = &sample.windows[0];
         assert_eq!(window.used_percent, None);
         assert_eq!(window.resets_at, None);
-        assert_eq!(reading.plan, None);
-        assert_eq!(reading.credits, None);
+        assert_eq!(sample.plan, None);
+        assert_eq!(sample.credits, None);
     }
 }
 

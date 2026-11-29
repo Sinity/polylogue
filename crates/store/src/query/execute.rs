@@ -27,7 +27,7 @@ pub enum QueryPopulation {
 }
 
 impl Program {
-    /// Resolve semantic ranking once, with the same notes for listings and readings.
+    /// Resolve semantic ranking once, with the same notes for listings and parses.
     pub fn ranking(
         &mut self,
         reader: &Reader<'_>,
@@ -157,7 +157,7 @@ impl Reader<'_> {
             Ok(QueryPage { rows, more })
         })
     }
-    /// Reuse the exact count only for the same bound question and read position.
+    /// Reuse the exact count only for the same bound query and read position.
     /// Called after all page presentation, under the request's original bound.
     pub fn query_count(&self, program: &Program) -> Result<Option<(u64, u64)>, SelectionError> {
         let count = || self.count_at_position(program);
@@ -824,7 +824,7 @@ pub fn present(program: &Program, row: &mut Value) -> Result<(), SelectionError>
     Ok(())
 }
 
-/// Times leave as RFC 3339 in `zone` (the question's logical-day zone), with
+/// Times leave as RFC 3339 in `zone` (the query's logical-day zone), with
 /// its offset, so a person reads local clock times and a program still gets an
 /// exact instant. A zero offset is written `Z`.
 pub fn shape_value(

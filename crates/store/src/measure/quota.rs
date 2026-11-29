@@ -90,7 +90,7 @@ pub struct ToolQuota {
     pub windows: Vec<Window>,
     /// QuotaSamples that cannot be placed in a provider window.
     pub unplaced: Vec<Observation>,
-    /// QuotaSamples whose reset is earlier than the reading itself: ignored for
+    /// QuotaSamples whose reset is earlier than the sample itself: ignored for
     /// windows and burn.
     pub stale_parses: usize,
     /// Recorded usage whose spend time cannot be assigned to a window.
@@ -103,11 +103,11 @@ pub struct Quota {
     pub tools: Vec<ToolQuota>,
 }
 
-/// Every limit reading of one response. A reading whose window length is
+/// Every limit reading of one response. A sample whose window length is
 /// not a positive number of minutes whose arithmetic fits cannot place a
 /// window and is left out.
-fn observations(tool: &str, at: Option<i64>, reading: &QuotaSample) -> Vec<Observation> {
-    reading
+fn observations(tool: &str, at: Option<i64>, sample: &QuotaSample) -> Vec<Observation> {
+    sample
         .windows
         .iter()
         .filter(|w| w.limit.minutes > 0 && w.limit.minutes.checked_mul(4 * MINUTE).is_some())
@@ -182,7 +182,7 @@ fn blocks(
     out
 }
 
-/// The quota readings of the archive, embedded in responses or recorded as
+/// The quota samples of the archive, embedded in responses or recorded as
 /// reports, by tool.
 #[derive(Default)]
 struct QuotaSamples {
@@ -193,19 +193,19 @@ struct QuotaSamples {
 }
 
 impl QuotaSamples {
-    /// One reading of `tool`, emitted at `recorded_at` and measured at
+    /// One sample of `tool`, emitted at `recorded_at` and measured at
     /// `measured_at`.
     fn add(
         &mut self,
         tool: &str,
         recorded_at: Option<i64>,
         measured_at: Option<i64>,
-        reading: &QuotaSample,
+        sample: &QuotaSample,
     ) {
-        if let Some(plan) = &reading.plan {
+        if let Some(plan) = &sample.plan {
             self.plans.push((tool.to_owned(), plan.clone()));
         }
-        if let Some(balance) = &reading.credits {
+        if let Some(balance) = &sample.credits {
             self.credits.push((
                 tool.to_owned(),
                 Credits {
@@ -215,7 +215,7 @@ impl QuotaSamples {
                 },
             ));
         }
-        for mut observation in observations(tool, recorded_at, reading) {
+        for mut observation in observations(tool, recorded_at, sample) {
             observation.measured_at = measured_at;
             self.obs.push(observation);
         }
@@ -227,10 +227,10 @@ impl QuotaSamples {
 
 /// Reads every quota reading and builds the report for `now`. `known` names
 /// the tools that have a subscription quota and the limits each has
-/// whether or not a reading named them.
+/// whether or not a sample named them.
 pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> Result<Quota> {
     let conn = reader.conn()?;
-    let mut readings = QuotaSamples {
+    let mut samples = QuotaSamples {
         tools: known.iter().map(|(t, _)| (*t).to_owned()).collect(),
         ..QuotaSamples::default()
     };
@@ -244,9 +244,9 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
         )?;
         let rows = stmt.query_map([], |r| <(String, i64, String)>::try_from(r))?;
         for row in rows {
-            let (tool, at, reading) = row?;
-            let reading: QuotaSample = serde_json::from_str(&reading)?;
-            readings.add(&tool, Some(at), Some(at), &reading);
+            let (tool, at, sample) = row?;
+            let sample: QuotaSample = serde_json::from_str(&sample)?;
+            samples.add(&tool, Some(at), Some(at), &sample);
         }
     }
     super::reports::visit::<polylogue_model::QuotaReport>(
@@ -256,11 +256,11 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
         |tool, recorded_at, value| {
             // Unknown emission time sorts before timed records; no provider
             // timing is inferred from it.
-            readings.add(
+            samples.add(
                 tool,
                 recorded_at,
                 value.measured_at.map(Timestamp::unix_ms),
-                &value.reading,
+                &value.sample,
             );
             Ok(())
         },
@@ -270,8 +270,8 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
         plans,
         credits,
         tools,
-    } = readings;
-    // Provider measurement time orders readings; emission time stands in
+    } = samples;
+    // Provider measurement time orders samples; emission time stands in
     // where the provider gave none.
     obs.sort_by_key(|o| o.measured_at.or(o.at));
     let (obs, stale): (Vec<Observation>, Vec<Observation>) = obs.into_iter().partition(
@@ -469,7 +469,7 @@ fn build(
 }
 
 /// Percent per hour between the first and last reported use in the window,
-/// when they are at least five minutes apart. A reading lower than the one
+/// when they are at least five minutes apart. A sample lower than the one
 /// before it starts the burn over from itself.
 fn percent_burn(inside: &[&Observation]) -> Option<f64> {
     let mut with: Vec<&&Observation> = inside
@@ -537,7 +537,7 @@ pub enum CurrentUse {
 #[serde(rename_all = "snake_case")]
 pub enum NotMeasured {
     /// Nothing reported the limit within its window's length.
-    NoReading,
+    NoSample,
     /// The latest reading says the state but not how much is used (Claude
     /// Code records a percent only when it refuses a turn).
     NoPercent,
@@ -574,7 +574,7 @@ impl CurrentWindow {
     }
 }
 
-/// Latest embedded quota readings in recent sessions, keyed by their index
+/// Latest embedded quota samples in recent sessions, keyed by their index
 /// generation, session row, and content revision. The provider events are
 /// still read from the current snapshot, because they may be reparsed.
 #[derive(Default)]
@@ -591,34 +591,34 @@ struct SessionQuotaSamples {
 
 type Key = (String, String, i64);
 
-fn offer(newest: &mut BTreeMap<Key, Observation>, reading: Observation) {
-    let Some(at) = reading.measured_at.or(reading.at) else {
+fn offer(newest: &mut BTreeMap<Key, Observation>, sample: Observation) {
+    let Some(at) = sample.measured_at.or(sample.at) else {
         return;
     };
-    if reading.resets_at.is_some_and(|reset| reset < at) {
+    if sample.resets_at.is_some_and(|reset| reset < at) {
         return;
     }
     let key = (
-        reading.tool.clone(),
-        reading.limit.clone(),
-        reading.window_minutes,
+        sample.tool.clone(),
+        sample.limit.clone(),
+        sample.window_minutes,
     );
     if newest
         .get(&key)
         .is_none_or(|held| held.measured_at.or(held.at) < Some(at))
     {
-        newest.insert(key, reading);
+        newest.insert(key, sample);
     }
 }
 
 /// The current window of every limit `known` declares and every limit a
-/// reading names, from the newest reading of each. Only readings within the
+/// reading names, from the newest reading of each. Only samples within the
 /// longest window's length can be in a current window, so this reads the
 /// quota events of that span (by kind and time) and the messages of the
 /// sessions active in it, newest first, and skips a session once every
-/// limit of its tool has a reading at least as new as its last activity:
-/// its cost follows the recent readings, not the archive's size. `cache`
-/// keeps the embedded readings of unchanged sessions between calls.
+/// limit of its tool has a sample at least as new as its last activity:
+/// its cost follows the recent samples, not the archive's size. `cache`
+/// keeps the embedded samples of unchanged sessions between calls.
 pub fn current_cached(
     reader: &Reader<'_>,
     now: i64,
@@ -651,9 +651,9 @@ pub fn current_cached(
             let at: Option<i64> = row.get(1)?;
             let value: serde_json::Value = crate::encoding::read_json(&row.get::<_, Vec<u8>>(2)?)?;
             let report: polylogue_model::QuotaReport = serde_json::from_value(value)?;
-            for mut reading in observations(&tool, at, &report.reading) {
-                reading.measured_at = report.measured_at.map(Timestamp::unix_ms).or(at);
-                offer(&mut newest, reading);
+            for mut sample in observations(&tool, at, &report.sample) {
+                sample.measured_at = report.measured_at.map(Timestamp::unix_ms).or(at);
+                offer(&mut newest, sample);
             }
         }
     }
@@ -673,7 +673,7 @@ pub fn current_cached(
         let recent = sessions.query_map(rusqlite::params_from_iter(params), |row| {
             <(i64, String, i64, i64)>::try_from(row)
         })?;
-        let mut readings = conn.prepare(
+        let mut samples = conn.prepare(
             "SELECT at, json_extract(attrs_json, '$.production.quota') FROM message
          WHERE session_pk = ?1 AND at >= ?2
            AND json_extract(attrs_json, '$.production.quota') IS NOT NULL",
@@ -709,20 +709,20 @@ pub fn current_cached(
                 (Arc::clone(&held.latest), held.since)
             } else {
                 let mut latest = BTreeMap::new();
-                let rows = readings.query_map(rusqlite::params![session, since], |row| {
+                let rows = samples.query_map(rusqlite::params![session, since], |row| {
                     <(i64, String)>::try_from(row)
                 })?;
                 for row in rows {
-                    let (at, reading) = row?;
-                    let reading: QuotaSample = serde_json::from_str(&reading)?;
-                    for reading in observations(&tool, Some(at), &reading) {
-                        offer(&mut latest, reading);
+                    let (at, sample) = row?;
+                    let sample: QuotaSample = serde_json::from_str(&sample)?;
+                    for sample in observations(&tool, Some(at), &sample) {
+                        offer(&mut latest, sample);
                     }
                 }
                 (latest.into_values().collect(), since)
             };
-            for reading in latest.iter().filter(|reading| reading.at >= Some(since)) {
-                offer(&mut newest, reading.clone());
+            for sample in latest.iter().filter(|sample| sample.at >= Some(since)) {
+                offer(&mut newest, sample.clone());
             }
             sessions_seen.insert(
                 session,
@@ -749,23 +749,23 @@ pub fn current_cached(
                     limit: limit.limit.to_string(),
                     window_minutes: limit.minutes,
                     state: CurrentUse::NotMeasured {
-                        reason: NotMeasured::NoReading,
+                        reason: NotMeasured::NoSample,
                     },
                 });
             }
         }
     }
-    for ((tool, limit, window_minutes), reading) in newest {
-        let measured_at = reading
+    for ((tool, limit, window_minutes), sample) in newest {
+        let measured_at = sample
             .measured_at
-            .or(reading.at)
+            .or(sample.at)
             .and_then(Timestamp::from_unix_ms);
-        let state = match (reading.used_percent, measured_at) {
+        let state = match (sample.used_percent, measured_at) {
             (Some(used_percent), Some(measured_at)) => CurrentUse::Measured {
                 used_percent,
                 measured_at,
-                resets_at: reading.resets_at.and_then(Timestamp::from_unix_ms),
-                status: reading.status,
+                resets_at: sample.resets_at.and_then(Timestamp::from_unix_ms),
+                status: sample.status,
             },
             _ => CurrentUse::NotMeasured {
                 reason: NotMeasured::NoPercent,

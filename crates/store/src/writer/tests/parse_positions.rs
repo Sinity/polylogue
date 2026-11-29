@@ -16,16 +16,16 @@ fn a_failed_middle_batch_blocks_its_suffix_until_a_committed_progress_retry() {
     bytes_only.parse.clear();
     bytes_only.length = 300;
     w.store_reading(bytes_only, Some(&[b'r'; 300])).unwrap();
-    let reading = |start, id, text| {
+    let batch = |start, id, text| {
         let mut b = make("input", start, id, text);
         b.change = Change::Reparse { chain: 1 };
         b.observation = None;
         b.length = 300;
         b
     };
-    w.writer.send(reading(0, "first", "first")).unwrap();
+    w.writer.send(batch(0, "first", "first")).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    let mut bad = reading(100, "middle", "middle");
+    let mut bad = batch(100, "middle", "middle");
     bad.parse[0].counts.records = 0;
     // Worker validation can refuse a batch before it reaches the writer.
     // The committed parse position still decides where a retry starts, in either case.
@@ -34,7 +34,7 @@ fn a_failed_middle_batch_blocks_its_suffix_until_a_committed_progress_retry() {
         Err(StoreError::Counts(_)) => true,
         Err(error) => panic!("unexpected malformed-count refusal: {error}"),
     };
-    match w.writer.send(reading(200, "last", "last")) {
+    match w.writer.send(batch(200, "last", "last")) {
         Ok(()) | Err(StoreError::Invalid(_)) => {}
         Err(error) => panic!("unexpected suffix refusal: {error}"),
     }
@@ -50,8 +50,8 @@ fn a_failed_middle_batch_blocks_its_suffix_until_a_committed_progress_retry() {
     assert_eq!(checkpoint.state.parsed_to(), 100);
     drop(r);
     drop(reader);
-    w.writer.send(reading(100, "middle", "middle")).unwrap();
-    w.writer.send(reading(200, "last", "last")).unwrap();
+    w.writer.send(batch(100, "middle", "middle")).unwrap();
+    w.writer.send(batch(200, "last", "last")).unwrap();
     let report = w.writer.flush().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(texts(&w, "input"), ["first", "middle", "last"]);

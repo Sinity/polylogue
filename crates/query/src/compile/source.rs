@@ -30,7 +30,7 @@ pub(crate) fn expand(
     expand_ast(parse_query(text, options)?, options)
 }
 
-/// Expand the already parsed question.
+/// Expand the already parsed query.
 pub(crate) fn expand_ast(
     mut query: Query,
     options: &Bindings,

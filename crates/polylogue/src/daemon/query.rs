@@ -601,7 +601,7 @@ fn save_measure(
     let index = reader.index_identity()?;
     let seal = CursorSeal::new(reader.cursor_key()?);
     let context = page::context(
-        plan.question_id(),
+        plan.query_id(),
         &position,
         index,
         options,
@@ -654,7 +654,7 @@ fn save_measure(
         let Some(next) = next else {
             break;
         };
-        let cursor = page::open(&next, &seal, plan.question_id(), &position, index, options)?;
+        let cursor = page::open(&next, &seal, plan.query_id(), &position, index, options)?;
         after = Some(page::check(&cursor, &program, options, false)?);
     }
     let columns = vec![
@@ -906,11 +906,11 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     } else {
         reader.prepare_query_plan(ask.text, &opts)?
     };
-    let question = plan.question_id();
+    let query_id = plan.query_id();
     let cursor = ask
         .cursor
         .map(|text| {
-            page::open(text, &seal, question, &position, index_file, &opts)
+            page::open(text, &seal, query_id, &position, index_file, &opts)
                 .map_err(|failure| cursor_failure(failure, ask.text))
         })
         .transpose()?;
@@ -961,7 +961,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     let mut context = match cursor {
         Some(cursor) => cursor.context,
         None => page::context(
-            question, &position, index_file, &opts, &program, seed, ask.why,
+            query_id, &position, index_file, &opts, &program, seed, ask.why,
         )?,
     };
     context.versions.extend(operation_versions);
@@ -997,7 +997,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             context: evaluation.run_context(),
             times: program.resolved_times.clone(),
             query: run.as_ref().map(|_| polylogue_model::Reference::Query {
-                key: question.to_string(),
+                key: query_id.to_string(),
                 parameters: Vec::new(),
             }),
             run,

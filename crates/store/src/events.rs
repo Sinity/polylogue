@@ -26,7 +26,7 @@ pub(crate) fn session_event(
     )
 }
 
-/// A shown event: its reading's stored fields and data from `piece`, with
+/// A shown event: its parse's stored fields and data from `piece`, with
 /// its session and the message it follows as the row shows them (a copy's
 /// event is shown under the names its session gives).
 pub(crate) fn decode_event(
@@ -104,7 +104,7 @@ impl Reader<'_> {
         else {
             return Ok(None);
         };
-        // What the reading left in the stored bytes is shown from them; an
+        // What the parse left in the stored bytes is shown from them; an
         // event still reads while they are not at hand (docs/archive.md,
         // content), with the value's place where the value would be.
         if let Err(error) = self.resolve_stored_value(&input, chain, &mut event.data) {
@@ -113,10 +113,8 @@ impl Reader<'_> {
                 "event {id}: a value left in the stored bytes is not shown: {error}"
             );
         }
-        let readings = crate::writer::parses::event_parses(self.conn()?, pk)?;
-        let selected = readings
-            .iter()
-            .find(|r| r.input == input && r.chain == chain);
+        let parses = crate::writer::parses::event_parses(self.conn()?, pk)?;
+        let selected = parses.iter().find(|r| r.input == input && r.chain == chain);
         let through = end
             .map(u64::try_from)
             .transpose()
@@ -130,7 +128,7 @@ impl Reader<'_> {
         }
         .ok_or_else(|| StoreError::stored(6, "selected event has no stored commit position"))?;
         let mut sources = Vec::new();
-        let mut matching: Vec<_> = readings
+        let mut matching: Vec<_> = parses
             .iter()
             .filter(|r| selected.is_some_and(|s| s.hash == r.hash && s.fields == r.fields))
             .collect();

@@ -5,7 +5,7 @@ pub(super) fn operation(
     d: &Daemon,
 ) -> Result<Arc<polylogue_reading::operation::Context>, HeldNoticeBody> {
     d.operation_context(&polylogue_reading::operation::Context::worker_authorship(
-        "polylogue-signals",
+        "polylogue-notices",
     ))
     .map_err(HeldNoticeBody::from)
 }
@@ -244,7 +244,7 @@ fn restart_recovers_confirmed_deliveries_and_unknown_attempts() {
     assert_eq!(receipts.len(), 1);
 }
 
-/// The signals worker on its own thread, stopped and joined on drop.
+/// The notices worker on its own thread, stopped and joined on drop.
 struct Worker {
     stop: Option<polylogue_store::cancellation::Cancellation>,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
@@ -267,7 +267,7 @@ fn reads_and_content_preserve_the_checkpoint_before_an_authored_rule() {
     fixture.pause_notices();
     tick(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
     let baseline = load(&fixture.daemon).unwrap().unwrap().identity().unwrap();
-    *fixture.daemon.signals.lock().unwrap() = Value::Null;
+    *fixture.daemon.notice_rules.lock().unwrap() = Value::Null;
     let stop = fixture.daemon.archive.stop().child();
     let stopped = stop.clone();
     let daemon = Arc::clone(&fixture.daemon);
@@ -281,7 +281,7 @@ fn reads_and_content_preserve_the_checkpoint_before_an_authored_rule() {
             std::time::Instant::now() < deadline,
             "startup did not reach status: {status}"
         );
-        status["signals"]["rules"].is_array()
+        status["notice_rules"]["rules"].is_array()
     });
     let writes = &fixture.daemon.writes;
     let committed = writes.completion_commits();
@@ -326,7 +326,7 @@ fn reads_and_content_preserve_the_checkpoint_before_an_authored_rule() {
             std::time::Instant::now() < deadline,
             "rule did not reach status: {status}"
         );
-        status["signals"]["rules"]
+        status["notice_rules"]["rules"]
             .as_array()
             .is_some_and(|rules| rules.iter().any(|rule| rule["name"] == "authored-wake"))
     });
@@ -347,7 +347,7 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
     fixture.pause_notices();
     tick(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
     let baseline = load(&fixture.daemon).unwrap().unwrap().identity().unwrap();
-    *fixture.daemon.signals.lock().unwrap() = Value::Null;
+    *fixture.daemon.notice_rules.lock().unwrap() = Value::Null;
     let stop = fixture.daemon.archive.stop().child();
     let stopped = stop.clone();
     let daemon = Arc::clone(&fixture.daemon);
@@ -361,7 +361,7 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
             std::time::Instant::now() < deadline,
             "startup did not reach status: {status}"
         );
-        status["signals"]["rules"].is_array()
+        status["notice_rules"]["rules"].is_array()
     });
     assert_eq!(
         load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
@@ -407,21 +407,28 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
             std::time::Instant::now() < deadline,
             "completion cue did not reach status: {status}"
         );
-        status["signals"]["rules"].as_array().is_some_and(|rules| {
-            rules.iter().any(|rule| {
-                rule["name"] == "completion-wake"
-                    && rule["author"]
-                        .as_str()
-                        .is_some_and(|author| author != "unavailable")
+        status["notice_rules"]["rules"]
+            .as_array()
+            .is_some_and(|rules| {
+                rules.iter().any(|rule| {
+                    rule["name"] == "completion-wake"
+                        && rule["author"]
+                            .as_str()
+                            .is_some_and(|author| author != "unavailable")
+                })
             })
-        })
     });
     drop(worker);
     let status = crate::protocol::into_value(
         crate::test_daemon::Call::new("status", json!({})).answer(&fixture.daemon),
     )
     .unwrap();
-    assert!(!status["signals"]["held"].as_array().unwrap().is_empty());
+    assert!(
+        !status["notice_rules"]["held"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
         baseline,
@@ -552,7 +559,7 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
         })
         .unwrap();
     assert_eq!(delivered, 0);
-    let status = fixture.daemon.signals.lock().unwrap();
+    let status = fixture.daemon.notice_rules.lock().unwrap();
     assert!(status["rules"].as_array().unwrap().iter().any(|rule| {
         rule["name"] == "waiting"
             && rule["author"]
