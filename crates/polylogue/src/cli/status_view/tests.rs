@@ -321,6 +321,7 @@ fn current(name: &str, minutes: i64, count: Option<StepCount>) -> CurrentStep {
         rate_seconds: None,
         rate_varying: false,
         eta_seconds: None,
+        eta_range_seconds: None,
     }
 }
 
@@ -330,6 +331,7 @@ fn progress(current: CurrentStep, finished: Vec<FinishedStep>, to_come: &[&str])
         current: Some(current),
         to_come: to_come.iter().map(|step| (*step).to_owned()).collect(),
         eta_seconds: None,
+        eta_range_seconds: None,
         failed_attempt: None,
         writer_busy: None,
         worker_cpu_seconds: Vec::new(),
@@ -655,8 +657,14 @@ fn numbers_bytes_and_estimates_read_as_words() {
     assert_eq!(percent(999, 1000), "99.9%");
     assert_eq!(percent(9_999, 10_000), "99.9%");
     assert_eq!(percent(1000, 1000), "100%");
-    assert_eq!(left(59), "about 1 min left");
-    assert_eq!(left(3_700), "about 1 h 2 min left");
+    assert_eq!(
+        estimate(Some(59), None).as_deref(),
+        Some("about 1 min left")
+    );
+    assert_eq!(
+        estimate(Some(3_700), None).as_deref(),
+        Some("about 1 h 2 min left")
+    );
 }
 
 #[test]
@@ -1354,5 +1362,13 @@ fn piped_status_prints_the_whole_archive_path() {
     assert_eq!(
         text.lines().nth(1).unwrap(),
         format!("           standalone · daemon 4479 · up 17h35m · idle · {path}")
+    );
+}
+
+#[test]
+fn a_variable_rate_estimate_is_shown_as_a_range() {
+    assert_eq!(
+        estimate(None, Some([3_134, 9_400])).as_deref(),
+        Some("53 min to 2 h 37 min left at recent rates")
     );
 }

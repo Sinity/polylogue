@@ -95,7 +95,7 @@ fn the_rate_covers_the_last_five_minutes_and_estimates_what_is_left() {
 }
 
 #[test]
-fn a_rate_that_changes_within_the_span_gives_no_estimate() {
+fn positive_rates_that_vary_give_a_range_instead_of_a_point_estimate() {
     let start = Instant::now();
     // 1 kB/s for the first half of the five minutes, 3 kB/s for the second.
     let done = |at: u64| {
@@ -111,6 +111,19 @@ fn a_rate_that_changes_within_the_span_gives_no_estimate() {
     assert_eq!(step.per_second, Some(2_000.));
     assert!(step.rate_varying);
     assert_eq!(step.eta_seconds, None);
+    assert_eq!(step.eta_range_seconds, Some([3_134, 9_400]));
+    assert_eq!(progress.eta_range_seconds, Some([3_134, 9_400]));
+}
+
+#[test]
+fn a_stalled_half_does_not_give_a_finite_range() {
+    let start = Instant::now();
+    let record = sampled(start, 300, |at| at.min(150) * 1_000);
+    let progress = record.report(start + Duration::from_secs(300), 150.);
+    let step = current(&progress);
+    assert!(step.rate_varying);
+    assert_eq!(step.eta_seconds, None);
+    assert_eq!(step.eta_range_seconds, None);
 }
 
 #[test]

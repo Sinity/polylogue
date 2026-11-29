@@ -182,6 +182,9 @@ pub struct BuildProgress {
     /// then the current step's estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_seconds: Option<u64>,
+    /// Bounds in seconds at the faster and slower measured rates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_range_seconds: Option<[u64; 2]>,
     /// An earlier attempt of this build failed and was discarded; this one
     /// started again from the stored files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,7 +225,7 @@ pub struct CurrentStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_seconds: Option<f64>,
     /// The rate moved by more than a fifth between the first and the second
-    /// half of the span, so no estimate is given.
+    /// half of the span, so a single rate is unsuitable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rate_varying: bool,
     /// What is left of the count's total at the rate; only from at least a
@@ -230,6 +233,9 @@ pub struct CurrentStep {
     /// total.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_seconds: Option<u64>,
+    /// Bounds in seconds at the faster and slower measured rates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_range_seconds: Option<[u64; 2]>,
 }
 
 /// How much of its work a step has done, and of how much when that is known
@@ -411,6 +417,10 @@ impl Record {
                 .as_ref()
                 .and_then(|step| step.eta_seconds)
                 .filter(|_| to_come.is_empty()),
+            eta_range_seconds: current
+                .as_ref()
+                .and_then(|step| step.eta_range_seconds)
+                .filter(|_| to_come.is_empty()),
             finished,
             current,
             to_come,
@@ -439,6 +449,7 @@ impl Record {
             rate_seconds: None,
             rate_varying: false,
             eta_seconds: None,
+            eta_range_seconds: None,
         };
         let Some(count) = count else {
             return step;
@@ -485,13 +496,23 @@ impl Record {
                 }
             })
             .and_then(|split| rate(from, split).zip(rate(split, newest)));
-        let steady = halves.is_some_and(|((first, _), (second, _))| {
-            (first - second).abs() <= STEADY_WITHIN * per_second
+        step.rate_varying = halves.is_none_or(|((first, _), (second, _))| {
+            (first - second).abs() > STEADY_WITHIN * per_second
         });
-        if !steady {
-            step.rate_varying = true;
-        } else if let Some(left) = left {
-            step.eta_seconds = Some((left as f64 / per_second).ceil() as u64);
+        if let Some(left) = left {
+            let seconds_at = |rate| (left as f64 / rate).ceil() as u64;
+            if !step.rate_varying {
+                step.eta_seconds = Some(seconds_at(per_second));
+            } else if let Some(((first, _), (second, _))) = halves
+                && first > 0.
+                && second > 0.
+                && now.saturating_duration_since(newest.at) <= ESTIMATE_AFTER
+            {
+                step.eta_range_seconds = Some([
+                    seconds_at(first.max(second).max(per_second)),
+                    seconds_at(first.min(second).min(per_second)),
+                ]);
+            }
         }
         step
     }

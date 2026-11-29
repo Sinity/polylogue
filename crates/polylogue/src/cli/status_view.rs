@@ -490,8 +490,8 @@ fn index(status: &Answer, view: &View<'_>) -> Vec<String> {
             view.bold(&percent(count.done, total)),
             clean(&current.name)
         );
-        if let Some(eta) = current.eta_seconds {
-            line.push_str(&format!(" · {}", view.bold(&left(eta))));
+        if let Some(estimate) = estimate(current.eta_seconds, current.eta_range_seconds) {
+            line.push_str(&format!(" · {}", view.bold(&estimate)));
         }
         lines.push(line);
     }
@@ -575,7 +575,7 @@ fn index(status: &Answer, view: &View<'_>) -> Vec<String> {
             });
         }
         // An estimate is on the bar's line; without one, this says why.
-        if current.eta_seconds.is_none() {
+        if current.eta_seconds.is_none() && current.eta_range_seconds.is_none() {
             if current.rate_varying {
                 parts.push("rate varying, no estimate".into());
             } else if let Some(count) = &current.count {
@@ -594,8 +594,8 @@ fn index(status: &Answer, view: &View<'_>) -> Vec<String> {
         lines.push(view.dim(&format!("· {}", clean(step))));
     }
     lines.push(String::new());
-    if let Some(eta) = progress.eta_seconds {
-        lines.push(format!("whole build: {}", view.bold(&left(eta))));
+    if let Some(estimate) = estimate(progress.eta_seconds, progress.eta_range_seconds) {
+        lines.push(format!("whole build: {}", view.bold(&estimate)));
     } else if !progress.to_come.is_empty() {
         let n = progress.to_come.len();
         lines.push(format!(
@@ -1372,12 +1372,25 @@ fn percent(done: u64, total: u64) -> String {
 }
 
 /// The estimate in words: `about 26 min left`.
-fn left(seconds: u64) -> String {
-    let minutes = seconds.div_ceil(60);
-    if minutes < 60 {
-        format!("about {minutes} min left")
+fn estimate(seconds: Option<u64>, range: Option<[u64; 2]>) -> Option<String> {
+    fn duration(seconds: u64) -> String {
+        let minutes = seconds.div_ceil(60);
+        if minutes < 60 {
+            format!("{minutes} min")
+        } else {
+            format!("{} h {} min", minutes / 60, minutes % 60)
+        }
+    }
+    if let Some(seconds) = seconds {
+        Some(format!("about {} left", duration(seconds)))
     } else {
-        format!("about {} h {} min left", minutes / 60, minutes % 60)
+        range.map(|[fast, slow]| {
+            format!(
+                "{} to {} left at recent rates",
+                duration(fast),
+                duration(slow)
+            )
+        })
     }
 }
 
