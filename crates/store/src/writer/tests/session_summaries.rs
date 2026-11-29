@@ -3,6 +3,9 @@ use super::*;
 fn connection() -> Connection {
     let c = Connection::open_in_memory().unwrap();
     crate::schema::create_index(&c).unwrap();
+    // The writer's connection has inputs.db attached: a chain's state
+    // records its latest revision from it.
+    crate::authored_records::test_db::attach(&c, "inputs", crate::schema::INPUTS.base);
     crate::sql_functions::register(&c).unwrap();
     c.pragma_update(None, "foreign_keys", true).unwrap();
     c

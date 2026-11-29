@@ -433,9 +433,9 @@ pub(crate) fn take_in_inputs(tx: &Transaction<'_>, after: u64, through: u64) -> 
 /// Takes in how recent each parsed chain is after inputs.db commits `after`
 /// through `through` ([`crate::parse_state::take_in_latest_revision`]): a
 /// new revision of a chain, an append or a rewrite back to its bytes, makes
-/// it its input's latest. Returns the inputs whose chains' recency moved;
-/// their sessions are composed again, as a newly current chain shows other
-/// readings.
+/// it its input's latest. Returns the inputs whose current chain (the most
+/// recent parsed one) changed; their sessions are composed again, as a newly
+/// current chain shows other readings.
 pub(crate) fn take_in_revisions(
     tx: &Transaction<'_>,
     after: u64,
@@ -451,15 +451,33 @@ pub(crate) fn take_in_revisions(
             <(i64, i64)>::try_from(row)
         })?
         .collect::<rusqlite::Result<_>>()?;
+    // The input's most recent parsed chain, which composition shows.
+    let current = |input_pk: i64| -> Result<Option<i64>> {
+        Ok(tx
+            .prepare_cached(
+                "SELECT chain FROM parse_state WHERE input_pk = ?1 AND state = 'parsed'
+                 ORDER BY coalesce(latest_revision, chain) DESC, chain DESC LIMIT 1",
+            )?
+            .query_row([input_pk], |row| row.get(0))
+            .optional()?)
+    };
+    let mut before = BTreeMap::new();
+    for &(input_pk, _) in &chains {
+        if let std::collections::btree_map::Entry::Vacant(entry) = before.entry(input_pk) {
+            entry.insert(current(input_pk)?);
+        }
+    }
+    for &(input_pk, chain) in &chains {
+        crate::parse_state::take_in_latest_revision(tx, input_pk, chain)?;
+    }
+    // An append moves its own chain's revision and leaves it current; only
+    // a change of the current chain shows other readings.
     let mut moved = Vec::new();
-    for (input_pk, chain) in chains {
-        if crate::parse_state::take_in_latest_revision(tx, input_pk, chain)?
-            && moved.last() != Some(&input_pk)
-        {
+    for (input_pk, was) in before {
+        if current(input_pk)? != was {
             moved.push(input_pk);
         }
     }
-    moved.dedup();
     Ok(moved)
 }
 

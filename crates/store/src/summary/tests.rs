@@ -162,8 +162,8 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
         .execute_batch(
             "UPDATE summary_resume SET state=CAST(json_set(CAST(state AS TEXT),'$.title',NULL) AS BLOB);
              UPDATE summary_state SET version='7' WHERE name='title';
-             UPDATE summary_state SET version='1' WHERE name='transcript_lines';
-             UPDATE meta SET value=json_set(value,'$.title','7','$.transcript_lines','1')
+             UPDATE summary_state SET version='0' WHERE name='transcript_lines';
+             UPDATE meta SET value=json_set(value,'$.title','7','$.transcript_lines','0')
                  WHERE key='summary_versions';
              UPDATE session SET prompt_title='Old title';
              UPDATE transcript_line SET source_key=X'00' WHERE source_key IS NOT NULL;
@@ -205,7 +205,7 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
 
     let versions = super::current_versions().unwrap();
     let prefix = format!(
-        "summaries: rule changes (title 7 -> {}, transcript_lines 1 -> {}) made 2 sessions due (1 newly queued) in ",
+        "summaries: rule changes (title 7 -> {}, transcript_lines 0 -> {}) made 2 sessions due (1 newly queued) in ",
         versions["title"], versions["transcript_lines"],
     );
     let records = crate::log::recent(crate::log::KEPT);
@@ -906,11 +906,17 @@ fn a_value_computed_from_rows_that_changed_is_not_stored() {
             written.send(()).unwrap();
         });
         within_a_minute(&done, "the append");
+        // The next pass, which the append asked for, is held too, so what
+        // the first one stored can be read before anything else runs.
+        let next = sender.pause_derive_for_test();
         pause.release();
-        assert_eq!(deriving.join().unwrap(), 0);
+        next.wait().unwrap();
+        // Nothing the first pass computed was stored, and the session is
+        // still due.
+        assert_eq!(state(), (None, 0, 1, 0));
+        next.release();
+        deriving.join().unwrap();
     });
-    // The held pass stored nothing; the next one, which the append asked
-    // for, summarizes both messages.
     w.writer.derive().unwrap();
     assert_eq!(state(), (Some(3_000), 2, 0, super::ALL.len() as i64));
 }

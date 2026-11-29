@@ -342,6 +342,12 @@ fn complete_repeated_readings_do_not_reload_historical_message_bodies() {
         ),
     );
     let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
+    crate::source::attach(
+        &index,
+        &w.archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
+    )
+    .unwrap();
     // Immediate: the writer may still be applying search entries, and a
     // deferred transaction that read before its commit could not write.
     let tx = index

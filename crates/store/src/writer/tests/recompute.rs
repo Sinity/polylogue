@@ -89,13 +89,22 @@ fn tables(group: &str) -> Vec<&'static str> {
 
 /// Every row of `groups`' tables by natural keys: row keys (`pk`) and the
 /// commit numbers a row was written at are left out, and a column naming a
-/// session, message, event, document or block row names its ID.
+/// session, message, event, document or block row names its ID. What the
+/// summary worker keeps to continue later runs depends on how the rows
+/// arrived, not on what they are, and is left out too: its fold checkpoints
+/// (`summary_resume`, one per run's end) and the state a summary keeps beside
+/// its rows (`summary_state.state`, with the transcript lines' cursor
+/// versions, which count appends and rewrites). The summaries' outputs are
+/// compared whole.
 fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
     let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
     crate::search::files::attach(&conn).unwrap();
     let mut out = Vec::new();
     for group in groups {
         for table in tables(group) {
+            if table == "summary_resume" {
+                continue;
+            }
             let columns: Vec<String> = conn
                 .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
                 .unwrap()
@@ -106,7 +115,10 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
             let values: Vec<String> = columns
                 .iter()
                 .filter(|c| {
-                    *c != "pk" && *c != "marked" && !c.ends_with("commit_number")
+                    *c != "pk"
+                        && *c != "marked"
+                        && !c.ends_with("commit_number")
+                        && !(table == "summary_state" && *c == "state")
                 })
                 .map(|c| match c.as_str() {
                     "session_pk" => "(SELECT id FROM session WHERE pk=t.session_pk)".to_owned(),
