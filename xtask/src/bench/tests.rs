@@ -33,6 +33,14 @@ fn export_row(rel: &str, provider: &str, bytes: u64, modified_unix: u64) -> Row 
 
 // Results and the command line.
 
+/// The bench command a parsed command line holds.
+fn bench_of(cli: crate::Cli) -> Bench {
+    match cli {
+        crate::Cli::Bench(bench) => *bench,
+        _ => panic!("not a bench command"),
+    }
+}
+
 #[test]
 fn a_results_file_reads_back_and_is_never_replaced() {
     let dir = tempfile::tempdir().unwrap();
@@ -112,7 +120,7 @@ fn pair_and_profile_take_a_workload_with_its_own_options() {
         "doing:import",
     ])
     .unwrap();
-    let crate::Cli::Bench(Bench {
+    let Bench {
         command:
             BenchCommand::Pair {
                 workload: Workload::Restart(args),
@@ -120,7 +128,7 @@ fn pair_and_profile_take_a_workload_with_its_own_options() {
                 ..
             },
         ..
-    }) = parsed
+    } = bench_of(parsed)
     else {
         panic!("a pair of restarts");
     };
@@ -136,19 +144,21 @@ fn pair_and_profile_take_a_workload_with_its_own_options() {
         .is_ok()
     );
     assert!(crate::Cli::try_parse_from(["xtask", "bench", "restart", "--sample", "/s"]).is_err());
-    let crate::Cli::Bench(Bench {
+    let Bench {
         command: BenchCommand::Reindex(reindex),
         ..
-    }) = crate::Cli::try_parse_from([
-        "xtask",
-        "bench",
-        "reindex",
-        "--archive",
-        "/a",
-        "--sample",
-        "/s",
-    ])
-    .unwrap()
+    } = bench_of(
+        crate::Cli::try_parse_from([
+            "xtask",
+            "bench",
+            "reindex",
+            "--archive",
+            "/a",
+            "--sample",
+            "/s",
+        ])
+        .unwrap(),
+    )
     else {
         panic!("a reindex");
     };
@@ -1131,25 +1141,27 @@ fn import_items_and_a_recorded_listing_make_a_population_without_a_lister() {
 #[test]
 fn the_measured_unit_takes_its_priority_from_arguments() {
     use clap::Parser;
-    let crate::Cli::Bench(Bench {
+    let Bench {
         command: BenchCommand::Cold(args),
         ..
-    }) = crate::Cli::try_parse_from([
-        "xtask",
-        "bench",
-        "cold",
-        "--sample",
-        "/s",
-        "--io-weight",
-        "500",
-        "--io-class",
-        "best-effort",
-        "--io-level",
-        "2",
-        "--nice",
-        "-5",
-    ])
-    .unwrap()
+    } = bench_of(
+        crate::Cli::try_parse_from([
+            "xtask",
+            "bench",
+            "cold",
+            "--sample",
+            "/s",
+            "--io-weight",
+            "500",
+            "--io-class",
+            "best-effort",
+            "--io-level",
+            "2",
+            "--nice",
+            "-5",
+        ])
+        .unwrap(),
+    )
     else {
         panic!("a cold run");
     };

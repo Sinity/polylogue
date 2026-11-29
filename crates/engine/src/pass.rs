@@ -2030,7 +2030,7 @@ impl Engine {
                     // No worker read these jobs. The next turn revalidates them;
                     // chunks already in hand keep their normal commit and ACK.
                     outstanding -=
-                        self.cancel_pool(&pool, &mut active_chains, &mut capturing, &mut exporting);
+                        self.cancel_pool(pool, &mut active_chains, &mut capturing, &mut exporting);
                 }
                 if !stopping && self.archive.stop().is_cancelled() {
                     // What workers are parsing commits; nothing else starts.
@@ -2040,7 +2040,7 @@ impl Engine {
                     exports.clear();
                     self.rollout_captures.clear();
                     outstanding -=
-                        self.cancel_pool(&pool, &mut active_chains, &mut capturing, &mut exporting);
+                        self.cancel_pool(pool, &mut active_chains, &mut capturing, &mut exporting);
                 }
                 if !stopping && !yielding && !initial_paths.is_empty() && checked.elapsed() >= every
                 {

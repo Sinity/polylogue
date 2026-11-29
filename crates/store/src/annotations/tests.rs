@@ -44,9 +44,7 @@ fn annotation(
     fact
 }
 fn archive() -> Connection {
-    let conn = crate::authored_records::test_db::archive();
-
-    conn
+    crate::authored_records::test_db::archive()
 }
 
 #[test]

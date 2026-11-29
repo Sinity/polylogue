@@ -809,9 +809,8 @@ pub(crate) fn saved_results_named<'a>(
             .transpose()
             .map_err(|error| damaged("shape", &error))?;
         let json = |column: usize, field: &str| -> crate::Result<String> {
-            Ok(row
-                .get::<_, String>(column)
-                .map_err(|error| damaged(field, &error))?)
+            row.get::<_, String>(column)
+                .map_err(|error| damaged(field, &error))
         };
         let source = polylogue_query::SavedResultSource {
             unit: row.get(1)?,
