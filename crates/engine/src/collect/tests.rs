@@ -654,3 +654,63 @@ fn a_located_file_its_origin_declines_is_not_counted_as_collected() {
         assert!(rows.contains(&expected), "{expected:?} in {rows:?}");
     }
 }
+
+/// Codex's ignored list applies in its SQLite home as in its home: its
+/// databases are collected there and its diagnostic and derived databases
+/// are ignored with their reasons, none unrecognized (docs/capture.md,
+/// Roots, locations and the ignored list).
+#[test]
+fn codex_s_sqlite_home_is_classified_with_codex_s_ignored_list() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let mut config = crate::test_config();
+    config.home = home.home.clone();
+    config.tool_dirs.clear();
+    let sqlite = home.dir.path().join("state/codex-sqlite");
+    config
+        .tool_dirs
+        .insert("CODEX_SQLITE_HOME".into(), sqlite.clone());
+    let codex = home.home.join(".codex");
+    for (dir, name) in [
+        (&sqlite, "state_5.sqlite"),
+        (&sqlite, "state_5.sqlite-wal"),
+        (&sqlite, "logs_2.sqlite"),
+        (&sqlite, "logs_2.sqlite-shm"),
+        (&sqlite, "thread_history_1.sqlite"),
+        (&codex, "log/codex-tui.log"),
+    ] {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
+    let scan = scan_with_coverage(&config);
+    assert!(
+        scan.found
+            .iter()
+            .any(|f| f.path == sqlite.join("state_5.sqlite"))
+    );
+    let mut rows: Vec<_> = coverage(&scan)
+        .into_iter()
+        .filter(|row| row.root == sqlite || row.root == codex)
+        .map(|row| (row.class, row.pattern, row.reason, row.files))
+        .collect();
+    rows.sort();
+    let ignored = |pattern: &str, reason: &str, files| {
+        (
+            Class::Ignored,
+            pattern.to_owned(),
+            Some(reason.to_owned()),
+            files,
+        )
+    };
+    assert_eq!(
+        rows,
+        [
+            (Class::Collected, "state_*.sqlite".to_owned(), None, 1),
+            ignored("**/*-shm", "database sidecar", 1),
+            ignored("**/*-wal", "database sidecar", 1),
+            ignored("log/**", "diagnostic log", 1),
+            ignored("logs_*.sqlite*", "diagnostic log", 1),
+            ignored("thread_history_*.sqlite*", "derived copy of rollouts", 1),
+        ]
+    );
+}

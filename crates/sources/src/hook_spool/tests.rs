@@ -381,3 +381,28 @@ fn one_event_files_are_read_as_their_one_line() {
         b"{\"mapping\": {}"
     ));
 }
+
+/// The same hook line in a one-event file and among a carrier's lines is
+/// read as the same event apart from where it lies, so the index's content
+/// identity (session, kind, time, data) stores it once whichever input
+/// arrives first.
+#[test]
+fn one_hook_line_in_two_files_is_one_event() {
+    let line = json!({"event_id": "e9", "event_type": "PreToolUse",
+        "observed_at_ms": 1790531444000_i64, "provider": "claude-code", "session_id": "s3",
+        "timestamp": "2026-09-27T17:50:44Z",
+        "payload": {"session_id": "s3", "tool_name": "Bash", "tool_input": {"command": "ls"}}});
+    let alone = lines(std::slice::from_ref(&line));
+    let carrier = lines(&[
+        json!({"event_id": "e8", "event_type": "SessionStart", "provider": "claude-code",
+            "session_id": "s3", "timestamp": "2026-09-27T17:50:40Z", "payload": {}}),
+        line,
+    ]);
+    let event = |bytes: &[u8]| {
+        let step = run(&HookSpool::default(), &mut NoState::default(), bytes, 0).unwrap();
+        let mut event = step.output.events.last().unwrap().clone();
+        event.range = None;
+        event
+    };
+    assert_eq!(event(&alone), event(&carrier));
+}

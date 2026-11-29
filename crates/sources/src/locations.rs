@@ -12,6 +12,10 @@ pub struct Tool {
     /// A directory of the home whose subdirectories are each a full home of
     /// the tool (Hermes profiles).
     pub profiles: Option<&'static str>,
+    /// Other directories the tool's own configuration can put some of its
+    /// files in (Codex's SQLite home), walked with the same ignored list
+    /// so the tool's files there are classified as they are in its home.
+    pub other_roots: &'static [Root],
     /// Whether a git working tree inside the home is the user's own project
     /// rather than the tool's data.
     pub user_projects: bool,
@@ -333,6 +337,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "claude-code",
         profiles: None,
+        other_roots: &[],
         user_projects: true,
         parsed_by: None,
         compressed: None,
@@ -389,6 +394,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "codex",
         profiles: None,
+        other_roots: &[crate::codex::database::ROOT],
         user_projects: false,
         parsed_by: None,
         compressed: Some("codex-compressed"),
@@ -410,6 +416,7 @@ pub static TOOLS: &[Tool] = &[
             ("**/*-journal", "database sidecar"),
             ("auth.json", "secret or account state"),
             ("logs_*.sqlite*", "diagnostic log"),
+            ("log/**", "diagnostic log"),
             ("thread_history_*.sqlite*", "derived copy of rollouts"),
             ("sqlite/codex-dev.db*", "developer database"),
             ("worktrees/**", "program files"),
@@ -433,6 +440,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "gemini-cli",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
@@ -466,6 +474,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "antigravity",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
@@ -487,6 +496,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "antigravity-cli",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
@@ -513,6 +523,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "hermes",
         profiles: Some("profiles"),
+        other_roots: &[],
         user_projects: false,
         parsed_by: Some("hermes"),
         compressed: None,
@@ -552,6 +563,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "grok-cli",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
@@ -583,6 +595,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "llm",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
@@ -596,6 +609,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "antigravity-state",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,

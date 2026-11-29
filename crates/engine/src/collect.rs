@@ -313,8 +313,9 @@ pub(crate) fn database_path(config: &Config, path: &Path) -> Option<PathBuf> {
         })
 }
 
-/// The directories a tool's locations are matched under: its root and, for
-/// Hermes, each profile directory. A symlinked profile is not followed, as
+/// The directories a tool's locations are matched under: its root, for
+/// Hermes each profile directory, and the other directories its own
+/// configuration names (Codex's SQLite home). A symlinked profile is not followed, as
 /// nowhere in discovery.
 fn tool_roots(
     config: &Config,
@@ -331,6 +332,12 @@ fn tool_roots(
         );
     }
     roots.insert(0, base);
+    for other in tool.other_roots {
+        let other = config.root(*other);
+        if !roots.contains(&other) {
+            roots.push(other);
+        }
+    }
     roots
 }
 
