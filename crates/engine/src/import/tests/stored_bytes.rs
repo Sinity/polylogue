@@ -93,7 +93,7 @@ fn equal_small_bytes_share_one_segment_extent_across_inputs() {
     let (mut engine, _lock) = engine(&home, 1024);
     assert!(engine.run_pass().unwrap().errors.is_empty());
     let extent = engine.blobs.extent(&hash).unwrap();
-    let segment = home.root.join(&extent.segment);
+    let segment = home.root.join("archive").join(&extent.segment);
     let before = std::fs::metadata(&segment).unwrap().len();
     let report = engine
         .import_with_options(

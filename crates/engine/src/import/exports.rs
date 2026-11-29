@@ -142,8 +142,9 @@ pub(crate) fn run_export(
     settings: &pool::ChainSettings,
 ) -> Result<ExportRead, EngineError> {
     let reads = polylogue_store::ReadPool::with_budget(archive, 1, settings.read_memory)?;
+    let mut bytes_stored = 0;
     if matches!(plan.source, pool::Bytes::File) {
-        store_export(plan, archive, writer, &reads)?;
+        bytes_stored = store_export(plan, archive, writer, &reads)?;
     } else if let pool::Bytes::Unloaded { chain, length, .. } = plan.source {
         plan.source = pool::Bytes::Stored(Arc::new(reads.reader()?.stored_chain(
             &plan.input.id,
@@ -156,7 +157,7 @@ pub(crate) fn run_export(
             "an export task's origin reads no export",
         ));
     };
-    let read = deliver_export(
+    let mut read = deliver_export(
         plan,
         &mut *parser,
         archive,
@@ -164,6 +165,7 @@ pub(crate) fn run_export(
         writer,
         &settings.yielding,
     )?;
+    read.bytes_stored = bytes_stored;
     if read.complete {
         plan.parse_pos = plan.size;
     } else {
@@ -180,7 +182,7 @@ fn store_export(
     archive: &polylogue_store::Archive,
     writer: &polylogue_store::WriterSender,
     reads: &polylogue_store::ReadPool,
-) -> Result<(), EngineError> {
+) -> Result<u64, EngineError> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = match &plan.frozen_file {
         Some(snapshot) => snapshot.open()?,
@@ -224,7 +226,7 @@ fn store_export(
     plan.stored_upto = plan.size;
     plan.storing_started = true;
     plan.parse_pos = 0;
-    Ok(())
+    Ok(stored.bytes_written)
 }
 
 /// Parses a stored export and delivers its items batch by batch. Items join
@@ -493,6 +495,8 @@ impl ExportStep {
 pub(crate) struct ExportRead {
     pub(crate) bytes_read: u64,
     pub(crate) complete: bool,
+    /// Bytes of the export's file the task added to the archive.
+    pub(crate) bytes_stored: u64,
 }
 
 pub(crate) fn parse_export(
@@ -548,6 +552,7 @@ pub(crate) fn parse_export(
         return Ok(ExportRead {
             bytes_read: reader.count,
             complete: false,
+            bytes_stored: 0,
         });
     }
     let mut next = next_record(&mut scratch)?;
@@ -664,6 +669,7 @@ pub(crate) fn parse_export(
     Ok(ExportRead {
         bytes_read: reader.count,
         complete: true,
+        bytes_stored: 0,
     })
 }
 

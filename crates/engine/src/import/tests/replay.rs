@@ -171,7 +171,7 @@ fn immutable_imports_sharing_a_path_rebuild_every_source_and_never_become_watche
     let r = pool.reader().unwrap();
     assert_eq!(
         r.query(
-            "SELECT count(DISTINCT input) AS n FROM inputs.revision WHERE produced='imported'",
+            "SELECT count(DISTINCT input) AS n FROM inputs.revision WHERE kind='imported'",
             &[]
         )
         .unwrap()[0]["n"],
@@ -226,7 +226,7 @@ fn an_import_observation_does_not_replace_mutable_source_discovery_state() {
     assert_eq!(watched.len(), 1);
     let imported = r
         .query(
-            "SELECT DISTINCT input FROM inputs.revision WHERE produced='imported'",
+            "SELECT DISTINCT input FROM inputs.revision WHERE kind='imported'",
             &[],
         )
         .unwrap();

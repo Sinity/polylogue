@@ -68,7 +68,7 @@ fn appends_read_one_by_one_match_one_whole_parse_and_citations() {
         let messages = serde_json::to_value(messages).unwrap();
         let index = rusqlite::Connection::open(engine.archive.index_db()).unwrap();
         let citations: Vec<(String, i64, i64)> = index
-            .prepare("SELECT id,source_start,source_end FROM message ORDER BY id")
+            .prepare("SELECT id,source_start,source_start+source_length AS source_end FROM message ORDER BY id")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .unwrap()

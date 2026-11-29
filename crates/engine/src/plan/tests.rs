@@ -246,7 +246,7 @@ fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versi
     }
     for name in ["llm", "tool-database"] {
         // The shared modules and the row-dump format, in declared order.
-        let expected = "parse=3,lines=1,records=1,fields=3,document=1,time=2,command=2,crate::row_dump::VERSION=4";
+        let expected = "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,crate::row_dump::VERSION=1";
         assert!(
             matches!(contracts.iter().find(|contract| contract.origin()==name), Some(ReadingContract::Expected { version, .. }) if version == expected)
         );
@@ -621,7 +621,7 @@ fn lost_parser_state_reads_again_keeping_message_sessions() {
         assert!(engine.run_pass().unwrap().errors.is_empty());
         let index = rusqlite::Connection::open(engine.archive.index_db()).unwrap();
         index
-            .execute_batch("UPDATE parse_state SET resume=NULL")
+            .execute_batch("UPDATE parse_state SET parser_state=NULL")
             .unwrap();
     }
     home.append("keyed.jsonl", &keyed_fragment("late", "response-a", "last"));

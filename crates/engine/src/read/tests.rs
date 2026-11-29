@@ -60,7 +60,7 @@ fn stored_bytes_are_opened_at_their_first_read() {
         .single_file_blob()
         .expect("one complete segment blob");
     let extent = blobs.extent(&hashed_blobs::Hash(hash.0)).unwrap();
-    let file = home.root.join(&extent.segment);
+    let file = home.root.join("archive").join(&extent.segment);
     let aside = home.root.join("aside.hb");
     std::fs::rename(&file, &aside).unwrap();
     // A plan holds no open file: making one succeeds, reading it fails.

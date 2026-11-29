@@ -444,7 +444,7 @@ fn newer_paid_vectors_win_in_both_orders_and_repeat_changes_nothing() {
         );
         let revision = strings(
             &target,
-            "SELECT model,revision FROM embedding_revision ORDER BY model",
+            "SELECT embedding_key,revision FROM key_revision ORDER BY embedding_key",
         );
         let sequence = strings(
             &target,
@@ -469,7 +469,7 @@ fn newer_paid_vectors_win_in_both_orders_and_repeat_changes_nothing() {
         assert_eq!(
             strings(
                 &target,
-                "SELECT model,revision FROM embedding_revision ORDER BY model"
+                "SELECT embedding_key,revision FROM key_revision ORDER BY embedding_key"
             ),
             revision
         );

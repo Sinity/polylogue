@@ -1690,9 +1690,10 @@ impl Engine {
             self.finish_plan(plan, pass);
             return Ok(None);
         }
-        // A transcript's local files are looked at when its bytes are
-        // captured, not each time its chain is parsed again.
-        if plan.capture_followup
+        // A transcript's local files are looked at for the bytes a plan
+        // reads first; a replacement of a parse that read them before does
+        // not read the whole chain for them again.
+        if !plan.replace
             && let Err(error) = self.observe_local_references(&plan, pass)
         {
             self.chain_failed(&mut plan, "local references", error, pass);
@@ -2222,6 +2223,7 @@ impl Engine {
                         match outcome {
                             Ok(read) => {
                                 pass.bytes_read += read.bytes_read;
+                                pass.bytes_stored += read.bytes_stored;
                                 self.finish_plan(plan, pass);
                             }
                             // Its committed deliveries stay; the next parse
