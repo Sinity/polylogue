@@ -213,7 +213,11 @@ pub fn time_left([soonest, latest]: [u64; 2]) -> String {
     if soonest == latest || latest == 0 {
         format!("about {} left", minutes(soonest))
     } else {
-        format!("{} to {} left", minutes_bare(soonest), minutes(latest))
+        format!(
+            "{} to {} left",
+            minutes_bare(soonest, latest),
+            minutes(latest)
+        )
     }
 }
 
@@ -229,9 +233,9 @@ pub fn minutes(seconds: u64) -> String {
 
 /// [`minutes`] without the unit when the other bound carries it in the
 /// same unit: `20 to 45 min`, but `50 min to 1 h 10 min`.
-fn minutes_bare(seconds: u64) -> String {
+fn minutes_bare(seconds: u64, other: u64) -> String {
     let minutes = seconds.div_ceil(60).max(1);
-    if minutes < 60 {
+    if minutes < 60 && other.div_ceil(60) < 60 {
         minutes.to_string()
     } else {
         self::minutes(seconds)
