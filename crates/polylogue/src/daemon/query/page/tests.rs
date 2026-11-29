@@ -24,7 +24,7 @@ fn options() -> Options {
         seen_marks_of: None,
         saved: Default::default(),
         fields: vec![],
-        kept: Default::default(),
+        saved_results: Default::default(),
         provider_catalog: None,
     }
 }

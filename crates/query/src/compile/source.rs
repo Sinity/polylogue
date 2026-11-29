@@ -4,13 +4,13 @@ use query_language::catalog::{Catalog, FieldKind, OutputSource, SourceOutput};
 
 pub(crate) fn catalog(options: &Bindings) -> std::sync::Arc<Catalog> {
     let mut shared = crate::catalog::catalog(&options.origins);
-    if options.kept.is_empty() {
+    if options.saved_results.is_empty() {
         return shared;
     }
     let catalog = std::sync::Arc::make_mut(&mut shared);
-    for (id, kept) in &options.kept {
+    for (id, saved_result) in &options.saved_results {
         for part in [ResultPart::Rows, ResultPart::Matches] {
-            let schema = kept.output_schema(part);
+            let schema = saved_result.output_schema(part);
             catalog.source_outputs.push(SourceOutput {
                 source: OutputSource::Result {
                     reference: format!("result:{id}"),

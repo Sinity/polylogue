@@ -97,7 +97,7 @@ pub(super) fn prepare(
 }
 
 impl SavedQuery {
-    /// Immutable authored revisions and kept/query IDs witness their complete
+    /// Immutable authored revisions and saved result and query IDs witness their complete
     /// bodies. Version work follows their count, never the length of their text.
     fn version_material(&self) -> Result<Vec<u8>, Error> {
         serde_json::to_vec(&(
@@ -111,7 +111,7 @@ impl SavedQuery {
             self.query
                 .saved_rows
                 .iter()
-                .map(|kept| &kept.result)
+                .map(|saved_result| &saved_result.result)
                 .collect::<Vec<_>>(),
             &self.query.watch,
             &self.query.dependents,
@@ -138,8 +138,11 @@ impl SavedQuery {
         } else {
             let ordinal = ordinal - self.query.revisions.len();
             if ordinal < self.query.saved_rows.len() {
-                let kept = self.query.saved_rows[ordinal].clone();
-                (kept.result.clone(), SavedQueryItem::Kept(kept))
+                let saved_result = self.query.saved_rows[ordinal].clone();
+                (
+                    saved_result.result.clone(),
+                    SavedQueryItem::SavedResult(saved_result),
+                )
             } else {
                 let ordinal = ordinal - self.query.saved_rows.len();
                 if ordinal == 0 {

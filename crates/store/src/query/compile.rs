@@ -365,20 +365,23 @@ pub fn lower_bound(
 ) -> Result<Program, QueryError> {
     let mut captured = opts.clone();
     captured.saved = plan.bindings().saved.clone();
-    captured.kept = plan.bindings().kept.clone();
-    for (id, kept) in &mut captured.kept {
-        let current = opts.kept.get(id).ok_or_else(|| QueryError::Unavailable {
-            reason: format!("saved result {id:?} is absent from this read"),
-        })?;
+    captured.saved_results = plan.bindings().saved_results.clone();
+    for (id, saved_result) in &mut captured.saved_results {
+        let current = opts
+            .saved_results
+            .get(id)
+            .ok_or_else(|| QueryError::Unavailable {
+                reason: format!("saved result {id:?} is absent from this read"),
+            })?;
         if [ResultPart::Rows, ResultPart::Matches]
             .into_iter()
-            .any(|part| kept.output_schema(part) != current.output_schema(part))
+            .any(|part| saved_result.output_schema(part) != current.output_schema(part))
         {
             return Err(QueryError::Unavailable {
                 reason: format!("saved result {id:?} differs from its bound columns"),
             });
         }
-        *kept = current.clone();
+        *saved_result = current.clone();
     }
     let opts = &captured;
     let owned;
@@ -401,7 +404,7 @@ pub fn lower_bound(
         .collect();
     used.extend(
         plan.bindings()
-            .kept_names
+            .saved_result_names
             .iter()
             .map(|(name, id)| Definition {
                 name: format!("result:{name}"),

@@ -677,12 +677,12 @@ fn unrelated_query_steps_flat_with_500_kept() {
         });
         limit.sqlite_steps()
     };
-    let kept = {
+    let saved_result = {
         let pool = w.fx.reads().unwrap();
         let r = pool.reader().unwrap();
         save_rows(&r, ask("messages")).unwrap()
     };
-    w.fx.saved_result("0199-named", "messages", &kept.to_string())
+    w.fx.saved_result("0199-named", "messages", &saved_result.to_string())
         .unwrap();
     let unrelated = "sessions where repo:morrow | count";
     let named = "result:0199-named | count";
@@ -692,7 +692,7 @@ fn unrelated_query_steps_flat_with_500_kept() {
         w.fx.saved_result(
             &format!("0199-other-{index:03}"),
             "messages",
-            &kept.to_string(),
+            &saved_result.to_string(),
         )
         .unwrap();
     }
@@ -704,21 +704,24 @@ fn unrelated_query_steps_flat_with_500_kept() {
 #[test]
 fn kept_results_read_back_as_they_were_kept() {
     let mut w = morrow();
-    let kept_of = |w: &TestArchive, text: &str| {
+    let saved_result_of = |w: &TestArchive, text: &str| {
         let pool = w.fx.reads().unwrap();
         let r = pool.reader().unwrap();
         save_rows(&r, ask(text)).unwrap()
     };
-    let kept = kept_of(
+    let saved_result = saved_result_of(
         &w,
         "sessions where exists tool_calls(action:shell AND outcome:error)",
     );
-    assert_eq!(ids(&kept), ["#2"]);
-    assert!(kept["match_columns"].is_array(), "match rows kept too");
+    assert_eq!(ids(&saved_result), ["#2"]);
+    assert!(
+        saved_result["match_columns"].is_array(),
+        "match rows kept too"
+    );
     w.fx.saved_result(
         "0199-kept",
         "sessions where exists tool_calls(action:shell AND outcome:error)",
-        &kept.to_string(),
+        &saved_result.to_string(),
     )
     .unwrap();
     let v = q(&w, "result:0199-kept");
@@ -729,7 +732,7 @@ fn kept_results_read_back_as_they_were_kept() {
     let v = q(&w, "result:0199-kept.matches | agg count");
     assert_eq!(
         v["rows"][0]["count"].as_u64(),
-        Some(kept["matches"].as_array().unwrap().len() as u64)
+        Some(saved_result["matches"].as_array().unwrap().len() as u64)
     );
     // Conditions do not narrow a saved result; stages do.
     let err = run_q(&w, ask("result:0199-kept repo:morrow")).unwrap_err();
@@ -1299,8 +1302,8 @@ fn empty_catalogs_remain_valid_and_unknown_result_names_are_not_found() {
     let reader = pool.reader().unwrap();
     let saved = reader.selection_definitions("query:none", &[]).unwrap();
     assert!(saved.saved.is_empty());
-    let kept = reader.selection_definitions("sessions", &[]).unwrap();
-    assert!(kept.kept.is_empty());
+    let saved_result = reader.selection_definitions("sessions", &[]).unwrap();
+    assert!(saved_result.saved_results.is_empty());
     let missing = reader
         .selection_definitions("result:none", &[])
         .unwrap_err();
@@ -1326,11 +1329,11 @@ fn kept_results_without_match_rows_do_not_need_match_columns() {
         .unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let kept = reader
+    let saved_result = reader
         .selection_definitions("result:empty", &[])
         .unwrap()
-        .kept;
-    assert!(kept["empty"].match_columns.is_empty());
+        .saved_results;
+    assert!(saved_result["empty"].match_columns.is_empty());
     assert_eq!(run(&reader, ask("result:empty")).unwrap()["count"], 0);
 }
 

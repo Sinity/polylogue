@@ -749,10 +749,13 @@ fn queries_runs_results_units_list_rows() {
     assert_eq!(named[0]["name"], "example");
     assert_eq!(named[0]["text"], "sessions");
     assert_eq!(named[0]["query"], format!("query:{}", plan.query_id()));
-    let kept = rows(&f, "results", &["id", "query", "rows"]);
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0]["id"], "result:018f0000-0000-7000-8000-000000000001");
-    assert_eq!(kept[0]["rows"], 1);
+    let saved_result = rows(&f, "results", &["id", "query", "rows"]);
+    assert_eq!(saved_result.len(), 1);
+    assert_eq!(
+        saved_result[0]["id"],
+        "result:018f0000-0000-7000-8000-000000000001"
+    );
+    assert_eq!(saved_result[0]["rows"], 1);
     assert!(
         rows(&f, "runs", &["id", "query", "started_at"]).is_empty(),
         "the fixture has no executed run; listing must not invent one"
@@ -1420,7 +1423,7 @@ fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
     .unwrap();
     let d = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new(d.path()).unwrap();
-    for record in original["kept"].as_array().unwrap() {
+    for record in original["saved_results"].as_array().unwrap() {
         let id = record["id"].as_str().unwrap();
         let query = record["query"].as_str().unwrap();
         let bytes = record["rows_json"].as_str().unwrap();
@@ -1655,7 +1658,7 @@ fn resolved_result_name_is_disclosed_with_its_immutable_id() {
     // The name resolver owns this mapping; lowering must carry its decision
     // into the existing reply field without putting the alias in query identity.
     bindings
-        .kept_names
+        .saved_result_names
         .insert("latest-report".into(), id.into());
     let named =
         polylogue_query::plan::prepare("result:latest-report", &bindings, |_| Ok(())).unwrap();
