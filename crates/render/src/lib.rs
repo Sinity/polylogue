@@ -24,7 +24,8 @@
 //! service seals that position with the selection, options and source revision,
 //! and constructs every `ReadyCall` through the command table.
 //!
-//! An oversized item of any kind becomes `fragment` items. Concatenating
+//! An oversized item becomes `fragment` items (a session page cuts a text
+//! item in its text instead, in the reading crate). Concatenating
 //! their `text` values reconstructs the item's complete JSON encoding;
 //! `position.character`, `until` and `total` count Unicode characters. Fragment
 //! positions never change a stored block ordinal. The byte budget includes

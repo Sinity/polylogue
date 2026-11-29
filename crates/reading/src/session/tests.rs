@@ -98,3 +98,5 @@ fn transcript_and_store_compose_the_same_copied_prefix() {
     assert_eq!(actual, expected);
     assert_eq!(actual.len(), 29);
 }
+
+mod long_answer;

@@ -551,6 +551,30 @@ pub struct ReadFooter {
     /// receiver checks it got them all. Pages carry none.
     #[serde(default, skip_serializing_if = "crate::bundle::Counts::is_empty")]
     pub counts: crate::bundle::Counts,
+    /// The bound that ended a page that has a next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<PageEnd>,
+}
+
+/// Which of a page's bounds ended it, with that bound's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "bound", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PageEnd {
+    /// The token budget (`--budget N`).
+    Tokens { limit: u64 },
+    /// The number of entries a page holds.
+    Items { limit: u64 },
+    /// The transfer bound: the bytes one page may carry, whatever the budget.
+    Bytes { limit: u64 },
+}
+impl std::fmt::Display for PageEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tokens { limit } => write!(f, "the {limit}-token budget"),
+            Self::Items { limit } => write!(f, "the {limit}-entry page size"),
+            Self::Bytes { limit } => write!(f, "the {limit}-byte transfer bound"),
+        }
+    }
 }
 
 /// Aggregated omission counts stay bounded by the finite target kinds/views.

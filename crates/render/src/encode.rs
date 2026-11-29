@@ -211,6 +211,14 @@ impl<'a> Encoder<'a> {
             }
             Format::Terminal | Format::Markdown => {
                 let (out, format, options) = (self.out, self.format, self.options);
+                if let (Some(ended), Some(_)) = (&footer.ended_by, &footer.next) {
+                    let line = format!("\n… the page ended at {ended}; the next page continues");
+                    if format == Format::Markdown {
+                        writeln!(out, "{}", markdown_escape(&line))?;
+                    } else {
+                        writeln!(out, "{}", terminal::escape(&line))?;
+                    }
+                }
                 if footer.referenced_by.is_empty() {
                     return Ok(());
                 }

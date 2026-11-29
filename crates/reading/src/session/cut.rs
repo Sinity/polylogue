@@ -137,8 +137,7 @@ pub(super) fn page(
             false,
         )?
         .items;
-    // Whole entries up to the transfer size; an entry too large to travel
-    // alone is replaced by the ready call that reads its block in pages.
+    // The transfer bound: what one page may carry, whatever the budget.
     let room = limits.bytes.get();
     let used = serde_json::to_vec(&header)
         .map(|bytes| bytes.len())
@@ -156,67 +155,79 @@ pub(super) fn page(
                 .sum()
         })
         .collect();
-    // Whole entries that fit the transfer, at least one. A backward page
-    // keeps the entries next to its cursor and gives up its first ones.
+    // A backward page keeps the entries next to its cursor, at least one,
+    // and gives up its first ones. A forward page takes the whole entries
+    // that fit the transfer and cuts the first one that does not into the
+    // room left, so a long message starts on the page it reaches.
     let backward = opened
         .as_ref()
         .is_some_and(|opened| opened.direction == ReadDirection::Before);
-    let fit = |order: &mut dyn Iterator<Item = usize>| {
-        let mut total = used;
-        let mut count = 0;
-        for index in order {
-            if count > 0 && total + sizes[index] > room {
-                break;
-            }
-            total += sizes[index];
-            count += 1;
-        }
-        count
-    };
-    let count = if backward {
-        fit(&mut (0..laid.len()).rev())
-    } else {
-        fit(&mut (0..laid.len()))
-    };
-    let keep = if backward {
-        laid.len() - count..laid.len()
-    } else {
-        0..count
-    };
-    let start = start + keep.start as u64;
-    // An entry continued inside, or too large for the page alone, is sent
-    // as fragments of its items' encodings; the page ends where they stop.
     let inside = opened.as_ref().and_then(|opened| match &opened.position {
         PagePosition::Entry { inside, .. } => *inside,
         _ => None,
     });
-    let mut unfinished = None;
-    for (offset, entry_items) in laid.into_iter().enumerate() {
-        if !keep.contains(&offset) {
-            continue;
+    let mut filled = used;
+    let (whole, cut) = if backward {
+        let mut count = 0;
+        for index in (0..laid.len()).rev() {
+            if count > 0 && filled + sizes[index] > room {
+                break;
+            }
+            filled += sizes[index];
+            count += 1;
         }
-        if inside.is_some() || (keep.len() == 1 && sizes[offset] > room) {
-            let entry = &page_entries[offset];
-            let kind = match entry.entry.key {
-                EntryKey::Message { .. } => ReadRecordKind::Message,
-                EntryKey::Event { .. } => ReadRecordKind::Event,
-            };
-            // `used` already holds the header and the lead lines, the only
-            // items before an entry that is alone on its page.
-            unfinished = fragments(
-                entry_items,
-                inside,
+        let keep = laid.len() - count..laid.len();
+        if count == 1 && filled > room {
+            filled = used;
+            (keep.start..keep.start, Some(keep.start))
+        } else {
+            (keep, None)
+        }
+    } else if inside.is_some() {
+        (0..0, Some(0))
+    } else {
+        let mut count = 0;
+        while count < laid.len() && filled + sizes[count] <= room {
+            filled += sizes[count];
+            count += 1;
+        }
+        (0..count, (count < laid.len()).then_some(count))
+    };
+    let mut laid = laid;
+    for offset in whole.clone() {
+        items_out.append(&mut laid[offset]);
+    }
+    let mut unfinished = None;
+    let mut cut_ended = None;
+    let mut kept_end = whole.end;
+    if let Some(offset) = cut {
+        let entry = &page_entries[offset];
+        let kind = match entry.entry.key {
+            EntryKey::Message { .. } => ReadRecordKind::Message,
+            EntryKey::Event { .. } => ReadRecordKind::Event,
+        };
+        let outcome = fragments(
+            std::mem::take(&mut laid[offset]),
+            inside,
+            Cutting {
                 target,
                 kind,
-                room.saturating_sub(used),
+                room: room.saturating_sub(filled),
                 tokens,
-                &mut items_out,
-            )?
-            .map(|place| (entry.entry.key.clone(), place));
-        } else {
-            items_out.extend(entry_items);
+                bound: PageEnd::Bytes { limit: room as u64 },
+                token_bound: PageEnd::Tokens { limit: tokens },
+                force: whole.is_empty(),
+            },
+            &mut items_out,
+        )?;
+        if outcome.placed {
+            kept_end = offset + 1;
+            cut_ended = outcome.ended;
+            unfinished = outcome.next.map(|place| (entry.entry.key.clone(), place));
         }
     }
+    let keep = whole.start..kept_end.max(whole.start);
+    let start = start + keep.start as u64;
     let kept = &page_entries[keep.clone()];
     // The entry after the page: the first one left out, or the one after
     // every entry read.
@@ -250,6 +261,26 @@ pub(super) fn page(
         unfinished.as_ref().map(|(key, _)| key),
         &positions,
     )?;
+    // What ended a forward page that has a next one.
+    let ended_by = if backward {
+        None
+    } else if unfinished.is_some() {
+        cut_ended
+    } else if keep.end < page_entries.len() {
+        Some(PageEnd::Bytes { limit: room as u64 })
+    } else if next_entry.is_some() {
+        Some(
+            if page_entries.len() + opened.is_none().then_some(lead.len()).unwrap_or(0) >= items {
+                PageEnd::Items {
+                    limit: items as u64,
+                }
+            } else {
+                PageEnd::Tokens { limit: tokens }
+            },
+        )
+    } else {
+        None
+    };
     let finished = unfinished.is_none();
     let next = match unfinished {
         Some((entry_key, place)) => {
@@ -291,6 +322,7 @@ pub(super) fn page(
         shown: items_out.len() as u64,
         position: Some(start),
         count: ValueState::known(shown.len()),
+        ended_by,
         ..ReadFooter::default()
     };
     let snapshot = ReadPageSnapshot {
@@ -314,32 +346,70 @@ pub(super) fn page(
     ))
 }
 
-/// The items of one entry as whole items while they fit `room` bytes, and
-/// from the first that does not as fragments of its archive JSON encoding,
-/// starting at `from` when the page continues inside the entry. Returns the
-/// place the next page starts at when the entry is not finished.
-/// Concatenating the fragments gives back each item's encoding.
+/// How one entry is cut into what is left of a page.
+struct Cutting<'a> {
+    target: &'a str,
+    kind: ReadRecordKind,
+    /// Bytes left on the page.
+    room: usize,
+    tokens: u64,
+    /// The page's transfer bound and token budget, named when one ends it.
+    bound: PageEnd,
+    token_bound: PageEnd,
+    /// Nothing else is on the page: place at least one character.
+    force: bool,
+}
+
+/// What [`fragments`] placed of an entry.
+struct Cut {
+    /// Whether any of the entry is on the page.
+    placed: bool,
+    /// Where the next page continues inside the entry, when it is not
+    /// finished.
+    next: Option<ItemPlace>,
+    /// The bound that stopped it, when it is not finished.
+    ended: Option<PageEnd>,
+}
+
+/// The items of one entry as whole items while they fit, starting at `from`
+/// when the page continues inside the entry, then the first item that does
+/// not fit cut into the room left. A text item is cut in its text: the page
+/// shows the start of the text and says how many characters follow and which
+/// bound ended the page, and the next page starts with the rest and says how
+/// many characters came before. Any other item is cut into fragments of its
+/// JSON encoding, whose concatenation gives back the encoding.
 fn fragments(
     items: Vec<ReadItem>,
     from: Option<ItemPlace>,
-    target: &str,
-    kind: ReadRecordKind,
-    room: usize,
-    tokens: u64,
+    cutting: Cutting<'_>,
     out: &mut Vec<ReadItem>,
-) -> Result<Option<ItemPlace>, Error> {
+) -> Result<Cut, Error> {
+    let Cutting {
+        target,
+        kind,
+        room,
+        tokens,
+        bound,
+        token_bound,
+        force,
+    } = cutting;
     let first = from.map_or(0, |place| place.item as usize);
     if first >= items.len() && !items.is_empty() {
         return Err(Error::stale_cursor(
             "the part this page continues from is no longer in its message or event",
         ));
     }
+    let size = |item: &ReadItem| -> Result<usize, Error> {
+        Ok(polylogue_render::json_bytes(item)
+            .map_err(Error::internal)?
+            .len())
+    };
     let mut used = 0;
     let mut placed = false;
     for (index, item) in items.into_iter().enumerate().skip(first) {
         let encoded = polylogue_render::json_bytes(&item).map_err(Error::internal)?;
-        let text = String::from_utf8(encoded).map_err(Error::internal)?;
-        let item_hash = polylogue_model::BlobHash::of(text.as_bytes());
+        let encoded = String::from_utf8(encoded).map_err(Error::internal)?;
+        let item_hash = polylogue_model::BlobHash::of(encoded.as_bytes());
         let place = |character: usize| ItemPlace {
             selection: SelectionLocator {
                 row: 0,
@@ -360,44 +430,93 @@ fn fragments(
             }
             _ => 0,
         };
-        if start == 0 && used + text.len() <= room {
-            used += text.len();
+        if start == 0 && used + encoded.len() <= room {
+            used += encoded.len();
             placed = true;
             out.push(item);
             continue;
         }
-        if placed {
-            return Ok(Some(place(0)));
-        }
+        // The text cut, or the encoding cut, and the items around it.
+        let (text, text_cut) = match &item.kind {
+            ItemKind::Text { text } => (text.as_str(), true),
+            _ => (encoded.as_str(), false),
+        };
         let boundaries: Vec<usize> = text
             .char_indices()
             .map(|(at, _)| at)
             .chain(std::iter::once(text.len()))
             .collect();
         let total = boundaries.len() - 1;
-        if start >= total {
+        if start >= total && total > 0 {
             return Err(Error::stale_cursor(
                 "the part this page continues from is shorter than when this page was issued",
             ));
         }
-        // A fragment is sourced at the reading, as the row pager's are;
-        // its position names the item.
-        let make = |until: usize| ReadItem {
-            source: Source::record(target),
-            kind: ItemKind::Fragment {
-                text: text[boundaries[start]..boundaries[until]].into(),
-                position: place(start),
-                until: until as u64,
-                total: total as u64,
+        let note = |count: usize, why: String| ReadItem {
+            source: item.source.clone(),
+            kind: ItemKind::Omission {
+                count: ValueState::known(count as u64),
+                unit: "characters".into(),
+                why,
+                continue_call: None,
             },
         };
-        let fits = |until: usize| -> Result<bool, Error> {
-            let candidate = polylogue_render::json_bytes(&make(until)).map_err(Error::internal)?;
-            let payload = &text[boundaries[start]..boundaries[until]];
-            Ok(used + candidate.len() <= room && estimate_tokens(payload) as u64 <= tokens)
+        let before = (text_cut && start > 0)
+            .then(|| note(start, "earlier in this text, on the previous page".into()));
+        let make = |until: usize| -> Vec<ReadItem> {
+            let piece = &text[boundaries[start]..boundaries[until]];
+            let mut made: Vec<ReadItem> = before.iter().cloned().collect();
+            if text_cut {
+                made.push(ReadItem {
+                    source: item.source.clone(),
+                    kind: ItemKind::Text { text: piece.into() },
+                });
+            } else {
+                // A fragment is sourced at the reading, as the row pager's
+                // are; its position names the item.
+                made.push(ReadItem {
+                    source: Source::record(target),
+                    kind: ItemKind::Fragment {
+                        text: piece.into(),
+                        position: place(start),
+                        until: until as u64,
+                        total: total as u64,
+                    },
+                });
+            }
+            if text_cut && until < total {
+                let ended = if estimate_tokens(&text[boundaries[start]..]) as u64 > tokens {
+                    token_bound
+                } else {
+                    bound
+                };
+                made.push(note(
+                    total - until,
+                    format!("the page reached {ended}; the next page continues this text"),
+                ));
+            }
+            made
         };
+        let fits = |until: usize| -> Result<bool, Error> {
+            let mut bytes = used;
+            for made in make(until) {
+                bytes += size(&made)?;
+            }
+            let payload = &text[boundaries[start]..boundaries[until]];
+            Ok(bytes <= room && estimate_tokens(payload) as u64 <= tokens)
+        };
+        if total == 0 || !fits(start + 1)? {
+            if placed || !force {
+                // Not even one character fits beside what the page holds.
+                return Ok(Cut {
+                    placed,
+                    next: Some(place(start)),
+                    ended: Some(bound),
+                });
+            }
+        }
         // At least one character, so every page moves forward.
-        let (mut low, mut high) = (start + 1, total);
+        let (mut low, mut high) = (start + 1, total.max(start + 1));
         while low < high {
             let middle = low + (high - low).div_ceil(2);
             if fits(middle)? {
@@ -406,15 +525,31 @@ fn fragments(
                 high = middle - 1;
             }
         }
-        let fragment = make(low);
-        used += polylogue_render::json_bytes(&fragment)
-            .map_err(Error::internal)?
-            .len();
+        let low = low.min(total);
+        for made in make(low) {
+            used += size(&made)?;
+            out.push(made);
+        }
         placed = true;
-        out.push(fragment);
         if low < total {
-            return Ok(Some(place(low)));
+            let ended = if estimate_tokens(&text[boundaries[start]..boundaries[low.min(total)]])
+                as u64
+                >= tokens
+            {
+                token_bound
+            } else {
+                bound
+            };
+            return Ok(Cut {
+                placed,
+                next: Some(place(low)),
+                ended: Some(ended),
+            });
         }
     }
-    Ok(None)
+    Ok(Cut {
+        placed,
+        next: None,
+        ended: None,
+    })
 }

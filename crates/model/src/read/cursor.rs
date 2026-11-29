@@ -294,7 +294,8 @@ pub struct SelectionLocator {
 pub struct ItemPlace {
     pub selection: SelectionLocator,
     pub item: u64,
-    /// Unicode scalar position in the complete C1-safe encoded ReadItem JSON.
+    /// Unicode scalar position: in the item's text when a session page cut a
+    /// text item, otherwise in the complete C1-safe encoded ReadItem JSON.
     pub character: u64,
     /// Digest of that complete encoded item, including its original Source.
     pub item_hash: BlobHash,
