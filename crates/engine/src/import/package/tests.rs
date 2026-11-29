@@ -708,6 +708,43 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
     );
 }
 
+/// A Takeout part whose Drive folder holds a damaged ZIP download (local
+/// headers, no end-of-central-directory record) is read whole: the damaged
+/// member is kept as its bytes, and the part is not refused for it.
+#[test]
+fn a_damaged_zip_inside_a_container_is_kept_as_its_bytes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let inner = scratch.path().join("inner.zip");
+    zip(&inner, &[("data.csv", b"synthetic,row\n".as_slice())]);
+    let mut damaged = std::fs::read(&inner).unwrap();
+    let end = damaged
+        .windows(4)
+        .rposition(|window| window == b"PK\x05\x06")
+        .unwrap();
+    damaged.truncate(end);
+    let source = scratch.path().join("takeout.zip");
+    zip(
+        &source,
+        &[
+            ("Takeout/Drive/health-export.zip", &damaged),
+            ("account/conversations.json", CHAT.as_bytes()),
+        ],
+    );
+    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    assert_eq!(
+        members.len(),
+        2,
+        "{:?}",
+        members.iter().map(|m| &m.path).collect::<Vec<_>>()
+    );
+    let kept = members
+        .iter()
+        .find(|member| member.path.ends_with("health-export.zip"))
+        .expect("the damaged archive is a member");
+    assert_eq!(kept.origin.map(|origin| origin.name), Some(KEPT));
+    assert_eq!(kept.bytes.len(), damaged.len() as u64);
+}
+
 /// Run only by `package_import_respects_a_bounded_descriptor_window`.
 #[test]
 #[ignore = "child process of package_import_respects_a_bounded_descriptor_window"]

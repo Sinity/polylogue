@@ -424,7 +424,7 @@ fn expand(
         return Ok(());
     }
     // Where this container sits, for a container that is itself a member.
-    let within = in_container.map(|mut place| {
+    let within = in_container.clone().map(|mut place| {
         place.kind = "container".into();
         Box::new(place)
     });
@@ -438,7 +438,23 @@ fn expand(
             .unwrap_or_else(|_| name.iter().map(|byte| format!("%{byte:02X}")).collect())
     };
     if let Container::Zip = container {
-        let mut zip = zip::ZipArchive::new(&mut file).map_err(std::io::Error::other)?;
+        let mut zip = match zip::ZipArchive::new(&mut file) {
+            Ok(zip) => zip,
+            // A member that starts like a ZIP archive and cannot be read as
+            // one (a damaged download kept in a Drive folder) is kept as its
+            // bytes: its container was read without fault.
+            Err(_) if bytes.is_some() => {
+                drop(file);
+                return sink(Walked::Member(Member {
+                    path,
+                    bytes: bytes.expect("checked"),
+                    origin: polylogue_sources::origin::by_name(KEPT),
+                    in_container,
+                    refusal: None,
+                }));
+            }
+            Err(error) => return Err(std::io::Error::other(error)),
+        };
         member_count = zip.len() as u64;
         let mut listed = Vec::new();
         let mut declared = 0u64;
