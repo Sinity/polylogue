@@ -11,8 +11,8 @@ schemars.workspace = true
 blake3.workspace = true
 polylogue-store.workspace = true
 polylogue-model.workspace = true
-sinex-protocol = { git = "https://github.com/Sinity/sinex", rev = "c30d360b33c2c95ab37f61892e11939c90d2d63d" }
-sinex-model = { git = "https://github.com/Sinity/sinex", rev = "c30d360b33c2c95ab37f61892e11939c90d2d63d" }
+sinex-protocol = { git = "https://github.com/Sinity/sinex", rev = "4e8ed23ae549f963ba5944a8c8ad46e9bc572340" }
+sinex-model = { git = "https://github.com/Sinity/sinex", rev = "4e8ed23ae549f963ba5944a8c8ad46e9bc572340" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -20,7 +20,7 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
 crossbeam-channel.workspace = true
-sinex-query = { git = "https://github.com/Sinity/sinex", rev = "c30d360b33c2c95ab37f61892e11939c90d2d63d" }
+sinex-query = { git = "https://github.com/Sinity/sinex", rev = "4e8ed23ae549f963ba5944a8c8ad46e9bc572340" }
 jsonschema = { version = "0.42", default-features = false }
 polylogue-store = { workspace = true, features = ["fixture"] }
 
