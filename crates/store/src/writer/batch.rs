@@ -251,8 +251,62 @@ impl std::fmt::Debug for InFlight {
     }
 }
 
+/// Archive write work completed since the last writer flush.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+pub struct ArchiveWriteWork {
+    /// Encodings delivered to the byte writer, once per preparation.
+    pub blobs_prepared: u64,
+    pub decoded_bytes_prepared: u64,
+    pub blob_preparation_seconds: f64,
+    pub longest_blob_preparation_seconds: f64,
+    /// Pre-append catalog lookups, one per distinct hash in a put group.
+    pub blob_catalog_lookups: u64,
+    pub blob_dedup_seconds: f64,
+    pub blob_append_seconds: f64,
+    /// Elapsed time waiting for the appended bytes to be durable.
+    pub blob_sync_wait_seconds: f64,
+    pub blob_catalog_commits: u64,
+    /// Blob catalog transaction, including the archive WAL sync.
+    pub blob_catalog_commit_seconds: f64,
+    pub capture_commits: u64,
+    /// Input catalog transaction, including the archive WAL sync.
+    pub capture_commit_seconds: f64,
+}
+
+impl ArchiveWriteWork {
+    pub fn add(&mut self, other: Self) {
+        self.blobs_prepared += other.blobs_prepared;
+        self.decoded_bytes_prepared += other.decoded_bytes_prepared;
+        self.blob_preparation_seconds += other.blob_preparation_seconds;
+        self.longest_blob_preparation_seconds = self
+            .longest_blob_preparation_seconds
+            .max(other.longest_blob_preparation_seconds);
+        self.blob_catalog_lookups += other.blob_catalog_lookups;
+        self.blob_dedup_seconds += other.blob_dedup_seconds;
+        self.blob_append_seconds += other.blob_append_seconds;
+        self.blob_sync_wait_seconds += other.blob_sync_wait_seconds;
+        self.blob_catalog_commits += other.blob_catalog_commits;
+        self.blob_catalog_commit_seconds += other.blob_catalog_commit_seconds;
+        self.capture_commits += other.capture_commits;
+        self.capture_commit_seconds += other.capture_commit_seconds;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blobs_prepared == 0 && self.blob_catalog_lookups == 0 && self.capture_commits == 0
+    }
+}
+
 /// What the writer did since the last flush.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct WriteReport {
     pub batches: u64,
     pub messages: u64,
@@ -261,6 +315,7 @@ pub struct WriteReport {
     pub segment_bytes_written: u64,
     pub blobs_appended: u64,
     pub blobs_deduplicated: u64,
+    pub archive_write: ArchiveWriteWork,
     /// Batches the writer could not store, with the reason. The rest of
     /// their transaction was retried one batch at a time.
     pub errors: Vec<polylogue_model::Failure>,
