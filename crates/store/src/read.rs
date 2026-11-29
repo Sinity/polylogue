@@ -29,7 +29,7 @@ pub mod authored_read;
 mod object;
 pub use object::{ObjectRead, ObjectRecord};
 mod behind_index;
-mod completeness;
+pub(crate) mod completeness;
 pub use completeness::ReadingContract;
 mod captured;
 mod cursor_index_instance;
