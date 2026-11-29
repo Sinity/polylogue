@@ -293,7 +293,11 @@ fn writer_pairs_tools_and_behind_reads_equal_the_next_derivation() {
     assert_eq!(party(&row.parties, "human"), 0);
     drop(reader);
     drop(pool);
+    // The summary worker runs after every commit; it is held at its first
+    // wave so the session stays behind while it is read.
+    let pause = f.writer.sender().pause_derive_for_test();
     f.write_underived("clock", prose("clock", 2, 15 * MINUTE, "Thanks"));
+    pause.wait().unwrap();
     let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let computed = times(&reader, &Selection::default())
@@ -303,6 +307,7 @@ fn writer_pairs_tools_and_behind_reads_equal_the_next_derivation() {
     assert!(computed.computed_at_read);
     drop(reader);
     drop(pool);
+    pause.release();
     f.writer.derive().unwrap();
     let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();

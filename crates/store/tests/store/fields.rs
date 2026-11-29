@@ -226,9 +226,16 @@ fn deliveries_show_their_recipient_event_sender_and_outcome() {
         json!("send"),
         json!("failed"),
     ];
-    // The Morrow archive records no delivery of its own: preparing a brief
-    // writes nothing; only a hook's receipt records one.
-    let mut want = vec![want_first.clone(), want_second];
+    // The Morrow archive's own delivery: a brief a hook wrote, recorded with
+    // its `delivered` outcome under the delivery's ID.
+    let want_morrow = vec![
+        json!("01a101c9-1dc0-7000-8000-000000000d01"),
+        json!("#4"),
+        json!("session_brief"),
+        json!("hook"),
+        json!("delivered"),
+    ];
+    let mut want = vec![want_first.clone(), want_second, want_morrow.clone()];
     want.sort_by_key(|tuple| serde_json::to_string(tuple).unwrap());
     assert_eq!(tuples(&rows(&reader, "deliveries", &fields), &fields), want);
     assert_eq!(
@@ -240,6 +247,6 @@ fn deliveries_show_their_recipient_event_sender_and_outcome() {
             ),
             &fields
         ),
-        [want_first]
+        [want_first, want_morrow]
     );
 }
