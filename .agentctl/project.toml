@@ -32,9 +32,7 @@ description = "Type-check while writing: selected packages and targets, e.g. -p 
 exec = ["nix", "develop", "--command", "cargo", "check", "--locked"]
 arguments = "required"
 pool = "compile"
-# Incremental data applies to workspace members only; dependencies stay in
-# the compiler cache.
-environment = { CARGO_BUILD_JOBS = "default", CARGO_INCREMENTAL = "1" }
+environment = { CARGO_BUILD_JOBS = "default" }
 result = "exit"
 timeout_seconds = 1800
 scratch = "nvme"

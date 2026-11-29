@@ -304,7 +304,7 @@ pub(crate) fn claim(tx: &Connection, by: &str, at: i64, seq: i64, request: &str)
 }
 
 /// A report from the extension instance holding the claim.
-pub(crate) fn report(tx: &Connection, event: ChatEventReport<'_>) -> Result<()> {
+pub(crate) fn report(tx: &Connection, report: ChatEventReport<'_>) -> Result<()> {
     let ChatEventReport {
         request,
         id,
@@ -315,7 +315,7 @@ pub(crate) fn report(tx: &Connection, event: ChatEventReport<'_>) -> Result<()> 
         by,
         receipt,
         seq,
-    } = event;
+    } = report;
     let by = by.ok_or_else(|| refused("not_the_claimant"))?;
     let source = Source::of(tx)?;
     let action = read(tx, source, id)?.ok_or_else(|| refused("unknown_chat_action"))?;

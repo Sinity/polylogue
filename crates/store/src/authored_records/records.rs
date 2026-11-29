@@ -1,6 +1,5 @@
 //! Typed authored row codecs shared by new writes, trial runs and restore.
 use super::*;
-use crate::ConnExt as _;
 use crate::row::decode_name;
 use crate::row::{Rows as _, row};
 use polylogue_model::Timestamp;

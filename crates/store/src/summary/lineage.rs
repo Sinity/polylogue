@@ -8,7 +8,6 @@ use rusqlite::{Transaction, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "lineage",
-    products: &[polylogue_model::derived::SESSION_LINEAGE],
     version: Version::Rules(1),
     kind: Kind::Marks {
         compute: |conn, pk, out| {

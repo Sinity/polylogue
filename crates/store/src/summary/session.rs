@@ -31,7 +31,6 @@ use std::collections::BTreeMap;
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "session",
-    products: &[],
     version: Version::Rules(7),
     kind: Kind::AfterFolds,
 };

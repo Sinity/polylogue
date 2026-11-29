@@ -3,8 +3,8 @@
 mod rows;
 mod search;
 mod sql;
+pub use search::SCHEMA;
 pub(crate) use search::project;
-pub use search::{AlternateMatch, SCHEMA};
 pub(crate) use sql::{current_sql, withdrawn_sql};
 #[cfg(test)]
 mod tests;

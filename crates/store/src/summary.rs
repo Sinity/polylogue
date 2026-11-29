@@ -68,7 +68,6 @@ const SESSIONS_PER_ROUND: usize = 200;
 struct Summary {
     /// Its key in `summary_state`; stable across versions.
     name: &'static str,
-    products: &'static [polylogue_model::derived::Construct],
     /// Bumped when the rules change; every session is computed again.
     version: Version,
     kind: Kind,
@@ -125,14 +124,9 @@ impl Version {
     }
 }
 
-const fn folded(
-    name: &'static str,
-    version: i64,
-    products: &'static [polylogue_model::derived::Construct],
-) -> Summary {
+const fn folded(name: &'static str, version: i64) -> Summary {
     Summary {
         name,
-        products,
         version: Version::Rules(version),
         kind: Kind::Fold,
     }
@@ -148,51 +142,39 @@ const ALL: &[Summary] = &[
     folded(
         <counts::Counts as fold::Fold>::NAME,
         <counts::Counts as fold::Fold>::VERSION,
-        &[polylogue_model::derived::SESSION_COUNTS],
     ),
     folded(
         <session::Inputs as fold::Fold>::NAME,
         <session::Inputs as fold::Fold>::VERSION,
-        &[],
     ),
     folded(
         <span::SessionSpan as fold::Fold>::NAME,
         <span::SessionSpan as fold::Fold>::VERSION,
-        &[
-            polylogue_model::derived::SESSION_SPAN,
-            polylogue_model::derived::SESSION_TIME,
-        ],
     ),
     folded(
         <values::Values as fold::Fold>::NAME,
         <values::Values as fold::Fold>::VERSION,
-        &[],
     ),
     folded(
         <title::Title as fold::Fold>::NAME,
         <title::Title as fold::Fold>::VERSION,
-        &[],
     ),
     folded(
         <tool_calls::Reasons as fold::Fold>::NAME,
         <tool_calls::Reasons as fold::Fold>::VERSION,
-        &[],
     ),
     folded(
         <links::Links as fold::Fold>::NAME,
         <links::Links as fold::Fold>::VERSION,
-        &[],
     ),
     folded(
         <live::Live as fold::Fold>::NAME,
         <live::Live as fold::Fold>::VERSION,
-        &[],
     ),
     session::SUMMARY,
     repository::SUMMARY,
     Summary {
         name: lines::NAME,
-        products: &[],
         version: Version::Rules(lines::VERSION),
         kind: Kind::Lines,
     },
@@ -226,14 +208,6 @@ pub(crate) struct Output {
     pub session: Option<Box<session::Facts>>,
     pub repository: Option<(Option<String>, Option<String>)>,
     pub lines: Option<lines::Lines>,
-}
-
-/// Declared stored products, in their summary order.
-#[cfg(test)]
-pub(crate) fn products() -> Vec<polylogue_model::derived::Construct> {
-    ALL.iter()
-        .flat_map(|d| d.products.iter().copied())
-        .collect()
 }
 
 pub(crate) fn current_versions() -> Result<BTreeMap<String, String>> {

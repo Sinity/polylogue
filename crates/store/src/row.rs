@@ -71,6 +71,7 @@ macro_rules! row {
 
         impl $crate::row::Row for $name {
             const FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
+            #[cfg(test)]
             const STATEMENTS: &'static [$crate::row::Statement<Self>] = &[$($(Self::$statement),*)?];
 
             fn from_row(row: &::rusqlite::Row<'_>) -> ::rusqlite::Result<Self> {
@@ -105,6 +106,7 @@ pub trait Row: Sized + 'static {
     /// The field names, which are the column names, in order.
     const FIELDS: &'static [&'static str];
     /// The statements declared with the row, for the every-statement test.
+    #[cfg(test)]
     const STATEMENTS: &'static [Statement<Self>];
     /// Reads a result row whose columns are the fields in order.
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self>;
@@ -153,7 +155,8 @@ impl<R> Statement<R> {
         }
     }
 
-    pub fn name(&self) -> &'static str {
+    #[cfg(test)]
+    pub(crate) fn name(&self) -> &'static str {
         self.name
     }
 
@@ -920,14 +923,15 @@ keys! {
     MessagePk;
     /// `block.pk`.
     BlockPk;
-    /// `event.pk`.
-    EventPk;
-    /// `input_ref.pk`.
-    InputPk;
     /// `text.id`.
     TextKey;
     /// `content_group.id`.
     GroupKey;
+}
+#[cfg(test)]
+keys! {
+    /// `input_ref.pk`, the key of the row tests' rows.
+    InputPk;
 }
 
 #[cfg(test)]

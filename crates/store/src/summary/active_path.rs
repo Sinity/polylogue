@@ -13,7 +13,6 @@ use rusqlite::{Connection, Transaction};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "active_path",
-    products: &[],
     version: Version::Rules(5),
     kind: Kind::Marks {
         compute: |conn, pk, out| {

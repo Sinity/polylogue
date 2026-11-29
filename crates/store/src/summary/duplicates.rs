@@ -21,7 +21,6 @@ use std::collections::HashMap;
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "duplicates",
-    products: &[],
     version: Version::Rules(1),
     kind: Kind::Marks {
         compute: |conn, pk, out| {

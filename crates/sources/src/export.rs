@@ -115,7 +115,7 @@ pub(crate) use keyed::scan_map;
 pub(crate) use nested::{scan_array_or_nested, scan_nested, scan_nested_unique};
 pub(crate) use objects::{FieldShape, scan_objects};
 pub(crate) use path::scan_path;
-pub(crate) use state::MemoryState;
+pub use state::MemoryState;
 
 /// Calls `item` once per complete element. Only the current raw element is
 /// buffered. A callback error stops decoding; the outer document is valid only

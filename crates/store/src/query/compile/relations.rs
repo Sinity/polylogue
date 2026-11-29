@@ -333,8 +333,8 @@ impl<'a> Compiler<'a> {
                     .map_or(0, |attachment| attachment.span.start),
             });
         }
-        relation.program.params = self.params;
         merge_recorded!(relation.program, self);
+        relation.program.params = self.params;
         join(&mut relation.program.snippet_terms, &mut self.snippet_terms);
         relation
             .program

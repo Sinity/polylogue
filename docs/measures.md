@@ -79,7 +79,7 @@ Derived data converges through one path, with no separate pass and no refresh, r
 
 ### The declaration
 
-Every derivation declares its construct beside its code, so the code is the catalog:
+Every stored summary declares its name, version and kind beside its code, and every product's construct is declared in `polylogue_model::derived`, from which `docs/derived.md` is generated:
 
 ```rust
 struct Summary {
@@ -88,7 +88,6 @@ struct Summary {
     kind: Kind,                        // Row (a value of one row, written with it) | Marks (rows of the
                                        //   session, first wave) | Fold | AfterFolds (from records and folds)
                                        //   | Lines (the transcript lines, second wave)
-    products: &'static [Construct],    // the stored products it computes
 }
 trait Fold {                           // a summary over the session's rows in order
     type State: Serialize + DeserializeOwned + Default;

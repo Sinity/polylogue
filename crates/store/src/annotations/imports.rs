@@ -1,6 +1,5 @@
 //! How an import arrived is kept separate from an annotation's immutable authorship.
 use super::*;
-use crate::row::Columns as _;
 use polylogue_model::authored::ImportAttribution;
 
 pub(crate) fn contains(conn: &Connection, id: &str, ingress: &ImportAttribution) -> Result<bool> {
@@ -26,6 +25,7 @@ impl crate::Reader<'_> {
         &self,
         reference: &RevisionReference,
     ) -> Result<Option<Vec<ImportAttribution>>> {
+        use crate::row::Columns as _;
         let Some(annotation) = self.annotation(reference)? else {
             return Ok(None);
         };

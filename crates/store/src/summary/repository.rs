@@ -12,7 +12,6 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "repository",
-    products: &[],
     version: Version::Rules(2),
     kind: Kind::AfterFolds,
 };

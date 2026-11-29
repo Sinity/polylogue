@@ -18,11 +18,6 @@ pub fn apply(tx: &Connection, coverage: &Coverage) -> Result<()> {
     Ok(())
 }
 
-pub fn clear(tx: &Connection) -> Result<()> {
-    tx.execute("DELETE FROM capture_coverage", [])?;
-    Ok(())
-}
-
 impl Reader<'_> {
     pub fn capture_coverage(&self, machine: &str) -> Result<Option<Coverage>> {
         let payload: Option<String> = self.conn()?.scalar_optional(

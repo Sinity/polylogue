@@ -6,7 +6,8 @@
 //! and the stored-chain reader read either home the same way.
 //!
 //! Two homes: [`Segments`], the append-only segment log of the shared
-//! `hashed-blobs` container, and [`Directory`], one file per blob hash. Each
+//! `hashed-blobs` container, and `Directory`, one file per blob hash, which
+//! only the tests run so that every home is checked against the trait. Each
 //! home has one thread that takes every put waiting, stores their bytes with
 //! one sync, and records their blob rows (and the segment's committed end) in
 //! one small `archive.db` transaction of its own before any of them returns.
@@ -30,9 +31,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[cfg(test)]
 mod directory;
 mod segments;
-pub use directory::Directory;
+#[cfg(test)]
+pub(crate) use directory::Directory;
 pub(crate) use segments::CURRENT as CURRENT_SEGMENT;
 pub use segments::Segments;
 

@@ -9,7 +9,6 @@ use rusqlite::{Connection, Transaction, params};
 
 pub(super) const COMMAND_NORM: Summary = Summary {
     name: "command_norm",
-    products: &[],
     version: Version::Rules(2),
     kind: Kind::Row(|conn, pk, _, out| {
         out.command_norm = normalize(conn, pk)?;

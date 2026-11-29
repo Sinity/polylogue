@@ -45,11 +45,4 @@ fn completed_walks_replace_all_roots_regardless_of_source_time() {
         Err(StoreError::Refused(polylogue_model::Reason::BadCoverage { problem })) if problem == "coverage roots must be nonempty and unique"
     ));
     assert_eq!(stored(), fact, "a rejected walk leaves the stored one");
-    clear(&db).unwrap();
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM capture_coverage", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
 }
