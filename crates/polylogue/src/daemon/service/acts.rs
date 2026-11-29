@@ -995,6 +995,17 @@ fn request_reference(session: &SessionId, at: i64) -> String {
     format!("request:{session}#{at}")
 }
 
+/// Whether `author` may allow another session's request: allowing spends
+/// the operator's trust in the asking session, so it is his, or that of the
+/// author who started the hosted session here (`starter`); an unknown
+/// author is no one's match. A denial is anyone's.
+fn may_allow(author: &polylogue_model::Author, starter: Option<&polylogue_model::Author>) -> bool {
+    use polylogue_model::Author;
+    *author == Author::Operator
+        || (!matches!(author, Author::Unattributed | Author::Agent(None))
+            && starter == Some(author))
+}
+
 /// An answer to a session's pending permission request, or, with
 /// `standing`, to the same tool and input whenever it asks next.
 #[allow(clippy::too_many_arguments)]
@@ -1050,6 +1061,14 @@ pub(crate) fn answer(
             pending.input,
         )
     };
+    let starter = (chosen == Channel::Protocol)
+        .then(|| d.acts.host_starter(session))
+        .flatten();
+    if approve && !may_allow(&invocation.authorship.author, starter.as_ref()) {
+        return Err(Failure::refusal(Reason::AllowNeedsOperator {
+            session: session.to_string(),
+        }));
+    }
     if !standing && chosen == Channel::Hook {
         return Ok(error(
             polylogue_model::Code::Refused,
@@ -1486,7 +1505,7 @@ fn start_session(
             &new.cwd.to_string_lossy(),
             &first,
         )
-        .and_then(|hosted| d.acts.host_codex(hosted)),
+        .and_then(|hosted| d.acts.host_codex(hosted, &invocation.authorship.author)),
         _ => crate::hosting::HostedStdio::start(
             new.harness,
             protocol,
@@ -1494,6 +1513,7 @@ fn start_session(
             new.cwd,
             &d.acts.spool,
             &first,
+            &invocation.authorship.author,
         )
         .map(|(hosted, session)| {
             d.acts
