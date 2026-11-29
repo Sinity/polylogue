@@ -4,7 +4,7 @@
 
 /// Points checked by the store, engine and application.
 #[cfg(feature = "faults")]
-const DECLARED_POINTS: &[&str] = &[
+pub const DECLARED_POINTS: &[&str] = &[
     "assets.install",
     "bytes.rows",
     "capture.after_commit",
