@@ -75,6 +75,10 @@ pub struct OriginCensus {
     pub copies: u64,
     /// Inputs whose parse failed, with their bytes counted.
     pub failed_inputs: u64,
+    /// Tool databases: the daemon captures them as rows from a consistent
+    /// snapshot; the census does not read them, and counts them here.
+    pub databases: u64,
+    pub database_bytes: u64,
     /// Time in this origin's parses, added over inputs parsed at once.
     pub parse_seconds: f64,
     /// CPU time of those parses.
@@ -95,10 +99,15 @@ pub struct Rows {
     pub texts: Option<u64>,
 }
 
-/// Sessions by their distinct messages (copies counted once).
+/// Sessions: `count` as the product counts them (every session a message
+/// was read for, a copy included, so a fork or subagent that starts from its
+/// parent's history counts); the rest over the sessions that add messages
+/// no earlier input gave, by their distinct messages.
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Sessions {
     pub count: u64,
+    /// Sessions with at least one message no earlier input gave.
+    pub adding_messages: u64,
     pub messages: u64,
     /// Message counts at the 50th, 90th and 99th percentile and the largest.
     pub p50: u64,
@@ -333,6 +342,8 @@ struct Totals {
     origins: BTreeMap<String, OriginCensus>,
     seen: HashSet<u64>,
     sessions: HashMap<(String, u64), u64>,
+    /// Every session a message was read for, copies included.
+    all_sessions: HashSet<(String, u64)>,
 }
 
 impl Totals {
@@ -397,6 +408,7 @@ impl Totals {
         // A message an earlier input gave is a copy; the index holds it,
         // its blocks and tool calls once.
         for (identity, message) in messages {
+            self.all_sessions.insert((name.clone(), message.session));
             if !self.seen.insert(identity) {
                 origin.copies += 1;
                 continue;
@@ -441,7 +453,8 @@ impl Totals {
             }
             let sessions = &mut self.origins.entry(origin).or_default().sessions;
             *sessions = Sessions {
-                count: counts.len() as u64,
+                count: 0,
+                adding_messages: counts.len() as u64,
                 messages: counts.iter().sum(),
                 p50: at(0.5),
                 p90: at(0.9),
@@ -449,6 +462,9 @@ impl Totals {
                 max: *counts.last().unwrap_or(&0),
                 bands,
             };
+        }
+        for (origin, _) in std::mem::take(&mut self.all_sessions) {
+            self.origins.entry(origin).or_default().sessions.count += 1;
         }
         let distinct = self.seen.len() as f64;
         let notes = vec![
@@ -461,6 +477,7 @@ impl Totals {
                 distinct * distinct / 2f64.powi(65),
             ),
             "import members are staged in a scratch directory before they are parsed, as an import stages them; parse seconds include reading the staged bytes".to_owned(),
+            "tool databases (`databases`, `database_bytes`) are captured by the daemon as rows from a consistent snapshot; the census does not read them".to_owned(),
         ];
         Census {
             origins: self.origins,
@@ -512,6 +529,12 @@ pub fn census(
             let Some(found) = polylogue_sources::origin::by_name(file.origin) else {
                 continue;
             };
+            if file.kind == crate::collect::FileKind::ToolDatabase {
+                let origin = totals.origins.entry(found.name.to_owned()).or_default();
+                origin.databases += 1;
+                origin.database_bytes += file.bytes;
+                continue;
+            }
             // A compressed rollout is read as the origin it is a compressed
             // form of, through the capture path's own decoder.
             let origin = crate::compressed::read_as(found);
