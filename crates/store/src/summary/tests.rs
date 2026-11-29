@@ -1168,7 +1168,7 @@ fn a_long_session_keeps_few_fold_states_and_no_large_end_state() {
         "the fixture's states are large: {largest}"
     );
     let last = states.last().unwrap().0;
-    assert!(last < rows && last % every == 0, "{states:?}");
+    assert!(last < rows && last.is_multiple_of(every), "{states:?}");
     // Every 512th state within the last 4,096 rows, powers of two before.
     for &(kept, _) in &states {
         assert_eq!(kept % every, 0, "{states:?}");
