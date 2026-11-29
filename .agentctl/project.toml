@@ -68,6 +68,8 @@ arguments = "required"
 # Test builds run beside type checks (compile pool); admission holds
 # either while the job plane lacks memory for it.
 pool = "normal"
+# Measured peak of a focused run of the largest crate: 2.8 GiB.
+admission = { memory_mib = 3072 }
 result = "exit"
 timeout_seconds = 3600
 scratch = "tmpfs"
