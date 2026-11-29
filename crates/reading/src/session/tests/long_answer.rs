@@ -248,9 +248,9 @@ fn a_long_final_answer_is_read_whole_across_pages_cut_at_the_transfer_bound() {
         );
     }
 
-    // Every piece of the answer is its text, never an encoding fragment, and
-    // the pieces join to the whole answer.
-    let answer_items: Vec<&ReadItem> = pages
+    // The answer is cut in its text: pieces that say where they sit in it,
+    // never encoding fragments, joined in order to the whole answer.
+    let pieces: Vec<(u64, u64, u64, &str)> = pages
         .iter()
         .flat_map(|page| &page.document.items)
         .filter(|item| {
@@ -259,34 +259,41 @@ fn a_long_final_answer_is_read_whole_across_pages_cut_at_the_transfer_bound() {
                 .as_ref()
                 .is_some_and(|message| message.to_string() == "chatgpt:final-answer")
         })
-        .collect();
-    assert!(
-        answer_items
-            .iter()
-            .all(|item| !matches!(item.kind, ItemKind::Fragment { .. }))
-    );
-    let joined: String = answer_items
-        .iter()
         .filter_map(|item| match &item.kind {
-            ItemKind::Text { text } => Some(text.as_str()),
+            ItemKind::TextPiece {
+                text,
+                position,
+                until,
+                total,
+            } => Some((position.character, *until, *total, text.as_str())),
+            ItemKind::Text { .. } => panic!("the answer is never whole on one page"),
             _ => None,
         })
         .collect();
-    assert_eq!(joined.chars().count(), answer.chars().count());
+    assert!(pieces.len() >= 2, "{}", pieces.len());
+    let mut joined = String::new();
+    for (from, until, total, text) in &pieces {
+        assert_eq!(*from, joined.chars().count() as u64, "pieces are in order");
+        assert_eq!(*total, ANSWER_CHARACTERS as u64);
+        joined.push_str(text);
+        assert_eq!(*until, joined.chars().count() as u64);
+    }
     assert_eq!(joined, answer);
-    // Each cut names how many characters follow and which bound ended it.
-    let cut = first
-        .items
-        .iter()
-        .filter(|item| answer_items.contains(item))
-        .find_map(|item| match &item.kind {
-            ItemKind::Omission { count, why, .. } => Some((count.clone(), why.clone())),
-            _ => None,
-        })
-        .expect("the first page says the answer continues");
-    assert!(
-        cut.1.contains(&format!("{bound}-byte transfer bound")),
-        "{cut:?}"
+    // The first page's piece starts the answer and leaves the rest.
+    assert!(first.items.last().is_some_and(|item| matches!(
+        &item.kind,
+        ItemKind::TextPiece { position, until, total, .. } if position.character == 0 && until < total
+    )));
+    // The page after the first, read backward, gives the first page again.
+    let back = pages[1]
+        .document
+        .footer
+        .previous
+        .clone()
+        .expect("a previous page");
+    assert_eq!(
+        read(&reader, &services, back.request.cursor).document.items,
+        first.items
     );
     assert!(pages.len() >= 2);
     assert!(pages.last().unwrap().document.footer.ended_by.is_none());

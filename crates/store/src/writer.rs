@@ -57,6 +57,7 @@ pub(crate) mod shown;
 pub use chain::Replacement;
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
+pub(crate) use record::folded;
 pub use record::{WriterRecord, record};
 
 use crate::archive::writer::Position;
@@ -148,6 +149,8 @@ struct WriterQueue {
     bytes: Arc<dyn crate::bytes::Bytes>,
     /// The archive position the index has taken in, for [`WriterSender::followed`].
     published: Arc<Published>,
+    /// The capture thread groups handed over wait in ([`capture`]).
+    capture: Arc<capture::CaptureQueue>,
 }
 
 /// How far the open writer has followed the archive, and whether it has
@@ -291,7 +294,9 @@ impl Writer {
             archive: archive_writer.sender(),
             bytes,
             published: Arc::default(),
+            capture: Arc::default(),
         };
+        capture::CaptureQueue::start(&queue)?;
         let follow = {
             let wake = queue.wake.clone();
             commits.subscribe_with_wake(
@@ -372,6 +377,8 @@ impl Writer {
     /// writer after what it was sent, so the index takes in every archive
     /// commit before it stops; later calls fail with [`StoreError::WriterGone`].
     pub fn stop(&mut self) {
+        // Groups handed to the capture thread need the archive writer.
+        self.sender.0.capture.stop();
         if let Some(mut archive) = self.archive.take() {
             archive.stop();
         }
@@ -600,6 +607,9 @@ impl WriterSender {
     /// The archive's queued groups commit first, so a report covers every
     /// write handed over before the flush.
     fn flush_at(&self, search: Option<SearchReply>) -> Result<WriteReport> {
+        // Groups still with the capture thread are part of what was handed
+        // over before the flush.
+        self.0.capture.wait_handed_on();
         self.0.archive.flush()?;
         self.0.ask(|reply| Msg::Flush(reply, search))
     }
@@ -1293,35 +1303,37 @@ impl Inner {
         }
         let inputs: Vec<&str> = indexed.iter().map(|b| b.input.id.as_str()).collect();
         let mut reports = Vec::with_capacity(indexed.len());
-        let messages = self.commit_parse_rows(&inputs, None, |tx, _, changes, touched| {
-            for (b, chain) in indexed.iter().zip(&chains) {
-                changes.observed(activity_time(tx, &b.input.id)?);
-                let mut report = None;
-                for p in &b.parse {
-                    let source_commit =
-                        crate::source::reading_commit(tx, &b.input.id, *chain, p.parsed_upto)?;
-                    let state = rows::write_step(
-                        tx,
-                        b,
-                        p,
-                        rows::StepWrite {
-                            chain: *chain,
-                            source_commit: &source_commit,
-                            replacement: false,
-                            changes,
-                        },
-                        touched,
-                    )?;
-                    report = Some(ParseCommitted::of(
-                        &state,
-                        report.map_or(0, |r: ParseCommitted| r.messages)
-                            + p.output.messages.len() as u64,
-                    ));
+        let settling = Settling::of(indexed.iter().copied());
+        let messages =
+            self.commit_parse_rows(&inputs, None, &settling, |tx, _, changes, touched| {
+                for (b, chain) in indexed.iter().zip(&chains) {
+                    changes.observed(activity_time(tx, &b.input.id)?);
+                    let mut report = None;
+                    for p in &b.parse {
+                        let source_commit =
+                            crate::source::reading_commit(tx, &b.input.id, *chain, p.parsed_upto)?;
+                        let state = rows::write_step(
+                            tx,
+                            b,
+                            p,
+                            rows::StepWrite {
+                                chain: *chain,
+                                source_commit: &source_commit,
+                                replacement: false,
+                                changes,
+                            },
+                            touched,
+                        )?;
+                        report = Some(ParseCommitted::of(
+                            &state,
+                            report.map_or(0, |r: ParseCommitted| r.messages)
+                                + p.output.messages.len() as u64,
+                        ));
+                    }
+                    reports.push(report);
                 }
-                reports.push(report);
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
         self.report.batches += indexed.len() as u64;
         self.report.messages += messages;
         Ok(reports)
@@ -1350,6 +1362,7 @@ impl Inner {
         &mut self,
         inputs: &[&str],
         reparsed: Option<&str>,
+        settling: &Settling,
         write: impl FnOnce(
             &Transaction<'_>,
             &Connection,
@@ -1372,6 +1385,7 @@ impl Inner {
         let stated = touched.messages.len() as u64;
         meter.parse_rows_written();
         let messages = rows::finish(&tx, touched, &changes, counter)?;
+        crate::summary::settle(&tx, &settling.settled, &settling.waiting)?;
         meter.composed();
         crate::fault::check("write.index_commit", "")?;
         if let Some(input) = reparsed {
@@ -1391,6 +1405,45 @@ impl Inner {
         self.derive.request(derive_thread::Waiting::Nobody);
         self.report.transactions += 1;
         Ok(messages)
+    }
+}
+
+/// The sessions a transaction's chains state, split by whether the chain's
+/// parse reached the end of its stored bytes ([`crate::summary::settle`]).
+#[derive(Default)]
+pub(super) struct Settling {
+    settled: Vec<String>,
+    waiting: Vec<String>,
+}
+
+impl Settling {
+    fn of<'a>(batches: impl Iterator<Item = &'a Batch>) -> Self {
+        let mut settling = Self::default();
+        for b in batches {
+            let complete = b
+                .parse
+                .last()
+                .is_none_or(|step| step.at_end || step.failure.is_some());
+            let into = if complete {
+                &mut settling.settled
+            } else {
+                &mut settling.waiting
+            };
+            for step in &b.parse {
+                into.extend(step.output.sessions.iter().map(|s| s.id.to_string()));
+                into.extend(
+                    step.output
+                        .messages
+                        .iter()
+                        .map(|row| row.message.session.to_string()),
+                );
+            }
+        }
+        for ids in [&mut settling.settled, &mut settling.waiting] {
+            ids.sort();
+            ids.dedup();
+        }
+        settling
     }
 }
 
