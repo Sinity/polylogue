@@ -199,7 +199,7 @@ fn archive_row_counts(w: &ClaudeHome) -> Vec<(String, i64)> {
     .map(|row| {
         let name = row["name"].as_str().unwrap().to_owned();
         let n = r
-            .query(&format!("SELECT COUNT(*) AS n FROM a.\"{name}\""), &[])
+            .query(&format!("SELECT COUNT(*) AS n FROM inputs.\"{name}\""), &[])
             .unwrap()[0]["n"]
             .as_i64()
             .unwrap();

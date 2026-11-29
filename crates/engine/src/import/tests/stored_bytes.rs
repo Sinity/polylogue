@@ -48,7 +48,7 @@ fn a_refused_import_commits_no_source_rows_and_keeps_its_put_blob() {
             assert_eq!(home.count("SELECT count(*) AS n FROM inputs.blob"), 1);
             for table in ["input", "revision", "extent", "observation"] {
                 assert_eq!(
-                    home.count(&format!("SELECT count(*) AS n FROM a.{table}")),
+                    home.count(&format!("SELECT count(*) AS n FROM inputs.{table}")),
                     0,
                     "{table}"
                 );

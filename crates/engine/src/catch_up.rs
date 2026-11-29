@@ -2,10 +2,13 @@
 //! newest first by each input's activity time (`catch_up_order`), an
 //! input's older chains right after its current one. One sweep walks the
 //! order once, bounded by the inputs commit the index had taken in when it
-//! began; a new sweep starts only when that commit or a parser version has
-//! moved since, or when a sweep that met a failure not of a chain's own
-//! bytes is due to be tried again. Nothing else starts one: errors of
-//! other work never make the archive be planned again.
+//! began. A sweep runs with each walk of every source (at the start, after
+//! a missed event and every few minutes), when the parser versions differ
+//! from the last sweep's, when an import leaves chains to it, and when a
+//! sweep that met a failure not of a chain's own bytes is due to be tried
+//! again. Files that change while the loop runs are parsed by the
+//! live path, not by a new sweep; errors of other work never make the
+//! archive be planned again.
 
 use crate::*;
 use polylogue_store::read::OrderKey;
@@ -24,9 +27,9 @@ pub(crate) struct CatchUp {
     /// The sweep in progress: its bound, the parser versions it plans for,
     /// and the key of the last input it planned.
     running: Option<Sweep>,
-    /// The bound and parser versions of the last sweep that reached the
-    /// end of the order.
-    finished: Option<(u64, Vec<(String, String)>)>,
+    /// The parser versions of the last sweep that reached the end of the
+    /// order.
+    finished: Option<Vec<(String, String)>>,
     /// When a sweep that met a failure not of a chain's bytes may run again.
     retry_at: Option<Instant>,
 }
@@ -50,13 +53,19 @@ impl CatchUp {
         self.running.is_some()
     }
 
-    fn due(&self, through: u64, versions: &[(String, String)]) -> bool {
+    /// Another sweep is due once the running one ends: chains were left
+    /// pending that no live plan reads (an import's, past its wait).
+    pub(crate) fn sweep_again(&mut self) {
+        self.finished = None;
+    }
+
+    fn due(&self, versions: &[(String, String)]) -> bool {
         self.running.is_some()
             || self.retry_at.is_some_and(|at| Instant::now() >= at)
             || self
                 .finished
                 .as_ref()
-                .is_none_or(|(bound, done)| *bound != through || done.as_slice() != versions)
+                .is_none_or(|done| done.as_slice() != versions)
     }
 }
 
@@ -69,8 +78,7 @@ fn inputs_commit(reader: &polylogue_store::Reader<'_>) -> Result<u64, EngineErro
 impl Engine {
     /// Whether the catch-up sweep has work to look at.
     pub(crate) fn catch_up_due(&self) -> Result<bool, EngineError> {
-        let through = inputs_commit(&self.reads.reader()?)?;
-        Ok(self.catch_up.due(through, &crate::parser_versions()))
+        Ok(self.catch_up.due(&crate::parser_versions()))
     }
 
     /// Parses pending stored chains, a page of inputs at a time, newest
@@ -79,11 +87,11 @@ impl Engine {
     /// after the last page it finished.
     pub(crate) fn catch_up(&mut self, pass: &mut Pass) -> Result<bool, EngineError> {
         let versions = crate::parser_versions();
-        let through = inputs_commit(&self.reads.reader()?)?;
-        if !self.catch_up.due(through, &versions) {
+        if !self.catch_up.due(&versions) {
             return Ok(false);
         }
         if self.catch_up.running.is_none() {
+            let through = inputs_commit(&self.reads.reader()?)?;
             self.catch_up.retry_at = None;
             self.catch_up.running = Some(Sweep {
                 through,
@@ -135,7 +143,7 @@ impl Engine {
                     if sweep.failed {
                         self.catch_up.retry_at = Some(Instant::now() + RETRY_AFTER);
                     }
-                    self.catch_up.finished = Some((sweep.through, sweep.versions));
+                    self.catch_up.finished = Some(sweep.versions);
                     return Ok(false);
                 }
             }

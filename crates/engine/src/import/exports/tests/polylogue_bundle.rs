@@ -35,7 +35,7 @@ fn bundle_keeps_authorship_apart_from_import_observation() {
     assert_eq!(report.packages[0].sessions, 1);
     assert_eq!(report.user_state.applied, 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.annotation WHERE id='setting-request' AND kind='setting' AND key='browser.actions' AND json_extract(value,'$.value.value')=1 AND author='operator' AND via='cli' AND machine='exported-machine' AND created_at=1767225600000"),1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND kind='setting' AND key='browser.actions' AND json_extract(value,'$.value.value')=1 AND author='operator' AND via='cli' AND machine='exported-machine' AND created_at=1767225600000"),1);
     assert_eq!(import_actors(&engine), ["script:polylogue-import"]);
     let again = engine.import(std::slice::from_ref(&path)).unwrap();
     assert!(again.pass.errors.is_empty(), "{again:?}");
@@ -152,7 +152,7 @@ fn open_replays_stored_authored_state_after_real_interruption() {
         assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
         assert_eq!(
             w.count(
-                "SELECT count(*) AS n FROM a.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"
+                "SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"
             ),
             1
         );
@@ -184,7 +184,7 @@ fn explicit_receiver_after_interruption_does_not_rewrite_historical_authorship()
     assert!(report.pass.errors.is_empty(), "{report:?}");
     assert_eq!(report.user_state.present, 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"), 1);
     assert_eq!(
         import_actors(&engine),
         ["script:polylogue-import", "script:receiver-b"]
@@ -192,13 +192,13 @@ fn explicit_receiver_after_interruption_does_not_rewrite_historical_authorship()
     assert!(engine.run_pass().unwrap().errors.is_empty());
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.annotation WHERE kind='setting'"),
+        w.count("SELECT count(*) AS n FROM authored.annotation WHERE kind='setting'"),
         1
     );
 }
 
 fn import_actors(engine: &Engine) -> Vec<String> {
     engine.reads.reader().unwrap().query(
-        "SELECT DISTINCT json_extract(details_json,'$.import.authorship.author') AS actor FROM inputs.observation WHERE class='imported' ORDER BY actor", &[]
+        "SELECT DISTINCT json_extract(details_json,'$.import.authorship.author') AS actor FROM inputs.observation WHERE kind='imported' ORDER BY actor", &[]
     ).unwrap().into_iter().map(|row| row["actor"].as_str().unwrap().to_owned()).collect()
 }

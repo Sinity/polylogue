@@ -603,6 +603,11 @@ impl Engine {
         progress.enter("loading source state");
         let continuing = self.pass_open;
         self.load()?;
+        // A walk of every source (at the start, after a missed event, every
+        // few minutes) also checks every stored chain once.
+        if discover {
+            self.catch_up.sweep_again();
+        }
         let collectors_due = self
             .collectors_at
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(60));

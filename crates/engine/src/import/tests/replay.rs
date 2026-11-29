@@ -184,7 +184,7 @@ fn immutable_imports_sharing_a_path_rebuild_every_source_and_never_become_watche
     );
     assert_eq!(
         r.query(
-            "SELECT count(*) AS n FROM inputs.observation WHERE class='deleted'",
+            "SELECT count(*) AS n FROM inputs.observation WHERE kind='deleted'",
             &[]
         )
         .unwrap()[0]["n"],
@@ -360,9 +360,9 @@ fn register(root: &std::path::Path) -> Vec<String> {
     let conn = rusqlite::Connection::open(root.join("archive/inputs.db")).unwrap();
     let mut rows = Vec::new();
     for sql in [
-        "SELECT input, number, produced, chain, length FROM revision ORDER BY commit_seq, input, number",
-        "SELECT input, chain, offset, length, hex(blob) FROM extent ORDER BY input, chain, offset",
-        "SELECT id, input, class, revision, CAST(path_bytes AS TEXT) FROM observation ORDER BY id",
+        "SELECT input, number, kind, chain, length FROM revision ORDER BY commit_number, input, number",
+        "SELECT input, chain, chain_offset, length, hex(blob) FROM extent ORDER BY input, chain, chain_offset",
+        "SELECT id, input, kind, revision, CAST(path_bytes AS TEXT) FROM observation ORDER BY id",
     ] {
         let mut statement = conn.prepare(sql).unwrap();
         let columns = statement.column_count();

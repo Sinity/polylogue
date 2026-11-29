@@ -42,6 +42,13 @@ impl Engine {
     ) -> Result<ImportReport, EngineError> {
         let report = self.import_paths(paths, options);
         self.import_deadline = None;
+        // What the import stored and did not parse is the sweep's.
+        if report
+            .as_ref()
+            .is_ok_and(|report| !report.imported.is_empty() || !report.already_stored.is_empty())
+        {
+            self.catch_up.sweep_again();
+        }
         report
     }
 

@@ -50,11 +50,11 @@ fn reimport_changes_nothing_in_archive_rows() {
         1
     );
     let before = ["input", "revision", "extent", "observation"]
-        .map(|table| w.count(&format!("SELECT COUNT(*) AS n FROM a.{table}")));
+        .map(|table| w.count(&format!("SELECT COUNT(*) AS n FROM inputs.{table}")));
     let report = e.import(std::slice::from_ref(&path)).unwrap();
     assert_eq!(report.already_stored, std::slice::from_ref(&path));
     let after = ["input", "revision", "extent", "observation"]
-        .map(|table| w.count(&format!("SELECT COUNT(*) AS n FROM a.{table}")));
+        .map(|table| w.count(&format!("SELECT COUNT(*) AS n FROM inputs.{table}")));
     assert_eq!(before, after);
 }
 

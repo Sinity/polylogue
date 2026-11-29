@@ -97,7 +97,7 @@ fn hook_carrier_batches_keep_bytes_duplicate_paths_members_and_repeat() {
         assert_eq!(restored, *bytes);
     }
     let counter =
-        home.count("SELECT CAST(value AS INTEGER) AS n FROM a.meta WHERE key='write_counter'");
+        home.count("SELECT CAST(value AS INTEGER) AS n FROM inputs.meta WHERE key='commit_number'");
     let repeat = engine
         .import_with_options(std::slice::from_ref(&path), &options)
         .unwrap();
@@ -108,7 +108,7 @@ fn hook_carrier_batches_keep_bytes_duplicate_paths_members_and_repeat() {
         unique.len() as i64
     );
     assert_eq!(
-        home.count("SELECT CAST(value AS INTEGER) AS n FROM a.meta WHERE key='write_counter'"),
+        home.count("SELECT CAST(value AS INTEGER) AS n FROM inputs.meta WHERE key='commit_number'"),
         counter
     );
 }
