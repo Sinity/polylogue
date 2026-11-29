@@ -49,6 +49,12 @@ pub trait Bytes: Send + Sync {
     }
     /// Stores several blobs with one sync, as [`Bytes::put`] stores one.
     fn put_all(&self, blobs: Vec<PreparedBlob>) -> Result<PutResult>;
+    /// Stores the blobs durably with one sync and leaves their rows to the
+    /// caller's own `inputs.db` transaction ([`StagedBlobs`]): the caller
+    /// inserts [`StagedBlobs::extents`] and the segment's committed end with
+    /// its capture rows, then calls [`StagedBlobs::finish`]. No other put
+    /// runs until then, so a later put finds these bytes stored.
+    fn stage_all(&self, blobs: Vec<PreparedBlob>) -> Result<StagedBlobs>;
     /// Opens a range of a blob's decoded bytes. A blob put a moment ago may
     /// be answered from memory.
     fn open(&self, hash: &BlobHash, range: Range<u64>) -> Result<Box<dyn Read + Send>>;
@@ -81,6 +87,35 @@ impl PutResult {
         report.blobs_appended += self.appended;
         report.blobs_deduplicated += self.deduplicated;
         report.archive_write.add(self.work);
+    }
+}
+
+/// Blobs a home stored durably whose rows the caller commits ([`Bytes::stage_all`]).
+pub struct StagedBlobs {
+    /// One descriptor for each blob the archive did not hold.
+    pub extents: Vec<hashed_blobs::Extent>,
+    /// The segment written and its committed length once the rows commit.
+    pub end: Option<(String, u64)>,
+    /// The store's figures; `added` is left to the caller's insert.
+    pub put: PutResult,
+    done: Option<Sender<bool>>,
+}
+
+impl StagedBlobs {
+    /// Tells the byte store whether the caller's transaction committed the
+    /// rows: if not, the bytes past the committed end are given up.
+    pub fn finish(mut self, committed: bool) {
+        if let Some(done) = self.done.take() {
+            let _ = done.send(committed);
+        }
+    }
+}
+
+impl Drop for StagedBlobs {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            let _ = done.send(false);
+        }
     }
 }
 
@@ -162,7 +197,14 @@ impl RecentBlobs {
 
 struct Request {
     blobs: Vec<PreparedBlob>,
-    reply: Sender<Result<PutResult>>,
+    reply: Reply,
+}
+
+/// How a put is answered: with its rows committed by the put thread, or with
+/// the stored bytes for the caller to commit.
+enum Reply {
+    Put(Sender<Result<PutResult>>),
+    Stage(Sender<Result<StagedBlobs>>),
 }
 
 /// The thread of one home: it takes every put waiting, stores them with one
@@ -211,7 +253,31 @@ impl PutThread {
             .locked()
             .as_ref()
             .ok_or(StoreError::WriterGone)?
-            .send(Request { blobs, reply })
+            .send(Request {
+                blobs,
+                reply: Reply::Put(reply),
+            })
+            .map_err(|_| StoreError::WriterGone)?;
+        wait.recv().map_err(|_| StoreError::WriterGone)?
+    }
+
+    fn stage_all(&self, blobs: Vec<PreparedBlob>) -> Result<StagedBlobs> {
+        for blob in &blobs {
+            if blob.owner != self.root {
+                return Err(StoreError::Invalid(
+                    "a prepared blob belongs to another archive".into(),
+                ));
+            }
+        }
+        let (reply, wait) = channel();
+        self.requests
+            .locked()
+            .as_ref()
+            .ok_or(StoreError::WriterGone)?
+            .send(Request {
+                blobs,
+                reply: Reply::Stage(reply),
+            })
             .map_err(|_| StoreError::WriterGone)?;
         wait.recv().map_err(|_| StoreError::WriterGone)?
     }
@@ -276,9 +342,28 @@ fn run(
     recent: &Mutex<RecentBlobs>,
 ) {
     let _worker = crate::timing::worker();
-    while let Ok(first) = requests.recv() {
+    let mut next = None;
+    loop {
+        let first = match next.take() {
+            Some(request) => request,
+            None => match requests.recv() {
+                Ok(request) => request,
+                Err(_) => return,
+            },
+        };
+        if matches!(first.reply, Reply::Stage(_)) {
+            stage(&mut conn, &mut home, paths, first, recent);
+            continue;
+        }
         let mut waiting = vec![first];
-        waiting.extend(requests.try_iter());
+        // Puts waiting together share one sync; a staged put goes alone.
+        for request in requests.try_iter() {
+            if matches!(request.reply, Reply::Stage(_)) {
+                next = Some(request);
+                break;
+            }
+            waiting.push(request);
+        }
         let _busy = crate::timing::start_stage(crate::timing::PassStage::Writer);
         let answers: Vec<Result<PutResult>> = match put_group(&mut conn, &mut home, paths, &waiting)
         {
@@ -308,9 +393,124 @@ fn run(
                 }
             }
             drop(blobs);
-            let _ = reply.send(answer);
+            if let Reply::Put(reply) = reply {
+                let _ = reply.send(answer);
+            }
         }
     }
+}
+
+/// Stores one staged put's new blobs with one sync and answers with their
+/// extents, then waits for the caller's transaction before taking the next
+/// put. If the caller's transaction did not commit the rows (its capture rows
+/// were refused, or it failed), this thread commits the blob rows on their
+/// own, as a put does: durable bytes stay catalogued, and the segment's
+/// committed end stays the one `inputs.db` records.
+fn stage(
+    conn: &mut Connection,
+    home: &mut impl ByteStore,
+    paths: &crate::paths::HomePaths,
+    request: Request,
+    recent: &Mutex<RecentBlobs>,
+) {
+    let Request { blobs, reply } = request;
+    let Reply::Stage(reply) = reply else {
+        return;
+    };
+    let mut put = PutResult::default();
+    let mut prepared = Vec::new();
+    let mut seen = HashSet::new();
+    let lookup = Instant::now();
+    for blob in &blobs {
+        blob.record_preparation(&mut put.work);
+        let hash = blob.hash();
+        if !seen.insert(hash) {
+            put.deduplicated += 1;
+            continue;
+        }
+        put.work.blob_catalog_lookups += 1;
+        match crate::blobs::load_extent(conn, &hashed_blobs::Hash(hash.0)) {
+            Ok(Some(_)) => put.deduplicated += 1,
+            Ok(None) => prepared.push(blob.clone()),
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        }
+    }
+    put.work.blob_dedup_seconds = lookup.elapsed().as_secs_f64();
+    drop(blobs);
+    if prepared.is_empty() {
+        let _ = reply.send(Ok(StagedBlobs {
+            extents: Vec::new(),
+            end: None,
+            put,
+            done: None,
+        }));
+        return;
+    }
+    let stored = match home.store(conn, prepared) {
+        Ok(stored) => stored,
+        Err(error) => {
+            home.reset();
+            let _ = reply.send(Err(error));
+            return;
+        }
+    };
+    put.syncs = stored.syncs;
+    put.bytes_written = stored.bytes_written;
+    put.appended = stored.extents.len() as u64;
+    put.work.blob_append_seconds = stored.append_seconds;
+    put.work.blob_sync_wait_seconds = stored.sync_wait_seconds;
+    // The rows commit once, in the caller's transaction.
+    put.work.blob_catalog_commits = 1;
+    let (done, committed) = channel();
+    let staged = StagedBlobs {
+        extents: stored.extents.clone(),
+        end: stored.end.clone(),
+        put,
+        done: Some(done),
+    };
+    let hashes: Vec<BlobHash> = stored
+        .extents
+        .iter()
+        .map(|extent| BlobHash(extent.hash.0))
+        .collect();
+    if reply.send(Ok(staged)).is_err() {
+        home.reset();
+        return;
+    }
+    let outcome = committed.recv();
+    let recorded = match outcome {
+        Ok(true) => Ok(()),
+        _ => commit_rows(conn, paths, &stored),
+    }
+    .and_then(|()| home.recorded(stored));
+    match recorded {
+        Ok(()) => {
+            let mut recent = recent.locked();
+            for hash in hashes {
+                recent.put(hash);
+            }
+        }
+        Err(_) => home.reset(),
+    }
+}
+
+/// Commits stored blobs' rows and the segment's committed end on their own.
+fn commit_rows(
+    conn: &mut Connection,
+    paths: &crate::paths::HomePaths,
+    stored: &StoredGroup,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for extent in &stored.extents {
+        crate::blobs::insert_extent(&tx, extent)?;
+    }
+    if let Some((segment, end)) = &stored.end {
+        crate::blobs::record_committed_end(&tx, segment, *end)?;
+    }
+    crate::write_lock::commit(tx, paths, crate::source::ArchiveSchema::Inputs)
 }
 
 /// Stores every blob of `waiting` with one sync and commits their rows. A

@@ -7,6 +7,7 @@
 //! ([`super::shown`]).
 use super::*;
 use polylogue_model::{FinishState, IdKind, Route};
+use rusqlite::types::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The things whose readings a transaction changed, by the names their
@@ -652,6 +653,247 @@ fn write_texts(
     Ok(())
 }
 
+/// Rows one multi-row `INSERT` writes at most: enough to amortize the
+/// statement over a batch (layout/WRITE-PATH.md 2.3, about 100 rows per
+/// statement), well under SQLite's 32,766 bound on parameters for the
+/// widest row written this way.
+const ROWS_PER_INSERT: usize = 100;
+
+/// Inserts `rows` with `head` (`INSERT INTO t(c1,...)`), a statement per
+/// [`ROWS_PER_INSERT`] rows of `width` values each.
+fn insert_rows(tx: &Connection, head: &str, width: usize, rows: &[Vec<Value>]) -> Result<()> {
+    for chunk in rows.chunks(ROWS_PER_INSERT) {
+        let row = format!("({})", vec!["?"; width].join(","));
+        let sql = format!(
+            "{head} VALUES {}",
+            vec![row.as_str(); chunk.len()].join(",")
+        );
+        tx.prepare_cached(&sql)?
+            .execute(rusqlite::params_from_iter(chunk.iter().flatten()))?;
+    }
+    Ok(())
+}
+
+/// A step's messages as the batched path writes them ([`write_new_messages`]):
+/// the one reading kept of each message ID, and for each session the order
+/// time its first new reading continues from.
+struct NewMessages {
+    /// Indexes into the step's messages, in step order.
+    kept: Vec<usize>,
+    running: BTreeMap<String, Option<i64>>,
+}
+
+/// Whether a step's messages go in with the batched path, and which: none
+/// of the step's message IDs is stored in its chain yet, and each session's
+/// new readings come after every reading the chain already holds for it (a
+/// first parse, a later part of a long file, an append). A message ID the
+/// step states more than once is one reading: a chain that restates whole
+/// conversations keeps its last statement, any other its first, as the
+/// per-row path does when it meets the repeat. A repeat of the kept
+/// statement's version selecting other blocks (a bundle's partial views) is
+/// merged by the per-row path, which this declines to. `None` sends the step
+/// to the per-row path.
+fn new_messages(
+    tx: &Connection,
+    chain: &Chain<'_>,
+    step: &ParsePart,
+    places: &[(i64, i64)],
+) -> Result<Option<NewMessages>> {
+    let mut by_id = BTreeMap::<String, Vec<usize>>::new();
+    for (i, row) in step.output.messages.iter().enumerate() {
+        by_id.entry(row.message.id.to_string()).or_default().push(i);
+    }
+    let mut kept = Vec::with_capacity(by_id.len());
+    for statements in by_id.values() {
+        let winner = if step.repeats_whole_conversations {
+            *statements.last().expect("a statement")
+        } else {
+            statements[0]
+        };
+        let chosen = &step.prepared.messages[winner];
+        for &other in statements {
+            let other = &step.prepared.messages[other];
+            if other.hash == chosen.hash && other.block_selection != chosen.block_selection {
+                return Ok(None);
+            }
+        }
+        kept.push(winner);
+    }
+    kept.sort_unstable();
+    let ids: Vec<&str> = by_id.keys().map(String::as_str).collect();
+    if tx.exists(
+        "SELECT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2
+             AND message_id IN (SELECT value FROM json_each(?3)))",
+        params![chain.input_pk, chain.chain, serde_json::to_string(&ids)?],
+    )? {
+        return Ok(None);
+    }
+    let mut first = BTreeMap::<String, (i64, i64)>::new();
+    for &i in &kept {
+        let session = step.output.messages[i].message.session.to_string();
+        let place = first.entry(session).or_insert(places[i]);
+        *place = (*place).min(places[i]);
+    }
+    let mut running = BTreeMap::new();
+    for (session, place) in first {
+        let before: Option<(Option<i64>, bool)> = tx
+            .prepare_cached(
+                "SELECT order_time, (SELECT EXISTS(SELECT 1 FROM message_parse
+                     WHERE input_pk=?1 AND chain=?2 AND session_id=?3
+                       AND (position,record_position)>=(?4,?5)))
+                 FROM message_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3
+                   AND (position,record_position)<(?4,?5)
+                 ORDER BY position DESC,record_position DESC LIMIT 1",
+            )?
+            .query_row(
+                params![chain.input_pk, chain.chain, session, place.0, place.1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let later = match before {
+            Some((_, later)) => later,
+            None => tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2
+                     AND session_id=?3 AND (position,record_position)>=(?4,?5))",
+                params![chain.input_pk, chain.chain, session, place.0, place.1],
+            )?,
+        };
+        // A step placing readings before stored ones carries order times
+        // through them: the per-row path does that.
+        if later {
+            return Ok(None);
+        }
+        running.insert(session, before.and_then(|(time, _)| time));
+    }
+    Ok(Some(NewMessages { kept, running }))
+}
+
+/// The place of each message of a step in its chain: its position, then
+/// its order within its record when it has no position of its own.
+fn message_places(step: &ParsePart) -> Result<Vec<(i64, i64)>> {
+    // Messages one record holds share its offset; their order in the record
+    // breaks the tie.
+    let mut in_record = BTreeMap::<u64, i64>::new();
+    step.output
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            Ok(match step.message_position(i)? {
+                Some(order) => (order, 0),
+                None => {
+                    let next = in_record.entry(row.offset).or_default();
+                    *next += 1;
+                    (position(row.offset)?, *next - 1)
+                }
+            })
+        })
+        .collect()
+}
+
+/// [`write_messages`] for a step's new messages ([`new_messages`]): each
+/// kept reading's order time is computed here, as the latest source time of
+/// it and the readings before it in its session (what
+/// [`message_order_times`] keeps), and the readings and their texts are
+/// inserted a hundred rows a statement.
+fn write_new_messages(
+    tx: &Connection,
+    chain: &Chain<'_>,
+    step: &ParsePart,
+    places: &[(i64, i64)],
+    new: NewMessages,
+    groups: &mut crate::content::StoredGroupRows<'_>,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    let NewMessages { kept, mut running } = new;
+    let mut order_times = vec![None; places.len()];
+    let mut by_session = BTreeMap::<String, Vec<usize>>::new();
+    for &i in &kept {
+        by_session
+            .entry(step.output.messages[i].message.session.to_string())
+            .or_default()
+            .push(i);
+    }
+    for (session, indexes) in &mut by_session {
+        indexes.sort_by_key(|&i| places[i]);
+        let mut time = running.remove(session).flatten();
+        for &i in indexes.iter() {
+            time = time.max(step.output.messages[i].message.at.map(Timestamp::unix_ms));
+            order_times[i] = time;
+        }
+    }
+    let mut parses = Vec::with_capacity(places.len());
+    let mut texts = Vec::new();
+    for &i in &kept {
+        let (row, prepared) = (&step.output.messages[i], &step.prepared.messages[i]);
+        let id = row.message.id.to_string();
+        let session = row.message.session.to_string();
+        let content = groups.place(tx, prepared.content)?;
+        for (n, hash) in prepared.texts.iter().enumerate() {
+            let Some(hash) = hash else { continue };
+            let text = crate::text_rows::resolve(tx, hash, step.prepared.texts.get(hash))?;
+            texts.push(vec![
+                Value::Integer(chain.input_pk),
+                Value::Integer(chain.chain),
+                Value::Integer(0),
+                Value::Text(id.clone()),
+                Value::Integer(n as i64),
+                Value::Integer(text),
+            ]);
+        }
+        let route = row.route(chain.route);
+        let message = &row.message;
+        let offset = position(row.offset)?;
+        let optional = |value: Option<i64>| value.map_or(Value::Null, Value::Integer);
+        parses.push(vec![
+            Value::Integer(chain.input_pk),
+            Value::Integer(chain.chain),
+            Value::Text(id.clone()),
+            Value::Text(session.clone()),
+            Value::Integer(offset),
+            Value::Integer(position(row.end.max(row.offset))? - offset),
+            Value::Integer(places[i].0),
+            Value::Integer(places[i].1),
+            optional(message.at.map(Timestamp::unix_ms)),
+            optional(order_times[i]),
+            Value::Text(route.as_str().to_owned()),
+            Value::Text(FinishState::of(message, route).as_str().to_owned()),
+            Value::Text(
+                if row.id_kind == IdKind::Content {
+                    "content"
+                } else {
+                    "native"
+                }
+                .to_owned(),
+            ),
+            Value::Blob(prepared.hash.to_vec()),
+            Value::Blob(crate::encoding::message_layout(&prepared.block_selection)?),
+            row.response.clone().map_or(Value::Null, Value::Text),
+            crate::chain_names::unnumbered_message_id(row)
+                .map_or(Value::Null, |name| Value::Text(name.to_owned())),
+            Value::Integer(content.group),
+            Value::Integer(content.start),
+            Value::Integer(content.length),
+        ]);
+        write_injection_fields(tx, chain, step, i, &id, false)?;
+        touched.messages.insert((session, id));
+    }
+    insert_rows(
+        tx,
+        "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,
+             position,record_position,at,order_time,route,finish_state,id_kind,hash,layout,
+             response_key,content_name,content_group,content_start,content_length)",
+        20,
+        &parses,
+    )?;
+    insert_rows(
+        tx,
+        "INSERT INTO parse_text(input_pk,chain,document,item,position,text_id)",
+        6,
+        &texts,
+    )
+}
+
 fn write_messages(
     tx: &Connection,
     chain: &Chain<'_>,
@@ -659,6 +901,12 @@ fn write_messages(
     groups: &mut crate::content::StoredGroupRows<'_>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
+    let places = message_places(step)?;
+    if let Some(new) = new_messages(tx, chain, step, &places)? {
+        crate::writer::message_step(true);
+        return write_new_messages(tx, chain, step, &places, new, groups, touched);
+    }
+    crate::writer::message_step(false);
     // Messages one record holds share its offset; their order in the record
     // breaks the tie.
     let mut in_record = BTreeMap::<u64, i64>::new();
@@ -815,7 +1063,7 @@ fn write_messages(
             )?
             .execute(params![chain.input_pk, chain.chain, id, layout, content.group, content.start, content.length])?;
         }
-        write_injection_fields(tx, chain, step, i, &id)?;
+        write_injection_fields(tx, chain, step, i, &id, true)?;
         touched.messages.insert((session, id));
     }
     for (session, mut places) in kept {
@@ -886,12 +1134,16 @@ fn write_injection_fields(
     step: &ParsePart,
     index: usize,
     message: &str,
+    replaces: bool,
 ) -> Result<()> {
     use polylogue_model::injection::StatedHookField;
-    tx.prepare_cached(
-        "DELETE FROM message_hook_field WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
-    )?
-    .execute(params![chain.input_pk, chain.chain, message])?;
+    // A message new to its chain has no fields stored to replace.
+    if replaces {
+        tx.prepare_cached(
+            "DELETE FROM message_hook_field WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
+        )?
+        .execute(params![chain.input_pk, chain.chain, message])?;
+    }
     let insert = |block: u64, field: StatedHookField| -> Result<()> {
         field.validate()?;
         tx.prepare_cached(

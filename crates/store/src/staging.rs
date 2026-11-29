@@ -1,7 +1,8 @@
 //! Input bytes are encoded once, off the writer thread; the writer appends
 //! that encoding to its segment. An encoding is held in memory, up to
-//! [`MEMORY_ENCODING`]; a larger one, from a big file read whole, is kept in
-//! one staged file, so memory stays bounded.
+//! [`MEMORY_ENCODING`] each and [`MEMORY_ENCODINGS`] together; a larger one,
+//! or one past that total, is kept in one staged file, so memory stays
+//! bounded.
 use crate::{Result, StoreError};
 use polylogue_model::BlobHash;
 use rusqlite::Connection;
@@ -18,6 +19,14 @@ pub struct PreparedBatch {
 /// The largest encoding held in memory rather than in a staged file.
 pub const MEMORY_ENCODING: u64 = 64 << 20;
 
+/// The encodings held in memory at once in this process, at most: past it,
+/// a new encoding moves to a staged file, so a container of many members
+/// prepared before its first commit never holds them all in memory.
+pub const MEMORY_ENCODINGS: u64 = 256 << 20;
+
+/// Bytes of encodings held in memory now.
+static HELD_IN_MEMORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// One private encoding and the descriptor produced by its encoder. It holds
 /// no file descriptor: an in-memory encoding is copied into an anonymous
 /// memory file only while it is read or appended, and a staged one is opened
@@ -33,6 +42,14 @@ struct StagedEncoding {
     held: Held,
     preparation: Duration,
     reported: AtomicBool,
+}
+
+impl Drop for StagedEncoding {
+    fn drop(&mut self) {
+        if let Held::Memory(bytes) = &self.held {
+            HELD_IN_MEMORY.fetch_sub(bytes.len() as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Where an encoding waits for its append.
@@ -96,6 +113,7 @@ impl PreparedBytes {
     /// Replaces the encoded bytes, for tests that damage them.
     #[cfg(test)]
     pub(crate) fn replace_encoding(&mut self, bytes: &[u8]) {
+        HELD_IN_MEMORY.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         self.temporary = Arc::new(StagedEncoding {
             held: Held::Memory(bytes.into()),
             preparation: self.temporary.preparation,
@@ -213,7 +231,14 @@ impl crate::Archive {
         let value = write(&mut encoded)?;
         let descriptor = encoded.finish()?.descriptor();
         memory.rewind()?;
-        let held = if descriptor.stored_len <= MEMORY_ENCODING {
+        let in_memory = descriptor.stored_len <= MEMORY_ENCODING
+            && HELD_IN_MEMORY
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                    (held + descriptor.stored_len <= MEMORY_ENCODINGS)
+                        .then_some(held + descriptor.stored_len)
+                })
+                .is_ok();
+        let held = if in_memory {
             let mut bytes = Vec::with_capacity(usize::try_from(descriptor.stored_len).unwrap_or(0));
             memory.read_to_end(&mut bytes)?;
             Held::Memory(bytes.into())

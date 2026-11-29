@@ -706,3 +706,30 @@ fn cached_counts_follow_the_vector_snapshot() {
         Some((1, 0))
     );
 }
+
+/// A message whose place on the active path is unknown (no path marker, as
+/// a source without one leaves it) is listed by default and named by
+/// `active:unknown`, never by `active:true` or `active:false`
+/// (docs/query.md, defaults).
+#[test]
+fn a_message_with_an_unknown_active_flag_is_listed_by_default() {
+    use crate::fixture::writer::{WriterArchive, prose};
+    let mut w = WriterArchive::new();
+    let mut messages = prose("unknown", 1, 1_000, "first");
+    messages.extend(prose("unknown", 2, 2_000, "second"));
+    w.write("unknown", messages);
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let count = |query: &str| {
+        let mut opts = options();
+        opts.origins = vec!["claude-code".into()];
+        opts.fields = vec!["id".into()];
+        opts.page_size = Some(20);
+        let program = crate::query::compile(query, &opts).unwrap();
+        reader.query_page(&program, None).unwrap().rows.len()
+    };
+    assert_eq!(count("messages"), 2);
+    assert_eq!(count("messages where active:unknown"), 2);
+    assert_eq!(count("messages where active:true"), 0);
+    assert_eq!(count("messages where active:false"), 0);
+}

@@ -87,23 +87,28 @@ impl WriterThread {
         mut batches: Vec<Batch>,
         mut added: BTreeMap<BlobHash, u64>,
         agreements: Vec<Option<super::agreement::Agreement>>,
+        staged: &super::Staged,
     ) -> Result<Committed<Vec<StoredInput>>> {
         for batch in &batches {
             check(&self.conn, batch)?;
         }
-        if let Some(stored) = repeated_imports(&self.conn, &batches)? {
+        // Staged blob rows always need the transaction below.
+        let nothing_staged = staged.extents.is_empty() && staged.end.is_none();
+        if nothing_staged && let Some(stored) = repeated_imports(&self.conn, &batches)? {
             return Ok(Committed {
                 position: self.position()?,
                 outcome: stored,
             });
         }
-        if batches.iter().all(|batch| {
-            matches!(batch.change, Change::Reparse { .. })
-                && batch.new_blob.is_none()
-                && batch.observation.is_none()
-                && batch.blobs.is_empty()
-                && batch.capture_read.is_none()
-        }) {
+        if nothing_staged
+            && batches.iter().all(|batch| {
+                matches!(batch.change, Change::Reparse { .. })
+                    && batch.new_blob.is_none()
+                    && batch.observation.is_none()
+                    && batch.blobs.is_empty()
+                    && batch.capture_read.is_none()
+            })
+        {
             let stored = batches
                 .iter()
                 .map(|b| {
@@ -125,7 +130,18 @@ impl WriterThread {
         let tx = self.begin()?;
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
         let seq = self.bump(&tx)?;
+        // Staged blob rows are changes of their own: a commit holding only
+        // them still commits.
         let counted = tx.total_changes();
+        // The staged blobs' rows commit with the capture rows that cite them.
+        for extent in &staged.extents {
+            if crate::blobs::insert_extent(&tx, extent)? {
+                added.insert(BlobHash(extent.hash.0), extent.decoded_len);
+            }
+        }
+        if let Some((segment, end)) = &staged.end {
+            crate::blobs::record_committed_end(&tx, segment, *end)?;
+        }
         let mut stored = Vec::new();
         let mut seen = BTreeSet::new();
         for (b, agreement) in batches
