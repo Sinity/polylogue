@@ -102,6 +102,8 @@ fn a_synthetic_home_moves_every_declared_root_under_it() {
             ("HOME", PathBuf::from("/home/op")),
             ("CLAUDE_CONFIG_DIR", PathBuf::from("/home/op/.claude")),
             ("CODEX_HOME", PathBuf::from("/home/op/.codex")),
+            // Codex's SQLite home is a root of its own (capture.md, Roots).
+            ("CODEX_SQLITE_HOME", PathBuf::from("/home/op/.codex")),
             ("HERMES_HOME", PathBuf::from("/home/op/.hermes")),
             ("XDG_STATE_HOME", PathBuf::from("/home/op/.local/state")),
         ]
