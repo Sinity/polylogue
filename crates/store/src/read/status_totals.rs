@@ -2,7 +2,7 @@
 //! scope index. Hidden notes are read separately from the pinned snapshot.
 
 use super::{Reader, scope::ReadScopeToken};
-use crate::{ConnExt as _, Result, StoreError};
+use crate::{Result, StoreError};
 use polylogue_model::{ChangePosition, LockExt as _};
 use rusqlite::Connection;
 use std::collections::{BTreeSet, HashMap};
@@ -103,7 +103,7 @@ impl Reader<'_> {
                 .filter(|held| held.same_index(&scope, &position))
             {
                 Some(held) if held.position.index == position.index => return Ok(held.all),
-                Some(held) if held.position.index > position.index => {
+                Some(counts) if counts.position.index > position.index => {
                     drop(held);
                     return recount(conn);
                 }
