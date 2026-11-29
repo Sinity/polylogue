@@ -14,8 +14,10 @@
 use crate::*;
 use polylogue_store::read::OrderKey;
 
-/// Inputs whose pending chains one page plans.
-const PAGE_INPUTS: usize = 256;
+/// Inputs whose pending chains one page plans, per parse worker. A watched
+/// change is taken up between pages, so a page is kept to a few tasks per
+/// worker: a live change waits for about that much catch-up work.
+const PAGE_INPUTS_PER_WORKER: usize = 4;
 /// How long a sweep that met a failure of something other than a chain's
 /// bytes waits before the next one.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -115,7 +117,7 @@ impl Engine {
                 &sweep.versions,
                 sweep.after.as_ref(),
                 sweep.through,
-                PAGE_INPUTS,
+                (self.config.workers * PAGE_INPUTS_PER_WORKER).max(PAGE_INPUTS_PER_WORKER),
             )?;
             let errors_before = pass.errors.len();
             let reached = page

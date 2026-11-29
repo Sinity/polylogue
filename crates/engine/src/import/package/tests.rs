@@ -675,16 +675,18 @@ fn descriptor_window_child() {
 
 #[test]
 fn package_import_respects_a_bounded_descriptor_window() {
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "import::package::tests::descriptor_window_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("POLYLOGUE_PACKAGE_FD_CHILD", "1")
-        .output()
-        .unwrap();
+    let result = polylogue_testkit::die_with_parent(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "import::package::tests::descriptor_window_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("POLYLOGUE_PACKAGE_FD_CHILD", "1"),
+    )
+    .output()
+    .unwrap();
     assert!(
         result.status.success(),
         "descriptor child failed: {}\n{}",

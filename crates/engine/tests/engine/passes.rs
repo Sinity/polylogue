@@ -18,6 +18,7 @@ mod group_recompute;
 mod hook_events;
 mod import_reply;
 mod large_sessions;
+mod live_during_catch_up;
 #[cfg(feature = "faults")]
 mod live_first;
 mod one_worker;

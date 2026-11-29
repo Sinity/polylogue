@@ -110,17 +110,19 @@ fn authored_crash_child() {
 #[cfg(feature = "faults")]
 #[allow(unsafe_code)]
 fn interrupt_authored_import(w: &ClaudeHome, point: &str) {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "import::exports::tests::polylogue_bundle::authored_crash_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("POLYLOGUE_BUNDLE_CRASH_BASE", w.dir.path())
-        .env("POLYLOGUE_BUNDLE_CRASH_POINT", point)
-        .spawn()
-        .unwrap();
+    let mut child = polylogue_testkit::die_with_parent(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "import::exports::tests::polylogue_bundle::authored_crash_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("POLYLOGUE_BUNDLE_CRASH_BASE", w.dir.path())
+            .env("POLYLOGUE_BUNDLE_CRASH_POINT", point),
+    )
+    .spawn()
+    .unwrap();
     let mut status = 0;
     assert_eq!(
         unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) },

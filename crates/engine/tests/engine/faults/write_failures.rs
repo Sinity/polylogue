@@ -53,18 +53,20 @@ fn failed_write_child() {
 
 #[allow(unsafe_code)]
 fn interrupt_write(w: &ClaudeHome, point: &str, fail: bool) {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "faults::write_failures::failed_write_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("POLYLOGUE_WRITE_BASE", w.dir.path())
-        .env("POLYLOGUE_WRITE_POINT", point)
-        .env("POLYLOGUE_WRITE_ACTION", if fail { "fail" } else { "stop" })
-        .spawn()
-        .unwrap();
+    let mut child = polylogue_testkit::die_with_parent(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "faults::write_failures::failed_write_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("POLYLOGUE_WRITE_BASE", w.dir.path())
+            .env("POLYLOGUE_WRITE_POINT", point)
+            .env("POLYLOGUE_WRITE_ACTION", if fail { "fail" } else { "stop" }),
+    )
+    .spawn()
+    .unwrap();
     if fail {
         assert_eq!(
             child.wait().unwrap().code(),
@@ -297,19 +299,21 @@ fn a_kill_at_any_declared_point_leaves_a_state_the_next_start_continues_from() {
     for &point in fault::DECLARED_POINTS {
         let w = ClaudeHome::new();
         let export = kill_scenario(&w);
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "faults::write_failures::killed_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("POLYLOGUE_KILL_BASE", w.dir.path())
-            .env("POLYLOGUE_KILL_POINT", point)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = polylogue_testkit::die_with_parent(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "faults::write_failures::killed_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("POLYLOGUE_KILL_BASE", w.dir.path())
+                .env("POLYLOGUE_KILL_POINT", point)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .spawn()
+        .unwrap();
         let mut status = 0;
         assert_eq!(
             unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) },

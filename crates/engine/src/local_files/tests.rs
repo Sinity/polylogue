@@ -291,18 +291,20 @@ fn a_local_fifo_without_a_writer_is_reported_unreadable() {
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     let scratch = home.dir.path().join("child");
     std::fs::create_dir(&scratch).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "local_files::tests::fifo_local_reference_child",
-            "--nocapture",
-        ])
-        .env("POLYLOGUE_LOCAL_FIFO", &fifo)
-        .env("TMPDIR", &scratch)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = polylogue_testkit::die_with_parent(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_files::tests::fifo_local_reference_child",
+                "--nocapture",
+            ])
+            .env("POLYLOGUE_LOCAL_FIFO", &fifo)
+            .env("TMPDIR", &scratch)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .spawn()
+    .unwrap();
     // This watchdog bounds the regression itself, not capture throughput. The
     // earlier implementation blocked in open forever because this fixture has no writer.
     let deadline = Instant::now() + Duration::from_secs(30);
