@@ -259,7 +259,7 @@ impl IndexFiles {
     /// The index files under `root`, beside the archive `archive` at record
     /// `position`.
     pub fn at(root: &Path, archive: &ArchiveId, position: Position) -> Result<Self> {
-        Self::inspect(root, archive, position).map(|(files, _)| files)
+        Self::inspect(root, archive, position, |_| {}).map(|(files, _)| files)
     }
 
     /// Inspects the installed file and keeps its SQLite log open while
@@ -268,9 +268,12 @@ impl IndexFiles {
         root: &Path,
         archive: &ArchiveId,
         position: Position,
+        mut step: impl FnMut(&'static str),
     ) -> Result<(Self, Option<Connection>)> {
+        step("opening and checking the installed index reader");
         let (mut files, index) = Self::inspect_main(root, archive, position)?;
         if files.serves() {
+            step("opening and checking the installed search files");
             let conn = index.as_ref().expect("an installed index has a connection");
             conn.busy_timeout(INSPECTION_WAIT)?;
             let search = crate::search::files::attach(conn)

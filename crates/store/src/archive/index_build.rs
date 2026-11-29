@@ -562,14 +562,20 @@ impl Archive {
 /// lock, and nothing else in this process has an index file open. A finished
 /// rebuild is installed only if it belongs to this record. With no usable
 /// index, a serving daemon installs the ordinary schema for catch-up.
-pub(crate) fn prepare(archive: &Archive, install_for_catch_up: bool) -> Result<()> {
+pub(crate) fn prepare(
+    archive: &Archive,
+    install_for_catch_up: bool,
+    mut step: impl FnMut(&'static str),
+) -> Result<()> {
+    step("reading the archive position");
     drop(archive.index_build.take_prepared_index());
     let root = &archive.root;
     let paths = Paths::of(root);
     file::remove_database(&paths.catch_up)?;
     let register = crate::archive::open_read(&archive.archive_db())?;
     let (id, position) = file::archive_identity(&register)?;
-    let (mut files, mut inspected) = IndexFiles::inspect(root, &id, position)?;
+    let (mut files, mut inspected) = IndexFiles::inspect(root, &id, position, &mut step)?;
+    step("checking for an interrupted index rebuild");
     let mut published = None;
     let mut install_failure = None;
     match files.rebuilding {
@@ -658,6 +664,7 @@ pub(crate) fn prepare(archive: &Archive, install_for_catch_up: bool) -> Result<(
         (_, Rebuilding::Writing { .. }) => file::rebuild_record(root)?
             .ok_or_else(|| StoreError::internal("a rebuild is being written with no reason"))?,
         (Installed::Current { .. }, _) => {
+            step("opening the installed index writer");
             let index =
                 crate::archive::open_runtime_writer(&paths.index, crate::archive::cache::SETUP)?;
             drop(inspected.take());
@@ -665,6 +672,7 @@ pub(crate) fn prepare(archive: &Archive, install_for_catch_up: bool) -> Result<(
                 published.verify_open(&index)?;
                 crate::index::rebuild::progress::clear(&index)?;
             }
+            step("checking the installed index writer schema");
             let checked =
                 if matches!(files.rebuilding, Rebuilding::Ready) && install_failure.is_some() {
                     // The compatible incumbent can continue serving while the
@@ -677,6 +685,7 @@ pub(crate) fn prepare(archive: &Archive, install_for_catch_up: bool) -> Result<(
             match checked {
                 Ok(()) => {
                     crate::fault::check("index.after_creation", "")?;
+                    step("checking the index read generation");
                     crate::archive::generation::open(archive, &index)?;
                     archive
                         .index_build
