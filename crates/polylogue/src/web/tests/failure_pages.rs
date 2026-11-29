@@ -137,6 +137,13 @@ fn listings_and_read_pages_name_an_unparsed_file() {
             .store_bytes(prepared, batch)
             .unwrap();
     }
+    // Measure coverage for the fixture inputs before checking its rendered reasons.
+    r.w.daemon
+        .reads
+        .reader()
+        .unwrap()
+        .completeness(&polylogue_engine::reading_contracts())
+        .unwrap();
     rt().block_on(async {
         for path in [
             "/search?q=sessions",
