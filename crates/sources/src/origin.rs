@@ -869,6 +869,17 @@ pub static ORIGINS: &[OriginSpec] = &[
         ..LIVE
     },
     OriginSpec {
+        import: Import::NOT_IMPORTED,
+        name: crate::hermes::snapshot::ORIGIN,
+        modules: modules!(crate::hermes::snapshot, crate::hermes),
+        route: Route::Capture,
+        root: crate::locations::HERMES_ROOT,
+        locations: crate::hermes::snapshot::LOCATIONS,
+        recognize: crate::hermes::snapshot::recognize,
+        open: crate::hermes::snapshot::open,
+        ..LIVE
+    },
+    OriginSpec {
         name: "grok-cli",
         modules: modules!(crate::grok_cli),
         locations: crate::grok_cli::LOCATIONS,
