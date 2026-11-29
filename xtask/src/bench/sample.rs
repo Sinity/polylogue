@@ -118,13 +118,25 @@ pub fn body(groups: &[&Group], target: u64, seed: u64) -> Vec<String> {
         let per_band = members.len().div_ceil(BANDS.min(members.len()));
         let mut taken = Vec::new();
         let mut first_of_smallest = None;
+        // What a band leaves of its share carries to the next (bands run
+        // from small groups to large), so skipping keeps the total.
+        let mut carried = 0u64;
         for band in members.chunks(per_band) {
             let band_bytes: u64 = band.iter().map(|g| g.bytes).sum();
             let quota = (u128::from(share) * u128::from(band_bytes)
-                / u128::from(stratum_bytes.max(1))) as u64;
+                / u128::from(stratum_bytes.max(1))) as u64
+                + carried;
             let mut order: Vec<&&Group> = band.iter().collect();
             order.sort_by_key(|g| rank(seed, &g.key));
             first_of_smallest.get_or_insert_with(|| order[0].key.clone());
+            // A band whose share is under half its smallest group takes
+            // nothing yet and passes the share on, which keeps the
+            // overshoot within half a group per band.
+            let smallest = band.iter().map(|g| g.bytes).min().unwrap_or(0);
+            if quota.saturating_mul(2) < smallest {
+                carried = quota;
+                continue;
+            }
             let mut got = 0u64;
             for group in order {
                 if got >= quota {
@@ -133,6 +145,7 @@ pub fn body(groups: &[&Group], target: u64, seed: u64) -> Vec<String> {
                 got += group.bytes;
                 taken.push(group.key.clone());
             }
+            carried = quota.saturating_sub(got);
         }
         if taken.is_empty() {
             // Every stratum is exercised, by the same group at every size.
