@@ -422,6 +422,8 @@ impl Drop for Pool {
 /// file it just parsed, handed over before its next task.
 struct Group {
     waiting: Vec<(Option<PreparedBatch>, JobResult, u64)>,
+    /// What is waiting is a live input's.
+    live: bool,
 }
 
 impl PoolShared {
@@ -456,6 +458,7 @@ fn work(
     let _worker = polylogue_store::timing::worker();
     let mut group = Group {
         waiting: Vec::new(),
+        live: false,
     };
     loop {
         let task = {
@@ -520,6 +523,7 @@ fn work(
         match task {
             Task::Range(job, queued) => {
                 let size = job.bytes();
+                let live = job.priority == Priority::Live;
                 let started = Instant::now();
                 let (batch, mut result) = run(*job, archive, store, true, None);
                 if result.native_file {
@@ -530,7 +534,9 @@ fn work(
                 group.waiting.push((batch, result, size));
                 // Each finished file goes to the writer before the next task,
                 // so a long parse after it never keeps it unreadable; the
-                // store's capture thread merges what waits into one commit.
+                // store's capture thread merges what waits into one commit,
+                // and a live file closes that commit.
+                group.live = live;
                 if !flush(&mut group, shared, writer, acknowledge) {
                     return;
                 }
@@ -824,6 +830,15 @@ pub(crate) fn hand_over(
     writer.enqueue_group(parts)
 }
 
+/// Hands a live input's parts over: the writer stores them next rather than
+/// in the commit it is forming.
+fn hand_over_live(
+    writer: &WriterSender,
+    parts: Vec<PreparedBatch>,
+) -> polylogue_store::Result<Answer> {
+    writer.enqueue_live_group(parts)
+}
+
 /// A job's bytes count against the pool until the writer has stored them.
 fn flush(
     group: &mut Group,
@@ -851,7 +866,11 @@ fn flush(
         }
     }
     let queued_at = Instant::now();
-    let results = hand_over(writer, batches);
+    let results = if std::mem::take(&mut group.live) {
+        hand_over_live(writer, batches)
+    } else {
+        hand_over(writer, batches)
+    };
     let waiting = waiting.into_iter().map(|(_, result, _)| result).collect();
     acknowledge
         .send(PendingJob::Group(PendingGroup {
