@@ -33,7 +33,7 @@ fn stop_during_a_pass_keeps_committed_rows() {
     fault::clear();
 
     let (archive, _lock) =
-        polylogue_store::Archive::open_or_create(&daemon._dir.path().join("archive")).unwrap();
+        polylogue_store::Archive::open_or_create(&daemon.dir.path().join("archive")).unwrap();
     let reads = polylogue_store::ReadPool::open(&archive).unwrap();
     let reader = reads.reader().unwrap();
     for (i, name) in names.iter().enumerate() {
@@ -75,7 +75,7 @@ fn stop_during_a_pass_keeps_committed_rows() {
     drop(reads);
     drop(_lock);
     let mut resumed = crate::test_daemon::start_runtime(
-        &daemon._dir.path().join("archive"),
+        &daemon.dir.path().join("archive"),
         daemon.config.clone(),
         crate::daemon::service::ArchiveMode::Standalone,
     )
@@ -129,7 +129,7 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
         1,
     );
     original.stop().unwrap();
-    let root = original._dir.path().join("archive");
+    let root = original.dir.path().join("archive");
     polylogue_testkit::delete_index(&root);
     let mut config = original.config.clone();
     config.reads_sources = false;
@@ -493,7 +493,7 @@ fn stop_at_rebuild_stage(point: &str) {
         1,
     );
     original.stop().unwrap();
-    let root = original._dir.path().join("archive");
+    let root = original.dir.path().join("archive");
     // An extra read index keeps this file usable and makes the daemon
     // rebuild it privately. With no usable index the daemon catches up
     // incrementally instead.
@@ -572,7 +572,7 @@ fn due_derivations(root: &std::path::Path) -> i64 {
 #[test]
 fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
     let mut daemon = crate::test_daemon::start_with_workers("before derivation", 1);
-    let root = daemon._dir.path().join("archive");
+    let root = daemon.dir.path().join("archive");
     let pause = daemon
         .daemon
         .writes
@@ -614,8 +614,8 @@ fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
 #[test]
 fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it() {
     let mut daemon = crate::test_daemon::start_with_workers("before the import", 1);
-    let root = daemon._dir.path().join("archive");
-    let export = daemon._dir.path().join("conversations.json");
+    let root = daemon.dir.path().join("archive");
+    let export = daemon.dir.path().join("conversations.json");
     let conversations: Vec<_> = (0..3)
         .map(|n| {
             serde_json::json!({

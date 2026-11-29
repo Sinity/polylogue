@@ -7,7 +7,7 @@ pub(super) fn merge_hooks(
     version: Option<&HarnessVersion>,
     install: bool,
 ) -> std::io::Result<Value> {
-    let text = settings::edit(&settings.to_string(), harness, version, install)?;
+    let text = super::settings::edit(&settings.to_string(), harness, version, install)?;
     serde_json::from_str(&text).map_err(std::io::Error::other)
 }
 
@@ -1196,7 +1196,14 @@ fn three_pasted_sessions_give_one_index() {
         Instant::now() + CONTEXT_BUDGET,
     );
     peer.join().unwrap();
-    assert_eq!(reply, Some(("index-1".into(), "session index".into())));
+    assert_eq!(
+        reply,
+        Some(Context {
+            deliveries: vec!["index-1".into()],
+            text: "session index".into(),
+            timed_out: false,
+        })
+    );
 }
 
 #[test]

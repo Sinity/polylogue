@@ -183,7 +183,8 @@ fn a_directory_outside_any_repository_leaves_git_identity_unknown() {
 
 #[test]
 fn captured_stated_facts_survive_spooling_and_parsing() {
-    use polylogue_sources::hook_spool::{HookSpool, ParserState};
+    use polylogue_sources::hook_spool::HookSpool;
+    use polylogue_sources::lines::NoState;
     let dir = tempfile::tempdir().unwrap();
     let payload = json!({"session_id":"synthetic", "objectives":[{"kind":"task","reference":"task-1","repository":"https://example.test/project.git"}]});
     let captured = snapshot(
@@ -209,13 +210,9 @@ fn captured_stated_facts_survive_spooling_and_parsing() {
     .unwrap();
     let path = super::super::tests::one_spool_file(dir.path());
     let bytes = std::fs::read(path).unwrap();
-    let parsed = polylogue_sources::parse::run(
-        &HookSpool::default(),
-        &mut ParserState::default(),
-        &bytes,
-        0,
-    )
-    .unwrap();
+    let parsed =
+        polylogue_sources::parse::run(&HookSpool::default(), &mut NoState::default(), &bytes, 0)
+            .unwrap();
     let event = &parsed.output.events[0];
     assert_eq!(event.range, Some((0, bytes.len() as u64 - 1)));
     assert_eq!(

@@ -1,5 +1,6 @@
 use super::*;
 use polylogue_model::user::{UserRequest, UserWrite};
+use polylogue_store::query::{ColKind, execute::shape_value};
 use polylogue_testkit::{ClaudeHome, claude_user, delete_index};
 
 #[test]

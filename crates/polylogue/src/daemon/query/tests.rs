@@ -4,9 +4,8 @@
 //! themselves run on the real archive in `morrow_examples`.
 
 use super::*;
+use polylogue_store::SqlValue;
 use polylogue_store::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
-use polylogue_store::query::execute::shape_value;
-use polylogue_store::{SqlValue, query::ColKind};
 use query_language::time::Clock;
 
 /// Exercise the same resolution and Keep producer used by a Save step.
@@ -1139,7 +1138,7 @@ fn attached_rows_repeat_with_a_repeated_parent() {
     let alone = q(&w, "origin:claude-code with messages(id)[last:2]");
     let mut want = std::collections::BTreeMap::new();
     for row in alone["rows"].as_array().unwrap() {
-        want.insert(row["id"].clone(), row["messages"].clone());
+        want.insert(row["id"].to_string(), row["messages"].clone());
     }
     let joined = q(
         &w,
@@ -1149,7 +1148,7 @@ fn attached_rows_repeat_with_a_repeated_parent() {
     let mut repeated = std::collections::BTreeMap::<String, usize>::new();
     for row in rows {
         *repeated.entry(row["id"].to_string()).or_default() += 1;
-        assert_eq!(&row["messages"], &want[&row["id"]], "{row}");
+        assert_eq!(&row["messages"], &want[&row["id"].to_string()], "{row}");
     }
     assert!(
         repeated.values().any(|n| *n > 1),

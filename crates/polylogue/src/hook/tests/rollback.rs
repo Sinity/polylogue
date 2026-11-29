@@ -137,14 +137,15 @@ fn the_hook_writes_exactly_the_line_shapes_the_rollback_fixture_holds() {
 
 #[test]
 fn this_builds_reader_takes_every_rollback_fixture_line() {
-    use polylogue_sources::hook_spool::{HookSpool, ParserState, recognize};
+    use polylogue_sources::hook_spool::{HookSpool, recognize};
+    use polylogue_sources::lines::NoState;
     assert!(recognize(
         Path::new("/home/op/.local/state/polylogue/hooks/4242.ndjson"),
         &polylogue_sources::document::Head::new(LINES.as_bytes())
     ));
     let step = polylogue_sources::parse::run(
         &HookSpool::default(),
-        &mut ParserState::default(),
+        &mut NoState::default(),
         LINES.as_bytes(),
         0,
     )
