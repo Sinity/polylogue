@@ -545,3 +545,20 @@ fn sample_distribution_shows_missing_formats_and_actual_copied_sizes() {
     assert_eq!(report["by_origin_and_size"][1]["sample"]["files"], 0);
     assert_eq!(report["by_origin_and_size"][2]["minimum_bytes"], 4096);
 }
+
+#[test]
+fn a_failed_build_keeps_the_diagnostic_before_the_generic_panic_hint() {
+    let temp = tempfile::tempdir().unwrap();
+    let stderr = b"first_build: archive writer failed
+run with RUST_BACKTRACE=1
+";
+    let accounting = json!({"outcome": "exit-code", "exit_status": 101});
+    let saved = retain_failed_build(temp.path(), b"partial output", stderr, &accounting).unwrap();
+    assert_eq!(fs::read(saved.join("stderr")).unwrap(), stderr);
+    assert_eq!(fs::read(saved.join("stdout")).unwrap(), b"partial output");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(saved.join("measurement.json")).unwrap())
+            .unwrap(),
+        accounting
+    );
+}

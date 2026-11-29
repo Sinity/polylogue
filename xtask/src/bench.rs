@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env, fs,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
     time::UNIX_EPOCH,
@@ -700,6 +701,26 @@ fn labelled(spec: &str) -> Result<(String, PathBuf), String> {
     Ok((sample_name(label)?, path))
 }
 
+fn retain_failed_build(
+    out: &Path,
+    stdout: &[u8],
+    stderr: &[u8],
+    accounting: &Value,
+) -> std::io::Result<PathBuf> {
+    let dir = out.join("failure");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    fs::write(dir.join("stdout"), stdout)?;
+    fs::write(dir.join("stderr"), stderr)?;
+    fs::write(
+        dir.join("measurement.json"),
+        serde_json::to_vec_pretty(accounting)?,
+    )?;
+    Ok(dir)
+}
+
 /// Measures each build's first build over the sample `repetitions` times,
 /// in turn, each in a fresh archive, and records the result. A single build
 /// keeps its last archive in `<sample>/out` for `bench tails`; builds of a
@@ -782,16 +803,27 @@ fn measure_builds(
             .arg("--dir")
             .arg(out);
         let measured = bench::measure(&process, &limit)?;
-        if !measured.succeeded() {
-            return Err(format!(
-                "{label}, round {}: first_build ended with {} ({}): {}",
-                round + 1,
-                measured.outcome,
-                measured.accounting.to_json(),
-                measured.last_error_line()
-            ));
-        }
-        let result = first_build_result(&String::from_utf8_lossy(&measured.stdout), true)?;
+        let result = if measured.succeeded() {
+            first_build_result(&String::from_utf8_lossy(&measured.stdout), true)
+        } else {
+            Err(format!(
+                "first_build ended with {} (exit status {:?})",
+                measured.outcome, measured.exit_status,
+            ))
+        };
+        let result = result.map_err(|error| {
+            let receipt =
+                retain_failed_build(out, &measured.stdout, &measured.stderr, &measured.to_json());
+            let detail = match receipt {
+                Ok(dir) => format!("diagnostics saved to {}", dir.display()),
+                Err(save_error) => format!(
+                    "saving diagnostics under {} failed: {save_error}; last stderr: {}",
+                    out.display(),
+                    measured.last_error_line(),
+                ),
+            };
+            format!("{label}, round {}: {error}; {detail}", round + 1)
+        })?;
         let figures = figures(&Figure::of_unit(&measured), &result, input_bytes);
         eprintln!(
             "{label}, round {}: {:.1} s, {:.1} CPU-s",
