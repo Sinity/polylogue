@@ -44,7 +44,7 @@ pub(super) fn value_shape(kind: AnnotationKind) -> Json {
         ValueShape::Judgment => nullable(either(shape::<String>(), shape::<Judgment>())),
         ValueShape::Comparison => shape::<Comparison>(),
         ValueShape::Rubric => shape::<Rubric>(),
-        ValueShape::Pass => shape::<Pass>(),
+        ValueShape::RubricRun => shape::<RubricRun>(),
         ValueShape::RubricValue => shape::<RubricValue>(),
         ValueShape::Method => shape::<Method>(),
         ValueShape::SavedQuery => shape::<SavedQuery>(),

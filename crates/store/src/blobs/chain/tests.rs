@@ -60,7 +60,7 @@ impl Fixture {
             .unwrap();
         let mut writer = hashed_blobs::SegmentWriter::open(
             self._dir.path(),
-            &crate::paths::segment_name(1),
+            crate::paths::segment_name(1),
             end as u64,
             &[],
             0o600,

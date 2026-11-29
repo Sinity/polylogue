@@ -685,7 +685,7 @@ fn budget() -> PageBudget {
 }
 fn framing() -> ReadFraming {
     ReadFraming::Query {
-        query_id: QuestionId([7; 32]),
+        query_id: QueryId([7; 32]),
     }
 }
 fn selection() -> SelectionLocator {
@@ -4092,14 +4092,14 @@ fn shell_quote_quotes_what_the_shell_would_split_or_expand() {
 fn saved_query_times_print_in_the_reading_zone() {
     let zone = jiff::tz::TimeZone::get("Europe/Warsaw").unwrap();
     let at = polylogue_model::Timestamp::parse_rfc3339("2026-11-23T10:00:00Z").unwrap();
-    let kept = SavedQueryItem::Kept(polylogue_model::saved_queries::SavedResultSummary {
+    let kept = SavedQueryItem::SavedResult(polylogue_model::saved_queries::SavedResultSummary {
         result: "result:one".into(),
         rows: 3,
         at,
     });
     assert_eq!(
         encode::saved_query_item_lines(&kept, &zone),
-        ["Kept: result:one · 3 rows · 2026-11-23 11:00 +01:00"]
+        ["Saved result: result:one · 3 rows · 2026-11-23 11:00 +01:00"]
     );
     let revision = SavedQueryItem::Revision(polylogue_model::saved_queries::SavedRevision {
         revision: 2,

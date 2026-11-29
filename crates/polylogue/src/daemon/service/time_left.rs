@@ -43,7 +43,7 @@ polylogue_model::stored_names! {
     /// A kind of pending work status estimates.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum WorkKind {
-        Parsing => "reading",
+        Parsing => "parsing",
         SessionDetails => "session_details",
         Search => "search",
         Recompute => "recompute",
@@ -150,7 +150,8 @@ impl Samples {
         let kinds: Vec<KindLeft> = self
             .latest
             .values()
-            .filter(|m| !(m.pending <= 0.))
+            // A NaN count is pending work whose size is not known yet.
+            .filter(|m| m.pending > 0. || m.pending.is_nan())
             .map(|m| {
                 let samples: Vec<Sample> = self
                     .kinds

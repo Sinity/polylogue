@@ -25,8 +25,8 @@ impl ProvisionalQueries {
     }
     /// The one prepared query whose id starts with `prefix`; two are
     /// ambiguous, as they are among stored queries.
-    fn by_prefix(&self, prefix: &str) -> Result<Option<QuestionId>, QueryError> {
-        let matching: Vec<QuestionId> = self
+    fn by_prefix(&self, prefix: &str) -> Result<Option<QueryId>, QueryError> {
+        let matching: Vec<QueryId> = self
             .objects
             .values()
             .filter(|object| object.id.to_string().starts_with(prefix))
@@ -44,7 +44,7 @@ impl ProvisionalQueries {
     /// The prepared body held by this preflight; reading it persists nothing.
     pub(crate) fn object(
         &self,
-        id: QuestionId,
+        id: QueryId,
     ) -> Option<&polylogue_model::query_objects::QueryObject> {
         self.objects.get(&id.to_string())
     }
@@ -143,7 +143,7 @@ fn unquote(text: &str) -> Option<String> {
 /// The definitions a query names, and only those: its saved names with
 /// their saved dependencies, the saved queries it names by hash or by
 /// prefix, and the saved results it or those definitions read. Other saved
-/// queries and kept bodies are never read, so an unrelated query costs the
+/// queries and saved bodies are never read, so an unrelated query costs the
 /// same however many of them are stored.
 pub(crate) fn named_definitions(
     original: &Connection,
@@ -158,13 +158,13 @@ pub(crate) fn named_definitions(
     };
     // Names are read from the syntax before any definition is loaded. Some
     // syntax (a join's `match.` fields) is checked against a saved result's
-    // columns, so text that does not parse alone is read again with the kept
+    // columns, so text that does not parse alone is read again with the saved
     // results it spells out. Text that still does not parse names nothing
     // more; preparing it reports why.
     let parsed = match polylogue_query::parse::with_catalog(text, &bindings.catalog()) {
         Ok(parsed) => parsed,
         Err(_) => {
-            (bindings.kept, bindings.kept_names) = named_saved_result_bindings(
+            (bindings.saved_results, bindings.saved_result_names) = named_saved_result_bindings(
                 authored,
                 spelled_saved_results(text).iter().map(String::as_str),
             )?;
@@ -255,20 +255,23 @@ pub(crate) fn named_definitions(
             })?;
         keep_missing(&mut bindings.saved, saved_nodes);
     }
-    let mut kept: BTreeSet<String> = polylogue_query::plan::referenced_saved_results(&parsed)
-        .into_iter()
-        .collect();
+    let mut saved_results: BTreeSet<String> =
+        polylogue_query::plan::referenced_saved_results(&parsed)
+            .into_iter()
+            .collect();
     for definition in bindings.saved.values().flatten() {
         if let SavedQueryBody::Available { syntax, .. } = &definition.body {
             match polylogue_query::parse::with_catalog(syntax, &bindings.catalog()) {
-                Ok(saved) => kept.extend(polylogue_query::plan::referenced_saved_results(&saved)),
+                Ok(saved) => {
+                    saved_results.extend(polylogue_query::plan::referenced_saved_results(&saved))
+                }
                 // Text whose syntax needs a saved result's columns names them.
-                Err(_) => kept.extend(spelled_saved_results(syntax)),
+                Err(_) => saved_results.extend(spelled_saved_results(syntax)),
             }
         }
     }
-    (bindings.kept, bindings.kept_names) =
-        named_saved_result_bindings(authored, kept.iter().map(String::as_str))?;
+    (bindings.saved_results, bindings.saved_result_names) =
+        named_saved_result_bindings(authored, saved_results.iter().map(String::as_str))?;
     Ok(bindings)
 }
 
@@ -291,7 +294,7 @@ fn named_saved_result_bindings<'a>(
 )> {
     use rusqlite::OptionalExtension;
     let ids = ids.into_iter().collect::<BTreeSet<_>>();
-    let mut kept = saved_results_named(conn, ids.iter().copied())?;
+    let mut saved_results = saved_results_named(conn, ids.iter().copied())?;
     let mut names = BTreeMap::new();
     let mut lookup = conn.prepare_cached(
         "SELECT id FROM authored.saved_result WHERE name=?1 ORDER BY ran_at DESC,id DESC LIMIT 1",
@@ -299,7 +302,7 @@ fn named_saved_result_bindings<'a>(
     for name in ids {
         // Client request IDs are opaque. An exact existing ID always remains
         // addressable, even when it could also be a saved name.
-        if kept.contains_key(name) {
+        if saved_results.contains_key(name) {
             continue;
         }
         let id = lookup
@@ -311,17 +314,17 @@ fn named_saved_result_bindings<'a>(
             })?;
         names.insert(name.to_owned(), id);
     }
-    kept.extend(saved_results_named(
+    saved_results.extend(saved_results_named(
         conn,
         names.values().map(String::as_str),
     )?);
     for (name, id) in &names {
-        let value = kept
+        let value = saved_results
             .get(id)
             .ok_or_else(|| StoreError::NotFound(format!("result:{id}")))?;
-        kept.insert(name.clone(), value.clone());
+        saved_results.insert(name.clone(), value.clone());
     }
-    Ok((kept, names))
+    Ok((saved_results, names))
 }
 
 fn saved_queries_from(
@@ -333,7 +336,7 @@ fn saved_queries_from(
     let mut saved = BTreeMap::<String, Vec<SavedQuery>>::new();
     for (name, definitions) in definitions {
         for definition in definitions {
-            let hash = QuestionId(definition.value.hash.0);
+            let hash = QueryId(definition.value.hash.0);
             let denominator = definition
                 .value
                 .denominator
@@ -400,7 +403,7 @@ fn stored_bindings(
     original: &Connection,
     authored: &Connection,
     provisional: Option<&ProvisionalQueries>,
-    hash: QuestionId,
+    hash: QueryId,
 ) -> Result<Option<BTreeMap<String, Vec<SavedQuery>>>, SelectionError> {
     let object = crate::query_objects::query_object_on(original, &hash.to_string())?
         .or_else(|| provisional.and_then(|prepared| prepared.object(hash).cloned()));

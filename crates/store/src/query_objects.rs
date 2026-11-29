@@ -5,15 +5,15 @@ use crate::{Reader, Result, StoreError};
 use polylogue_model::query_objects::{
     ExecutionBinding, QueryEdge, QueryObject, QueryRun, QueryRunOutcome, RunBinding,
 };
-use query_language::identity::{QuestionId, question_id_from_normal_form};
+use query_language::identity::{QueryId, query_id_from_normal_form};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 
 fn query_id(
     normal_form: &serde_json::Value,
     parameters: &BTreeMap<String, String>,
-) -> Result<QuestionId> {
-    question_id_from_normal_form(normal_form, parameters)
+) -> Result<QueryId> {
+    query_id_from_normal_form(normal_form, parameters)
         .map_err(|error| crate::StoreError::internal(error.to_string()))
 }
 
@@ -100,9 +100,9 @@ pub(crate) fn validate_result_bindings(conn: &Connection, object: &QueryObject) 
             _ => None,
         })
         .collect();
-    let kept = crate::selection::saved_results_named(conn, ids)?;
+    let saved_results = crate::selection::saved_results_named(conn, ids)?;
     let bindings = polylogue_query::Bindings {
-        kept,
+        saved_results,
         ..Default::default()
     };
     let catalog = bindings.catalog();
@@ -147,7 +147,7 @@ pub(crate) fn validate_run(run: &QueryRun) -> Result<()> {
     }
 }
 fn validate_execution(run: &QueryRun, execution: &ExecutionBinding) -> Result<()> {
-    if Some(execution.replay.context.question) != run.query_id {
+    if Some(execution.replay.context.query) != run.query_id {
         return Err(crate::StoreError::internal(
             "a query run's replay context names another question",
         ));

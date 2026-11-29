@@ -294,7 +294,7 @@ impl TestDaemon {
     pub(crate) fn set(&self, key: &str, value: &str) {
         crate::test_answers::ok(
             Call::new("set", serde_json::json!({ "key": key, "value": value }))
-                .as_operator()
+                .by_operator()
                 .answer(&self.daemon),
         );
     }
@@ -384,7 +384,7 @@ impl Call {
     }
     /// Sent by the operator: the author the daemon computes for a command
     /// line with a controlling terminal and no harness identity.
-    pub(crate) fn as_operator(self) -> Self {
+    pub(crate) fn by_operator(self) -> Self {
         self.authorship(operator())
     }
     /// The moment the request is accepted, in place of the daemon's clock.

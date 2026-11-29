@@ -277,10 +277,10 @@ pub(crate) fn settle(conn: &Connection, settled: &[String], waiting: &[String]) 
 
 /// Whether a session waits for a chain still being parsed.
 pub(crate) fn any_waiting(conn: &Connection) -> Result<bool> {
-    Ok(conn.exists(
+    conn.exists(
         "SELECT EXISTS(SELECT 1 FROM summary_pending WHERE waiting_since IS NOT NULL)",
         [],
-    )?)
+    )
 }
 
 /// Marks row summaries stale without advancing any fold's restart key.
@@ -448,26 +448,21 @@ impl<'a> Pass<'a> {
         asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
         waiting: bool,
     ) -> Result<u64> {
-        let mut below = (i64::MAX, i64::MAX);
         let mut done = 0;
-        let mut whole = FromStartCount::default();
-        let settled_before = if waiting {
-            i64::MAX
-        } else {
-            polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms()
-                - SETTLE_AFTER.as_millis() as i64
+        let mut progress = Progress {
+            below: (i64::MAX, i64::MAX),
+            settled_before: if waiting {
+                i64::MAX
+            } else {
+                polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms()
+                    - SETTLE_AFTER.as_millis() as i64
+            },
+            whole: FromStartCount::default(),
         };
-        while let Some(n) = self.round(
-            read,
-            write,
-            &mut below,
-            settled_before,
-            stopping,
-            asked,
-            &mut whole,
-        )? {
+        while let Some(n) = self.round(read, write, &mut progress, stopping, asked)? {
             done += n;
         }
+        let whole = progress.whole;
         if whole.sessions > 0 {
             crate::log!(
                 info,
@@ -531,17 +526,15 @@ impl<'a> Pass<'a> {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Computes the next due sessions below `below` through both waves;
+    /// Computes the next due sessions below `progress.below` through both waves;
     /// `None` when none are left.
     fn round(
         &self,
         read: &Connection,
         write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
-        below: &mut (i64, i64),
-        settled_before: i64,
+        progress: &mut Progress,
         stopping: &dyn Fn() -> bool,
         asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
-        whole: &mut FromStartCount,
     ) -> Result<Option<u64>> {
         // Newest activity first, so the sessions a person is working in now
         // are summarized before old ones a catch-up reached.
@@ -553,16 +546,21 @@ impl<'a> Pass<'a> {
                  ORDER BY at DESC, session_pk DESC LIMIT ?3",
             )?
             .query_map(
-                params![below.0, below.1, SESSIONS_PER_ROUND as i64, settled_before],
+                params![
+                    progress.below.0,
+                    progress.below.1,
+                    SESSIONS_PER_ROUND as i64,
+                    progress.settled_before
+                ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?
             .collect::<rusqlite::Result<_>>()?;
         let Some(&(last, at)) = page.last() else {
             return Ok(None);
         };
-        *below = (at, last);
+        progress.below = (at, last);
         let pending = page.into_iter().map(|(pk, _)| pk).collect();
-        self.compute(read, write, pending, stopping, asked, whole)
+        self.compute(read, write, pending, stopping, asked, &mut progress.whole)
             .map(Some)
     }
 
@@ -855,7 +853,16 @@ struct FromStartCount {
     rows: u64,
 }
 
-/// Why a session is pending (`summary_due`).
+/// Where one run over the pending sessions stands: the newest (activity, session)
+/// it has not reached yet, the waiting time before which a session waiting
+/// for its chain is taken anyway, and what it folded from the first row.
+struct Progress {
+    below: (i64, i64),
+    settled_before: i64,
+    whole: FromStartCount,
+}
+
+/// Why a session is pending (`summary_pending`).
 struct SummaryPending {
     from: Key,
     lineage: bool,

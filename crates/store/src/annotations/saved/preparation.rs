@@ -8,7 +8,7 @@ use crate::{
 };
 use polylogue_model::{query_objects::QueryObject, user::UserRequest};
 use polylogue_query::QueryError;
-use query_language::identity::QuestionId;
+use query_language::identity::QueryId;
 
 pub(crate) struct SavedPreparation<'a> {
     original: &'a Connection,
@@ -60,7 +60,7 @@ impl<'a> SavedPreparation<'a> {
         self.admit_plan(&plan)?;
         Ok(plan)
     }
-    fn object(&self, hash: QuestionId) -> Result<QueryObject> {
+    fn object(&self, hash: QueryId) -> Result<QueryObject> {
         if let Some(found) =
             crate::query_objects::query_object_on(self.original, &hash.to_string())?
         {
@@ -90,14 +90,14 @@ impl<'a> SavedPreparation<'a> {
         }
         Ok(())
     }
-    fn saved_plan(&mut self, hash: QuestionId) -> Result<Plan> {
+    fn saved_plan(&mut self, hash: QueryId) -> Result<Plan> {
         self.context()?;
         let object = self.object(hash)?;
         let plan = polylogue_query::plan::rerun(&object)?;
         self.admit_plan(&plan)?;
         Ok(plan)
     }
-    fn denominator(&mut self, reference: Option<&str>) -> Result<Option<QuestionId>> {
+    fn denominator(&mut self, reference: Option<&str>) -> Result<Option<QueryId>> {
         reference
             .map(|reference| {
                 let hash = polylogue_query::plan::query_id_from_reference(reference)?;
@@ -106,7 +106,7 @@ impl<'a> SavedPreparation<'a> {
             })
             .transpose()
     }
-    fn figure_denominator(plan: &Plan, denominator: Option<QuestionId>) -> Result<()> {
+    fn figure_denominator(plan: &Plan, denominator: Option<QueryId>) -> Result<()> {
         if plan.requires_denominator() && denominator.is_none() {
             return Err(QueryError::Invalid {
                 message: "a saved measure or aggregate figure requires a denominator query".into(),
@@ -131,7 +131,7 @@ impl<'a> SavedPreparation<'a> {
                 })
             }
             SavedInput::Stored { value, changed } => {
-                let expected = QuestionId(value.hash.0);
+                let expected = QueryId(value.hash.0);
                 let plan = if changed {
                     self.prepare(&value.text)?
                 } else {

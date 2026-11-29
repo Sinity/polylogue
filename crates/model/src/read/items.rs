@@ -191,7 +191,7 @@ pub struct SavedQueryHeader {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedQueryItem {
     Revision(crate::saved_queries::SavedRevision),
-    Kept(crate::saved_queries::SavedResultSummary),
+    SavedResult(crate::saved_queries::SavedResultSummary),
     Watch {
         reference: Option<String>,
     },

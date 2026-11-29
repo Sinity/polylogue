@@ -142,7 +142,7 @@ fn object_validation_refuses_forged_or_missing_dependencies() {
     let catalog = crate::catalog::catalog(&[]);
     changed.normal_form = identity::normal_form(&changed.query, &catalog).unwrap();
     changed.id =
-        identity::question_id_from_normal_form(&changed.normal_form, &changed.parameters).unwrap();
+        identity::query_id_from_normal_form(&changed.normal_form, &changed.parameters).unwrap();
     assert_eq!(
         validate_object(&changed).unwrap_err().kind(),
         polylogue_model::Code::UnknownField
@@ -211,7 +211,7 @@ fn saved_outputs_expose_only_defined_columns() {
 #[test]
 fn kept_replay_keeps_its_typed_columns() {
     let mut bindings = Bindings::default();
-    bindings.kept.insert(
+    bindings.saved_results.insert(
         "kept-one".into(),
         crate::SavedResultSource {
             output_metadata: Default::default(),
@@ -244,10 +244,10 @@ fn kept_replay_keeps_its_typed_columns() {
     // The saved object stores the schema the rows were read with; a kept
     // result without a declaration reads with its physical column types, so
     // replay restores that schema as the declaration.
-    let mut expected = bindings.kept.clone();
-    let kept = expected.get_mut("kept-one").unwrap();
-    kept.output_metadata.rows = Some(kept.output_schema(ResultPart::Rows));
-    assert_eq!(restored.bindings().kept, expected);
+    let mut expected = bindings.saved_results.clone();
+    let saved_result = expected.get_mut("kept-one").unwrap();
+    saved_result.output_metadata.rows = Some(saved_result.output_schema(ResultPart::Rows));
+    assert_eq!(restored.bindings().saved_results, expected);
     assert_eq!(restored.query_id(), plan.query_id());
 }
 
@@ -508,7 +508,7 @@ fn an_original_authored_binding_keeps_identity_across_catalog_changes() {
 }
 
 #[test]
-fn human_reference_spellings_bind_the_existing_stored_question_identity() {
+fn human_reference_spellings_bind_the_existing_stored_query_identity() {
     let catalog = crate::catalog::catalog(&[]);
     for (surface, stored) in [
         (
@@ -548,7 +548,7 @@ fn human_reference_spellings_bind_the_existing_stored_question_identity() {
         // Explicit canonical input bypasses the surface normalization being tested.
         let old = query_language::parse::parse(stored, &catalog).unwrap();
         let expected =
-            query_language::identity::question_id(&old, &catalog, &BTreeMap::new()).unwrap();
+            query_language::identity::query_id(&old, &catalog, &BTreeMap::new()).unwrap();
         assert_eq!(plan.query_id(), expected, "{surface}");
         let object = plan.query_object().unwrap();
         let restored = rerun(&object).unwrap();

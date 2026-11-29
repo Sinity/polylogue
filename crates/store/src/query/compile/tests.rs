@@ -28,7 +28,7 @@ fn saved_bindings(
                 text: (*text).into(),
                 revision: format!("{name}-revision"),
                 root: format!("{name}-first"),
-                hash: query_language::identity::QuestionId([0; 32]),
+                hash: query_language::identity::QueryId([0; 32]),
                 denominator: None,
                 conflicts: vec![],
                 body: polylogue_query::SavedQueryBody::Available {
@@ -430,7 +430,7 @@ fn column_references_follow_shown_fields() {
 #[test]
 fn kept_rows_preserve_only_recorded_reference_metadata() {
     let mut options = opts(&[]);
-    options.kept.insert(
+    options.saved_results.insert(
         "docs".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -461,7 +461,7 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
             serde::de::value::Error,
         >::new(fields))
         .unwrap();
-    options.kept.insert(
+    options.saved_results.insert(
         "plain".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -476,7 +476,7 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
         compile("result:plain", &options).unwrap().columns[0].reference,
         None
     );
-    options.kept.insert(
+    options.saved_results.insert(
         "group".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -560,7 +560,7 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
     let mut options = opts(&[]);
     let id = "source:λ | \"reader\".matches";
     let columns = c("sessions").columns;
-    options.kept.insert(
+    options.saved_results.insert(
         id.into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -585,7 +585,7 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
         compile(&format!("{reference} title:other"), &options),
         Err(QueryError::Invalid { .. })
     ));
-    options.kept.insert(
+    options.saved_results.insert(
         "simple".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -624,7 +624,7 @@ fn nested_saved_condition_uses_its_own_source_coordinates() {
 #[test]
 fn saved_kept_source_records_its_resolved_definition() {
     let mut options = opts(&[]);
-    options.kept.insert(
+    options.saved_results.insert(
         "example".into(),
         SavedResultSource {
             output_metadata: Default::default(),

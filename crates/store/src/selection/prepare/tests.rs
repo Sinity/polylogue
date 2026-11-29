@@ -5,7 +5,7 @@ use polylogue_model::{
     annotation::{AnnotationFact, AnnotationKind, values},
 };
 
-fn definition(id: &str, name: &str, text: &str, hash: QuestionId) -> AnnotationFact {
+fn definition(id: &str, name: &str, text: &str, hash: QueryId) -> AnnotationFact {
     AnnotationFact {
         id: id.into(),
         root: id.into(),
@@ -169,7 +169,7 @@ fn accepting_preparation_uses_original_rows() {
         provisional.object(new_plan.query_id()).unwrap().id,
         new_plan.query_id()
     );
-    assert!(provisional.object(QuestionId([0; 32])).is_none());
+    assert!(provisional.object(QueryId([0; 32])).is_none());
     let by_hash = format!("query:{}", new_plan.query_id());
     let from_prepared = prepare_query_plan_on(
         original,

@@ -3,7 +3,7 @@ use crate::{Bindings, QueryError, ast::*};
 use query_language::{
     bind::BoundQuery,
     catalog::{Catalog, OutputSource, SourceOutput},
-    identity::QuestionId,
+    identity::QueryId,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -20,7 +20,7 @@ pub struct ResolvedDefinition {
     pub name: String,
     pub revision: String,
     pub root: String,
-    pub query_id: QuestionId,
+    pub query_id: QueryId,
 }
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -36,7 +36,7 @@ pub struct Plan {
     bindings: Bindings,
     saved_definitions: Vec<polylogue_model::query_objects::SavedQueryDefinition>,
     identity_catalog: Arc<Catalog>,
-    query_id: QuestionId,
+    query_id: QueryId,
 }
 impl Plan {
     /// Clock-free output metadata from this plan's already resolved relation.
@@ -122,7 +122,7 @@ impl Plan {
             catalog: &self.catalog,
             expanding: &[],
             fields: &options.fields,
-            kept: &self.bindings.kept,
+            saved_results: &self.bindings.saved_results,
             typing: Some(&typing),
         };
         crate::bound::QueryBinding::of(
@@ -157,7 +157,7 @@ impl Plan {
     pub fn definitions(&self) -> &[ResolvedDefinition] {
         &self.definitions
     }
-    pub fn query_id(&self) -> QuestionId {
+    pub fn query_id(&self) -> QueryId {
         self.query_id
     }
     /// Figures declare the denominator of the root measurement, independently
@@ -193,7 +193,7 @@ fn prepare_inner(
             &mut |query| {
                 if let Source::Result { reference, .. } = &mut query.source {
                     let name = reference.strip_prefix("result:").unwrap_or(reference);
-                    if let Some(id) = options.kept_names.get(name) {
+                    if let Some(id) = options.saved_result_names.get(name) {
                         *reference = format!("result:{id}");
                     }
                 }
@@ -204,7 +204,7 @@ fn prepare_inner(
         let mut definitions = Vec::new();
         let mut saved_definitions: Vec<polylogue_model::query_objects::SavedQueryDefinition> =
             Vec::new();
-        let mut identities = BTreeMap::<String, QuestionId>::new();
+        let mut identities = BTreeMap::<String, QueryId>::new();
         let mut splices_saved_source = false;
         walk(
             &mut query,
@@ -353,7 +353,7 @@ fn prepare_inner(
             }
         }
         let query_id =
-            query_language::identity::question_id(&identity, &identity_catalog, &BTreeMap::new())
+            query_language::identity::query_id(&identity, &identity_catalog, &BTreeMap::new())
                 .map_err(|e| QueryError::language(e, text))?;
         let (expanded, expanded_text) = if splices_saved_source {
             let (expanded, _) =
@@ -369,8 +369,10 @@ fn prepare_inner(
         let mut bindings = options.clone();
         // Names are presentation bindings, never additional stored results.
         // Every source in this plan now names the resolved immutable ID.
-        let aliases = &bindings.kept_names;
-        bindings.kept.retain(|name, _| !aliases.contains_key(name));
+        let aliases = &bindings.saved_result_names;
+        bindings
+            .saved_results
+            .retain(|name, _| !aliases.contains_key(name));
         Ok(Plan {
             saved_object: None,
             expanded,
