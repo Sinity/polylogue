@@ -860,10 +860,14 @@ fn fill_file(file: Connection, batches: &Receiver<Queued>, stop: &Cancellation) 
     file.execute_batch("BEGIN")?;
     let mut written = 0usize;
     let mut since = Instant::now();
-    while let Ok(batch) = batches.recv() {
+    while let Ok(mut batch) = batches.recv() {
         stop.check()?;
         let _doing = crate::activity::doing("writing search entries");
         let started = Instant::now();
+        // Visit the shard's rowid pages in order within each bounded batch.
+        batch.entries.sort_unstable_by_key(|entry| match entry {
+            Entry::Write { id, .. } | Entry::Remove { id, .. } => *id,
+        });
         for entry in &batch.entries {
             match entry {
                 Entry::Write { id, bits, folded } => {
