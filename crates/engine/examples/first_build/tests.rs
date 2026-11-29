@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn stored_build_rate_counts_its_prepared_input_and_omits_a_resumed_rate() {
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("home");
+    let config = measurement_config(home.clone(), ProcessAllowance::capture(), None);
+    let root = scratch.path().join("archive");
+    let corpus = home.join(".claude/projects/-generated");
+    let other = home.join(".claude/projects/other");
+    fs::create_dir_all(&corpus).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::write(corpus.join("topic.jsonl"), b"{}\n").unwrap();
+    fs::write(other.join("unmeasured.jsonl"), b"{}\n{}\n").unwrap();
+    assert_eq!(
+        prepare_benchmark_input(&config, &root, true).unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        prepare_benchmark_input(&config, &root, false).unwrap(),
+        None
+    );
+}
+
+#[test]
 fn a_first_build_sizes_its_budget_within_the_process_allowance() {
     let root = tempfile::tempdir().unwrap();
     for (cores, memory, requested, workers, budget) in [
