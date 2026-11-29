@@ -1521,3 +1521,57 @@ fn a_file_marked_as_a_database_that_is_not_sqlite_is_copied_as_it_is() {
         fs::read(root.join("home/.claude/projects/-w/s1.jsonl")).unwrap()
     );
 }
+
+#[test]
+fn the_tail_counts_against_its_band_and_a_session_over_its_share_is_reported() {
+    let mut rows: Vec<Row> = (0..200)
+        .map(|i| Row {
+            messages: Some(50),
+            ..row(
+                &format!("home/.claude/projects/-w/s{i}.jsonl"),
+                "claude-code",
+                "2026H1",
+                1_000_000,
+            )
+        })
+        .collect();
+    rows.push(Row {
+        messages: Some(40_000),
+        ..row(
+            "home/.codex/sessions/long.jsonl",
+            "codex",
+            "2026H1",
+            100_000_000,
+        )
+    });
+    rows.push(Row {
+        messages: Some(20_000),
+        ..row(
+            "home/.claude/projects/-w/long.jsonl",
+            "claude-code",
+            "2026H1",
+            30_000_000,
+        )
+    });
+    let drawn = sample::draw(&rows, 800_000_000, 1, &BTreeSet::new());
+    let part = |key: &str| drawn.chosen.iter().find(|(_, k)| k == key).map(|(p, _)| *p);
+    assert_eq!(part("home/.codex/sessions/long.jsonl"), Some(Part::Tail));
+    // At 250 MB the 30 MB Claude Code session fits an eighth of the size
+    // but is over its band's share (250 × 30 / 330 ≈ 23 MB): it is taken
+    // alone and reported. The 100 MB Codex session does not fit at all.
+    assert!(drawn.over_share.is_empty(), "{:?}", drawn.over_share);
+    let small = sample::draw(&rows, 250_000_000, 1, &BTreeSet::new());
+    assert!(
+        small.over_share.iter().any(|(stratum, group, ..)| stratum
+            == "claude-code@over-10000@2026"
+            && group == "home/.claude/projects/-w/long"),
+        "{:?}",
+        small.over_share
+    );
+    assert!(
+        small
+            .chosen
+            .iter()
+            .all(|(_, k)| k != "home/.codex/sessions/long.jsonl")
+    );
+}
