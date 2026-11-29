@@ -28,10 +28,10 @@ pub(crate) struct ChangedNames {
     pub documents: BTreeSet<String>,
     /// Calls whose background outcomes changed: (stated session, call ID).
     pub calls: BTreeSet<(String, String)>,
-    /// Text rows a deleted reading row held; those no parse holds any
+    /// Text rows a deleted parse row held; those no parse holds any
     /// more leave before the commit.
     pub released_texts: BTreeSet<i64>,
-    /// Content groups a deleted or replaced reading row named; those nothing
+    /// Content groups a deleted or replaced parse row named; those nothing
     /// names any more leave before the commit, once the session rows name the
     /// parses present.
     pub released_groups: BTreeSet<i64>,
@@ -618,7 +618,7 @@ fn write_sessions(
     Ok(())
 }
 
-/// Resolves the texts a body holds and writes them as the item's reading
+/// Resolves the texts a body holds and writes them as the item's parse
 /// texts, releasing the ones it no longer holds.
 fn write_texts(
     tx: &Connection,
@@ -674,25 +674,98 @@ fn insert_rows(tx: &Connection, head: &str, width: usize, rows: &[Vec<Value>]) -
     Ok(())
 }
 
-/// Whether a step's messages are all new to its chain: the chain holds no
-/// message parse yet (every chain of an empty index, every new file) and
-/// no message ID repeats within the step. Nothing stored is then compared,
-/// merged or cleaned up, and the rows go in with multi-row inserts
-/// ([`write_new_messages`]).
-fn messages_are_new(tx: &Connection, chain: &Chain<'_>, step: &ParsePart) -> Result<bool> {
-    let mut ids = std::collections::HashSet::with_capacity(step.output.messages.len());
-    if !step
-        .output
-        .messages
-        .iter()
-        .all(|row| ids.insert(row.message.id.to_string()))
-    {
-        return Ok(false);
+/// A step's messages as the batched path writes them ([`write_new_messages`]):
+/// the one parse kept of each message ID, and for each session the order
+/// time its first new parse continues from.
+struct NewMessages {
+    /// Indexes into the step's messages, in step order.
+    kept: Vec<usize>,
+    running: BTreeMap<String, Option<i64>>,
+}
+
+/// Whether a step's messages go in with the batched path, and which: none
+/// of the step's message IDs is stored in its chain yet, and each session's
+/// new parses come after every parse the chain already holds for it (a
+/// first parse, a later part of a long file, an append). A message ID the
+/// step states more than once is one parse: a chain that restates whole
+/// conversations keeps its last statement, any other its first, as the
+/// per-row path does when it meets the repeat. A repeat of the kept
+/// statement's version selecting other blocks (a bundle's partial views) is
+/// merged by the per-row path, which this declines to. `None` sends the step
+/// to the per-row path.
+fn new_messages(
+    tx: &Connection,
+    chain: &Chain<'_>,
+    step: &ParsePart,
+    places: &[(i64, i64)],
+) -> Result<Option<NewMessages>> {
+    let mut by_id = BTreeMap::<String, Vec<usize>>::new();
+    for (i, row) in step.output.messages.iter().enumerate() {
+        by_id.entry(row.message.id.to_string()).or_default().push(i);
     }
-    Ok(!tx.exists(
-        "SELECT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2)",
-        params![chain.input_pk, chain.chain],
-    )?)
+    let mut kept = Vec::with_capacity(by_id.len());
+    for statements in by_id.values() {
+        let winner = if step.repeats_whole_conversations {
+            *statements.last().expect("a statement")
+        } else {
+            statements[0]
+        };
+        let chosen = &step.prepared.messages[winner];
+        for &other in statements {
+            let other = &step.prepared.messages[other];
+            if other.hash == chosen.hash && other.block_selection != chosen.block_selection {
+                return Ok(None);
+            }
+        }
+        kept.push(winner);
+    }
+    kept.sort_unstable();
+    let ids: Vec<&str> = by_id.keys().map(String::as_str).collect();
+    if tx.exists(
+        "SELECT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2
+             AND message_id IN (SELECT value FROM json_each(?3)))",
+        params![chain.input_pk, chain.chain, serde_json::to_string(&ids)?],
+    )? {
+        return Ok(None);
+    }
+    let mut first = BTreeMap::<String, (i64, i64)>::new();
+    for &i in &kept {
+        let session = step.output.messages[i].message.session.to_string();
+        let place = first.entry(session).or_insert(places[i]);
+        *place = (*place).min(places[i]);
+    }
+    let mut running = BTreeMap::new();
+    for (session, place) in first {
+        let before: Option<(Option<i64>, bool)> = tx
+            .prepare_cached(
+                "SELECT order_time, (SELECT EXISTS(SELECT 1 FROM message_parse
+                     WHERE input_pk=?1 AND chain=?2 AND session_id=?3
+                       AND (position,record_position)>=(?4,?5)))
+                 FROM message_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3
+                   AND (position,record_position)<(?4,?5)
+                 ORDER BY position DESC,record_position DESC LIMIT 1",
+            )?
+            .query_row(
+                params![chain.input_pk, chain.chain, session, place.0, place.1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let later = match before {
+            Some((_, later)) => later,
+            None => tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2
+                     AND session_id=?3 AND (position,record_position)>=(?4,?5))",
+                params![chain.input_pk, chain.chain, session, place.0, place.1],
+            )?,
+        };
+        // A step placing parses before stored ones carries order times
+        // through them: the per-row path does that.
+        if later {
+            return Ok(None);
+        }
+        running.insert(session, before.and_then(|(time, _)| time));
+    }
+    Ok(Some(NewMessages { kept, running }))
 }
 
 /// The place of each message of a step in its chain: its position, then
@@ -718,44 +791,41 @@ fn message_places(step: &ParsePart) -> Result<Vec<(i64, i64)>> {
         .collect()
 }
 
-/// [`write_messages`] for messages all new to their chain
-/// ([`messages_are_new`]): each message's order time is computed here, as
-/// the latest source time of it and the parses before it in its session
-/// (what [`message_order_times`] keeps), and the parses and their texts
-/// are inserted a hundred rows a statement.
+/// [`write_messages`] for a step's new messages ([`new_messages`]): each
+/// kept parse's order time is computed here, as the latest source time of
+/// it and the parses before it in its session (what
+/// [`message_order_times`] keeps), and the parses and their texts are
+/// inserted a hundred rows a statement.
 fn write_new_messages(
     tx: &Connection,
     chain: &Chain<'_>,
     step: &ParsePart,
+    places: &[(i64, i64)],
+    new: NewMessages,
     groups: &mut crate::content::StoredGroupRows<'_>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    let places = message_places(step)?;
-    let mut order_times = vec![None; places.len()];
+    let NewMessages { kept, mut running } = new;
+    let mut message_order_times = vec![None; places.len()];
     let mut by_session = BTreeMap::<String, Vec<usize>>::new();
-    for (i, row) in step.output.messages.iter().enumerate() {
+    for &i in &kept {
         by_session
-            .entry(row.message.session.to_string())
+            .entry(step.output.messages[i].message.session.to_string())
             .or_default()
             .push(i);
     }
-    for indexes in by_session.values_mut() {
+    for (session, indexes) in &mut by_session {
         indexes.sort_by_key(|&i| places[i]);
-        let mut running: Option<i64> = None;
+        let mut time = running.remove(session).flatten();
         for &i in indexes.iter() {
-            running = running.max(step.output.messages[i].message.at.map(Timestamp::unix_ms));
-            order_times[i] = running;
+            time = time.max(step.output.messages[i].message.at.map(Timestamp::unix_ms));
+            message_order_times[i] = time;
         }
     }
     let mut parses = Vec::with_capacity(places.len());
     let mut texts = Vec::new();
-    for (i, (row, prepared)) in step
-        .output
-        .messages
-        .iter()
-        .zip(&step.prepared.messages)
-        .enumerate()
-    {
+    for &i in &kept {
+        let (row, prepared) = (&step.output.messages[i], &step.prepared.messages[i]);
         let id = row.message.id.to_string();
         let session = row.message.session.to_string();
         let content = groups.place(tx, prepared.content)?;
@@ -785,7 +855,7 @@ fn write_new_messages(
             Value::Integer(places[i].0),
             Value::Integer(places[i].1),
             optional(message.at.map(Timestamp::unix_ms)),
-            optional(order_times[i]),
+            optional(message_order_times[i]),
             Value::Text(route.as_str().to_owned()),
             Value::Text(FinishState::of(message, route).as_str().to_owned()),
             Value::Text(
@@ -831,9 +901,12 @@ fn write_messages(
     groups: &mut crate::content::StoredGroupRows<'_>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    if messages_are_new(tx, chain, step)? {
-        return write_new_messages(tx, chain, step, groups, touched);
+    let places = message_places(step)?;
+    if let Some(new) = new_messages(tx, chain, step, &places)? {
+        crate::writer::message_step(true);
+        return write_new_messages(tx, chain, step, &places, new, groups, touched);
     }
+    crate::writer::message_step(false);
     // Messages one record holds share its offset; their order in the record
     // breaks the tie.
     let mut in_record = BTreeMap::<u64, i64>::new();
@@ -1121,7 +1194,7 @@ fn write_documents(
             )?
             .query_row(params![chain.input_pk, chain.chain, id], |r| <(_, _, _)>::try_from(r))
             .optional()?;
-        // A chain that holds the document twice keeps the reading the
+        // A chain that holds the document twice keeps the parse the
         // document choice prefers between them.
         if let Some((stored_time, stored_route, stored_hash)) = &stored {
             let stored_route = Route::from_name(stored_route)
@@ -1513,7 +1586,7 @@ pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -
     Ok(())
 }
 
-/// The reading a shown message shows: its main parse's input, chain and
+/// The parse a shown message shows: its main parse's input, chain and
 /// the message's ID there (a copy's message is named otherwise in its
 /// session).
 pub(crate) fn main_parse(conn: &Connection, message_pk: i64) -> Result<Option<(i64, i64, String)>> {

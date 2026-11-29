@@ -55,7 +55,7 @@ impl PreparedRows {
     pub(in crate::writer) fn validate(&self, output: &Output) -> Result<()> {
         self.fragments.validate(output)?;
         if !self.released {
-            return Err(StoreError::Invalid("reading rows were not prepared".into()));
+            return Err(StoreError::Invalid("parse rows were not prepared".into()));
         }
         for (&index, block_selection) in &output.block_selections {
             let row = output

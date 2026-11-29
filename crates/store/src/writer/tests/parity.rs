@@ -898,7 +898,7 @@ fn a_link_stays_while_a_reading_states_it_when_the_session_it_names_leaves() {
     assert_eq!(rows(LINKS), ["claude-code:s0 > claude-code:s1"]);
 }
 
-/// A text leaves the index with the last reading row that holds it, and
+/// A text leaves the index with the last parse row that holds it, and
 /// its search entries with it.
 #[test]
 fn a_text_leaves_with_its_last_row_and_its_search_entries() {

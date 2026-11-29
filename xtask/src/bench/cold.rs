@@ -695,24 +695,28 @@ pub fn dir_size(dir: &Path) -> u64 {
 /// restarting), until it returns or the run stops.
 fn import_all(
     client: Client,
-    exports: Vec<(String, PathBuf)>,
+    exports: Vec<(String, PathBuf, Option<String>)>,
     started: Instant,
     stop: Arc<AtomicBool>,
     log: Arc<Mutex<Vec<Value>>>,
     done: Arc<Mutex<Option<f64>>>,
 ) {
-    for (rel, path) in exports {
+    for (rel, path, origin) in exports {
         let offered = started.elapsed().as_secs_f64();
         // Offered again only when no reply came (the daemon restarting);
         // a reply of any outcome ends the export's turn.
         let mut attempts = Vec::new();
         let reply = loop {
-            let reply = client.request(&[
+            let mut args = vec![
                 OsString::from("import"),
                 path.clone().into_os_string(),
                 "--deadline".into(),
                 "none".into(),
-            ]);
+            ];
+            if let Some(origin) = &origin {
+                args.extend(["--origin".into(), origin.into()]);
+            }
+            let reply = client.request(&args);
             attempts.push(json!({"exit_code": reply.code, "seconds": reply.seconds,
                                  "answered": reply.value.is_some(), "stderr": reply.error}));
             if reply.value.is_some() || stop.load(Ordering::Relaxed) || attempts.len() >= 30 {
@@ -916,7 +920,13 @@ pub fn run(
     let importer = (!exports.is_empty()).then(|| {
         let exports = exports
             .iter()
-            .map(|rel| (rel.clone(), run.dir.join(rel)))
+            .map(|rel| {
+                (
+                    rel.clone(),
+                    run.dir.join(rel),
+                    sample.export_origins.get(rel).cloned(),
+                )
+            })
             .collect();
         let (client, stop, imports, done) = (
             run.client.clone(),

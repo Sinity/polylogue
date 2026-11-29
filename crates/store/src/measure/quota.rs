@@ -682,7 +682,7 @@ pub fn current_cached(
             let (session, tool, last_activity, changed) = session?;
             // Each limit of the tool, declared or read, is settled once a
             // reading of it is at least as new as this session's last
-            // activity, which bounds every reading the session holds.
+            // activity, which bounds every sample the session holds.
             let as_new = |held: &Observation| {
                 held.measured_at
                     .or(held.at)
