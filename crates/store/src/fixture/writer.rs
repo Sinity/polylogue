@@ -354,6 +354,11 @@ impl WriterArchive {
         );
     }
 
+    /// Readers over the archive.
+    pub fn reads(&self) -> crate::Result<ReadPool> {
+        ReadPool::open(&self.archive)
+    }
+
     pub fn rows(&self, sql: &str) -> Vec<Json> {
         let pool = ReadPool::open(&self.archive).unwrap();
         pool.reader().unwrap().query(sql, &[]).unwrap()

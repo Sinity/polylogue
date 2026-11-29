@@ -7,8 +7,7 @@ mod vfs;
 
 #[test]
 fn a_first_read_cannot_see_states_separated_by_two_commits() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let registration = vfs::Registration::install();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -86,6 +85,8 @@ fn a_first_read_cannot_see_states_separated_by_two_commits() {
     assert_eq!((current.index, current.inputs), (2, 2));
     drop(reader);
     drop(pool);
+    // The writer's connections were opened through the test VFS too.
+    drop(fixture);
     drop(registration);
 }
 
@@ -109,8 +110,7 @@ fn started_reads_do_not_hold_the_write_lock() {
 #[test]
 fn an_unused_slot_refuses_after_close_with_or_without_waiting_for_the_lock() {
     for contended in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+        let fixture = crate::fixture::writer::WriterArchive::new();
         let lock = File::open(fixture.archive.paths.inputs_db()).unwrap();
         if contended {
             lock.lock().unwrap();
@@ -134,8 +134,7 @@ fn an_unused_slot_refuses_after_close_with_or_without_waiting_for_the_lock() {
 
 #[test]
 fn an_interrupted_first_read_does_not_wait_for_the_lock() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let lock = File::open(fixture.archive.paths.inputs_db()).unwrap();
     lock.lock().unwrap();
     let pool = fixture.reads().unwrap();
@@ -159,8 +158,7 @@ fn rotate_observed_state(archive: &Archive) {
 
 #[test]
 fn an_unused_slot_on_a_rotated_generation_refuses_while_idle_connections_refresh() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let unused = pool.reader().unwrap();
     rotate_observed_state(&fixture.archive);
@@ -181,8 +179,7 @@ fn an_unused_slot_on_a_rotated_generation_refuses_while_idle_connections_refresh
 
 #[test]
 fn a_started_reader_is_cancelled_when_its_generation_rotates() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let old = reader.read_position().unwrap();
@@ -203,8 +200,7 @@ fn a_started_reader_is_cancelled_when_its_generation_rotates() {
 #[test]
 fn a_first_read_creates_no_file_in_a_read_only_archive_directory() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let paths = &fixture.archive.paths;
     let directories = [
         paths.home().to_path_buf(),
@@ -320,8 +316,7 @@ fn reads_go_on_while_the_writer_works_through_a_backlog() {
 
 #[test]
 fn a_read_attaches_the_three_archive_files_and_reports_the_five_part_position() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let paths = &fixture.archive.paths;
     for (path, number) in [
         (paths.inputs_db(), 3),
