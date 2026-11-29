@@ -110,13 +110,15 @@ elif args[0] == "api" and "/attempts/" in args[1]:
         if polls == 1:
             sys.exit(0)
         if polls == 2:
-            reply.update(display_title=None)
+            reply.update(status="queued", display_title="check", conclusion=None)
         elif polls == 3:
+            reply.update(display_title=None)
+        elif polls == 4:
             reply.update(head_repository=None, status="")
         else:
             reply["conclusion"] = "success"
     if state["case"] == "dispatch-incomplete-timeout":
-        reply.update(display_title="", conclusion="success")
+        reply.update(status="queued", display_title="check", conclusion=None)
     if state["case"] in ("resume-first", "resume-running"):
         reply["conclusion"] = "success"
         if state["case"] == "resume-running" and not state["restart"]:
@@ -138,7 +140,9 @@ elif args[0] == "api" and "/attempts/" in args[1]:
         if state["case"] == "wrong-run-with-missing-title":
             reply["display_title"] = None
     if state["case"] == "wrong-input":
-        reply.update(display_title="Staging " + state["changed"], conclusion="success")
+        reply.update(status="queued", display_title="Staging " + state["changed"], conclusion=None)
+    if state["case"] == "wrong-completed-placeholder":
+        reply.update(display_title="check", conclusion="success")
     query(reply)
 elif args[:2] == ["run", "view"]:
     assert args[args.index("--json") + 1] == "jobs"
@@ -186,6 +190,7 @@ cases = {
     "wrong-run": ([["1", "2"]], [], 0),
     "wrong-run-with-missing-title": ([["1", "2"]], [], 0),
     "wrong-input": ([["1", "2"]], [], 0),
+    "wrong-completed-placeholder": ([["1", "2"]], [], 0),
     "dry-run": ([], [], 0),
     "resume-first": ([["1", "2"]], ["1", "2"], 0),
     "resume-running": ([["1", "2"]], ["1", "2"], 0),
@@ -297,7 +302,7 @@ def exercise(script, case, parent):
     expected_refs = {foreign_branch: base}
     retained = {
         "dispatch-incomplete-timeout", "wrong-run", "wrong-run-with-missing-title",
-        "wrong-input", "rerun-missing",
+        "wrong-input", "wrong-completed-placeholder", "rerun-missing",
     }
     if (case in retained or previous is not None and len(stages) == 2) and actual["branches"]:
         expected_refs["refs/heads/" + actual["branches"][0]] = (
@@ -307,10 +312,10 @@ def exercise(script, case, parent):
     passed = (result.returncode == int(red) and actual["stages"] == stages and actual["merged"] == merged
               and actual["reruns"] == reruns and refs == expected_refs)
     if case == "dispatch-incomplete":
-        passed &= actual["attempt_polls"] == 4
+        passed &= actual["attempt_polls"] == 5
     if case == "dispatch-incomplete-timeout":
         passed &= actual["attempt_polls"] == 20
-    if case in ("wrong-run", "wrong-run-with-missing-title", "wrong-input"):
+    if case in ("wrong-run", "wrong-run-with-missing-title", "wrong-input", "wrong-completed-placeholder"):
         passed &= actual["attempt_polls"] == 1
     if case == "split-current":
         passed &= actual["lookups"] == len(stages)

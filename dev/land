@@ -347,19 +347,22 @@ dispatch_commit() {
         -p "$(git rev-parse "$proposal^")" -m "$(git show -s --format=%B "$proposal")" -m "Dispatch: $nonce"
 }
 
-# GitHub may return a dispatch before it has filled the run's identity.
-# A published field with a different value already identifies another run.
+# A new run may have an incomplete identity. While it is queued, GitHub
+# can report the check workflow's name in place of its dispatch title.
+# A conflicting value in any other identity field still identifies another run.
 run_identity_filter() {
     printf '[
         [.path, ".github/workflows/%s"],
         [.event, "workflow_dispatch"],
         [(.head_repository.full_name // "" | ascii_downcase), "%s/%s"],
-        [.head_branch, "%s"], [.head_sha, "%s"], [.display_title, "Staging %s"]
+        [.head_branch, "%s"], [.head_sha, "%s"],
+        [(if .status == "queued" and .display_title == "%s" then null
+          else .display_title end), "Staging %s"]
     ] |
     if any(.[]; .[0] != null and .[0] != "" and .[0] != .[1]) then "wrong run"
     elif all(.[]; .[0] == .[1]) then "match"
     else "missing" end' \
-        "$workflow" "${owner,,}" "${name,,}" "$1" "$2" "$2"
+        "$workflow" "${owner,,}" "${name,,}" "$1" "$2" "${workflow%.yml}" "$2"
 }
 
 listed_run() {
