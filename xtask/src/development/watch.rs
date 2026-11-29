@@ -60,6 +60,10 @@ pub(super) struct SourceWatch {
 
 impl SourceWatch {
     pub(super) fn new(checkout: &Path, scratch: &Path) -> Result<Self, String> {
+        // Exclusions are compared as resolved paths, so the checkout is
+        // resolved too: a temporary directory can be reached through a link
+        // such as `/proc/PID/fd/N`.
+        let checkout = &fs::canonicalize(checkout).map_err(|e| e.to_string())?;
         let mut excluded = vec![fs::canonicalize(scratch).map_err(|e| e.to_string())?];
         for name in [
             "CARGO_TARGET_DIR",
