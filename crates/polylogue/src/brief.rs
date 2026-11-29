@@ -158,6 +158,15 @@ pub struct BriefReply {
     /// delivery was queued
     pub delivery: Option<String>,
     pub prepared: Prepared,
+    /// Archive position and reading coverage for a session-start brief.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<ArchiveCoverage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ArchiveCoverage {
+    pub position: polylogue_model::ChangePosition,
+    pub freshness: polylogue_model::freshness::ReadFreshness,
 }
 
 /// Prepared context, not yet delivered.
@@ -267,6 +276,7 @@ impl LastBrief {
 pub struct BriefContext<'a, 'reader> {
     pub reader: &'a Reader<'reader>,
     pub pending_deliveries: &'a [polylogue_model::user::UserRequest],
+    pub coverage: Option<&'a ArchiveCoverage>,
     pub delivery_id: &'a str,
     pub context: &'a std::sync::Arc<polylogue_reading::operation::Context>,
     pub ranking_identity: Option<&'a str>,
@@ -1201,29 +1211,56 @@ fn session_start(
     };
     let mut deadline = Deadline::default();
     let found = scope.read(Some(std::time::Instant::now()), |index| {
-        Here::of(
-            index,
-            &dirs,
-            me.as_deref(),
-            now.unix_ms(),
-            previous.map(|p| p.at),
-        )
+        let position = index.position();
+        if let Some(coverage) = brief.coverage
+            && position.is_none_or(|scope| {
+                scope.index_instance != coverage.position.index_instance
+                    || scope.index > coverage.position.index
+            })
+        {
+            return None;
+        }
+        Some((
+            Here::of(
+                index,
+                &dirs,
+                me.as_deref(),
+                now.unix_ms(),
+                previous.map(|p| p.at),
+            ),
+            position.map(|position| position.index),
+        ))
     });
+    let scope_ahead = matches!(&found, Some(None));
+    let found = found.flatten();
     let mut targets: Vec<Reference> = dirs.iter().map(|d| Reference::Cwd(d.clone())).collect();
-    let recorded = found.as_ref().map(|h| h.repos.clone()).unwrap_or_default();
+    let recorded = found
+        .as_ref()
+        .map(|(h, _)| h.repos.clone())
+        .unwrap_or_default();
     targets.extend(repo_names(&dirs, recorded).into_iter().map(Reference::Repo));
     if let Some(s) = session {
         targets.push(Reference::Session(s.clone()));
     }
     let scope_loaded = found.is_some();
-    let no_sessions = found.as_ref().is_some_and(|h| h.no_sessions);
+    let scope_behind = brief.coverage.is_some_and(|coverage| {
+        found
+            .as_ref()
+            .and_then(|(_, index)| *index)
+            .is_some_and(|index| index < coverage.position.index)
+    });
+    let no_sessions = !scope_behind && found.as_ref().is_some_and(|(h, _)| h.no_sessions);
     let (recent, live, beads) = match found {
-        Some(h) => (h.recent, Some(h.live), Some(h.beads)),
+        Some((h, _)) => (h.recent, Some(h.live), Some(h.beads)),
         None => {
             deadline.failed.push(LeftOut {
                 item: "live sessions, open Beads, recent sessions".into(),
-                reason: "not available (scope index has not loaded); check `polylogue status`"
-                    .into(),
+                reason: if scope_ahead {
+                    "the scope index is newer than this brief's read. Check `polylogue status`."
+                } else {
+                    "not available (scope index has not loaded); check `polylogue status`"
+                }
+                .into(),
             });
             (Vec::new(), None, None)
         }
@@ -1255,6 +1292,21 @@ fn session_start(
     let mut header = format!(
         "[polylogue brief delivery:{delivery_id}: refs in entry map]\nPolylogue brief for {here} (delivery {delivery_id})\n"
     );
+    let gap = brief
+        .coverage
+        .filter(|coverage| {
+            !coverage.freshness.up_to_date() || !coverage.freshness.local.failed_parses.is_empty()
+        })
+        .and_then(|coverage| coverage.freshness.status_notes().into_iter().next());
+    if let Some(reason) = gap {
+        let _ = writeln!(
+            header,
+            "Archive coverage is partial or unmeasured ({reason}). Check `polylogue status`."
+        );
+    }
+    if scope_behind {
+        header.push_str("The directory list may omit sessions committed since it was refreshed.\n");
+    }
     if let Some(p) = &previous {
         let _ = writeln!(
             header,

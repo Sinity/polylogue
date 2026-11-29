@@ -38,6 +38,7 @@ fn resume_in_hands_off() {
         crate::brief::BriefContext {
             reader: &reader,
             pending_deliveries: &[],
+            coverage: None,
             delivery_id: "resume-dry-1",
             context: &context,
             ranking_identity: None,

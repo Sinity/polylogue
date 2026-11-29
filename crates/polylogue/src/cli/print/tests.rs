@@ -40,6 +40,7 @@ fn session() -> SessionId {
 fn terminal_printers_escape_archived_text() {
     let context_answer = crate::brief::BriefReply {
         delivery: None,
+        coverage: None,
         prepared: crate::brief::Prepared {
             event: polylogue_model::DeliveryEvent::SessionBrief,
             text: HOSTILE.into(),

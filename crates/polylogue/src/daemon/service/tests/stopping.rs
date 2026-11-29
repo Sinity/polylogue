@@ -216,6 +216,9 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
 
 #[test]
 fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
+    use polylogue_model::read::{
+        Card, Format, ItemKind, ReadBudget, ReadDelivery, ReadOptions, View,
+    };
     use serde_json::json;
     use std::fs::{File, FileTimes};
     use std::time::UNIX_EPOCH;
@@ -225,7 +228,8 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
     let project = home.join(".claude/projects/-p");
     let chats = home.join(".gemini/tmp/project/chats");
     let rollouts = home.join(".codex/archived_sessions");
-    for parent in [&project, &chats, &rollouts] {
+    let cwd = home.join("project");
+    for parent in [&project, &chats, &rollouts, &cwd] {
         std::fs::create_dir_all(parent).unwrap();
     }
     let write_at = |path: &std::path::Path, bytes: &[u8], seconds| {
@@ -235,15 +239,21 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
             .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
             .unwrap();
     };
+    let claude = |name: &str, session: &str, modified, text: &str| {
+        let mut record: serde_json::Value =
+            serde_json::from_str(&polylogue_testkit::claude_user(name, session, text)).unwrap();
+        record["cwd"] = json!(cwd);
+        write_at(
+            &project.join(format!("{name}.jsonl")),
+            format!("{record}\n").as_bytes(),
+            modified,
+        );
+    };
     for (name, modified, text) in [
         ("claude-new", 4, "recent needle".to_owned()),
         ("claude-old", 3, "older text ".repeat(512)),
     ] {
-        write_at(
-            &project.join(format!("{name}.jsonl")),
-            polylogue_testkit::claude_user(name, name, &text).as_bytes(),
-            modified,
-        );
+        claude(name, name, modified, &text);
     }
     for (name, modified) in [("gemini-new", 2), ("gemini-old", 1)] {
         let file = format!(
@@ -262,8 +272,11 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
         let message = json!({"type":"response_item","payload":{
             "type":"message","role":"user","content":[{"type":"input_text","text":"rollout text"}]
         }});
-        let bytes =
-            format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{name}\"}}}}\n{message}\n");
+        let mut metadata = json!({"type":"session_meta","payload":{"id":name,"cwd":cwd}});
+        if name == "codex-new" {
+            metadata["payload"]["forked_from_id"] = json!("codex-old");
+        }
+        let bytes = format!("{metadata}\n{message}\n");
         let packed = zstd::stream::encode_all(bytes.as_bytes(), 1).unwrap();
         write_at(
             &rollouts.join(format!("rollout-{name}.jsonl.zst")),
@@ -275,7 +288,6 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
     let root = dir.path().join("archive");
     let mut engine = crate::test_daemon::engine_config(home);
     engine.workers = 1;
-    engine.live_every = Duration::from_secs(3600);
     fault::clear();
     fault::arm("parse", "claude-old.jsonl", Action::Hold, 0, 1);
     let mut runtime = crate::daemon::service::start(
@@ -300,13 +312,55 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
         let id = SessionId::parse(id).unwrap();
         assert_eq!(reader.messages(&id, false).unwrap().len(), shown, "{id}");
     }
+    let codex_new = SessionId::parse("codex:codex-new").unwrap();
+    assert!(
+        reader
+            .lineage_root(&codex_new)
+            .unwrap()
+            .unwrap()
+            .root_pending
+    );
+    let position = reader.change_position().unwrap();
     drop(reader);
+    let tree = crate::test_answers::read(
+        crate::test_daemon::read_call(polylogue_reading::ReadRequest {
+            start: Default::default(),
+            references: None,
+            target: format!("session:{codex_new}"),
+            options: ReadOptions {
+                view: View::Tree,
+                ..ReadOptions::default()
+            },
+            delivery: ReadDelivery::Page,
+            format: Format::Json,
+            budget: ReadBudget::Tokens(60),
+            alternates: Vec::new(),
+            cursor: None,
+        })
+        .answer(&runtime.daemon),
+    );
+    assert_eq!(
+        tree.snapshot.read_position.index_instance,
+        position.index_instance
+    );
+    assert!(!tree.snapshot.freshness.up_to_date());
+    assert!(tree.document.items.iter().any(|item| matches!(
+        &item.kind, ItemKind::Card { card } if matches!(
+            card.as_ref(),
+            Card::LinkNode { reference, lineage: None, .. } if reference == "session:codex:codex-old"
+        )
+    )));
+    let next_tree_page = tree
+        .document
+        .footer
+        .next
+        .expect("the fork is on the next page");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let reply = crate::test_daemon::call(
             &runtime.daemon,
             "rows",
-            json!({"selection": "sessions where needle"}),
+            json!({"selection": "sessions where needle since:2026-03-01"}),
         );
         if reply.value().is_some_and(|value| {
             value["reply"]["rows"]
@@ -319,6 +373,107 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
         assert!(Instant::now() < deadline, "{reply:?}");
         std::thread::yield_now();
     }
+
+    // Ask through the same step the startup hook sends. The brief covers
+    // the directory's committed rows while the older parser is still held.
+    loop {
+        let reply = crate::test_daemon::call(
+            &runtime.daemon,
+            "rows",
+            json!({"steps": [{"verb": "brief", "cwd": cwd, "source": "startup"}]}),
+        );
+        if let Some(value) = reply.value() {
+            let brief = &value["reply"]["steps"][0]["outcome"]["reply"]["reply"];
+            let refs = &brief["prepared"]["refs"];
+            if refs.as_array().is_some_and(|refs| {
+                refs.contains(&json!("session:claude-code:claude-new"))
+                    && refs.contains(&json!("session:codex:codex-new"))
+            }) {
+                let coverage: crate::brief::ArchiveCoverage =
+                    serde_json::from_value(brief["coverage"].clone()).unwrap();
+                assert_eq!(coverage.position.index_instance, position.index_instance);
+                assert!(coverage.position.index >= position.index);
+                assert!(!coverage.freshness.up_to_date(), "{brief}");
+                assert!(
+                    brief["prepared"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Archive coverage is partial or unmeasured"),
+                    "{brief}"
+                );
+                assert!(
+                    !refs
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("session:claude-code:claude-old"))
+                );
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "{reply:?}");
+        std::thread::yield_now();
+    }
+
+    claude("claude-late", "claude-new", 5, "late recent needle");
+    fault::release();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let claude_new = SessionId::parse("claude-code:claude-new").unwrap();
+    let codex_old = SessionId::parse("codex:codex-old").unwrap();
+    loop {
+        let reader = runtime.daemon.reads.reader().unwrap();
+        assert_eq!(
+            reader.change_position().unwrap().index_instance,
+            position.index_instance
+        );
+        if [
+            "claude-code:claude-old",
+            "gemini-cli:gemini-old",
+            "codex:codex-old",
+        ]
+        .iter()
+        .all(|id| {
+            !reader
+                .messages(&SessionId::parse(id).unwrap(), false)
+                .unwrap()
+                .is_empty()
+        }) && reader
+            .messages(&claude_new, false)
+            .unwrap()
+            .iter()
+            .any(|message| message.text() == "late recent needle")
+        {
+            assert_eq!(reader.messages(&claude_new, false).unwrap().len(), 2);
+            let lineage = reader.lineage_root(&codex_new).unwrap().unwrap();
+            assert_eq!(lineage.root.as_ref(), Some(&codex_old));
+            assert!(!lineage.root_pending);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "known older or newly arriving files did not become readable"
+        );
+        std::thread::yield_now();
+    }
+    // Filling the already recorded parent's transcript updates lineage without
+    // moving the fork's position in the tree.
+    let resumed = crate::test_answers::read(
+        crate::test_daemon::Call::from_request(&next_tree_page.request).answer(&runtime.daemon),
+    );
+    assert_eq!(
+        resumed.snapshot.read_position.index_instance,
+        position.index_instance
+    );
+    assert!(resumed.snapshot.read_position.index > tree.snapshot.read_position.index);
+    assert_eq!(resumed.document.footer.position, Some(1));
+    assert!(resumed.document.items.iter().any(|item| matches!(
+        &item.kind, ItemKind::Card { card } if matches!(
+            card.as_ref(),
+            Card::LinkNode { reference, lineage: Some(lineage), .. }
+                if reference == "session:codex:codex-new"
+                    && lineage.root.as_ref() == Some(&codex_old)
+                    && !lineage.root_pending
+        )
+    )));
     runtime.shutdown().unwrap();
     fault::clear();
 }
