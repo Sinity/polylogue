@@ -271,6 +271,7 @@ pub(crate) fn deliver_export(
         parse.prepare();
         pending.steps.push(parse);
         if done || pending.bytes >= plan.chunk {
+            polylogue_store::fault::check("export.delivery", &plan.input.id)?;
             send_export_batch(plan, std::mem::take(&mut pending), writer)?;
         }
         Ok(cursor)

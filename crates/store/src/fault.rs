@@ -11,6 +11,7 @@ const DECLARED_POINTS: &[&str] = &[
     "capture.between_put_and_commit",
     "database.after_gone",
     "database.after_row",
+    "export.delivery",
     "import.after_authored_restore",
     "import.before_authored_restore",
     "import.rows",

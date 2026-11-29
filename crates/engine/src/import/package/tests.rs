@@ -167,6 +167,62 @@ fn nested_tar_and_compressed_tar_keep_originals_and_decoded_members() {
     );
 }
 
+/// A ZIP's members are staged conversations first, the newest first by the
+/// times the container states, and attachments after, whatever their order
+/// in the container; each records where it sits in the container.
+#[test]
+fn zip_members_are_staged_newest_first_with_attachments_last() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("export.zip");
+    let at = |year| {
+        zip::write::SimpleFileOptions::default()
+            .last_modified_time(zip::DateTime::from_date_and_time(year, 1, 1, 0, 0, 0).unwrap())
+    };
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&source).unwrap());
+    for (name, year, body) in [
+        ("file-abc123.png", 2026, b"image bytes".as_slice()),
+        ("old/conversations.json", 2020, CHAT.as_bytes()),
+        ("new/conversations.json", 2025, CHAT.as_bytes()),
+    ] {
+        zip.start_file(name, at(year)).unwrap();
+        zip.write_all(body).unwrap();
+    }
+    zip.finish().unwrap();
+    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let order: Vec<_> = members
+        .iter()
+        .map(|member| {
+            let place = member.in_container.as_ref().unwrap();
+            (
+                String::from_utf8(place.path_bytes.clone()).unwrap(),
+                place.position,
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("new/conversations.json".to_owned(), 2),
+            ("old/conversations.json".to_owned(), 1),
+            ("file-abc123.png".to_owned(), 0),
+        ]
+    );
+    let place = members[0].in_container.as_ref().unwrap();
+    assert_eq!(place.format, "zip");
+    assert_eq!(place.member_count, 3);
+    assert_eq!(
+        place.container,
+        polylogue_model::BlobHash::of(&std::fs::read(&source).unwrap())
+    );
+    assert!(
+        place
+            .checksum
+            .as_deref()
+            .is_some_and(|crc| crc.starts_with("crc32:"))
+    );
+    assert_eq!(place.modified_at, Some(1_735_689_600_000));
+}
+
 /// In a directory import a corrupt file is refused alone; the directory's
 /// other files are staged.
 #[test]
