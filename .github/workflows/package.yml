@@ -50,8 +50,13 @@ jobs:
           [[ "$id" =~ ^[0-9a-f]{40}$ ]]
           symbols="$debug/lib/debug/.build-id/${id:0:2}/${id:2}.debug"
           test "$(build_id "$symbols")" = "$id"
-          readelf --wide --sections "$symbols" | grep -E '\.debug_line[[:space:]]'
-          if readelf --wide --sections "$binary" | grep -E '\.(symtab|debug_[a-z_]+)[[:space:]]'; then
+          debug_sections=$(readelf --wide --sections "$symbols")
+          grep -E '\.debug_line[[:space:]]' <<< "$debug_sections"
+          grep -E '\.symtab[[:space:]]' <<< "$debug_sections"
+          # Rust may retain its allocated debugger auto-load record after stripping.
+          if readelf --wide --sections "$binary" |
+            grep -E '\.(symtab|z?debug_[[:alnum:]_]+)[[:space:]]' |
+            grep -vE '\.debug_gdb_scripts[[:space:]]'; then
             echo "packaged executable still contains static symbols or debug sections" >&2
             exit 1
           fi
