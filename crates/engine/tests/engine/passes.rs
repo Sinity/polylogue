@@ -14,6 +14,7 @@ mod catch_up_order;
 mod compaction;
 mod export_round_trip;
 mod export_turns;
+mod group_recompute;
 mod hook_events;
 mod import_reply;
 mod large_sessions;
