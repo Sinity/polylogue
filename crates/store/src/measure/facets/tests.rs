@@ -1,5 +1,10 @@
 use super::*;
-use crate::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
+use crate::fixture::writer::{WriterArchive, message_in, result_block};
+use polylogue_model::{Block, Role, Session, SessionId, SessionKind, ToolOutcome};
+
+fn session(id: &str, kind: SessionKind) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), kind)
+}
 
 fn all(reader: &Reader<'_>, selection: &str, options: &str) -> Vec<Value> {
     let clock = query_language::time::Clock::new(
@@ -33,55 +38,55 @@ fn find<'a>(rows: &'a [Value], family: &str, value: Option<&str>) -> &'a Value {
 
 #[test]
 fn facets_group_distinct_sessions_and_compute_idf_and_lift_at_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    for (id, subagent) in [
-        ("codex:a", false),
-        ("codex:b", false),
-        ("claude-code:c", false),
-        ("codex:child", true),
+    let mut f = WriterArchive::new();
+    for (id, kind) in [
+        ("codex:a", SessionKind::Main),
+        ("codex:b", SessionKind::Main),
+        ("claude-code:c", SessionKind::Main),
+        ("codex:child", SessionKind::Subagent),
     ] {
-        let pk = f
-            .session(SessionFacts {
-                id,
-                kind: if subagent { "subagent" } else { "main" },
-                ..Default::default()
-            })
-            .unwrap();
+        // Three responses, each reading a file whose result's status cannot
+        // be read.
+        let mut messages = vec![];
         for n in 0..3 {
-            let m = f
-                .message(
-                    pk,
-                    MessageFacts {
-                        id: &format!("{id}-{n}"),
-                        role: "assistant",
-                        written_by: "model",
-                        model: Some("synthetic-model"),
-                        at: Some(0),
-                        ..Default::default()
+            let call = format!("{id}-read{n}");
+            let mut response = message_in(
+                id,
+                &format!("{id}-{n}"),
+                Role::Assistant,
+                0,
+                vec![Block::ToolCall {
+                    written_text: None,
+                    run_by_script: false,
+                    call_id: Some(call.clone()),
+                    tool: Some("Read".into()),
+                    action: polylogue_model::ToolAction::FileRead,
+                    input: serde_json::Value::Null,
+                    command: None,
+                    path: None,
+                }],
+            );
+            response.model = Some("synthetic-model".into());
+            messages.push(response);
+            messages.push(message_in(
+                id,
+                &format!("{id}-{n}-result"),
+                Role::User,
+                0,
+                vec![result_block(
+                    &call,
+                    ToolOutcome::Unknown {
+                        reason: polylogue_model::UnknownReason::StatusFieldUnreadable,
                     },
-                )
-                .unwrap();
-            f.tool_call(
-                pk,
-                m,
-                CallFacts {
-                    tool: "Read",
-                    action: "file_read",
-                    outcome: "unknown",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+                    "contents",
+                )],
+            ));
         }
-        f.note("tag", Some("common"), None, &format!("session:{id}"))
-            .unwrap();
+        f.write_session(session(id, kind), messages);
+        f.note("tag", Some("common"), None, &format!("session:{id}"));
     }
-    f.note("tag", Some("Rare"), None, "session:codex:a")
-        .unwrap();
-    f.note("tag", Some("rare"), None, "session:codex:a")
-        .unwrap();
-    f.derive().unwrap();
+    f.note("tag", Some("Rare"), None, "session:codex:a");
+    f.note("tag", Some("rare"), None, "session:codex:a");
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut rows = all(
@@ -113,14 +118,20 @@ fn facets_group_distinct_sessions_and_compute_idf_and_lift_at_read() {
 
 #[test]
 fn empty_selection_keeps_global_counts_and_unknowns() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let s = f
-        .session(SessionFacts {
-            id: "codex:empty",
-            ..Default::default()
-        })
-        .unwrap();
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session("codex:empty", SessionKind::Main),
+        vec![message_in(
+            "codex:empty",
+            "codex:empty-m",
+            Role::User,
+            0,
+            vec![Block::Text {
+                text: "a prompt".into(),
+            }],
+        )],
+    );
+    let s = f.session_pk("codex:empty");
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let scope = Selection {
@@ -140,37 +151,33 @@ fn empty_selection_keeps_global_counts_and_unknowns() {
 
 #[test]
 fn withdrawn_and_revised_tags_change_counts_without_derivation() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    f.session(SessionFacts {
-        id: "codex:tag",
-        ..Default::default()
+    use polylogue_model::{
+        Reference, RevisionReference,
+        annotation::{AnnotationPatch, Change},
+        user::UserWrite,
+    };
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session("codex:tag", SessionKind::Main),
+        vec![message_in(
+            "codex:tag",
+            "codex:tag-m",
+            Role::User,
+            0,
+            vec![Block::Text {
+                text: "a prompt".into(),
+            }],
+        )],
+    );
+    let note = f.note("tag", Some("old"), None, "session:codex:tag");
+    f.user(UserWrite::ReviseAnnotations {
+        bases: vec![RevisionReference::exact(note.clone(), note.clone())],
+        patch: AnnotationPatch {
+            key: Change::Set("new".into()),
+            ..Default::default()
+        },
     })
     .unwrap();
-    let note = f
-        .note("tag", Some("old"), None, "session:codex:tag")
-        .unwrap();
-    use polylogue_model::{
-        Reference, RevisionReference, Timestamp,
-        annotation::{AnnotationKind, AnnotationLink, LinkRole},
-    };
-    let mut conn = crate::authored_records::test_db::writer(&f.archive.paths);
-    let mut revision = crate::annotations::get(&conn, &note).unwrap().unwrap().fact;
-    revision.id = "revision".into();
-    revision.key = Some("new".into());
-    revision.created_at = Timestamp::from_unix_ms(2);
-    revision.links.push(AnnotationLink {
-        role: LinkRole::Revises,
-        reference: Reference::Annotation(RevisionReference {
-            root: note.clone(),
-            revision: Some(note.clone()),
-        }),
-        seen_hash: None,
-        quote: None,
-    });
-    let tx = conn.transaction().unwrap();
-    crate::annotations::apply(&tx, std::slice::from_ref(&revision), 2).unwrap();
-    tx.commit().unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let rows = all(&reader, "SELECT pk AS _pk FROM session", "tags");
@@ -178,25 +185,14 @@ fn withdrawn_and_revised_tags_change_counts_without_derivation() {
     assert_eq!(find(&rows, "tags", Some("new"))["selected_count"], 1);
     drop(reader);
     drop(pool);
-    let mut withdrawal = revision;
-    withdrawal.id = "withdrawal".into();
-    withdrawal.root = "withdrawal".into();
-    withdrawal.kind = AnnotationKind::Withdrawal;
-    withdrawal.key = None;
-    withdrawal.value = None;
-    withdrawal.created_at = Timestamp::from_unix_ms(3);
-    withdrawal.links = vec![AnnotationLink {
-        role: LinkRole::Withdraws,
-        reference: Reference::Annotation(RevisionReference {
+    f.user(UserWrite::WithdrawAnnotations {
+        targets: vec![Reference::Annotation(RevisionReference {
             root: note,
             revision: None,
-        }),
-        seen_hash: None,
-        quote: None,
-    }];
-    let tx = conn.transaction().unwrap();
-    crate::annotations::apply(&tx, &[withdrawal], 3).unwrap();
-    tx.commit().unwrap();
+        })],
+        reason: None,
+    })
+    .unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     assert!(all(&reader, "SELECT pk AS _pk FROM session", "tags").is_empty());

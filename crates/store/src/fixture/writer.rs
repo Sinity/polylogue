@@ -255,6 +255,12 @@ impl WriterArchive {
         self.write_from_mode(&input, session, messages, Some(from));
     }
 
+    /// As [`WriterArchive::write_from`], leaving the session behind: the
+    /// derive step is the caller's.
+    pub fn write_from_underived(&mut self, input: &str, s: Session, messages: Vec<Message>) {
+        self.write_rows(input, s, messages, None, false);
+    }
+
     /// As [`WriterArchive::write_session`], from the named input.
     pub fn write_from(&mut self, input: &str, s: Session, messages: Vec<Message>) {
         self.write_from_mode(input, s, messages, None);
