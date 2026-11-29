@@ -85,6 +85,12 @@ fn rank(seed: u64, key: &str) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// A tail candidate: a session over 10,000 messages, or a group of
+/// 64 MiB and over.
+fn long_or_large(group: &Group) -> bool {
+    group.messages.is_some_and(|m| m > 10_000) || group.bytes >= TAIL_MIN
+}
+
 /// The body's group keys for `target` bytes.
 pub fn body(groups: &[&Group], target: u64, seed: u64) -> Vec<String> {
     let total: u64 = groups.iter().map(|g| g.bytes).sum();
@@ -93,10 +99,7 @@ pub fn body(groups: &[&Group], target: u64, seed: u64) -> Vec<String> {
     }
     let mut strata: BTreeMap<String, Vec<&Group>> = BTreeMap::new();
     for group in groups {
-        strata
-            .entry(format!("{}@{}", group.origin, group.era))
-            .or_default()
-            .push(group);
+        strata.entry(group.stratum()).or_default().push(group);
     }
     let mut chosen = Vec::new();
     for members in strata.values_mut() {
@@ -150,7 +153,7 @@ pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> 
     let mut large: BTreeMap<&str, Vec<&Group>> = BTreeMap::new();
     for group in groups
         .iter()
-        .filter(|g| g.bytes >= TAIL_MIN && !traced.contains(&g.key))
+        .filter(|g| long_or_large(g) && !traced.contains(&g.key))
     {
         large.entry(&group.origin).or_default().push(group);
     }
@@ -164,13 +167,19 @@ pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> 
     let mut queues: Vec<Vec<&Group>> = large
         .into_values()
         .map(|mut members| {
-            members.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key)));
+            // Longest sessions first where messages are counted, then
+            // largest.
+            members.sort_by(|a, b| {
+                (b.messages, b.bytes)
+                    .cmp(&(a.messages, a.bytes))
+                    .then_with(|| a.key.cmp(&b.key))
+            });
             members
         })
         .collect();
     queues.sort_by(|a, b| {
-        b[0].bytes
-            .cmp(&a[0].bytes)
+        (b[0].messages, b[0].bytes)
+            .cmp(&(a[0].messages, a[0].bytes))
             .then_with(|| a[0].key.cmp(&b[0].key))
     });
     let mut taken_tail: BTreeSet<&str> = BTreeSet::new();
@@ -208,9 +217,20 @@ pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> 
             chosen.push((Part::Export, export.rel.clone()));
         }
     }
+    // The body draws from everything not taken otherwise that fits an
+    // eighth of the size; with messages counted, its strata include the
+    // session-length bands, the longest band too.
+    let counted = groups.iter().any(|g| g.messages.is_some());
     let body_groups: Vec<&Group> = groups
         .iter()
-        .filter(|g| g.bytes < TAIL_MIN && !traced.contains(&g.key))
+        .filter(|g| !traced.contains(&g.key) && !taken_tail.contains(g.key.as_str()))
+        .filter(|g| {
+            if counted {
+                g.bytes <= target / TAIL_DIVISOR
+            } else {
+                g.bytes < TAIL_MIN
+            }
+        })
         .collect();
     chosen.extend(
         body(&body_groups, target.saturating_sub(used), seed)
@@ -382,7 +402,7 @@ pub fn create(
         copy_input(&inventory.root.join(&row.rel), &destination, row.database)?;
         let (bytes, blake3) = size_and_hash(&destination)?;
         entries.push(json!({
-            "rel": rel, "source": row.rel, "part": part.name(), "group": row.group, "origin": row.origin,
+            "rel": rel, "source": row.rel, "part": part.name(), "import_origin": row.import_origin, "group": row.group, "origin": row.origin,
             "era": row.era, "bytes": bytes, "population_bytes": row.bytes,
             "blake3": blake3, "database": row.database,
         }));
@@ -452,8 +472,40 @@ fn report(rows: &[Row], entries: &[Value], drawn: &Draw) -> Value {
         "size_bands": bands.into_iter().map(|(k, [pf, pb, sf, sb])| (k.to_owned(), json!({
             "population": {"files": pf, "bytes": pb}, "sample": {"files": sf, "bytes": sb},
         }))).collect::<serde_json::Map<_, _>>(),
+        "session_length": session_length(rows, entries),
         "large_groups_left_out": drawn.tail_left_out.iter().map(|(k, b)| json!({"group": k, "bytes": b})).collect::<Vec<_>>(),
     })
+}
+
+/// Per origin and session-length band, the share of messages in the
+/// population and in the sample (groups whose messages an index counted).
+fn session_length(rows: &[Row], entries: &[Value]) -> Value {
+    let chosen: BTreeSet<&str> = entries.iter().filter_map(|e| e["group"].as_str()).collect();
+    let mut table: BTreeMap<(String, &'static str), [u64; 2]> = BTreeMap::new();
+    for group in inventory::groups(rows) {
+        let Some(messages) = group.messages.filter(|m| *m > 0) else {
+            continue;
+        };
+        let cell = table
+            .entry((group.origin.clone(), inventory::length_band(messages)))
+            .or_default();
+        cell[0] += messages;
+        if chosen.contains(group.key.as_str()) {
+            cell[1] += messages;
+        }
+    }
+    let totals = table
+        .values()
+        .fold([0u64; 2], |a, c| [a[0] + c[0], a[1] + c[1]]);
+    table
+        .into_iter()
+        .map(|((origin, band), [population, sample])| {
+            json!({"origin": origin, "band": band,
+                   "population_messages": population, "sample_messages": sample,
+                   "population_share": population as f64 / totals[0].max(1) as f64,
+                   "sample_share": sample as f64 / totals[1].max(1) as f64})
+        })
+        .collect()
 }
 
 /// A drawn sample as a workload reads it.
@@ -466,6 +518,8 @@ pub struct Sample {
     pub bytes: u64,
     /// Paths of the exports, under the sample directory.
     pub exports: Vec<String>,
+    /// The origin an export is imported as, where its import names one.
+    pub export_origins: BTreeMap<String, String>,
     /// Every entry's path and size.
     pub sizes: BTreeMap<String, u64>,
 }
@@ -486,6 +540,7 @@ impl Sample {
             .ok_or("a manifest without entries")?;
         let mut sizes = BTreeMap::new();
         let mut exports = Vec::new();
+        let mut export_origins = BTreeMap::new();
         for entry in entries {
             let rel = entry["rel"]
                 .as_str()
@@ -506,6 +561,9 @@ impl Sample {
             }
             if entry["part"] == "export" {
                 exports.push(rel.clone());
+                if let Some(origin) = entry["import_origin"].as_str() {
+                    export_origins.insert(rel.clone(), origin.to_owned());
+                }
             }
             sizes.insert(rel, bytes);
         }
@@ -519,6 +577,7 @@ impl Sample {
             files: sizes.len(),
             bytes: sizes.values().sum(),
             exports,
+            export_origins,
             sizes,
         })
     }

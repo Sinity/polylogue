@@ -474,9 +474,24 @@ impl Totals {
 /// Counts what `roots` (each taken as a home whose tools' folders are
 /// discovered) and `imports` (files or folders, as `polylogue import` takes
 /// them) would add, with `workers` parses at once.
+/// One import item of a census: a file or folder, read as `polylogue
+/// import` reads it, as one origin when `origin` names it (as `import
+/// --origin` does).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportItem {
+    pub path: PathBuf,
+    pub origin: Option<String>,
+}
+
+impl From<PathBuf> for ImportItem {
+    fn from(path: PathBuf) -> Self {
+        ImportItem { path, origin: None }
+    }
+}
+
 pub fn census(
     roots: &[PathBuf],
-    imports: &[PathBuf],
+    imports: &[ImportItem],
     base: &Config,
     workers: usize,
 ) -> Result<Census, EngineError> {
@@ -520,11 +535,11 @@ pub fn census(
         // holds no archive and is removed with the census.
         let scratch = tempfile::tempdir()?;
         let staging = polylogue_store::Archive::at(scratch.path());
-        let staged = match package::stage(item, &staging, None) {
+        let staged = match package::stage(&item.path, &staging, item.origin.as_deref()) {
             Ok(staged) => staged,
             Err(error) => {
                 refused.push(RefusedPath {
-                    path: item.display().to_string(),
+                    path: item.path.display().to_string(),
                     reason: error.to_string(),
                 });
                 continue;

@@ -42,6 +42,12 @@ pub struct Row {
     pub modified_unix: u64,
     /// An export's provider, recognised from its members.
     pub provider: Option<String>,
+    /// Messages of the session (or sessions) this file holds, from an
+    /// existing index's counts (`--message-counts`); `None` when unknown.
+    pub messages: Option<u64>,
+    /// The origin an import item is read as (`import --origin`), from an
+    /// `ORIGIN=PATH` line of the import list.
+    pub import_origin: Option<String>,
 }
 
 impl Row {
@@ -51,6 +57,7 @@ impl Row {
             "bytes": self.bytes, "era": self.era, "group": self.group,
             "database": self.database, "compression": self.compression,
             "modified_unix": self.modified_unix, "provider": self.provider,
+            "messages": self.messages, "import_origin": self.import_origin,
         })
     }
 
@@ -70,6 +77,8 @@ impl Row {
             },
             modified_unix: value["modified_unix"].as_u64()?,
             provider: text("provider"),
+            messages: value["messages"].as_u64(),
+            import_origin: text("import_origin"),
         })
     }
 }
@@ -310,6 +319,9 @@ pub fn provider_of(members: &[Member]) -> &'static str {
 pub enum Lister {
     Program(PathBuf),
     Listing(PathBuf),
+    /// The shipped binary's own discovery: `polylogue dev discover HOME
+    /// --json` (lines with `path`, `origin`, `bytes`, `kind`).
+    Discover(PathBuf),
 }
 
 impl Lister {
@@ -317,13 +329,15 @@ impl Lister {
         match self {
             Lister::Program(path) => json!({"program": path}),
             Lister::Listing(path) => json!({"listing": path}),
+            Lister::Discover(path) => json!({"discover": path}),
         }
     }
 }
 
 fn listed(root: &Path, lister: &Lister) -> Result<Vec<Value>, String> {
-    let lister = match lister {
-        Lister::Program(program) => program,
+    let (lister, discover) = match lister {
+        Lister::Program(program) => (program, false),
+        Lister::Discover(binary) => (binary, true),
         Lister::Listing(listing) => {
             let text =
                 fs::read_to_string(listing).map_err(|e| format!("{}: {e}", listing.display()))?;
@@ -339,12 +353,14 @@ fn listed(root: &Path, lister: &Lister) -> Result<Vec<Value>, String> {
     // The environment a benchmark daemon gets, so the lister finds what it
     // would find.
     let environment = super::daemon::environment(scratch.path(), &home)?;
-    let output = Command::new(lister)
-        .env_clear()
-        .envs(environment)
-        .arg("--list-inputs")
-        .arg("--home")
-        .arg(&home)
+    let mut command = Command::new(lister);
+    command.env_clear().envs(environment);
+    if discover {
+        command.args(["dev", "discover"]).arg(&home).arg("--json");
+    } else {
+        command.arg("--list-inputs").arg("--home").arg(&home);
+    }
+    let output = command
         .output()
         .map_err(|e| format!("{}: {e}", lister.display()))?;
     if !output.status.success() {
@@ -357,14 +373,26 @@ fn listed(root: &Path, lister: &Lister) -> Result<Vec<Value>, String> {
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).map_err(|e| format!("{line}: {e}")))
+        .map(|line| {
+            let mut value: Value =
+                serde_json::from_str(line).map_err(|e| format!("{line}: {e}"))?;
+            // Discovery names a database by its kind.
+            if value["kind"] == "tool_database" {
+                value["database"] = json!(true);
+            }
+            Ok(value)
+        })
         .collect()
 }
 
 /// The population under `root`, watched files first, then the files in
 /// `root/exports`, then `imports` (files or directories anywhere, offered
 /// to `polylogue import` as they are).
-pub fn list(root: &Path, lister: &Lister, imports: &[PathBuf]) -> Result<Vec<Row>, String> {
+pub fn list(
+    root: &Path,
+    lister: &Lister,
+    imports: &[(PathBuf, Option<String>)],
+) -> Result<Vec<Row>, String> {
     let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
     if !root.join("home").is_dir() {
         return Err(format!("{} has no home/ directory", root.display()));
@@ -372,7 +400,13 @@ pub fn list(root: &Path, lister: &Lister, imports: &[PathBuf]) -> Result<Vec<Row
     let mut rows = Vec::new();
     for line in listed(&root, lister)? {
         let path = PathBuf::from(line["path"].as_str().ok_or("a listed input without path")?);
-        let path = fs::canonicalize(&path).unwrap_or(path);
+        // The path as listed, under the root; a home that is a link to the
+        // live home keeps its tools' paths (`.claude/projects/...`) that way.
+        let path = if path.starts_with(&root) {
+            path
+        } else {
+            fs::canonicalize(&path).unwrap_or(path)
+        };
         let rel = path
             .strip_prefix(&root)
             .map_err(|_| {
@@ -400,26 +434,37 @@ pub fn list(root: &Path, lister: &Lister, imports: &[PathBuf]) -> Result<Vec<Row
             compression,
             modified_unix,
             provider: None,
+            messages: None,
+            import_origin: None,
             rel,
         });
     }
     rows.extend(exports(&root)?);
-    for import in imports {
-        rows.push(import_row(import)?);
+    for (import, origin) in imports {
+        let mut row = import_row(import)?;
+        row.import_origin = origin.clone();
+        rows.push(row);
     }
     Ok(rows)
 }
 
 /// The paths an import list names: one per line, `#` starting a comment.
-pub fn read_import_list(path: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn read_import_list(path: &Path) -> Result<Vec<(PathBuf, Option<String>)>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     text.lines()
         .map(|line| line.split('#').next().unwrap_or_default().trim())
         .filter(|line| !line.is_empty())
         .map(|line| {
-            let path = PathBuf::from(line);
+            // `ORIGIN=PATH` reads the item as that origin.
+            let (origin, path) = match line.split_once('=') {
+                Some((origin, path)) if !origin.contains('/') && !origin.is_empty() => {
+                    (Some(origin.to_owned()), path)
+                }
+                _ => (None, line),
+            };
+            let path = PathBuf::from(path);
             if path.is_absolute() {
-                Ok(path)
+                Ok((path, origin))
             } else {
                 Err(format!("an import item must be an absolute path: {line}"))
             }
@@ -452,6 +497,8 @@ fn import_row(path: &Path) -> Result<Row, String> {
         compression,
         modified_unix,
         provider: Some(provider.into()),
+        messages: None,
+        import_origin: None,
         rel,
     })
 }
@@ -490,6 +537,8 @@ fn exports(root: &Path) -> Result<Vec<Row>, String> {
             compression,
             modified_unix,
             provider: Some(provider.into()),
+            messages: None,
+            import_origin: None,
             rel,
         });
     }
@@ -515,7 +564,87 @@ pub struct Group {
     pub origin: String,
     pub era: String,
     pub bytes: u64,
+    /// Messages of the group's sessions, when an index counted them.
+    pub messages: Option<u64>,
     pub files: Vec<Row>,
+}
+
+/// The five session-length bands, by messages.
+pub fn length_band(messages: u64) -> &'static str {
+    match messages {
+        0..=10 => "1-10",
+        11..=100 => "11-100",
+        101..=1_000 => "101-1000",
+        1_001..=10_000 => "1001-10000",
+        _ => "over-10000",
+    }
+}
+
+impl Group {
+    /// What the draw stratifies by: origin, session-length band and year
+    /// where the group's messages are known, else origin and half-year.
+    pub fn stratum(&self) -> String {
+        match self.messages.filter(|m| *m > 0) {
+            Some(messages) => format!(
+                "{}@{}@{}",
+                self.origin,
+                length_band(messages),
+                self.era.get(..4).unwrap_or(&self.era)
+            ),
+            None => format!("{}@{}", self.origin, self.era),
+        }
+    }
+}
+
+/// The session a file holds, as an index names it: a Claude Code file's
+/// stem (`UUID` or `agent-ID`), a Codex rollout's thread ID (the last 36
+/// characters of its stem).
+pub fn native_session(rel: &str, origin: &str) -> Option<(String, String)> {
+    let name = rel.rsplit('/').next()?;
+    let stem = name
+        .strip_suffix(".zst")
+        .unwrap_or(name)
+        .strip_suffix(".jsonl")?;
+    match origin {
+        "claude-code" => Some(("claude-code".into(), stem.to_owned())),
+        "codex" | "codex-compressed" => {
+            let id = stem.get(stem.len().checked_sub(36)?..)?;
+            (id.len() == 36 && id.chars().filter(|c| *c == '-').count() == 4)
+                .then(|| ("codex".into(), id.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// Messages per session from an index: TSV lines `origin<TAB>native
+/// id<TAB>messages` (`SELECT origin, native_id, message_count FROM
+/// session`). A side chain (`ID~side-...`) counts toward its session.
+pub fn read_message_counts(path: &Path) -> Result<BTreeMap<(String, String), u64>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut counts = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [origin, native, messages] = fields[..] else {
+            return Err(format!("not origin, native id, messages: {line}"));
+        };
+        let messages: u64 = messages
+            .trim()
+            .parse()
+            .map_err(|_| format!("not a count: {line}"))?;
+        let native = native.split('~').next().unwrap_or(native);
+        *counts
+            .entry((origin.to_owned(), native.to_owned()))
+            .or_default() += messages;
+    }
+    Ok(counts)
+}
+
+/// Gives each file the message count of the session it holds.
+pub fn apply_message_counts(rows: &mut [Row], counts: &BTreeMap<(String, String), u64>) {
+    for row in rows.iter_mut() {
+        row.messages =
+            native_session(&row.rel, &row.origin).and_then(|key| counts.get(&key).copied());
+    }
 }
 
 pub fn groups(rows: &[Row]) -> Vec<Group> {
@@ -530,11 +659,13 @@ pub fn groups(rows: &[Row]) -> Vec<Group> {
                 .iter()
                 .min_by_key(|r| (r.rel.matches('/').count(), &r.rel))
                 .expect("a group has a file");
+            let counted: Vec<u64> = files.iter().filter_map(|r| r.messages).collect();
             Group {
                 key: key.to_owned(),
                 origin: main.origin.clone(),
                 era: main.era.clone(),
                 bytes: files.iter().map(|r| r.bytes).sum(),
+                messages: (!counted.is_empty()).then(|| counted.iter().sum()),
                 files: files.into_iter().cloned().collect(),
             }
         })
@@ -615,6 +746,33 @@ pub fn summary(root: &Path, rows: &[Row]) -> Result<Value, String> {
         }));
         earlier.extend(members);
     }
+    let mut bands_table: BTreeMap<String, BTreeMap<&str, [u64; 2]>> = BTreeMap::new();
+    for group in &all_groups {
+        if let Some(messages) = group.messages.filter(|m| *m > 0) {
+            let cell = bands_table
+                .entry(group.origin.clone())
+                .or_default()
+                .entry(length_band(messages))
+                .or_default();
+            cell[0] += 1;
+            cell[1] += messages;
+        }
+    }
+    let by_band: serde_json::Map<String, Value> = bands_table
+        .into_iter()
+        .map(|(origin, bands)| {
+            let bands: serde_json::Map<String, Value> = bands
+                .into_iter()
+                .map(|(band, [groups, messages])| {
+                    (
+                        band.to_owned(),
+                        json!({"groups": groups, "messages": messages}),
+                    )
+                })
+                .collect();
+            (origin, Value::Object(bands))
+        })
+        .collect();
     Ok(json!({
         "files": rows.len(),
         "bytes": rows.iter().map(|r| r.bytes).sum::<u64>(),
@@ -627,6 +785,7 @@ pub fn summary(root: &Path, rows: &[Row]) -> Result<Value, String> {
         "by_compression": table(watched.iter().map(|r| (r.compression.to_owned(), *r))),
         "databases": table(watched.iter().filter(|r| r.database).map(|r| (r.origin.clone(), *r))),
         "largest_groups_by_origin": largest,
+        "messages_by_origin_and_band": by_band,
         "exports": listed_exports,
     }))
 }
