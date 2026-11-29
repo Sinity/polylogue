@@ -292,7 +292,7 @@ fn write_lookup(
     });
     fs::create_dir_all(dir)?;
     let bytes = serde_json::to_vec(&doc)?;
-    polylogue_model::atomic_write::write_atomic(&file, &bytes, None)?;
+    polylogue_sources::atomic_write::write_atomic(&file, &bytes, None)?;
     Ok(true)
 }
 

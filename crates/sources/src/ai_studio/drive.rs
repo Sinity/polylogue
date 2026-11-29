@@ -797,9 +797,7 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), DriveError> {
     if std::fs::read(path).is_ok_and(|old| old == bytes) {
         return Ok(());
     }
-    Ok(polylogue_model::atomic_write::write_atomic(
-        path, bytes, None,
-    )?)
+    Ok(crate::atomic_write::write_atomic(path, bytes, None)?)
 }
 
 /// The origin's collector: Google's Drive, the token the operator

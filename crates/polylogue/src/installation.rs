@@ -128,13 +128,13 @@ impl File {
         if let Some(original) = self.current()
             && self.backup.is_none()
         {
-            polylogue_model::atomic_write::write_atomic(
+            polylogue_sources::atomic_write::write_atomic(
                 &backup_path(&self.path),
                 original,
                 Some(self.permissions.clone()),
             )?;
         }
-        polylogue_model::atomic_write::write_atomic(
+        polylogue_sources::atomic_write::write_atomic(
             &self.path,
             bytes,
             Some(self.permissions.clone()),
@@ -145,7 +145,7 @@ impl File {
     pub(crate) fn restore(&self) -> io::Result<()> {
         if let Some(original) = self.backup() {
             if self.current() != Some(original) {
-                polylogue_model::atomic_write::write_atomic(
+                polylogue_sources::atomic_write::write_atomic(
                     &self.path,
                     original,
                     self.backup_permissions.clone(),

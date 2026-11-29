@@ -192,7 +192,7 @@ impl Drive {
         user.client_secret = client_secret.map(str::to_owned);
         let bytes = serde_json::to_vec_pretty(&user).map_err(io::Error::other)?;
         fs::create_dir_all(&directory)?;
-        polylogue_model::atomic_write::write_atomic_if_absent(&path, &bytes)?;
+        polylogue_sources::atomic_write::write_atomic_if_absent(&path, &bytes)?;
         Ok(Installation::Authorized { path })
     }
 }

@@ -104,7 +104,7 @@ fn failed_row_write_leaves_no_stale_listing() {
         }],
     };
     replace_listing(&path, &listing("session:codex:older"), |path, bytes| {
-        polylogue_model::atomic_write::write_atomic(path, bytes, None)
+        polylogue_sources::atomic_write::write_atomic(path, bytes, None)
     });
     let stored: ShownRows = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(

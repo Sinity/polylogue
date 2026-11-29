@@ -51,6 +51,7 @@ macro_rules! parser_modules {
 pub mod ai_studio;
 pub mod aider;
 pub mod antigravity;
+pub mod atomic_write;
 pub mod browser_capture;
 pub mod chain_names;
 pub mod chatgpt;

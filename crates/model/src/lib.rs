@@ -17,7 +17,6 @@ pub mod failure;
 pub use failure::{Code, Names, Reason};
 
 pub mod annotation;
-pub mod atomic_write;
 pub mod attachment_binding;
 pub mod authored;
 pub mod authorship;
