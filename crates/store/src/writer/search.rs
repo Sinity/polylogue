@@ -18,7 +18,25 @@ pub(super) type SearchReply = SyncSender<Result<()>>;
 /// last file thread to finish answers.
 struct Fence {
     through: SearchKey,
-    shared: Arc<FenceReply>,
+    /// Taken when the file thread answers; a fence its thread never
+    /// answers (the thread stopped first) answers as stopped when dropped.
+    shared: Option<Arc<FenceReply>>,
+}
+
+impl Fence {
+    fn answer(mut self, result: Result<()>) {
+        if let Some(shared) = self.shared.take() {
+            shared.done(result);
+        }
+    }
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            shared.done(Err(StoreError::Stopped));
+        }
+    }
 }
 
 struct FenceReply {
@@ -108,10 +126,10 @@ impl Search {
         for file in &self.files {
             let fence = Fence {
                 through,
-                shared: Arc::clone(&shared),
+                shared: Some(Arc::clone(&shared)),
             };
             if let Err(refused) = file.fences.send(fence) {
-                refused.0.shared.done(Err(StoreError::WriterGone));
+                refused.0.answer(Err(StoreError::WriterGone));
             }
         }
         self.wake();
@@ -198,7 +216,7 @@ impl Worker {
                             error,
                         ))),
                     };
-                    fence.shared.done(result);
+                    fence.answer(result);
                 }
                 more = true;
             }

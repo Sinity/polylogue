@@ -321,11 +321,13 @@ fn actual_mcp_returned_page_marks_and_from_seen_reads_the_remainder() {
     let mut saw_fragment = false;
     let mut cursors = std::collections::BTreeSet::new();
     loop {
-        saw_fragment |= page
-            .document
-            .items
-            .iter()
-            .any(|item| matches!(item.kind, polylogue_model::read::ItemKind::Fragment { .. }));
+        saw_fragment |= page.document.items.iter().any(|item| {
+            matches!(
+                item.kind,
+                polylogue_model::read::ItemKind::Fragment { .. }
+                    | polylogue_model::read::ItemKind::TextPiece { .. }
+            )
+        });
         items.push(&page);
         let Some(next) = page.document.footer.next else {
             break;
