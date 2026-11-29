@@ -41,6 +41,11 @@ pub struct WriterRecord {
     pub compose: Duration,
     /// Time committing.
     pub commit: Duration,
+    /// Parse steps whose messages went in with multi-row inserts, and those
+    /// written row by row (a step placing messages before or among stored
+    /// ones, or restating stored ones).
+    pub batched_steps: u64,
+    pub per_row_steps: u64,
     /// Content groups decompressed on the writer thread and on the summary
     /// thread: mostly reading back content a transaction just wrote, which
     /// the write path is to keep in its decoded form instead.
@@ -71,6 +76,8 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     parse_rows: Duration::ZERO,
     compose: Duration::ZERO,
     commit: Duration::ZERO,
+    batched_steps: 0,
+    per_row_steps: 0,
     writer_decodes: 0,
     summary_decodes: 0,
     folds: 0,
@@ -95,7 +102,7 @@ impl WriterRecord {
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
              {} pages written ({:.2} per message); parse rows {:.3} s, compose {:.3} s, \
-             commit {:.3} s; content groups decoded on the writer {} ({:.2} per message), \
+             commit {:.3} s; {} steps batched, {} row by row; content groups decoded on the writer {} ({:.2} per message), \
              on the summary thread {}; {} folds read {} session rows; \
              {} checkpoints copied {} pages in {:.3} s",
             self.transactions,
@@ -113,6 +120,8 @@ impl WriterRecord {
             self.parse_rows.as_secs_f64(),
             self.compose.as_secs_f64(),
             self.commit.as_secs_f64(),
+            self.batched_steps,
+            self.per_row_steps,
             self.writer_decodes,
             per(self.writer_decodes),
             self.summary_decodes,
@@ -197,6 +206,16 @@ pub(crate) fn content_decoded() {
         Some(super::WRITER_THREAD) => RECORD.locked().writer_decodes += 1,
         Some(super::derive_thread::THREAD) => RECORD.locked().summary_decodes += 1,
         _ => {}
+    }
+}
+
+/// Records how a parse step's messages were written.
+pub(crate) fn message_step(batched: bool) {
+    let mut record = RECORD.locked();
+    if batched {
+        record.batched_steps += 1;
+    } else {
+        record.per_row_steps += 1;
     }
 }
 
