@@ -13,7 +13,7 @@
 //! the log and in `status`. On reopen, a build can reuse its sealed parse
 //! groups, its completed load, and committed assembly batches.
 use crate::archive::Archive;
-use crate::archive::build_progress::{CountUnit, StepCount};
+use crate::archive::build_progress::{CountUnit, RebuildMeasurements, StepCount};
 use crate::archive::writer::Position;
 use crate::index::file::Paths;
 use crate::{ConnExt as _, Result, StoreError};
@@ -47,6 +47,8 @@ pub enum RebuildStage {
     /// The indexes made after assembly, full-text membership and the
     /// archive's alternate text.
     Indexing,
+    /// Pending summary work after assembly and cross-session changes.
+    Deriving,
     /// The full-text files finished.
     FullText,
     /// The file synced and installed as `index.db`.
@@ -55,13 +57,14 @@ pub enum RebuildStage {
 
 impl RebuildStage {
     /// Every stage, in the order a rebuild runs them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Parsing,
         Self::KeyingTexts,
         Self::LoadingParses,
         Self::BuildingParseIndexes,
         Self::Assembling,
         Self::Indexing,
+        Self::Deriving,
         Self::FullText,
         Self::Installing,
     ];
@@ -75,6 +78,7 @@ impl RebuildStage {
             Self::BuildingParseIndexes => "building parse indexes",
             Self::Assembling => "assembling",
             Self::Indexing => "indexing",
+            Self::Deriving => "deriving summaries",
             Self::FullText => "full text",
             Self::Installing => "installing",
         }
@@ -86,14 +90,14 @@ impl RebuildStage {
             Self::Parsing => Some(CountUnit::Bytes),
             Self::KeyingTexts | Self::LoadingParses => Some(CountUnit::Records),
             Self::BuildingParseIndexes => Some(CountUnit::Indexes),
-            Self::Assembling => Some(CountUnit::Sessions),
+            Self::Assembling | Self::Deriving => Some(CountUnit::Sessions),
             Self::Indexing | Self::FullText | Self::Installing => None,
         }
     }
 }
 
 /// What one stage of a rebuild did: its own record, logged when it ends and
-/// kept for `status` until the rebuild is installed.
+/// kept for `status` until another rebuild starts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StageRecord {
@@ -109,10 +113,8 @@ pub struct StageRecord {
     /// Bytes this process read from and wrote to storage during the stage.
     pub bytes_read: u64,
     pub bytes_written: u64,
-    /// Reads the process's control group made from its devices during the
-    /// stage, and their bytes, when the system reports them: the mean read
-    /// size tells reads in file order (large) from reads at random (a page
-    /// or a few).
+    /// Cgroup read requests and bytes, summed across all devices and
+    /// processes in the group. Separate from process storage-byte deltas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_reads: Option<(u64, u64)>,
     /// The process's peak resident memory during the stage, in bytes; when
@@ -122,6 +124,25 @@ pub struct StageRecord {
     pub peak_is_stage: bool,
     /// The process's peak resident memory over its life so far.
     pub process_peak_memory: u64,
+    /// All process CPU during the phase, including concurrently served work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_seconds: Option<f64>,
+    /// Compressed bytes from the rebuild's sorted run file buffers.
+    #[serde(default)]
+    pub run_bytes_read: u64,
+    #[serde(default)]
+    pub run_bytes_written: u64,
+    /// Time waiting for room to send or for a queued batch to arrive.
+    #[serde(default)]
+    pub queue_seconds: f64,
+    /// Explicit SQLite write transactions on the private build file.
+    #[serde(default)]
+    pub commits: u64,
+    #[serde(default)]
+    pub commit_seconds: f64,
+    /// Wall time summed over summary calls, including concurrent composers.
+    #[serde(default)]
+    pub derive_seconds: f64,
 }
 
 /// The stage running, and what its record is measured from.
@@ -132,6 +153,11 @@ struct Running {
     io: (u64, u64),
     device: Option<(u64, u64)>,
     peak: crate::peak_memory::Stage,
+    cpu: Option<f64>,
+    run_io: (u64, u64),
+    queue: (u64, u64),
+    commit: (u64, u64),
+    derive: (u64, u64),
     items: u64,
     total: Option<u64>,
 }
@@ -150,6 +176,7 @@ pub struct Rebuild {
 /// A rebuild's stages: the one running and the records of those ended.
 struct Stages {
     archive: Archive,
+    measurements: std::sync::Arc<RebuildMeasurements>,
     clock: polylogue_model::WallClock,
     running: Option<Running>,
     records: Vec<StageRecord>,
@@ -259,6 +286,7 @@ impl Rebuild {
             sealed,
             stages: Stages {
                 archive: archive.clone(),
+                measurements: archive.rebuild_measurements(),
                 clock,
                 running: None,
                 records: Vec::new(),
@@ -267,6 +295,10 @@ impl Rebuild {
         archive.record_build_plan(&RebuildStage::ALL.map(RebuildStage::name));
         rebuild.stage(RebuildStage::Parsing);
         Ok(rebuild)
+    }
+
+    pub fn measurements(&self) -> std::sync::Arc<RebuildMeasurements> {
+        self.stages.measurements.clone()
     }
 
     /// The archive position the rebuild covers: what the archive had
@@ -351,6 +383,12 @@ impl Rebuild {
         } else {
             progress::Assembly::default()
         };
+        if resumed_load {
+            let mut reuse = polylogue_model::unpoisoned(self.stages.measurements.reuse.lock());
+            reuse.retained_load = true;
+            reuse.retained_assembled_sessions = assembly.streamed + assembly.fallback as u64;
+            reuse.retained_finalization = assembly.finalized;
+        }
         let loaded = if assembly.finished {
             crate::log!(info, "index: resumed after assembly");
             None
@@ -363,7 +401,7 @@ impl Rebuild {
                         "index: resumed loaded parses after {} assembled sessions",
                         assembly.streamed
                     );
-                    sealed.into_streams(memory)?
+                    sealed.into_streams(memory, self.stages.measurements.runs.clone())?
                 }
                 None => {
                     self.stage(RebuildStage::KeyingTexts);
@@ -379,7 +417,7 @@ impl Rebuild {
                         )
                         .and_then(|sealed| {
                             crate::fault::check("index.build.after_load", "")?;
-                            sealed.into_streams(memory)
+                            sealed.into_streams(memory, self.stages.measurements.runs.clone())
                         })?
                     } else {
                         loaded
@@ -414,9 +452,15 @@ impl Rebuild {
                 search_memory,
                 self.archive.stop(),
                 text_through,
+                self.stages.measurements.clone(),
             )?
         } else {
-            crate::text_rows::SearchFill::start(&self.conn, search_memory, self.archive.stop())?
+            crate::text_rows::SearchFill::start(
+                &self.conn,
+                search_memory,
+                self.archive.stop(),
+                self.stages.measurements.clone(),
+            )?
         });
         if let Some(loaded) = loaded {
             self.stage(RebuildStage::Assembling);
@@ -435,7 +479,18 @@ impl Rebuild {
             self.finish_index(&mut assembly, search, paths.sorted)?;
         }
         self.stage(RebuildStage::FullText);
-        search.wait()
+        let result = search.wait();
+        let work = self.stages.measurements.search.snapshot();
+        crate::log!(
+            info,
+            "index: search read {} group requests, decoded {} groups ({} compressed bytes) and committed {} postings in {} batches",
+            work.group_requests,
+            work.groups_decoded,
+            work.compressed_bytes,
+            work.postings_written,
+            work.commits
+        );
+        result
     }
 
     fn finish_index(
@@ -461,7 +516,7 @@ impl Rebuild {
                 tx.execute(&format!("DROP TRIGGER IF EXISTS \"{name}\""), [])?;
             }
             tx.execute_batch(crate::schema::SEARCH_TRIGGERS)?;
-            tx.commit()?;
+            self.stages.measurements.commit.time(|| tx.commit())?;
         }
         search.settle(&self.conn, sorted)?;
         let started = Instant::now();
@@ -477,6 +532,7 @@ impl Rebuild {
             crate::timing::add(crate::timing::Stage::SecondaryIndexes, started.elapsed());
             crate::fault::check("index.deferred", &self.archive.root.to_string_lossy())?;
         }
+        self.stage(RebuildStage::Deriving);
         self.finish_summaries()?;
         self.take_in_archive(assembly)?;
         crate::fault::check("index.build.after_finalization", "")
@@ -560,9 +616,16 @@ impl Rebuild {
              ON CONFLICT(session_pk) DO UPDATE SET from_order=X'',marked=marked+1",
             [],
         )?;
-        tx.commit()?;
+        self.stages.measurements.commit.time(|| tx.commit())?;
         self.size_cache(0, false)?;
-        crate::summary::finish_build(&self.conn, self.archive.stop())
+        let measurements = self.stages.measurements.clone();
+        let stages = &mut self.stages;
+        crate::summary::finish_build(
+            &self.conn,
+            self.archive.stop(),
+            &measurements,
+            &mut |done| stages.count(done),
+        )
     }
 
     /// Takes in what the archive committed up to the rebuild's position
@@ -580,7 +643,7 @@ impl Rebuild {
         )?;
         assembly.finalized = true;
         assembly.record(&tx)?;
-        tx.commit()?;
+        self.stages.measurements.commit.time(|| tx.commit())?;
         Ok(())
     }
 
@@ -635,13 +698,19 @@ impl Stages {
         if let Some(since) = polylogue_model::Timestamp::from_unix_ms(started_ms) {
             self.archive.record_build_step(stage.name(), since);
         }
+        crate::log!(info, "index: started {} at {started_ms} ms", stage.name());
         self.running = Some(Running {
             stage,
             started_ms,
             started: Instant::now(),
-            io: process_io(),
+            io: crate::timing::storage_io("/proc/self/io"),
             device: device_reads(),
             peak: crate::peak_memory::Stage::start(),
+            cpu: process_cpu_seconds(),
+            run_io: self.measurements.runs.snapshot(),
+            queue: self.measurements.queue.snapshot(),
+            commit: self.measurements.commit.snapshot(),
+            derive: self.measurements.derive.snapshot(),
             items: 0,
             total: None,
         });
@@ -653,11 +722,15 @@ impl Stages {
         let Some(running) = self.running.take() else {
             return;
         };
-        let (read, written) = process_io();
+        let (read, written) = crate::timing::storage_io("/proc/self/io");
         let device = device_reads()
             .zip(running.device)
             .map(|(now, then)| (now.0.saturating_sub(then.0), now.1.saturating_sub(then.1)));
         let (peak_memory, peak_is_stage) = running.peak.peak();
+        let run_io = self.measurements.runs.snapshot();
+        let commit = self.measurements.commit.snapshot();
+        let seconds_since =
+            |after: (u64, u64), before: (u64, u64)| after.1.saturating_sub(before.1) as f64 / 1e9;
         let record = StageRecord {
             stage: running.stage,
             started_ms: running.started_ms,
@@ -670,10 +743,19 @@ impl Stages {
             peak_memory,
             peak_is_stage,
             process_peak_memory: crate::peak_memory::lifetime(),
+            cpu_seconds: process_cpu_seconds()
+                .zip(running.cpu)
+                .map(|(now, then)| (now - then).max(0.0)),
+            run_bytes_read: run_io.0.saturating_sub(running.run_io.0),
+            run_bytes_written: run_io.1.saturating_sub(running.run_io.1),
+            queue_seconds: seconds_since(self.measurements.queue.snapshot(), running.queue),
+            commits: commit.0.saturating_sub(running.commit.0),
+            commit_seconds: seconds_since(commit, running.commit),
+            derive_seconds: seconds_since(self.measurements.derive.snapshot(), running.derive),
         };
         crate::log!(
             info,
-            "index: {} took {:.1} s; {}{:.1} MB read{}, {:.1} MB written; peak memory {:.0} MB{}, process peak {:.0} MB",
+            "index: {} took {:.1} s; {}process storage {:.1} MB read, {:.1} MB written{}; peak memory {:.0} MB{}, process peak {:.0} MB; ended {} ms, CPU {}, {:.3} s queue wait, {:.3} s in {} private commits, {:.3} s deriving, {} run bytes read and {} written",
             record.stage.name(),
             record.seconds,
             running
@@ -682,15 +764,15 @@ impl Stages {
                 .map(|unit| format!("{} {}; ", record.items, unit.word()))
                 .unwrap_or_default(),
             record.bytes_read as f64 / 1e6,
+            record.bytes_written as f64 / 1e6,
             record
                 .device_reads
                 .filter(|(reads, _)| *reads > 0)
                 .map(|(reads, bytes)| format!(
-                    " in {reads} reads of {:.0} KiB",
+                    "; cgroup across devices: {reads} reads averaging {:.0} KiB",
                     bytes as f64 / reads as f64 / 1024.
                 ))
                 .unwrap_or_default(),
-            record.bytes_written as f64 / 1e6,
             record.peak_memory as f64 / 1e6,
             if record.peak_is_stage {
                 ""
@@ -698,6 +780,16 @@ impl Stages {
                 " (the process's; its peak could not be reset)"
             },
             record.process_peak_memory as f64 / 1e6,
+            record.ended_ms,
+            record
+                .cpu_seconds
+                .map_or_else(|| "unavailable".into(), |cpu| format!("{cpu:.3} s")),
+            record.queue_seconds,
+            record.commit_seconds,
+            record.commits,
+            record.derive_seconds,
+            record.run_bytes_read,
+            record.run_bytes_written,
         );
         self.archive.record_stage(record.clone());
         self.records.push(record);
@@ -771,7 +863,7 @@ fn cache_used(conn: &Connection) -> u64 {
     }
 }
 
-/// Reads and bytes read from devices by this process's control group,
+/// Reads and bytes read from devices by the process or thread's control group,
 /// summed over its devices (Linux cgroup v2 `io.stat`).
 fn device_reads() -> Option<(u64, u64)> {
     let group = std::fs::read_to_string("/proc/self/cgroup").ok()?;
@@ -788,16 +880,15 @@ fn device_reads() -> Option<(u64, u64)> {
     Some(total)
 }
 
-/// Bytes this process read from and wrote to storage (Linux `/proc`).
-fn process_io() -> (u64, u64) {
-    let Ok(io) = std::fs::read_to_string("/proc/self/io") else {
-        return (0, 0);
-    };
-    let field = |name: &str| {
-        io.lines()
-            .find_map(|line| line.strip_prefix(name))
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(0)
-    };
-    (field("read_bytes:"), field("write_bytes:"))
+/// CPU consumed by this process across all threads, independent of wall time.
+#[allow(unsafe_code)]
+fn process_cpu_seconds() -> Option<f64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the supplied output on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let usage = unsafe { usage.assume_init() };
+    let seconds = |part: libc::timeval| part.tv_sec as f64 + part.tv_usec as f64 / 1e6;
+    Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
 }

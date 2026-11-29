@@ -52,7 +52,13 @@ fn finish(index: &Connection, mut fill: SearchFill) {
 fn fill(index: &Connection) {
     finish(
         index,
-        SearchFill::start(index, 32 << 20, &Cancellation::default()).unwrap(),
+        SearchFill::start(
+            index,
+            32 << 20,
+            &Cancellation::default(),
+            Default::default(),
+        )
+        .unwrap(),
     );
 }
 
@@ -134,7 +140,14 @@ fn a_kill_keeps_committed_search_and_an_older_snapshot_can_reuse_a_text_key() {
     fill(&control);
 
     fault::arm("search.build.fold_text", "1", Action::Fail, 0, 1);
-    let resumed = SearchFill::resume(&mut index, 32 << 20, &Cancellation::default(), 5).unwrap();
+    let resumed = SearchFill::resume(
+        &mut index,
+        32 << 20,
+        &Cancellation::default(),
+        5,
+        Default::default(),
+    )
+    .unwrap();
     finish(&index, resumed);
     fault::clear();
     assert_eq!(crate::search::files::paths(&index).unwrap().unwrap(), files);
@@ -202,8 +215,14 @@ fn private_search_replaces_unusable_files_without_losing_the_main_database() {
             }
             _ => unreachable!(),
         }
-        let resumed =
-            SearchFill::resume(&mut index, 32 << 20, &Cancellation::default(), 5).unwrap();
+        let resumed = SearchFill::resume(
+            &mut index,
+            32 << 20,
+            &Cancellation::default(),
+            5,
+            Default::default(),
+        )
+        .unwrap();
         finish(&index, resumed);
         files::attach(&index).unwrap();
         assert_ne!(files::paths(&index).unwrap().unwrap(), old, "{damage}");

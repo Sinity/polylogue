@@ -67,9 +67,15 @@ pub struct IndexStatus {
     /// retries from the file that is on disk at the next commit event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_failure: Option<polylogue_model::Failure>,
-    /// The stages the rebuild in progress has ended, with their records.
+    /// The stages this process recorded for its most recent rebuild attempt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<crate::index::rebuild::StageRecord>,
+    /// Durable work reused by this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild_reuse: Option<super::build_progress::RebuildReuse>,
+    /// Search work across the attempt, including the portion overlapping assembly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild_search: Option<super::build_progress::SearchWork>,
 }
 
 /// The index file a pool reads.
@@ -122,6 +128,7 @@ struct Inner {
     measured: super::build_progress::Record,
     /// The records of the rebuild's stages that have ended.
     stages: Vec<crate::index::rebuild::StageRecord>,
+    measurements: Option<Arc<super::build_progress::RebuildMeasurements>>,
 }
 
 struct PendingInstall {
@@ -437,11 +444,17 @@ impl Archive {
         let held = self.index_build.held()?;
         Ok(IndexStatus {
             install_failure: held.inner.install_failure.clone(),
-            stages: if matches!(held.files.rebuilding, Rebuilding::No) {
-                Vec::new()
-            } else {
-                held.inner.stages.clone()
-            },
+            stages: held.inner.stages.clone(),
+            rebuild_reuse: held
+                .inner
+                .measurements
+                .as_ref()
+                .map(|metrics| *polylogue_model::unpoisoned(metrics.reuse.lock())),
+            rebuild_search: held
+                .inner
+                .measurements
+                .as_ref()
+                .map(|metrics| metrics.search.snapshot()),
             files: held.files,
         })
     }
@@ -508,13 +521,19 @@ impl Archive {
         });
     }
 
-    /// Keeps the record of a rebuild stage that ended, for `status`.
+    /// Keeps the ended stage, including installation, until the next build.
     pub(crate) fn record_stage(&self, record: crate::index::rebuild::StageRecord) {
-        if let Ok(mut held) = self.index_build.held()
-            && !matches!(held.files.rebuilding, Rebuilding::No)
-        {
-            held.inner.stages.push(record);
-        }
+        self.index_build.inner.locked().stages.push(record);
+    }
+
+    pub(crate) fn rebuild_measurements(&self) -> Arc<super::build_progress::RebuildMeasurements> {
+        Arc::clone(
+            self.index_build
+                .inner
+                .locked()
+                .measurements
+                .get_or_insert_with(Default::default),
+        )
     }
 
     /// Records each parse worker's CPU seconds over the last minute.

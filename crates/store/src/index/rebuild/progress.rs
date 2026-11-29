@@ -159,11 +159,20 @@ impl SealedLoad {
         }))
     }
 
-    pub fn into_streams(self, memory: usize) -> Result<Loaded> {
+    pub fn into_streams(
+        self,
+        memory: usize,
+        io: std::sync::Arc<crate::sorted_runs::RunIo>,
+    ) -> Result<Loaded> {
         let Self { directory, load } = self;
         Ok(Loaded {
-            merged: Merger::open(vec![directory.join(COMPOSITION)], &directory, memory)?,
-            texts: Merger::open(vec![directory.join(TEXTS)], &directory, memory)?,
+            merged: Merger::open_with_io(
+                vec![directory.join(COMPOSITION)],
+                &directory,
+                memory,
+                Some(io.clone()),
+            )?,
+            texts: Merger::open_with_io(vec![directory.join(TEXTS)], &directory, memory, Some(io))?,
             fallback: load.fallback,
             shared_events: load.shared_events,
             groups: load.groups,

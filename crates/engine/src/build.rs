@@ -14,7 +14,7 @@ use crate::plan::Plan;
 use crate::{Engine, EngineError, LoopMsg, Pass, has_reading, pool};
 use crossbeam_channel::{Receiver, Select, Sender, TryRecvError, TrySendError};
 use polylogue_model::{Cause, Caused as _, LockExt as _};
-use polylogue_store::archive::build_progress::{CountUnit, StepCount};
+use polylogue_store::archive::build_progress::{CountUnit, RebuildMeasurements, StepCount};
 use polylogue_store::cancellation::{Cancellation, CancellationWake};
 use polylogue_store::index::rebuild::{
     LocalFileScan, ParseCheckpoints, ParseGroup, Rebuild, RebuildStage, StageRecord,
@@ -116,6 +116,7 @@ type ReadingPlans = Vec<ReadingPlan>;
 
 /// What the workers share while they prepare runs.
 struct Prepare {
+    measurements: Arc<RebuildMeasurements>,
     archive: polylogue_store::Archive,
     blobs: Arc<polylogue_store::blobs::Blobs>,
     writer: polylogue_store::WriterSender,
@@ -403,6 +404,7 @@ impl Engine {
         let (plans_tx, plans_rx) = crossbeam_channel::bounded(workers * 2);
         let stop = self.archive.stop().child();
         let prepare = Prepare {
+            measurements: rebuild.measurements(),
             archive: self.archive.clone(),
             blobs: Arc::clone(&self.blobs),
             writer,
@@ -442,12 +444,15 @@ impl Engine {
         pass.errors.extend(left_out);
         let parsed = prepare.parsed.load(Ordering::Relaxed);
         pass.bytes_read += parsed;
+        let retained_chains = prepare.reused_chains.load(Ordering::Relaxed);
+        let retained_bytes = prepare.reused_bytes.load(Ordering::Relaxed);
+        let identical_bytes = prepare.equivalent_bytes.load(Ordering::Relaxed);
+        prepare
+            .measurements
+            .parsed(parsed, retained_chains, retained_bytes, identical_bytes);
         polylogue_store::log!(
             info,
-            "index: parsed {parsed} bytes this attempt; reused {} checkpoints covering {} stored bytes; read {} identical bytes only once",
-            prepare.reused_chains.load(Ordering::Relaxed),
-            prepare.reused_bytes.load(Ordering::Relaxed),
-            prepare.equivalent_bytes.load(Ordering::Relaxed)
+            "index: parsed {parsed} bytes this attempt; reused {retained_chains} checkpoints covering {retained_bytes} stored bytes; read {identical_bytes} identical bytes only once"
         );
         // The rebuild's later stages run on a thread of their own; requests
         // are answered while they run.
@@ -710,7 +715,12 @@ impl Engine {
                     if let Some(requests) = &requests {
                         select.recv(requests);
                     }
-                    if select.ready() != room {
+                    let waiting = plans.is_full().then(std::time::Instant::now);
+                    let ready = select.ready();
+                    if let Some(waiting) = waiting {
+                        prepare.measurements.parse_queue_wait(waiting.elapsed());
+                    }
+                    if ready != room {
                         self.answer_waiting(pass)?;
                         continue;
                     }

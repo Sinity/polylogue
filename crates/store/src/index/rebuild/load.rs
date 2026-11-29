@@ -74,7 +74,13 @@ impl Rebuild {
         // References are checked by the indexes and assembly after the
         // load; tables arrive in name order, not in reference order.
         self.conn.pragma_update(None, "foreign_keys", false)?;
-        let mut merged = Merger::open(runs, &paths.sorted, budget.run_merge_memory())?;
+        let io = &self.stages.measurements.runs;
+        let mut merged = Merger::open_with_io(
+            runs,
+            &paths.sorted,
+            budget.run_merge_memory(),
+            Some(io.clone()),
+        )?;
         // The load's own memory: the run readers and the two sorts of text
         // holders.
         self.size_cache(merged.memory() + 2 * budget.side_merge_memory(), false)?;
@@ -86,7 +92,8 @@ impl Rebuild {
                 &paths.sorted,
                 "text-holders".into(),
                 budget.side_merge_memory(),
-            ),
+            )
+            .measuring(io.clone()),
             input: None,
             current_text: None,
             stream: None,
@@ -94,7 +101,8 @@ impl Rebuild {
                 &paths.sorted,
                 "reading-texts".into(),
                 budget.side_merge_memory(),
-            ),
+            )
+            .measuring(io.clone()),
             fallback: BTreeSet::new(),
             aliases: None,
             message: None,
@@ -103,15 +111,18 @@ impl Rebuild {
         };
         while self.load_transaction(&mut merged, &mut load)? {}
         crate::fault::check("index.build.loading", "")?;
-        let texts = Merger::open(
+        let io = &self.stages.measurements.runs;
+        let texts = Merger::open_with_io(
             load.reading_texts.finish()?,
             &paths.sorted,
             budget.side_merge_memory(),
+            Some(io.clone()),
         )?;
-        let mut holders = Merger::open(
+        let mut holders = Merger::open_with_io(
             load.holders.finish()?,
             &paths.sorted,
             budget.side_merge_memory(),
+            Some(io.clone()),
         )?;
         self.size_cache(merged.memory() + texts.memory() + holders.memory(), false)?;
         self.stage(RebuildStage::LoadingParses);
@@ -359,7 +370,7 @@ impl Rebuild {
             )?;
             t.execute("DELETE FROM temp.build_text_group", [])?;
         }
-        t.commit()?;
+        self.stages.measurements.commit.time(|| t.commit())?;
         self.count(written);
         Ok(more)
     }
@@ -387,7 +398,7 @@ impl Rebuild {
             insert(&t, table, &row)?;
             written += 1;
         };
-        t.commit()?;
+        self.stages.measurements.commit.time(|| t.commit())?;
         self.count(written);
         Ok(more)
     }

@@ -210,12 +210,13 @@ impl Rebuild {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let counter = bump_counter(&tx)?;
-        tx.commit()?;
+        self.stages.measurements.commit.time(|| tx.commit())?;
         let shared = pool::Shared::read(
             &self.conn,
             Arc::clone(&aliases),
             Arc::clone(&shared_events),
             counter,
+            self.stages.measurements.clone(),
         )?;
         let skipped: BTreeSet<String> = fallback.iter().cloned().collect();
         let gate = Gate::new();
@@ -243,7 +244,7 @@ impl Rebuild {
             )?;
             let mut pool =
                 pool::Pool::start(scope, assemblers, shared, batches, &self.conn, &stop)?;
-            while let Some(composed) = pool.next()? {
+            while let Some(composed) = pool.next(&self.stages.measurements.queue)? {
                 stop.check()?;
                 // Composers read the build file. Wait for their result
                 // before a write transaction can force those reads to wait.
@@ -256,7 +257,7 @@ impl Rebuild {
                 assembly.last_session = Some(composed.last_session);
                 assembly.streamed += composed.sessions;
                 assembly.record(&tx)?;
-                tx.commit()?;
+                self.stages.measurements.commit.time(|| tx.commit())?;
                 crate::fault::check("index.build.after_assembly_batch", "")?;
                 gate.release(composed.bytes);
                 self.count(composed.sessions);
@@ -281,7 +282,7 @@ impl Rebuild {
             progress::clear_events(&tx)?;
         }
         assembly.record(&tx)?;
-        tx.commit()?;
+        self.stages.measurements.commit.time(|| tx.commit())?;
         Ok(())
     }
 }
