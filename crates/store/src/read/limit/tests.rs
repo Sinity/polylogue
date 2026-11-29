@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ReadPool, fixture::Fixture};
+use crate::ReadPool;
 use std::sync::mpsc::channel;
 
 const SLOW: &str = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000000000) SELECT count(*) FROM n";
@@ -14,8 +14,7 @@ fn started(limit: &ReadLimit) {
 
 #[test]
 fn slow_statement_stops_at_its_deadline_and_the_slot_can_be_reused() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     // Warm the connection before the statement's deadline starts, then
     // acquire it within the scope so it installs this request's progress hook.
@@ -36,8 +35,7 @@ fn slow_statement_stops_at_its_deadline_and_the_slot_can_be_reused() {
 
 #[test]
 fn cancelling_a_running_statement_frees_its_only_slot() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     let limit = ReadLimit::new(Duration::from_secs(30), Default::default());
     std::thread::scope(|scope| {
@@ -70,8 +68,7 @@ fn cancelling_a_running_statement_frees_its_only_slot() {
 
 #[test]
 fn concurrent_reads_keep_separate_deadlines_and_cancellation() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 2, 8 << 20).unwrap();
     let short = ReadLimit::new(Duration::from_millis(150), Default::default());
     let long = ReadLimit::new(Duration::from_secs(30), Default::default());
@@ -99,8 +96,7 @@ fn concurrent_reads_keep_separate_deadlines_and_cancellation() {
 
 #[test]
 fn deadline_and_cancellation_also_stop_waiting_for_a_reader_slot() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     let _held = pool.reader().unwrap();
     std::thread::scope(|scope| {
@@ -132,8 +128,7 @@ fn deadline_and_cancellation_also_stop_waiting_for_a_reader_slot() {
 
 #[test]
 fn a_read_waiting_for_the_write_lock_stops_at_its_deadline() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let _held = crate::write_lock::hold(&fixture.archive.paths).unwrap();
     std::thread::scope(|scope| {
@@ -150,8 +145,7 @@ fn a_read_waiting_for_the_write_lock_stops_at_its_deadline() {
 
 #[test]
 fn a_reused_reader_without_a_scope_restores_the_busy_wait() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     let limit = ReadLimit::new(Duration::from_secs(1), Default::default());
     limit.scope(|| pool.reader().unwrap().query("SELECT 1", &[]).unwrap());
@@ -192,8 +186,7 @@ fn finishing_read_preparation_restores_the_enclosing_scope_after_the_write() {
 
 #[test]
 fn absolute_deadline_interrupts_sqlite_and_cannot_be_renewed_by_another_scope() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let deadline = Instant::now() + Duration::from_millis(50);
     let limit = ReadLimit::at(deadline, Default::default());
@@ -211,8 +204,7 @@ fn absolute_deadline_interrupts_sqlite_and_cannot_be_renewed_by_another_scope() 
 
 #[test]
 fn absolute_limit_cancellation_interrupts_a_real_pool_wait_before_releasing_the_slot() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     let held = pool.reader().unwrap();
     let cancellation = Cancellation::default();
@@ -239,8 +231,7 @@ fn absolute_limit_cancellation_interrupts_a_real_pool_wait_before_releasing_the_
 
 #[test]
 fn absolute_limit_cancellation_stops_sqlite_progress_and_joins_reader_cleanup() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     let cancellation = Cancellation::default();
     let limit = ReadLimit::at(
@@ -307,8 +298,7 @@ fn absolute_deadline_stops_a_sqlite_busy_wait() {
 /// slot. A newly opened archive is a new process and reads normally.
 #[test]
 fn the_archive_stop_ends_running_and_waiting_reads() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     std::thread::scope(|scope| {
         let (started, running) = std::sync::mpsc::channel();
