@@ -318,7 +318,7 @@ impl Pool {
     /// at once, not queued; this does not report that.
     pub fn has_room(&self, bytes: u64) -> bool {
         let q = self.shared.queue.locked();
-        q.in_flight == 0 || q.in_flight + bytes <= self.shared.limit
+        q.has_room(bytes, self.shared.limit)
     }
 
     /// Queues a job. Blocks while the bytes already in flight are at the
@@ -351,7 +351,7 @@ impl Pool {
             if self.shared.stop.is_cancelled() {
                 return false;
             }
-            if q.in_flight == 0 || q.in_flight.saturating_add(bytes) <= self.shared.limit {
+            if q.has_room(bytes, self.shared.limit) {
                 break;
             }
             q = self.shared.room.wait(q).expect("pool lock");
@@ -618,6 +618,12 @@ fn work(
 }
 
 impl Queue {
+    fn has_room(&self, bytes: u64, limit: u64) -> bool {
+        // A rollout capture streams to staging and has no in-flight charge.
+        // An oversized parse must not block those tasks or the loop submitting them.
+        bytes == 0 || self.in_flight == 0 || self.in_flight.saturating_add(bytes) <= limit
+    }
+
     fn take(&mut self, chain_limit: usize) -> Option<Task> {
         let chains_allowed = self.chains_running < chain_limit;
         let eligible = |task: &Task| matches!(task, Task::Range(..)) || chains_allowed;
