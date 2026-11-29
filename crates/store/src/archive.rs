@@ -275,26 +275,43 @@ impl Archive {
     /// at their current versions, or opens an existing one. Takes the writer
     /// lock; a second daemon on the same archive is refused.
     pub fn open_or_create(root: &Path) -> Result<(Self, ArchiveLock)> {
-        Self::open_configured(Self::at(root), false)
+        Self::open_configured(Self::at(root), false, |_| {})
     }
 
     /// Opens the archive for the daemon. Without a usable index, the
     /// installed index starts empty and catches up through ordinary writes.
     pub fn open_for_serving(root: &Path) -> Result<(Self, ArchiveLock)> {
-        Self::open_configured(Self::at(root), true)
+        Self::open_for_serving_with_progress(root, |_| {})
     }
 
-    fn open_configured(archive: Self, install_for_catch_up: bool) -> Result<(Self, ArchiveLock)> {
+    /// Opens the serving archive, reporting each step before it starts.
+    pub fn open_for_serving_with_progress(
+        root: &Path,
+        step: impl FnMut(&'static str),
+    ) -> Result<(Self, ArchiveLock)> {
+        Self::open_configured(Self::at(root), true, step)
+    }
+
+    fn open_configured(
+        archive: Self,
+        install_for_catch_up: bool,
+        mut step: impl FnMut(&'static str),
+    ) -> Result<(Self, ArchiveLock)> {
+        step("locking the archive");
         metadata::check(&archive)?;
         let lock = archive.lock()?;
         metadata::check(&archive)?;
         metadata::create(&archive)?;
         fs::create_dir_all(archive.blobs_dir())?;
+        step("opening the archive register");
         let source = open_write(&archive.archive_db(), cache::SETUP)?;
+        step("checking the archive register schema");
         let schema_lock = crate::write_lock::hold(&source)?;
         schema::ensure_archive(&source)?;
         drop(schema_lock);
-        archive.finish_open(install_for_catch_up)?;
+        archive.finish_open(install_for_catch_up, &mut step)?;
+        step("closing the archive setup connection");
+        drop(source);
         Ok((archive, lock))
     }
 
@@ -316,7 +333,7 @@ impl Archive {
                 .into());
             }
         };
-        Self::open_configured(archive, false)
+        Self::open_configured(archive, false, |_| {})
     }
 
     fn lock(&self) -> Result<ArchiveLock> {
@@ -358,13 +375,20 @@ impl Archive {
         self.root.join("staging")
     }
 
-    fn finish_open(&self, install_for_catch_up: bool) -> Result<()> {
+    fn finish_open(
+        &self,
+        install_for_catch_up: bool,
+        mut step: impl FnMut(&'static str),
+    ) -> Result<()> {
+        step("clearing archive staging");
         fs::create_dir_all(self.staging_dir())?;
         clear_directory(&self.staging_dir())?;
+        step("opening and checking the embeddings database");
         let e = open_write(&self.embeddings_db(), cache::SETUP)?;
         schema::ensure_embeddings(&e)?;
         drop(e);
-        index_build::prepare(self, install_for_catch_up)?;
+        index_build::prepare(self, install_for_catch_up, &mut step)?;
+        step("collecting unused search files");
         crate::search::files::sweep(&self.root)
     }
 

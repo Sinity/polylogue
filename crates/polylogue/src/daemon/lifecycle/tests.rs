@@ -238,6 +238,7 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let root = dir.path().join("archive");
+    drop(polylogue_store::Archive::open_for_serving(&root).unwrap());
     let mut process = spawn("daemon", &root, Some(&notify), false);
     let opening = notifications_until(&receiver, "READY=1");
     // The start timeout is extended before the first step can run long.
@@ -267,6 +268,57 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
     );
     let serving = notification(&receiver).unwrap();
     assert!(serving.starts_with("STATUS=Serving"), "{serving}");
+
+    let status = crate::client::call_ready(
+        &polylogue_store::Archive::at(&root),
+        &command_surface::Request {
+            operation: "status".into(),
+            arguments: serde_json::json!({"log": true}),
+            request_id: "startup-log".into(),
+            deadline: command_surface::Deadline::Milliseconds(5000),
+            budget_tokens: Default::default(),
+            cursor: None,
+            fresh: false,
+            format: Default::default(),
+        },
+    )
+    .unwrap();
+    let status =
+        serde_json::from_value::<crate::protocol::status::Answer>(status.value().unwrap().clone())
+            .unwrap();
+    let opening = status
+        .recent_log
+        .iter()
+        .filter_map(|record| record.text.strip_prefix("opening: "))
+        .filter_map(|text| text.split_once(" took "))
+        .map(|(step, elapsed)| {
+            let seconds: f64 = elapsed.strip_suffix(" s").unwrap().parse().unwrap();
+            assert!(seconds.is_finite() && seconds >= 0.0);
+            step
+        })
+        .take_while(|step| *step != "starting the writer")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        opening,
+        [
+            "checking archive startup settings",
+            "locking the archive",
+            "opening the archive register",
+            "checking the archive register schema",
+            "clearing archive staging",
+            "opening and checking the embeddings database",
+            "reading the archive position",
+            "opening and checking the installed index reader",
+            "opening and checking the installed search files",
+            "checking for an interrupted index rebuild",
+            "opening the installed index writer",
+            "checking the installed index writer schema",
+            "checking the index read generation",
+            "collecting unused search files",
+            "closing the archive setup connection",
+        ]
+    );
+
     send(&process, rustix::process::Signal::TERM);
     let mut stopping = notifications_until(&receiver, "STOPPING=1");
     stopping.clear();

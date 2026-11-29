@@ -18,6 +18,7 @@ fn same_boot_keeps_positions_but_changed_boot_ignores_a_stale_clean_stop() {
     begin(&conn, "boot-a", None).unwrap();
     let original = value(&conn, "index_instance");
     conn.execute_batch("INSERT INTO meta VALUES ('write_counter','50'),('clean_stop','1'); INSERT INTO removed_session VALUES ('claude-code:old',50)").unwrap();
+    conn.pragma_update(None, "query_only", true).unwrap();
     begin(&conn, "boot-a", None).unwrap();
     assert_eq!(value(&conn, "index_instance"), original);
     assert_eq!(
@@ -26,6 +27,7 @@ fn same_boot_keeps_positions_but_changed_boot_ignores_a_stale_clean_stop() {
             .unwrap(),
         1
     );
+    conn.pragma_update(None, "query_only", false).unwrap();
     begin(&conn, "boot-b", None).unwrap();
     assert_ne!(value(&conn, "index_instance"), original);
     assert_eq!(value(&conn, "boot_id"), "boot-b");
@@ -92,7 +94,7 @@ fn a_deliberately_replaced_index_establishes_its_boot_before_restart() {
             std::fs::remove_file(path).unwrap();
         }
     }
-    super::super::index_build::prepare(&archive, false).unwrap();
+    super::super::index_build::prepare(&archive, false, |_| {}).unwrap();
     assert!(matches!(
         before_replacement.check(),
         Err(crate::StoreError::ScopeChanged)

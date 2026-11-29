@@ -139,6 +139,8 @@ those files yet. Committed input and reading positions survive restart.
 
 **The daemon's log.** Every daemon log record goes to the journal with its priority. The event log keeps up to 200 records in memory. `recent_log` carries the last 20; `--log` returns every kept one, and the view prints them whole. A rate logged once a minute goes to the journal only.
 
+Standalone startup reports the step in progress to the service manager. The journal and the daemon's event log give each completed step's elapsed seconds, including opening and checking the archive register, the installed index and its search files, and closing the archive setup connection.
+
 Slow SQL statements have their own in-memory list of the latest hundred distinct connection kinds and statement texts, separate from the event log. Repeated statements update one entry with a count, latest time and duration, longest duration, and the latest thread and operation. Status with `--log` includes that list as `slow_statements` and prints it under `SLOW SQL`. Slow statements never displace warnings or errors from the two hundred event records. When the event list is full, a new information record replaces the oldest information record; if all records are warnings or errors it is journal-only. A warning or error replaces the oldest information record first, or the oldest event when none is information.
 
 **`--watch`** redraws the view every two seconds until interrupted, each frame a new request; the daemon keeps nothing between them. It needs a color terminal and cannot be combined with `--line`, `--verify` or `--json`; MCP and HTTP refuse it.

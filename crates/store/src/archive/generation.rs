@@ -49,25 +49,24 @@ fn begin(
             "the current boot has no identity",
         ));
     }
+    let generation = crate::meta_get(index, "index_instance")?;
+    if generation.as_deref().is_some_and(|value| !value.is_empty())
+        && crate::meta_get(index, "boot_id")?.as_deref() == Some(boot)
+    {
+        return Ok(());
+    }
+    // Changing boot always invalidates cursors, so a lost NORMAL
+    // transaction cannot leave positions that look reusable.
     with_full_sync(index, || {
         let tx = index.unchecked_transaction()?;
-        let generation = crate::meta_get(&tx, "index_instance")?;
-        let mut changed = false;
-        // Changing boot always invalidates cursors, so a lost NORMAL
-        // transaction cannot leave positions that look reusable.
-        if generation.as_deref().is_none_or(str::is_empty)
-            || crate::meta_get(&tx, "boot_id")?.as_deref() != Some(boot)
-        {
-            if let Some(scope) = scope {
-                scope.begin_reset()?;
-            }
-            changed = true;
-            rotate(&tx)?;
-            tx.execute("DELETE FROM removed_session", [])?;
+        if let Some(scope) = scope {
+            scope.begin_reset()?;
         }
+        rotate(&tx)?;
+        tx.execute("DELETE FROM removed_session", [])?;
         crate::meta_set(&tx, "boot_id", boot)?;
         tx.commit()?;
-        if changed && let Some(scope) = scope {
+        if let Some(scope) = scope {
             scope.finish_reset();
         }
         Ok(())
