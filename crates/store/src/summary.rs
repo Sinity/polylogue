@@ -416,13 +416,18 @@ impl<'a> Pass<'a> {
             Some(json) => serde_json::from_str(&json)?,
             None => BTreeMap::new(),
         };
-        let moved = current
+        let moved: Vec<_> = current
             .iter()
-            .any(|(name, version)| stored.get(*name).map(String::as_str) != Some(*version));
+            .filter_map(|(&name, &version)| {
+                let previous = stored.get(name).map(String::as_str);
+                (previous != Some(version)).then_some((name, previous, version))
+            })
+            .collect();
         let mark_dependencies_moved =
             stored.get(MARK_DEPENDENCIES).map(String::as_str) != Some(MARK_DEPENDENCIES_VERSION);
         current.insert(MARK_DEPENDENCIES, MARK_DEPENDENCIES_VERSION);
-        if moved || mark_dependencies_moved {
+        if !moved.is_empty() || mark_dependencies_moved {
+            let started = std::time::Instant::now();
             let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if mark_dependencies_moved {
                 // Pending marks written before the writer tracked these
@@ -433,15 +438,35 @@ impl<'a> Pass<'a> {
                     params![duplicates::SUMMARY.name, active_path::SUMMARY.name],
                 )?;
             }
-            if moved {
-                tx.execute(
+            let planned = if moved.is_empty() {
+                None
+            } else {
+                let queued = tx.execute(
                     "INSERT INTO summary_due(session_pk, from_order) SELECT pk, X'FF' FROM session WHERE true
                      ON CONFLICT(session_pk) DO NOTHING",
                     [],
                 )?;
-            }
+                // The insert reports only new marks. The whole population
+                // is due under the new rules, including already marked sessions.
+                let sessions: u64 = tx.scalar("SELECT count(*) FROM session", [])?;
+                (sessions > 0).then_some((sessions, queued))
+            };
             crate::meta_set(&tx, "summary_versions", serde_json::to_string(&current)?)?;
             tx.commit()?;
+            if let Some((sessions, queued)) = planned {
+                let seconds = started.elapsed().as_secs_f64();
+                let changes = moved
+                    .iter()
+                    .map(|(name, before, after)| {
+                        format!("{name} {} -> {after}", before.unwrap_or("unset"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                crate::log!(
+                    info,
+                    "summaries: rule changes ({changes}) made {sessions} sessions due ({queued} newly queued) in {seconds:.3}s"
+                );
+            }
         }
         Ok(Self {
             catalog,
