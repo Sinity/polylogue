@@ -24,6 +24,7 @@ fn a_build_that_serves_no_index_is_what_status_answers_from() {
             Some((header.clone(), steps.clone())),
             vectors,
             false,
+            false,
             0,
         );
         assert_eq!(answer.exit_code(), 5);
@@ -75,6 +76,7 @@ fn status_says_what_it_answers_from() {
         },
         None,
         None,
+        false,
         false,
         0,
     );
@@ -583,6 +585,7 @@ fn lasting_worker_failure_is_a_status_problem() {
                 },
                 None,
                 None,
+                false,
                 false,
                 0,
             ),

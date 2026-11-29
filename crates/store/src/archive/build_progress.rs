@@ -11,7 +11,147 @@
 use polylogue_model::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Work reused from durable state, and parse bytes read in this attempt.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct RebuildReuse {
+    pub parsed_bytes: u64,
+    pub retained_parse_chains: u64,
+    pub retained_parse_bytes: u64,
+    /// Alias inputs sharing a parse in this attempt, not a restart checkpoint.
+    pub identical_parse_bytes: u64,
+    pub retained_load: bool,
+    pub retained_assembled_sessions: u64,
+    pub retained_finalization: bool,
+}
+
+#[derive(Default)]
+pub struct RebuildMeasurements {
+    pub(crate) runs: Arc<crate::sorted_runs::RunIo>,
+    pub(crate) commit: WorkTime,
+    pub(crate) derive: WorkTime,
+    pub(crate) queue: WorkTime,
+    pub(crate) search: SearchMeasurements,
+    pub(crate) reuse: std::sync::Mutex<RebuildReuse>,
+}
+
+impl RebuildMeasurements {
+    /// Time spent waiting to place work on the private parser queue.
+    pub fn parse_queue_wait(&self, duration: Duration) {
+        self.queue.add(duration);
+    }
+
+    pub(crate) fn derive<T>(&self, work: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let result = work();
+        let elapsed = started.elapsed();
+        self.derive.add(elapsed);
+        crate::timing::add(crate::timing::Stage::Derive, elapsed);
+        result
+    }
+
+    pub fn parsed(&self, parsed_bytes: u64, chains: u64, bytes: u64, identical: u64) {
+        let mut reuse = polylogue_model::unpoisoned(self.reuse.lock());
+        reuse.parsed_bytes = parsed_bytes;
+        reuse.retained_parse_chains = chains;
+        reuse.retained_parse_bytes = bytes;
+        reuse.identical_parse_bytes = identical;
+    }
+}
+
+/// Wall time of explicit work, summed across its callers.
+#[derive(Default)]
+pub(crate) struct WorkTime {
+    count: AtomicU64,
+    nanos: AtomicU64,
+}
+
+impl WorkTime {
+    pub(crate) fn add(&self, duration: Duration) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.nanos
+            .fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn time<T>(&self, work: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let result = work();
+        self.add(started.elapsed());
+        result
+    }
+
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        (
+            self.count.load(Ordering::Relaxed),
+            self.nanos.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Search fill's own work, including work that overlaps assembly.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SearchWork {
+    pub group_requests: u64,
+    pub groups_decoded: u64,
+    pub compressed_bytes: u64,
+    pub retained_postings: u64,
+    pub postings_written: u64,
+    pub postings_removed: u64,
+    pub commits: u64,
+    pub commit_seconds: f64,
+    pub queue_seconds: f64,
+    pub storage_bytes_read: u64,
+    pub storage_bytes_written: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct SearchMeasurements {
+    pub group_requests: AtomicU64,
+    pub groups_decoded: AtomicU64,
+    pub compressed_bytes: AtomicU64,
+    pub retained_postings: AtomicU64,
+    pub postings_written: AtomicU64,
+    pub postings_removed: AtomicU64,
+    pub commit: WorkTime,
+    pub queue: WorkTime,
+    storage_read: AtomicU64,
+    storage_written: AtomicU64,
+}
+
+impl SearchMeasurements {
+    pub(crate) fn snapshot(&self) -> SearchWork {
+        let (commits, commit_ns) = self.commit.snapshot();
+        SearchWork {
+            group_requests: self.group_requests.load(Ordering::Relaxed),
+            groups_decoded: self.groups_decoded.load(Ordering::Relaxed),
+            compressed_bytes: self.compressed_bytes.load(Ordering::Relaxed),
+            retained_postings: self.retained_postings.load(Ordering::Relaxed),
+            postings_written: self.postings_written.load(Ordering::Relaxed),
+            postings_removed: self.postings_removed.load(Ordering::Relaxed),
+            commits,
+            commit_seconds: commit_ns as f64 / 1e9,
+            queue_seconds: self.queue.snapshot().1 as f64 / 1e9,
+            storage_bytes_read: self.storage_read.load(Ordering::Relaxed),
+            storage_bytes_written: self.storage_written.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn storage_io<T>(&self, work: impl FnOnce() -> T) -> T {
+        let before = crate::timing::storage_io("/proc/thread-self/io");
+        let result = work();
+        let after = crate::timing::storage_io("/proc/thread-self/io");
+        self.storage_read
+            .fetch_add(after.0.saturating_sub(before.0), Ordering::Relaxed);
+        self.storage_written
+            .fetch_add(after.1.saturating_sub(before.1), Ordering::Relaxed);
+        result
+    }
+}
 
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(10);
 pub const KEPT_FOR: Duration = Duration::from_secs(15 * 60);

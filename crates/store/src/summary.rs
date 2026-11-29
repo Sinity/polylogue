@@ -335,15 +335,23 @@ pub(crate) fn build_batch(
 pub(crate) fn finish_build(
     index: &Connection,
     stop: &crate::cancellation::Cancellation,
+    measurements: &crate::archive::build_progress::RebuildMeasurements,
+    progressed: &mut dyn FnMut(u64),
 ) -> Result<()> {
     let pass = Pass::builtin()?;
-    pass.run(
-        index,
-        &mut |write| apply(index, &write),
-        &|| stop.is_cancelled(),
-        &Vec::new,
-    )?;
-    Ok(())
+    measurements.derive(|| {
+        pass.run(
+            index,
+            &mut |write| {
+                let applied = apply_measured(index, &write, Some(&measurements.commit))?;
+                progressed(applied.iter().filter(|applied| **applied).count() as u64);
+                Ok(applied)
+            },
+            &|| stop.is_cancelled(),
+            &Vec::new,
+        )
+        .map(drop)
+    })
 }
 
 /// One summary pass: the resolved declarations, and the sessions due taken
@@ -931,12 +939,23 @@ impl Write {
 /// read under. Returns, per session, whether it was applied; one that was
 /// not keeps its mark and its earlier values.
 pub(crate) fn apply(index: &Connection, write: &Write) -> Result<Vec<bool>> {
+    apply_measured(index, write, None)
+}
+
+fn apply_measured(
+    index: &Connection,
+    write: &Write,
+    commit: Option<&crate::archive::build_progress::WorkTime>,
+) -> Result<Vec<bool>> {
     // Immediate, like the writer's and the search thread's: a deferred
     // transaction fails to upgrade while the search thread writes.
     let tx = Transaction::new_unchecked(index, TransactionBehavior::Immediate)?;
     let counter = crate::archive::bump_counter(&tx)?;
     let applied = apply_in(&tx, write, counter)?;
-    tx.commit()?;
+    match commit {
+        Some(timing) => timing.time(|| tx.commit())?,
+        None => tx.commit()?,
+    }
     Ok(applied)
 }
 

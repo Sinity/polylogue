@@ -61,6 +61,7 @@ pub(super) struct Shared {
     /// The build file whose immutable rows the composers read.
     pub build: std::path::PathBuf,
     pub counter: i64,
+    measurements: Arc<crate::archive::build_progress::RebuildMeasurements>,
     /// The build's links and repository lookups, loaded before composition.
     records: Vec<(String, Vec<Vec<Value>>)>,
 }
@@ -72,6 +73,7 @@ impl Shared {
         aliases: Arc<crate::writer::identity::Aliases>,
         shared_events: Arc<HashSet<String>>,
         counter: i64,
+        measurements: Arc<crate::archive::build_progress::RebuildMeasurements>,
     ) -> Result<Self> {
         let build = index
             .path()
@@ -109,6 +111,7 @@ impl Shared {
             shared_events,
             build,
             counter,
+            measurements,
             records,
         })
     }
@@ -456,7 +459,9 @@ impl Composing {
             &text_groups,
             stop,
         )?;
-        crate::summary::build_batch(&tx, shared.counter, stop)?;
+        shared
+            .measurements
+            .derive(|| crate::summary::build_batch(&tx, shared.counter, stop))?;
         let mut rows = Vec::new();
         for (n, table) in self.tables.0.iter().enumerate() {
             let mut statement = tx.prepare_cached(&table.select)?;
@@ -578,13 +583,16 @@ impl Pool {
 
     /// The next batch in stream order, once composed; `None` once every
     /// batch is.
-    pub(super) fn next(&mut self) -> Result<Option<Composed>> {
+    pub(super) fn next(
+        &mut self,
+        queue: &crate::archive::build_progress::WorkTime,
+    ) -> Result<Option<Composed>> {
         loop {
             if let Some(composed) = self.waiting.remove(&self.next) {
                 self.next += 1;
                 return Ok(Some(composed));
             }
-            match self.results.recv() {
+            match queue.time(|| self.results.recv()) {
                 Ok(composed) => {
                     let composed = composed?;
                     self.waiting.insert(composed.seq, composed);

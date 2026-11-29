@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// The compression window of a run. What a build sorts is mostly values
 /// compressed already, so a long window gains little, and a reader's
@@ -21,6 +25,42 @@ const RECORD_BUFFER: usize = 16 << 10;
 /// What one open run takes: its file buffer, the decoder's window, block
 /// and input buffers, and the record buffer.
 pub(crate) const RUN_MEMORY: usize = FILE_BUFFER + (1 << WINDOW_LOG) + (384 << 10) + RECORD_BUFFER;
+
+/// Compressed bytes read and written by the private build's sorted streams.
+#[derive(Default)]
+pub(crate) struct RunIo {
+    read: AtomicU64,
+    written: AtomicU64,
+}
+
+impl RunIo {
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        (
+            self.read.load(Ordering::Relaxed),
+            self.written.load(Ordering::Relaxed),
+        )
+    }
+
+    fn wrote(&self, bytes: u64) {
+        self.written.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Count at the file buffer, once per refill, rather than per record.
+struct RunFile {
+    file: File,
+    io: Option<Arc<RunIo>>,
+}
+
+impl Read for RunFile {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(bytes)?;
+        if let Some(io) = &self.io {
+            io.read.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+}
 
 pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -138,8 +178,14 @@ pub(crate) struct RecordReader {
 }
 
 impl RecordReader {
-    pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let file = BufReader::with_capacity(FILE_BUFFER, File::open(path)?);
+    fn open_with_io(path: &Path, io: Option<Arc<RunIo>>) -> io::Result<Self> {
+        let file = BufReader::with_capacity(
+            FILE_BUFFER,
+            RunFile {
+                file: File::open(path)?,
+                io,
+            },
+        );
         let mut decoder = zstd::stream::read::Decoder::with_buffer(file)?;
         decoder.window_log_max(WINDOW_LOG)?;
         Ok(Self {
@@ -177,6 +223,7 @@ pub(crate) struct Sorter {
     index: Vec<(usize, u32, u32)>,
     runs: Vec<PathBuf>,
     checksums: Option<Vec<RunChecksum>>,
+    io: Option<Arc<RunIo>>,
 }
 
 impl Sorter {
@@ -189,6 +236,7 @@ impl Sorter {
             index: Vec::new(),
             runs: Vec::new(),
             checksums: None,
+            io: None,
         }
     }
 
@@ -197,6 +245,11 @@ impl Sorter {
             checksums: Some(Vec::new()),
             ..Self::new(dir, name, budget)
         }
+    }
+
+    pub(crate) fn measuring(mut self, io: Arc<RunIo>) -> Self {
+        self.io = Some(io);
+        self
     }
 
     pub(crate) fn push(&mut self, key: &[u8], value: &[u8]) -> io::Result<()> {
@@ -232,12 +285,18 @@ impl Sorter {
                 arena,
                 &self.index,
             )?;
+            if let Some(io) = &self.io {
+                io.wrote(file.length);
+            }
             checksums.push(RunChecksum {
                 length: file.length,
                 hash: BlobHash(*file.hash.finalize().as_bytes()),
             });
         } else {
-            write_run(file, arena, &self.index)?;
+            let file = write_run(file, arena, &self.index)?;
+            if let Some(io) = &self.io {
+                io.wrote(file.metadata()?.len());
+            }
         }
         self.runs.push(path);
         self.arena.clear();
@@ -275,6 +334,7 @@ pub(crate) struct Merger {
     readers: Vec<RecordReader>,
     heap: Vec<usize>,
     advance_top: bool,
+    io: Option<Arc<RunIo>>,
 }
 
 impl Merger {
@@ -283,7 +343,17 @@ impl Merger {
     /// bring the rest within it are first merged into one run in `dir`, so
     /// that only those are written again. The runs a merge replaces are
     /// removed.
-    pub(crate) fn open(mut runs: Vec<PathBuf>, dir: &Path, memory: usize) -> io::Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn open(runs: Vec<PathBuf>, dir: &Path, memory: usize) -> io::Result<Self> {
+        Self::open_with_io(runs, dir, memory, None)
+    }
+
+    pub(crate) fn open_with_io(
+        mut runs: Vec<PathBuf>,
+        dir: &Path,
+        memory: usize,
+        io: Option<Arc<RunIo>>,
+    ) -> io::Result<Self> {
         let fan_in = (memory / RUN_MEMORY).max(2);
         while runs.len() > fan_in {
             let group: Vec<PathBuf> = runs
@@ -295,12 +365,15 @@ impl Merger {
                 "merged-{}.run",
                 MERGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
-            let mut merged = Merger::open(group.clone(), dir, memory)?;
+            let mut merged = Merger::open_with_io(group.clone(), dir, memory, io.clone())?;
             let mut w = RecordWriter::new(File::create(&path)?)?;
             while let Some((k, v)) = merged.next()? {
                 w.record(k, v)?;
             }
-            w.finish()?;
+            let file = w.finish()?;
+            if let Some(io) = &io {
+                io.wrote(file.metadata()?.len());
+            }
             for run in &group {
                 std::fs::remove_file(run)?;
             }
@@ -308,7 +381,7 @@ impl Merger {
         }
         let mut readers = Vec::new();
         for path in &runs {
-            let mut r = RecordReader::open(path)?;
+            let mut r = RecordReader::open_with_io(path, io.clone())?;
             if r.advance()? {
                 readers.push(r);
             }
@@ -317,6 +390,7 @@ impl Merger {
             heap: (0..readers.len()).collect(),
             readers,
             advance_top: false,
+            io,
         };
         for i in (0..m.heap.len() / 2).rev() {
             m.sift_down(i);
@@ -340,6 +414,9 @@ impl Merger {
             writer.record(key, value)?;
         }
         let ChecksummedFile { file, hash, length } = writer.finish()?;
+        if let Some(io) = &self.io {
+            io.wrote(length);
+        }
         file.sync_all()?;
         Ok(RunChecksum {
             length,

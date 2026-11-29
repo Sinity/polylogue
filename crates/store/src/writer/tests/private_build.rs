@@ -540,10 +540,15 @@ fn a_failed_round_leaves_an_empty_build_file_for_the_next() {
                 "building parse indexes",
                 "assembling",
                 "indexing",
+                "deriving summaries",
                 "full text",
                 "installing"
             ],
             "{point}"
+        );
+        assert!(
+            phases[1].items > 0,
+            "keying the first input and its text, {point}"
         );
         let parse_indexes = &phases[3];
         assert_eq!(
@@ -822,6 +827,24 @@ fn a_kill_after_load_assembly_or_finalization_reuses_the_committed_work() {
         let resumed = finish_late_checkpoint(&archive, &writer, &checkpoints);
         crate::fault::clear();
         let stages = resumed.unwrap();
+        let status = archive.index_status().unwrap();
+        assert_eq!(status.stages, stages);
+        let reuse = status.rebuild_reuse.unwrap();
+        assert!(reuse.retained_load, "{point}");
+        assert_eq!(
+            reuse.retained_assembled_sessions,
+            if point == "index.build.after_load" {
+                0
+            } else {
+                2
+            },
+            "{point}",
+        );
+        assert_eq!(
+            reuse.retained_finalization,
+            point == "index.build.after_finalization"
+        );
+        assert_eq!(reuse.parsed_bytes, 0);
         let pool = serving(&archive);
         let reader = pool.reader().unwrap();
         for input in ["crashed", "second"] {

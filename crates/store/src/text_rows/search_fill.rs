@@ -15,6 +15,7 @@
 //! settling already made as the same entry.
 
 use super::{folded_text, groups, write_entry};
+use crate::archive::build_progress::{RebuildMeasurements, SearchMeasurements};
 use crate::cancellation::{Cancellation, CancellationWake};
 use crate::row::{Row as _, Rows as _, row};
 use crate::search::files::{FILES, file_of};
@@ -56,7 +57,13 @@ enum MissingTexts {
 }
 
 impl MissingTexts {
-    fn push(&mut self, place: Place, dir: &Path, memory: usize) -> Result<()> {
+    fn push(
+        &mut self,
+        place: Place,
+        dir: &Path,
+        memory: usize,
+        measurements: &RebuildMeasurements,
+    ) -> Result<()> {
         match self {
             Self::InMemory(places) => {
                 places.push(place);
@@ -65,7 +72,8 @@ impl MissingTexts {
                 }
                 std::fs::create_dir_all(dir)?;
                 let dir = tempfile::tempdir_in(dir)?;
-                let mut sorter = Sorter::new(dir.path(), "search-places".into(), memory);
+                let mut sorter = Sorter::new(dir.path(), "search-places".into(), memory)
+                    .measuring(measurements.runs.clone());
                 let mut bytes = Vec::new();
                 for place in places.drain(..) {
                     place.spill(&mut sorter, &mut bytes)?;
@@ -85,7 +93,12 @@ impl MissingTexts {
                 coordinator.write_places(places.into_iter().map(Ok), work, memory)
             }
             Self::Spilled { dir, sorter, .. } => {
-                let mut sorted = Merger::open(sorter.finish()?, dir.path(), memory)?;
+                let mut sorted = Merger::open_with_io(
+                    sorter.finish()?,
+                    dir.path(),
+                    memory,
+                    Some(coordinator.held.measurements.runs.clone()),
+                )?;
                 let places = std::iter::from_fn(|| match sorted.next() {
                     Ok(None) => None,
                     Ok(Some((_, mut bytes))) => Some(Place::from_bytes(&mut bytes)),
@@ -179,6 +192,7 @@ fn batch_bytes(batch: &[Entry]) -> usize {
 /// thread and the next ones being read (a text longer than that is held
 /// alone).
 struct Held {
+    measurements: Arc<RebuildMeasurements>,
     queued: Arc<AtomicUsize>,
     memory: usize,
 }
@@ -231,10 +245,17 @@ impl SearchFill {
     /// Starts filling the full-text files of the build file `index` (the
     /// writer's connection to it), following the blocks it inserts, holding
     /// at most about `memory` bytes of texts at once.
-    pub(crate) fn start(index: &Connection, memory: usize, parent: &Cancellation) -> Result<Self> {
+    pub(crate) fn start(
+        index: &Connection,
+        memory: usize,
+        parent: &Cancellation,
+        measurements: Arc<RebuildMeasurements>,
+    ) -> Result<Self> {
         let stop = parent.child();
-        let (files, entered) = read_files(index, None, &stop)?;
-        Self::start_on(index, memory, stop, files, entered)
+        let (files, entered) = measurements
+            .search
+            .storage_io(|| read_files(index, None, &stop, &measurements.search))?;
+        Self::start_on(index, memory, stop, files, entered, measurements)
     }
 
     /// Keeps committed entries from the exact sealed load. Later keys can
@@ -244,14 +265,20 @@ impl SearchFill {
         memory: usize,
         parent: &Cancellation,
         text_through: i64,
+        measurements: Arc<RebuildMeasurements>,
     ) -> Result<Self> {
         let stop = parent.child();
-        match read_files(index, Some(text_through), &stop) {
-            Ok((files, entered)) => Self::start_on(index, memory, stop, files, entered),
+        let files = measurements
+            .search
+            .storage_io(|| read_files(index, Some(text_through), &stop, &measurements.search));
+        match files {
+            Ok((files, entered)) => {
+                Self::start_on(index, memory, stop, files, entered, measurements)
+            }
             Err(error) if crate::index::file::invalid_index_data(&error) => {
                 crate::log!(info, "index: replacing saved full-text files: {error}");
                 crate::search::files::replace_build(index)?;
-                Self::start(index, memory, parent)
+                Self::start(index, memory, parent, measurements)
             }
             Err(error) => Err(error),
         }
@@ -263,6 +290,7 @@ impl SearchFill {
         stop: Cancellation,
         files: Vec<Connection>,
         entered: [Keys; 2],
+        measurements: Arc<RebuildMeasurements>,
     ) -> Result<Self> {
         let build = index
             .path()
@@ -290,6 +318,7 @@ impl SearchFill {
             let wake = work.clone();
             polylogue_model::spawn_named("polylogue-search-fill", move || {
                 let held = Held {
+                    measurements,
                     queued: Arc::new(AtomicUsize::new(0)),
                     memory,
                 };
@@ -372,6 +401,7 @@ fn read_files(
     index: &Connection,
     through: Option<i64>,
     stop: &Cancellation,
+    metrics: &SearchMeasurements,
 ) -> Result<(Vec<Connection>, [Keys; 2])> {
     let checking = Instant::now();
     let mut files = crate::search::files::build_files(index, stop, through.is_some())?;
@@ -404,16 +434,23 @@ fn read_files(
                     if later.is_empty() {
                         break;
                     }
+                    let removed = later.len() as u64;
                     let tx = file.transaction()?;
                     for id in later {
                         write_entry(&tx, "main", table, id, None)?;
                     }
-                    tx.commit()?;
+                    metrics.commit.time(|| tx.commit())?;
+                    metrics
+                        .postings_removed
+                        .fetch_add(removed, Ordering::Relaxed);
                 }
             }
         }
     }
     if through.is_some() {
+        metrics
+            .retained_postings
+            .store(kept[0] + kept[1], Ordering::Relaxed);
         crate::log!(
             info,
             "index: checked saved full-text files in {:.1} s, retained {} prose and {} tool-output postings",
@@ -496,6 +533,7 @@ fn coordinate(
     stop: Cancellation,
     held: Held,
 ) -> Result<()> {
+    let measurements = held.measurements.clone();
     let mut senders = Vec::with_capacity(files.len());
     let mut threads = Vec::with_capacity(files.len());
     for (n, file) in files.into_iter().enumerate() {
@@ -505,7 +543,12 @@ fn coordinate(
             format!("polylogue-search-file-{n}"),
             {
                 let stop = stop.clone();
-                move || fill_file(file, &batches, &stop)
+                let measurements = measurements.clone();
+                move || {
+                    measurements
+                        .search
+                        .storage_io(|| fill_file(file, &batches, &stop, &measurements.search))
+                }
             },
         )?);
     }
@@ -519,7 +562,7 @@ fn coordinate(
         wanted: Vec::new(),
         settle: None,
     };
-    let result = coordinator.run(work);
+    let result = measurements.search.storage_io(|| coordinator.run(work));
     // The files' threads commit and end once their queues close.
     drop(coordinator);
     let mut outcome = result;
@@ -603,7 +646,13 @@ impl Coordinator {
             if queued == 0 || queued.saturating_add(bytes) <= self.held.memory / 2 {
                 break;
             }
-            let next = work.recv().map_err(|_| StoreError::WriterGone)?;
+            let next = self
+                .held
+                .measurements
+                .search
+                .queue
+                .time(|| work.recv())
+                .map_err(|_| StoreError::WriterGone)?;
             self.take(next);
         }
         self.held.queued.fetch_add(bytes, Ordering::AcqRel);
@@ -620,7 +669,11 @@ impl Coordinator {
                 let file = &self.files[n];
                 let send = select.send(file);
                 select.recv(work);
-                let operation = select.select();
+                let operation = if file.is_full() {
+                    self.held.measurements.search.queue.time(|| select.select())
+                } else {
+                    select.select()
+                };
                 if operation.index() == send {
                     return operation
                         .send(file, batch)
@@ -713,11 +766,15 @@ impl Coordinator {
             }
             crate::activity::progressed();
             let mut bodies = Vec::with_capacity(groups.len());
+            let mut requests = 0;
+            let mut decoded_groups = 0;
+            let mut compressed_bytes = 0;
             while bodies.len() < groups.len() {
                 let read = Instant::now();
                 let tx = self.reader.unchecked_transaction()?;
                 while bodies.len() < groups.len() && read.elapsed() < READ_TIME {
                     let id = groups[bodies.len()];
+                    requests += 1;
                     let body: Option<Vec<u8>> =
                         tx.value("SELECT body FROM content_group WHERE id = ?1", [id])?;
                     if body.is_none()
@@ -747,7 +804,12 @@ impl Coordinator {
                         .next()
                         .expect("the group was read")
                         .as_deref()
-                        .map(groups::decode)
+                        .map(|body| {
+                            let data = groups::decode(body)?;
+                            decoded_groups += 1;
+                            compressed_bytes += body.len() as u64;
+                            Ok::<_, StoreError>(data)
+                        })
                         .transpose()?;
                 }
                 if let Some(body) = &decoded {
@@ -774,6 +836,16 @@ impl Coordinator {
                     folded_bytes = 0;
                 }
             }
+            let metrics = &self.held.measurements.search;
+            metrics
+                .group_requests
+                .fetch_add(requests, Ordering::Relaxed);
+            metrics
+                .groups_decoded
+                .fetch_add(decoded_groups, Ordering::Relaxed);
+            metrics
+                .compressed_bytes
+                .fetch_add(compressed_bytes, Ordering::Relaxed);
             groups.clear();
         }
         self.send_batches(&mut batches, work)
@@ -832,7 +904,7 @@ impl Coordinator {
                     }
                 }
                 if place.bits != 0 {
-                    missing.push(place, scratch, memory)?;
+                    missing.push(place, scratch, memory, &self.held.measurements)?;
                 }
             }
         }
@@ -856,9 +928,15 @@ impl Coordinator {
 
 /// A full-text file's thread: writes each batch it is handed, committing
 /// every [`COMMIT_ENTRIES`] entries or [`COMMIT_TIME`].
-fn fill_file(file: Connection, batches: &Receiver<Queued>, stop: &Cancellation) -> Result<()> {
+fn fill_file(
+    file: Connection,
+    batches: &Receiver<Queued>,
+    stop: &Cancellation,
+    metrics: &SearchMeasurements,
+) -> Result<()> {
     file.execute_batch("BEGIN")?;
-    let mut written = 0usize;
+    let mut entries = 0usize;
+    let (mut written, mut removed) = (0, 0);
     let mut since = Instant::now();
     while let Ok(mut batch) = batches.recv() {
         stop.check()?;
@@ -874,31 +952,38 @@ fn fill_file(file: Connection, batches: &Receiver<Queued>, stop: &Cancellation) 
                     for (bit, table) in [(1u8, "text_fts"), (2, "output_fts")] {
                         if bits & bit != 0 {
                             write_entry(&file, "main", table, *id, Some(folded))?;
+                            written += 1;
                         }
                     }
                 }
                 Entry::Remove { id, bit } => {
                     let table = if *bit == 1 { "text_fts" } else { "output_fts" };
                     write_entry(&file, "main", table, *id, None)?;
+                    removed += 1;
                 }
             }
         }
-        written += batch.entries.len();
+        entries += batch.entries.len();
         drop(batch);
-        if written >= COMMIT_ENTRIES || since.elapsed() >= COMMIT_TIME {
-            commit_file(&file, written)?;
+        if entries >= COMMIT_ENTRIES || since.elapsed() >= COMMIT_TIME {
+            commit_file(&file, written, removed, metrics)?;
             file.execute_batch("BEGIN")?;
-            written = 0;
+            (entries, written, removed) = (0, 0, 0);
             since = Instant::now();
         }
         crate::timing::add(crate::timing::Stage::SearchIndex, started.elapsed());
     }
-    commit_file(&file, written)?;
+    commit_file(&file, written, removed, metrics)?;
     Ok(())
 }
 
-fn commit_file(file: &Connection, written: usize) -> Result<()> {
-    if written > 0 {
+fn commit_file(
+    file: &Connection,
+    written: u64,
+    removed: u64,
+    metrics: &SearchMeasurements,
+) -> Result<()> {
+    if written + removed > 0 {
         crate::fault::check(
             "search.build.before_commit",
             file.path()
@@ -906,8 +991,16 @@ fn commit_file(file: &Connection, written: usize) -> Result<()> {
                 .and_then(std::ffi::OsStr::to_str)
                 .unwrap_or_default(),
         )?;
+        metrics.commit.time(|| file.execute_batch("COMMIT"))?;
+        metrics
+            .postings_written
+            .fetch_add(written, Ordering::Relaxed);
+        metrics
+            .postings_removed
+            .fetch_add(removed, Ordering::Relaxed);
+    } else {
+        file.execute_batch("COMMIT")?;
     }
-    file.execute_batch("COMMIT")?;
     Ok(())
 }
 
@@ -931,6 +1024,7 @@ fn stopping_wakes_search_fill_even_while_a_file_holds_its_batch() {
             scope.spawn(move || {
                 let mut coordinator = Coordinator {
                     held: Held {
+                        measurements: Default::default(),
                         queued: Arc::new(AtomicUsize::new(held)),
                         memory: 64,
                     },

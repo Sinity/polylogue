@@ -48,6 +48,7 @@ fn fill(conn: &Connection) -> Result<()> {
             conn,
             64 << 20,
             &crate::cancellation::Cancellation::default(),
+            Default::default(),
         )?;
         fill.settle(
             conn,

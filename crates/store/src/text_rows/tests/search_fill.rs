@@ -105,6 +105,7 @@ fn a_build_fills_the_files_upkeep_would_write_while_it_composes() {
         &built,
         64 << 20,
         &crate::cancellation::Cancellation::default(),
+        Default::default(),
     )
     .unwrap();
     // Composition: blocks follow, one of which leaves again.
@@ -248,16 +249,22 @@ fn settling_dispersed_groups_preserves_phrase_order_and_removes_stale_entries() 
     tx.commit().unwrap();
 
     let settle = || {
+        let measurements =
+            std::sync::Arc::new(crate::archive::build_progress::RebuildMeasurements::default());
         let mut fill = SearchFill::start(
             &built,
             2 << 20,
             &crate::cancellation::Cancellation::default(),
+            measurements.clone(),
         )
         .unwrap();
         fill.settle(&built, dir.path().join("sorted")).unwrap();
         fill.wait().unwrap();
+        measurements.search.snapshot()
     };
-    settle();
+    let initial = settle();
+    assert_eq!(initial.postings_written, 4);
+    assert_eq!(initial.groups_decoded, 2);
     built
         .execute("DELETE FROM text WHERE id = ?1", [deleted])
         .unwrap();
@@ -275,9 +282,22 @@ fn settling_dispersed_groups_preserves_phrase_order_and_removes_stale_entries() 
         1,
         1,
     );
-    settle();
+    let work = settle();
+    let compressed: u64 = built
+        .query_row("SELECT sum(length(body)) FROM content_group", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(work.group_requests, GROUPS as u64);
+    assert_eq!(work.groups_decoded, GROUPS as u64);
+    assert_eq!(work.compressed_bytes, compressed);
+    assert_eq!(work.postings_written, 32_764);
+    assert_eq!(work.postings_removed, 3);
     // Reopening a complete fill leaves each committed entry as it was.
-    settle();
+    let settled = settle();
+    assert_eq!(settled.group_requests, 0);
+    assert_eq!(settled.postings_written, 0);
+    assert_eq!(settled.postings_removed, 0);
     #[cfg(feature = "faults")]
     crate::fault::clear();
     crate::search::files::attach(&built).unwrap();

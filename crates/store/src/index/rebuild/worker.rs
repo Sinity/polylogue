@@ -479,7 +479,8 @@ impl RebuildWorker {
             Sorter::with_checksums(directory, name, sort_memory)
         } else {
             Sorter::new(directory, name, sort_memory)
-        };
+        }
+        .measuring(archive.rebuild_measurements().runs.clone());
         Ok(Self {
             conn,
             register,

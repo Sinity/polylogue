@@ -213,5 +213,19 @@ pub fn sqlite_memory_peak() -> Option<u64> {
     (status == rusqlite::ffi::SQLITE_OK).then_some(peak as u64)
 }
 
+/// Bytes the process or thread read from and wrote to storage (Linux `/proc`).
+pub(crate) fn storage_io(path: &str) -> (u64, u64) {
+    let Ok(io) = std::fs::read_to_string(path) else {
+        return (0, 0);
+    };
+    let field = |name: &str| {
+        io.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    (field("read_bytes:"), field("write_bytes:"))
+}
+
 #[cfg(test)]
 mod tests;
