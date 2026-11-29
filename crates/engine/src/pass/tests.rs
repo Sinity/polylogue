@@ -29,6 +29,26 @@ mod sampling;
 mod standings;
 
 #[test]
+fn parallel_preparation_time_does_not_make_a_write_pass_slow() {
+    let work = polylogue_store::ArchiveWriteWork {
+        blob_preparation_seconds: 9.0,
+        longest_blob_preparation_seconds: 0.5,
+        blob_append_seconds: 0.75,
+        capture_commit_seconds: 0.75,
+        ..Default::default()
+    };
+    assert!(!slow_archive_write(&work));
+    assert!(slow_archive_write(&polylogue_store::ArchiveWriteWork {
+        blob_sync_wait_seconds: 0.25,
+        ..work
+    }));
+    assert!(slow_archive_write(&polylogue_store::ArchiveWriteWork {
+        longest_blob_preparation_seconds: 1.0,
+        ..work
+    }));
+}
+
+#[test]
 fn finished_pass_times_its_work_in_execution_order() {
     let home = ClaudeHome::new();
     home.append("timed.jsonl", &claude_user("u1", "timed", "one message"));

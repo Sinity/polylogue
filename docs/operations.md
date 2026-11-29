@@ -129,6 +129,8 @@ For ordinary file ranges and Codex rollout captures, `last_pass.file_capture` re
 
 `last_pass.archive_write` reports work on blobs and input records. Blob preparation counts distinct encodings handed to the writer and their decoded bytes, including separate preparations for equal blobs. Deduplication time includes one catalog lookup for each distinct hash in a group of waiting puts. Append time and time waiting for the byte home to sync are measured separately. The blob catalog and input record each report their count of durable transactions and the elapsed time through the archive write-ahead log sync. The counts and durations measure completed work. Preparation can run in parallel and is also part of the broader file capture worker time. A replay that only updates the index has no archive write work. The section is omitted when empty.
 
+The journal keeps one archive-write record when a pass measures at least one second of write work on the blob writer, the input commit thread, or an individual encoding. It includes the pass elapsed time and the sum of preparation worker times. Completed writes stay in the report if later work fails or the pass stops.
+
 During initial capture and replay, the installed index serves its committed
 rows. Completeness reports the remaining parsing, session figures and
 search work. While watched files are still being discovered or collected,

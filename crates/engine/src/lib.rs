@@ -444,7 +444,6 @@ impl Pass {
         self.segment_bytes_written += report.segment_bytes_written;
         self.blobs_appended += report.blobs_appended;
         self.blobs_deduplicated += report.blobs_deduplicated;
-        self.archive_write.add(report.archive_write);
         self.errors.extend(report.errors);
     }
 }
@@ -721,6 +720,8 @@ pub struct Engine {
     failure_log: failure_log::FailureLog,
     /// The files the current pass planned to read.
     planned: HashSet<PathBuf>,
+    /// Durable archive write work survives an error after an intermediate flush.
+    archive_write: polylogue_store::ArchiveWriteWork,
     collectors: collectors::Collectors,
     pub config: Config,
     pub archive: Archive,
@@ -776,6 +777,7 @@ impl Engine {
     fn flush_writes(&mut self) -> Result<WriteReport, EngineError> {
         let _doing = polylogue_store::activity::doing("waiting for the writer");
         let report = self.writer.flush_rows()?;
+        self.archive_write.add(report.archive_write);
         polylogue_store::activity::progressed();
         Ok(report)
     }
@@ -834,6 +836,7 @@ impl Engine {
             imports_during_build: 0,
             failure_log: Default::default(),
             planned: HashSet::new(),
+            archive_write: Default::default(),
         })
     }
 

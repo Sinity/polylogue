@@ -267,7 +267,8 @@ pub struct ArchiveWriteWork {
     pub blobs_prepared: u64,
     pub decoded_bytes_prepared: u64,
     pub blob_preparation_seconds: f64,
-    /// One archive lookup per distinct hash in a put group.
+    pub longest_blob_preparation_seconds: f64,
+    /// Pre-append catalog lookups, one per distinct hash in a put group.
     pub blob_catalog_lookups: u64,
     pub blob_dedup_seconds: f64,
     pub blob_append_seconds: f64,
@@ -286,6 +287,9 @@ impl ArchiveWriteWork {
         self.blobs_prepared += other.blobs_prepared;
         self.decoded_bytes_prepared += other.decoded_bytes_prepared;
         self.blob_preparation_seconds += other.blob_preparation_seconds;
+        self.longest_blob_preparation_seconds = self
+            .longest_blob_preparation_seconds
+            .max(other.longest_blob_preparation_seconds);
         self.blob_catalog_lookups += other.blob_catalog_lookups;
         self.blob_dedup_seconds += other.blob_dedup_seconds;
         self.blob_append_seconds += other.blob_append_seconds;

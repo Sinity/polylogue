@@ -1,6 +1,40 @@
 use super::*;
 use polylogue_store::fault::{self, Action};
 
+#[test]
+fn a_failed_build_pass_keeps_already_flushed_archive_writes() {
+    let home = ClaudeHome::new();
+    let source = claude_user("one", "retained-write", "captured before the build");
+    home.append("retained-write.jsonl", &source);
+    let (mut engine, _lock) = open_engine(&home);
+    engine.config.live_every = Duration::from_millis(1);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let status = Arc::new(SharedLoopStatus::default());
+    fault::arm("index.build.loading", "", Action::Fail, 0, 1);
+    let summary = engine.run(tx, rx, &status, Lifetime::UntilIdle, || {});
+    fault::clear();
+    let summary = summary.unwrap();
+    assert!(
+        summary.work.errors.iter().any(|error| {
+            error
+                .message
+                .contains("injected fault at index.build.loading")
+        }),
+        "{summary:?}"
+    );
+    let work = summary.work.archive_write;
+    assert_eq!(
+        (
+            work.blobs_prepared,
+            work.decoded_bytes_prepared,
+            work.blob_catalog_commits,
+            work.capture_commits
+        ),
+        (1, source.len() as u64, 1, 1)
+    );
+    assert_eq!(home.texts("retained-write"), ["captured before the build"]);
+}
+
 /// The parse state a build left on the one Claude Code chain.
 fn standing(engine: &Engine) -> Vec<(String, Option<String>)> {
     engine

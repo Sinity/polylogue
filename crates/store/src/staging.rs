@@ -57,7 +57,10 @@ impl PreparedBytes {
         if !self.temporary.reported.swap(true, Ordering::Relaxed) {
             work.blobs_prepared += 1;
             work.decoded_bytes_prepared += self.len();
-            work.blob_preparation_seconds += self.temporary.preparation.as_secs_f64();
+            let seconds = self.temporary.preparation.as_secs_f64();
+            work.blob_preparation_seconds += seconds;
+            work.longest_blob_preparation_seconds =
+                work.longest_blob_preparation_seconds.max(seconds);
         }
     }
     /// The encoding to append, reopened from its staged name: prepared files

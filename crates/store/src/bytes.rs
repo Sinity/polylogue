@@ -350,12 +350,15 @@ fn put_group(conn: &mut Connection, home: &mut impl Home, waiting: &[Request]) -
     answers[first_owner].work.blob_append_seconds = stored.append_seconds;
     answers[first_owner].work.blob_sync_wait_seconds = stored.sync_wait_seconds;
     for (extent, owner) in stored.extents.iter().zip(owners) {
-        crate::blobs::insert_extent(&tx, extent)?;
         let answer = &mut answers[owner];
-        answer
-            .added
-            .insert(BlobHash(extent.hash.0), extent.decoded_len);
-        answer.appended += 1;
+        if crate::blobs::insert_extent(&tx, extent)? {
+            answer
+                .added
+                .insert(BlobHash(extent.hash.0), extent.decoded_len);
+            answer.appended += 1;
+        } else {
+            answer.deduplicated += 1;
+        }
     }
     if let Some(end) = stored.end {
         crate::blobs::record_committed_end(&tx, end)?;
