@@ -36,8 +36,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.reads_sources = false;
     let (archive, _lock) = Archive::open_or_create(&root)?;
     let mut engine = Engine::new(config, archive)?;
+    let before = polylogue_store::timing::writer_seconds();
     let pass = engine.catch_up_archive_suffix(from, to)?;
     let written = engine.writer().flush()?;
+    let writer_seconds = polylogue_store::timing::writer_seconds() - before;
+    eprintln!("suffix writer busy: {writer_seconds:.6} s");
     println!("{}", serde_json::to_string(&pass)?);
     if !pass.errors.is_empty() || !written.errors.is_empty() {
         return Err("some stored work failed during suffix catch-up".into());
