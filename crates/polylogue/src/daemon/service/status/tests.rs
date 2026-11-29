@@ -165,7 +165,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
             Err(polylogue_store::StoreError::ScopeChanged)
         ));
         // The previous snapshot can still be in memory when the index changes.
-        *d.status_snapshot.0.locked() = Latest::Read(old);
+        *d.status_snapshot.latest.locked() = Latest::Read(old);
         d.status.changed();
 
         let reply = Call::new("status", json!({})).answer(d);
@@ -648,7 +648,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let d = &daemon.daemon;
     let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     snapshot.store = Ok(store);
-    *d.status_snapshot.0.locked() = Latest::Read(std::sync::Arc::new(snapshot));
+    *d.status_snapshot.latest.locked() = Latest::Read(std::sync::Arc::new(snapshot));
     let request = |details| {
         crate::test_daemon::Call::new("status", serde_json::json!({"details":details})).answer(d)
     };
@@ -707,7 +707,7 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
                 }],
             })
             .collect();
-    *d.status_snapshot.0.locked() = Latest::Read(std::sync::Arc::new(snapshot));
+    *d.status_snapshot.latest.locked() = Latest::Read(std::sync::Arc::new(snapshot));
     d.status.update(|s| {
         s.last_pass.errors = vec![polylogue_model::Failure::stated(
             "source root /home/op/root",

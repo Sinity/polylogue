@@ -194,16 +194,32 @@ impl crate::Reader<'_> {
     /// enters the window later does so through a new commit.
     pub fn running_candidates(&self, now: i64) -> Result<RunningCandidates> {
         let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT id, live_facts, last_active_at, cwd FROM session s WHERE {}",
-            crate::session_sql::live_candidates("s", "?1")
-        ))?;
-        let rows = statement.query_map([now], |r| {
-            <(String, Option<String>, Option<i64>, Option<String>)>::try_from(r)
-        })?;
+        let mut statement;
+        let mut rows = if let Some(roots) = self.status_roots()? {
+            statement = conn.prepare_cached(
+                "WITH candidate(id) AS (
+                     SELECT id FROM session WHERE live_last_at >= ?1
+                     UNION SELECT id FROM session WHERE last_active_at >= ?2 AND live_last_at IS NULL
+                     UNION SELECT value FROM json_each(?3)
+                 ) SELECT s.id,s.live_facts,s.last_active_at,s.cwd FROM candidate c
+                   CROSS JOIN session s ON s.id=c.id",
+            )?;
+            statement.query(params![
+                now.saturating_sub(live::STALE_FOR_MS + live::LIVE_WINDOW_MS),
+                now.saturating_sub(live::LIVE_WINDOW_MS + 1),
+                serde_json::to_string(&roots)?,
+            ])?
+        } else {
+            statement = conn.prepare_cached(&format!(
+                "SELECT id, live_facts, last_active_at, cwd FROM session s WHERE {}",
+                crate::session_sql::live_candidates("s", "?1")
+            ))?;
+            statement.query([now])?
+        };
         let mut sessions = Vec::new();
-        for row in rows {
-            let (session, facts, grew_at, cwd) = row?;
+        while let Some(row) = rows.next()? {
+            let (session, facts, grew_at, cwd) =
+                <(String, Option<String>, Option<i64>, Option<String>)>::try_from(row)?;
             let facts: Option<LiveFacts> = facts.map(|f| serde_json::from_str(&f)).transpose()?;
             sessions.push(RunningCandidate {
                 session,

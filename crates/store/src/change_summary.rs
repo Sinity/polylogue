@@ -59,7 +59,6 @@ struct Changed {
     /// Sessions due from their first row: a change the writer does not
     /// describe row by row.
     whole: BTreeSet<i64>,
-    transcripts_changed: bool,
     linked_sessions_changed: bool,
 }
 
@@ -185,7 +184,6 @@ impl ChangeSummary {
             [id],
         )?;
         let mut changed = self.changed.borrow_mut();
-        changed.transcripts_changed = true;
         changed.linked_sessions_changed |= linked;
         Ok(())
     }
@@ -219,19 +217,12 @@ impl ChangeSummary {
     /// has more than one reply or the reply existed before.
     pub(crate) fn mark_due(&self, conn: &Connection, counter: i64) -> Result<()> {
         let changed = self.changed.borrow();
-        for (changed, key) in [
-            (
-                changed.transcripts_changed,
-                crate::read::session_counts::TRANSCRIPTS_REVISION,
-            ),
-            (
-                changed.linked_sessions_changed,
+        if changed.linked_sessions_changed {
+            crate::meta_set(
+                conn,
                 crate::read::session_counts::LINKS_REVISION,
-            ),
-        ] {
-            if changed {
-                crate::meta_set(conn, key, counter.to_string())?;
-            }
+                counter.to_string(),
+            )?;
         }
         let mut reach: BTreeMap<i64, Key> = BTreeMap::new();
         let mut duplicates = BTreeSet::new();
