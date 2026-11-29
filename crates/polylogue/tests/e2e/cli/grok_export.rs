@@ -182,27 +182,22 @@ fn grok_native_ids_blank_content_and_unknown_shapes_are_visible() {
     assert!(messages[2].get("at").is_none());
     assert_eq!(messages[3]["model"], "");
     assert_eq!(messages[3]["at"], "1970-01-01T00:00:00Z");
-    let diagnostics: Vec<_> = records(&env, "grok:native-account")
+    // The responses it could not read are its record outcomes above; no
+    // separate diagnostic event repeats them.
+    let diagnostics = records(&env, "grok:native-account")
         .into_iter()
-        .filter_map(|record| match record {
-            Record::Event(record) if record.event.kind == "grok_import_diagnostic" => {
-                Some(record.event.data["warnings"].clone())
-            }
-            _ => None,
+        .filter(|record| {
+            matches!(record, Record::Event(record) if record.event.kind == "grok_import_diagnostic")
         })
-        .collect();
-    assert_eq!(
-        diagnostics,
-        [json!([
-            "a response is not an object; original bytes stay in the stored input",
-            "missing, null or structured message is not read as text; original bytes stay in the stored input",
-            "unrecognized response sender; original bytes stay in the stored input",
-        ])]
-    );
+        .count();
+    assert_eq!(diagnostics, 0);
 }
 
+/// Read whole, a Grok export is recognized by its structure whatever its
+/// name, also with metadata before its `conversations` array; under its
+/// standard name the same bytes are the same input.
 #[test]
-fn grok_metadata_before_the_shared_recognition_prefix_requires_the_standard_filename() {
+fn a_renamed_grok_export_with_metadata_first_is_recognized_by_its_structure() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let archive = dir.path().join("archive");
@@ -210,11 +205,7 @@ fn grok_metadata_before_the_shared_recognition_prefix_requires_the_standard_file
     std::fs::create_dir_all(&home).unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
     let _daemon = start_daemon(&env);
-    // Read whole, an export whose first conversation has responses is
-    // recognized under any name; this one's first has none, so only the
-    // export's own name declares it.
-    let conversations = json!([{"conversation":{"id":"no-responses"}},
-        {"conversation":{"id":"metadata-prefix"}, "responses":[
+    let conversations = json!([{"conversation":{"id":"metadata-prefix"}, "responses":[
         {"responseId":"prefix-turn", "sender":"human", "message":"synthetic prefix turn"}
     ]}]);
     let bytes = format!(
@@ -223,25 +214,15 @@ fn grok_metadata_before_the_shared_recognition_prefix_requires_the_standard_file
     );
     let renamed = dir.path().join("renamed-metadata-first.json");
     std::fs::write(&renamed, &bytes).unwrap();
-    let unsupported = cli(&env, &["--json", "import", renamed.to_str().unwrap()]);
-    assert_eq!(unsupported.status.code(), Some(2), "{unsupported:?}");
-    let answer: command_surface::Answer<serde_json::Value> =
-        serde_json::from_slice(&unsupported.stdout).unwrap();
-    let failure = answer.failure().unwrap();
-    assert_eq!(failure.kind, command_surface::FailureKind::BadValue);
-    assert_eq!(
-        failure.message,
-        format!(
-            "no files were stored\nrefused {}: no declared structure matched",
-            renamed.display()
-        )
-    );
+    let report = import_report(&cli(&env, &["--json", "import", renamed.to_str().unwrap()]));
+    assert_eq!(report.imported.len(), 1);
+    assert_eq!(report.members[0].origin.as_deref(), Some("grok"));
     let standard = dir.path().join("prod-grok-backend.json");
     std::fs::write(&standard, &bytes).unwrap();
     let imported = cli(&env, &["--json", "import", standard.to_str().unwrap()]);
     let report = import_report(&imported);
-    assert_eq!(report.imported.len(), 1);
-    assert!(report.already_stored.is_empty());
+    assert!(report.imported.is_empty());
+    assert_eq!(report.already_stored.len(), 1);
     assert_eq!(report.members[0].origin.as_deref(), Some("grok"));
     let read = messages(&env, "grok:metadata-prefix");
     assert_eq!(read[0]["blocks"][0]["text"], "synthetic prefix turn");

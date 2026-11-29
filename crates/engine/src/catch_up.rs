@@ -35,6 +35,9 @@ pub(crate) struct CatchUp {
     finished: Option<Vec<(String, String)>>,
     /// When a sweep that met a failure not of a chain's bytes may run again.
     retry_at: Option<Instant>,
+    /// Chains were left pending after the running sweep took its bound:
+    /// another sweep follows it.
+    again: bool,
 }
 
 #[derive(Debug)]
@@ -60,6 +63,7 @@ impl CatchUp {
     /// pending that no live plan reads (an import's, past its wait).
     pub(crate) fn sweep_again(&mut self) {
         self.finished = None;
+        self.again = self.running.is_some();
     }
 
     fn due(&self, versions: &[(String, String)]) -> bool {
@@ -146,7 +150,8 @@ impl Engine {
                     if sweep.failed {
                         self.catch_up.retry_at = Some(Instant::now() + RETRY_AFTER);
                     }
-                    self.catch_up.finished = Some(sweep.versions);
+                    self.catch_up.finished =
+                        (!std::mem::take(&mut self.catch_up.again)).then_some(sweep.versions);
                     return Ok(false);
                 }
             }

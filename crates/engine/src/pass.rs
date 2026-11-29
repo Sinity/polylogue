@@ -93,6 +93,8 @@ const IN_POOL_PER_WORKER: usize = 64;
 /// Live work gets the first turn. Give eligible older work one turn per burst.
 pub(super) const LIVE_BURST: usize = 8;
 /// Reconcile sources at a lower rate in case the watcher silently missed an event.
+/// How often the idle loop checks whether the summary worker has finished.
+const SUMMARY_POLL: Duration = Duration::from_millis(20);
 const SOURCE_RECONCILE_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// The export parser that reads `plan`'s input item by item, when its
@@ -446,6 +448,10 @@ impl Engine {
             while total.capture_pending && self.captures.pending() {
                 progress.enter("waiting for database capture");
                 let completed = self.captures.completed(true);
+                // What the capture stored is parsed by catch-up.
+                if completed.changed || completed.bytes_stored > 0 {
+                    self.catch_up.sweep_again();
+                }
                 total.inputs_seen += completed.inputs_seen;
                 total.bytes_stored += completed.bytes_stored;
                 total.errors.extend(completed.errors);
@@ -850,9 +856,9 @@ impl Engine {
         }
         // Session summaries are drained by the writer's summary worker
         // beside the parses, newest first; the loop is idle only once they are.
-        pass.capture_pending |= self.captures.pending()
-            || self.catch_up.running()
-            || self.writer.summaries_pending()? > 0;
+        // Session summaries are drained by the writer's summary worker
+        // beside the parses; the loop waits for them without running turns.
+        pass.capture_pending |= self.captures.pending() || self.catch_up.running();
         self.pass_open = pass.capture_pending;
         Ok((pass, seen))
     }
@@ -2716,6 +2722,7 @@ impl Engine {
             finished.errors = self.failure_log.errors();
             // The counts since the start, without the failures each pass
             // reports, which `last_pass` carries while they last.
+            let summarizing = self.writer.summaries_pending().unwrap_or(0) > 0;
             let mut counted = finished.clone();
             counted.errors.clear();
             counted.unreadable_roots.clear();
@@ -2737,7 +2744,7 @@ impl Engine {
                         polylogue_model::Timestamp::from_unix_ms(self.config.clock.now_ms());
                 }
                 s.passes += 1;
-                s.busy = pending;
+                s.busy = pending || summarizing;
             });
             if lifetime == Lifetime::UntilIdle {
                 // A repeated failure has already been reported. The full
@@ -2792,11 +2799,12 @@ impl Engine {
                         return Ok(self.stopped(summary));
                     }
 
-                    // Search may finish after another input reached the
-                    // watcher. Check for it before declaring the run idle.
-                    let _doing = activity::doing("finishing search");
+                    // Summaries and search may finish after another input
+                    // reached the watcher. Check for it before declaring the
+                    // run idle.
+                    let _doing = activity::doing("finishing summaries and search");
                     let began = Instant::now();
-                    let search = self.writer.finish_search();
+                    let search = self.writer.derive().map(|_| ());
                     summary.work.seconds += began.elapsed().as_secs_f64();
                     if let Err(error) = search {
                         if !self.archive.stop().is_cancelled() {
@@ -2811,8 +2819,36 @@ impl Engine {
                 }
                 continue;
             }
+            // While only the summary worker is busy, the loop serves requests
+            // and turns idle as soon as the summaries are done, without
+            // running turns or waiting a whole `live_every`.
+            let mut early = None;
+            if !pending {
+                let mut summarizing = summarizing;
+                while summarizing {
+                    match self
+                        .requests
+                        .as_mut()
+                        .expect("running inbox")
+                        .recv_timeout(SUMMARY_POLL)
+                    {
+                        Err(RecvTimeoutError::Timeout) => {
+                            summarizing = self.writer.summaries_pending().unwrap_or(0) > 0;
+                            if !summarizing {
+                                busy(false);
+                            }
+                        }
+                        other => {
+                            early = Some(other);
+                            break;
+                        }
+                    }
+                }
+            }
             let requests = self.requests.as_mut().expect("running inbox");
-            let mut msg = if !self.config.reads_sources && (!pending || waits_for_change) {
+            let mut msg = if let Some(msg) = early {
+                msg
+            } else if !self.config.reads_sources && (!pending || waits_for_change) {
                 requests.recv()
             } else if waits_for_change {
                 let remaining = self

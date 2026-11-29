@@ -440,6 +440,10 @@ impl Engine {
         if completed.changed {
             self.refresh_database_progress()?;
         }
+        // What a capture stored is parsed by catch-up.
+        if completed.changed || completed.bytes_stored > 0 {
+            self.catch_up.sweep_again();
+        }
         let capture_due = force
             || new_database
             || self
