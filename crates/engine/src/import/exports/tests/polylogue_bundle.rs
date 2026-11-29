@@ -53,7 +53,7 @@ fn assert_refused_before_writes(bytes: Vec<u8>) {
     let report = engine.import(std::slice::from_ref(&path)).unwrap();
     assert_eq!(report.refused.len(), 1, "{report:?}");
     assert_eq!(report.refused[0].path, path);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.input"), 0);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 0);
     assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 0);
 }
 
@@ -199,6 +199,6 @@ fn explicit_receiver_after_interruption_does_not_rewrite_historical_authorship()
 
 fn import_actors(engine: &Engine) -> Vec<String> {
     engine.reads.reader().unwrap().query(
-        "SELECT DISTINCT json_extract(details_json,'$.import.authorship.author') AS actor FROM a.observation WHERE class='imported' ORDER BY actor", &[]
+        "SELECT DISTINCT json_extract(details_json,'$.import.authorship.author') AS actor FROM inputs.observation WHERE class='imported' ORDER BY actor", &[]
     ).unwrap().into_iter().map(|row| row["actor"].as_str().unwrap().to_owned()).collect()
 }

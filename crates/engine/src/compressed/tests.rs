@@ -33,6 +33,15 @@ pub(super) fn rollout(session_id: &str) -> String {
         "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session_id}\"}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"id\":\"m1\",\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"independent payload\"}}]}}}}\n"
     )
 }
+/// Whether the compressed file is recorded as a zstd container; its own
+/// bytes are not stored.
+fn recorded_container(w: &ClaudeHome, encoded: &[u8]) -> bool {
+    w.count(&format!(
+        "SELECT count(*) AS n FROM inputs.container WHERE hash = x'{}' AND format = 'zstd'",
+        blake3::hash(encoded).to_hex()
+    )) == 1
+}
+
 fn captured(e: &Engine, id: &str) -> Vec<u8> {
     let r = e.reads.reader().unwrap();
     let p = r.latest_chain(id).unwrap().unwrap();
@@ -74,25 +83,22 @@ fn moved_and_reencoded_rollouts_share_one_input() {
     std::fs::write(&archive, &encoded).unwrap();
     let p = e.run_pass().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
-    assert_eq!(
-        captured(&e, blake3::hash(&encoded).to_hex().as_ref()),
-        encoded
-    );
+    assert!(recorded_container(&w, &encoded));
     let encoded2 = zstd::stream::encode_all(bytes.as_bytes(), 9).unwrap();
     std::fs::write(&archive, &encoded2).unwrap();
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.revision WHERE input='codex:rollout:same-native@test-machine'"),
+        w.count("SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:same-native@test-machine'"),
         1
     );
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.observation_container WHERE container_input<>''"),
+        w.count("SELECT count(*) AS n FROM inputs.container_member WHERE kind = 'file'"),
         2
     );
     drop(e);
     drop(lock);
-    std::fs::remove_file(w.root.join("index.db")).unwrap();
+    polylogue_testkit::delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 64);
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
@@ -125,12 +131,12 @@ fn appended_rollout_extends_chain_but_corrupt_does_not() {
         appended.bytes_stored,
         b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n".len() as u64
     );
-    assert_eq!(w.count("SELECT count(DISTINCT chain) AS n FROM a.revision WHERE input='codex:rollout:append-native@test-machine'"),1);
+    assert_eq!(w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision WHERE input='codex:rollout:append-native@test-machine'"),1);
     std::fs::write(dir.join("rollout-corrupt.jsonl.zst"), b"not zstd").unwrap();
-    let before = w.count("SELECT count(*) AS n FROM a.input");
+    let before = w.count("SELECT count(*) AS n FROM inputs.input");
     let p = e.run_pass().unwrap();
     assert_eq!(p.errors.len(), 1);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.input"), before);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), before);
 }
 
 #[test]
@@ -181,10 +187,10 @@ fn stale_alias_keeps_old_revision_and_the_input() {
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.revision WHERE input='codex:rollout:alias-native@test-machine'"),
+        w.count("SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:alias-native@test-machine'"),
         2
     );
-    let rows=e.reads.reader().unwrap().query("SELECT revision,length FROM a.observation WHERE input='codex:rollout:alias-native@test-machine' ORDER BY id DESC LIMIT 1",&[]).unwrap();
+    let rows=e.reads.reader().unwrap().query("SELECT revision,length FROM inputs.observation WHERE input='codex:rollout:alias-native@test-machine' ORDER BY id DESC LIMIT 1",&[]).unwrap();
     assert_eq!(rows[0]["revision"], 1);
     assert_eq!(rows[0]["length"], original.len() as u64);
     std::fs::write(
@@ -198,7 +204,7 @@ fn stale_alias_keeps_old_revision_and_the_input() {
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.revision WHERE input='codex:rollout:alias-native@test-machine'"),
+        w.count("SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:alias-native@test-machine'"),
         2
     );
     let id = polylogue_model::SessionId::parse("codex:alias-native").unwrap();
@@ -220,7 +226,7 @@ fn stale_alias_keeps_old_revision_and_the_input() {
     .unwrap();
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
-    assert_eq!(w.count("SELECT count(DISTINCT chain) AS n FROM a.revision WHERE input='codex:rollout:alias-native@test-machine'"),2);
+    assert_eq!(w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision WHERE input='codex:rollout:alias-native@test-machine'"),2);
 }
 
 #[test]
@@ -266,7 +272,7 @@ fn equal_decoded_read_keeps_its_body_without_a_revision() {
         .unwrap();
     assert_eq!(body, whole);
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.revision WHERE input='codex:rollout:body-native@test-machine'"),
+        w.count("SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:body-native@test-machine'"),
         2
     );
 }
@@ -300,12 +306,9 @@ fn codex_compressing_a_plain_rollout_in_place_keeps_one_input_and_its_newer_tail
         captured(&e, "codex:rollout:in-place-native@test-machine"),
         whole
     );
+    assert!(recorded_container(&w, &encoded));
     assert_eq!(
-        captured(&e, blake3::hash(&encoded).to_hex().as_ref()),
-        encoded
-    );
-    assert_eq!(
-        w.count("SELECT count(DISTINCT chain) AS n FROM a.revision WHERE input='codex:rollout:in-place-native@test-machine'"),
+        w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision WHERE input='codex:rollout:in-place-native@test-machine'"),
         1
     );
     let id = polylogue_model::SessionId::parse("codex:in-place-native").unwrap();
@@ -339,10 +342,7 @@ fn a_rollout_written_as_several_zstd_frames_decodes_across_every_frame() {
         captured(&e, "codex:rollout:multi-frame-native@test-machine"),
         whole
     );
-    assert_eq!(
-        captured(&e, blake3::hash(&encoded).to_hex().as_ref()),
-        encoded
-    );
+    assert!(recorded_container(&w, &encoded));
 }
 
 #[test]
@@ -355,10 +355,10 @@ fn a_truncated_compressed_rollout_stores_nothing_until_the_whole_file_arrives() 
     let encoded = zstd::stream::encode_all(bytes.as_bytes(), 3).unwrap();
     std::fs::write(&path, &encoded[..encoded.len() - 4]).unwrap();
     let (mut e, _lock) = engine(&w, 64);
-    let before = w.count("SELECT count(*) AS n FROM a.input");
+    let before = w.count("SELECT count(*) AS n FROM inputs.input");
     let pass = e.run_pass().unwrap();
     assert_eq!(pass.errors.len(), 1, "{pass:?}");
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.input"), before);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), before);
     std::fs::write(&path, &encoded).unwrap();
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
@@ -419,7 +419,7 @@ fn an_unrecognized_rollout_header_keeps_bytes_and_a_refusal_after_rebuild() {
     drop(lock);
     std::fs::remove_file(&plain).unwrap();
     std::fs::remove_file(&compressed).unwrap();
-    std::fs::remove_file(w.root.join("index.db")).unwrap();
+    polylogue_testkit::delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 64);
     e.run_pass().unwrap();
     verify(&e);
@@ -435,7 +435,7 @@ fn rollout_without_session_meta_grows_one_input() {
     // Codex has created the file and not finished its first record.
     std::fs::write(&path, &complete.as_bytes()[..20]).unwrap();
     let (mut e, _lock) = engine(&w, 64);
-    let inputs = |w: &ClaudeHome| w.count("SELECT count(*) AS n FROM a.input");
+    let inputs = |w: &ClaudeHome| w.count("SELECT count(*) AS n FROM inputs.input");
     let before = inputs(&w);
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
@@ -457,7 +457,7 @@ fn rollout_without_session_meta_grows_one_input() {
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(inputs(&w), before + 1);
     assert_eq!(
-        w.count("SELECT count(DISTINCT chain) AS n FROM a.revision WHERE input='codex:rollout:grow-native@test-machine'"),
+        w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision WHERE input='codex:rollout:grow-native@test-machine'"),
         1
     );
 }
@@ -556,7 +556,7 @@ fn an_append_to_a_stored_rollout_checks_its_prefix_and_parses_only_new_bytes() {
         first.len() + appended.len()
     );
     assert_eq!(
-        w.count("SELECT count(DISTINCT chain) AS n FROM a.revision WHERE input='codex:rollout:append-cost@test-machine'"),
+        w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision WHERE input='codex:rollout:append-cost@test-machine'"),
         1
     );
     let whole = ClaudeHome::new();
@@ -610,7 +610,7 @@ fn rewritten_rollout(moved: bool) {
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
-        w.count("SELECT count(DISTINCT chain) AS n FROM a.revision WHERE input='codex:rollout:rewrite-prefix@test-machine'"),
+        w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision WHERE input='codex:rollout:rewrite-prefix@test-machine'"),
         2
     );
     let reader = e.reads.reader().unwrap();
@@ -717,19 +717,19 @@ fn a_shorter_compressed_copy_is_seen_back_and_starts_no_chain() {
     let input = "codex:rollout:shorter-native@test-machine";
     assert_eq!(
         w.count(&format!(
-            "SELECT count(DISTINCT chain) AS n FROM a.revision WHERE input='{input}'"
+            "SELECT count(DISTINCT chain) AS n FROM inputs.revision WHERE input='{input}'"
         )),
         1
     );
     assert_eq!(
         w.count(&format!(
-            "SELECT count(*) AS n FROM a.revision WHERE input='{input}'"
+            "SELECT count(*) AS n FROM inputs.revision WHERE input='{input}'"
         )),
         2
     );
     assert_eq!(
         w.count(&format!(
-            "SELECT count(*) AS n FROM a.observation WHERE input='{input}' AND class='back'
+            "SELECT count(*) AS n FROM inputs.observation WHERE input='{input}' AND kind='back'
                AND revision IS NULL AND chain=1 AND length={}",
             stale.len()
         )),
@@ -752,13 +752,13 @@ fn a_shorter_compressed_copy_is_seen_back_and_starts_no_chain() {
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
         w.count(&format!(
-            "SELECT count(*) AS n FROM a.revision WHERE input='{input}'"
+            "SELECT count(*) AS n FROM inputs.revision WHERE input='{input}'"
         )),
         2
     );
     assert_eq!(
         w.count(&format!(
-            "SELECT count(*) AS n FROM a.revision WHERE input='{input}' AND produced='rewritten'"
+            "SELECT count(*) AS n FROM inputs.revision WHERE input='{input}' AND kind='rewritten'"
         )),
         0
     );
@@ -788,7 +788,7 @@ fn a_shorter_copy_differing_inside_the_stored_length_starts_a_chain() {
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
-        w.count("SELECT count(DISTINCT chain) AS n FROM a.revision WHERE input='codex:rollout:differing-native@test-machine'"),
+        w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision WHERE input='codex:rollout:differing-native@test-machine'"),
         2
     );
 }
@@ -811,7 +811,7 @@ fn an_empty_compressed_copy_stores_nothing() {
     let input = "codex:rollout:empty-native@test-machine";
     assert_eq!(
         w.count(&format!(
-            "SELECT count(DISTINCT chain) AS n FROM a.revision WHERE input='{input}'"
+            "SELECT count(DISTINCT chain) AS n FROM inputs.revision WHERE input='{input}'"
         )),
         1
     );
@@ -893,7 +893,7 @@ fn a_moving_rollout_retries_after_other_queued_rollouts() {
     );
     assert_eq!(
         home.count(
-            "SELECT count(*) AS n FROM a.revision WHERE input='codex:rollout:moving@test-machine'"
+            "SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:moving@test-machine'"
         ),
         0
     );
@@ -905,7 +905,7 @@ fn a_moving_rollout_retries_after_other_queued_rollouts() {
     );
     assert_eq!(
         home.count(
-            "SELECT count(*) AS n FROM a.revision WHERE input='codex:rollout:moving@test-machine'"
+            "SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:moving@test-machine'"
         ),
         1
     );

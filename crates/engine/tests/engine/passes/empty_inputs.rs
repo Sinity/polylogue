@@ -17,14 +17,14 @@ fn an_older_inputs_parse_prefix_does_not_commit_a_late_append_early() {
     let later = user("u-later", "late", "late appended message");
     w.append("late.jsonl", &later);
     assert!(e.run_pass().unwrap().errors.is_empty());
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.revision"), 2);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 2);
     // An append at the same location writes no observation; its revision's
     // length is the captured prefix.
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.observation"), 1);
-    let captured = w.count("SELECT length AS n FROM a.revision WHERE produced='appended'");
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 1);
+    let captured = w.count("SELECT length AS n FROM inputs.revision WHERE kind='appended'");
     assert!(captured > first.len() as i64 && captured <= (first.len() + later.len()) as i64);
     assert_eq!(
-        w.count("SELECT length AS n FROM a.revision WHERE number=2"),
+        w.count("SELECT length AS n FROM inputs.revision WHERE number=2"),
         (first.len() + later.len()) as i64
     );
     let mut expected = vec!["original message"; 10];
@@ -42,17 +42,17 @@ fn empty_live_inputs_keep_observations_and_later_appends_without_empty_extents()
         assert!(first.errors.is_empty(), "{:?}", first.errors);
         assert_eq!(first.bytes_read, 0);
         assert_eq!(
-            w.count("SELECT count(*) AS n FROM a.observation WHERE class='first' AND length=0"),
+            w.count("SELECT count(*) AS n FROM inputs.observation WHERE kind='first' AND length=0"),
             1
         );
         assert_eq!(
-            w.count("SELECT count(*) AS n FROM a.revision WHERE length=0"),
+            w.count("SELECT count(*) AS n FROM inputs.revision WHERE length=0"),
             1
         );
-        assert_eq!(w.count("SELECT count(*) AS n FROM a.extent"), 0);
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.extent"), 0);
         assert_eq!(w.count("SELECT count(*) AS n FROM session"), 0);
         assert_eq!(e.run_pass().unwrap().inputs_changed, 0);
-        assert_eq!(w.count("SELECT count(*) AS n FROM a.observation"), 1);
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 1);
     }
     let (mut e, lock) = w.engine(64 << 20);
     assert_eq!(e.run_pass().unwrap().inputs_changed, 0);
@@ -61,11 +61,11 @@ fn empty_live_inputs_keep_observations_and_later_appends_without_empty_extents()
     assert!(e.run_pass().unwrap().errors.is_empty());
     assert_eq!(w.texts("empty"), ["first actual message"]);
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.revision WHERE chain=1"),
+        w.count("SELECT count(*) AS n FROM inputs.revision WHERE chain=1"),
         2
     );
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.extent WHERE length=0"),
+        w.count("SELECT count(*) AS n FROM inputs.extent WHERE length=0"),
         0
     );
     // Emptied, the file holds no byte that differs from its chain: the
@@ -73,10 +73,10 @@ fn empty_live_inputs_keep_observations_and_later_appends_without_empty_extents()
     fs::write(w.file("empty.jsonl"), "").unwrap();
     assert!(e.run_pass().unwrap().errors.is_empty());
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.observation WHERE class='back' AND revision IS NULL AND chain=1 AND length=0"),
+        w.count("SELECT count(*) AS n FROM inputs.observation WHERE kind='back' AND revision IS NULL AND chain=1 AND length=0"),
         1
     );
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.revision"), 2);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 2);
     drop(e);
     drop(lock);
     let (mut e, _lock) = w.engine(64 << 20);
@@ -85,11 +85,11 @@ fn empty_live_inputs_keep_observations_and_later_appends_without_empty_extents()
     w.append("empty.jsonl", &later);
     // The bytes written after it differ from the chain's: a new chain.
     assert!(e.run_pass().unwrap().errors.is_empty());
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.revision"), 3);
-    let rewritten = w.count("SELECT max(chain) AS n FROM a.revision");
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 3);
+    let rewritten = w.count("SELECT max(chain) AS n FROM inputs.revision");
     assert_ne!(rewritten, 1);
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.extent WHERE length=0"),
+        w.count("SELECT count(*) AS n FROM inputs.extent WHERE length=0"),
         0
     );
     let pool = w.reads();

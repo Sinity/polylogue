@@ -402,7 +402,7 @@ fn a_rebuild_leaves_one_index() {
     w.run_pass();
     assert_eq!(counts(&w), after_rebuild, "idle passes changed the index");
     assert_eq!(w.view(), before);
-    let dbs: Vec<String> = fs::read_dir(&w.root)
+    let dbs: Vec<String> = fs::read_dir(w.root.join("index"))
         .unwrap()
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|n| n.starts_with("index") && n.ends_with(".db"))
@@ -415,8 +415,8 @@ fn a_rebuild_leaves_one_index() {
 #[test]
 fn a_host_rename_restores_nothing() {
     let w = Morrow::build(Set::Main);
-    let revisions = count(&w, "SELECT count(*) AS n FROM a.revision");
-    let blobs = count(&w, "SELECT count(*) AS n FROM a.blob");
+    let revisions = count(&w, "SELECT count(*) AS n FROM inputs.revision");
+    let blobs = count(&w, "SELECT count(*) AS n FROM inputs.blob");
     let config = Config {
         clock: polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
         host: "morrow-renamed".into(),
@@ -429,6 +429,9 @@ fn a_host_rename_restores_nothing() {
     assert_eq!(pass.inputs_changed, 0, "{pass:?}");
     assert_eq!(pass.bytes_stored, 0, "{pass:?}");
     drop(engine);
-    assert_eq!(count(&w, "SELECT count(*) AS n FROM a.revision"), revisions);
-    assert_eq!(count(&w, "SELECT count(*) AS n FROM a.blob"), blobs);
+    assert_eq!(
+        count(&w, "SELECT count(*) AS n FROM inputs.revision"),
+        revisions
+    );
+    assert_eq!(count(&w, "SELECT count(*) AS n FROM inputs.blob"), blobs);
 }

@@ -25,7 +25,7 @@ fn a_refused_watched_export_commits_no_extent() {
         conn.execute_batch("CREATE TRIGGER reject_capture BEFORE INSERT ON input BEGIN SELECT RAISE(ABORT,'synthetic watched capture refusal'); END;").unwrap();
         assert!(!engine.run_pass().unwrap().errors.is_empty());
         assert_catalogued(&engine, &hash, true);
-        assert_eq!(home.count("SELECT count(*) AS n FROM a.extent"), 0);
+        assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 0);
         conn.execute_batch("DROP TRIGGER reject_capture").unwrap();
     }
     std::fs::write(&path, prompt("synthetic edited watched import")).unwrap();
@@ -33,7 +33,7 @@ fn a_refused_watched_export_commits_no_extent() {
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_catalogued(&engine, &hash, true);
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.revision"), 1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.revision"), 1);
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn an_interrupted_watched_export_replays_only_committed_original_bytes() {
             let pass = engine.run_pass().unwrap();
             assert!(!pass.errors.is_empty(), "{point}");
             assert_eq!(
-                home.count("SELECT count(*) AS n FROM a.extent"),
+                home.count("SELECT count(*) AS n FROM inputs.extent"),
                 i64::from(committed)
             );
             assert_catalogued(&engine, &hash, committed);

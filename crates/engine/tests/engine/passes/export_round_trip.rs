@@ -404,11 +404,11 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
     assert_eq!(user_state(&fresh), source_state);
     assert_eq!(stored_authored(&fresh), source_authored);
     assert_eq!(
-        fresh.count("SELECT count(*) AS n FROM a.chat_action WHERE execution='historical'"),
+        fresh.count("SELECT count(*) AS n FROM authored.chat_action WHERE execution='historical'"),
         1
     );
     assert_eq!(
-        fresh.count("SELECT count(*) AS n FROM a.import_job WHERE execution='historical'"),
+        fresh.count("SELECT count(*) AS n FROM authored.import_job WHERE execution='historical'"),
         1
     );
 

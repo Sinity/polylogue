@@ -56,7 +56,7 @@ fn keyed_room_replacements_choose_the_first_stored_message_and_rebuild() {
             w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
             3
         );
-        assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
+        assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
         let view = serde_json::to_value((&messages, &events)).unwrap();
         if let Some(old) = previous {
             assert_eq!(view, old);

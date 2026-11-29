@@ -130,7 +130,7 @@ fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() 
     let reader = reads.reader().unwrap();
     assert_eq!(
         reader
-            .query("SELECT count(*) AS n FROM tool_row", &[])
+            .query("SELECT count(*) AS n FROM tool_database_row", &[])
             .unwrap()[0]["n"],
         0
     );
@@ -242,7 +242,7 @@ fn capture_continues_the_input_at_the_observed_path() {
     let reader = reads.reader().unwrap();
     assert_eq!(
         reader
-            .query("SELECT count(*) AS n FROM a.input", &[])
+            .query("SELECT count(*) AS n FROM inputs.input", &[])
             .unwrap()[0]["n"],
         1
     );

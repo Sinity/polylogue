@@ -140,7 +140,7 @@ fn raw_name_bytes_stay_apart_from_the_decoded_name() {
     let member = container.by_index(0).unwrap();
     assert_eq!(member.name_raw()[0], 0xff);
     assert!(std::str::from_utf8(member.name_raw()).is_err());
-    let names=reader.query("SELECT json_extract(o.details_json,'$.import.member') AS name FROM a.observation_container c JOIN a.observation o ON o.id=c.observation_id WHERE c.member_position=0",&[]).unwrap();
+    let names=reader.query("SELECT json_extract(o.details_json,'$.import.member') AS name FROM a.observation_container c JOIN inputs.observation o ON o.id=c.observation_id WHERE c.member_position=0",&[]).unwrap();
     assert_eq!(
         names[0]["name"],
         member.name(),
@@ -161,9 +161,12 @@ fn identical_and_changed_containers_keep_imports_while_sharing_member_bytes() {
             .errors
             .is_empty()
     );
-    let observed = w.count("SELECT count(*) AS n FROM a.observation");
+    let observed = w.count("SELECT count(*) AS n FROM inputs.observation");
     assert!(e.import(&[path]).unwrap().pass.errors.is_empty());
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.observation"), observed);
+    assert_eq!(
+        w.count("SELECT count(*) AS n FROM inputs.observation"),
+        observed
+    );
     std::fs::write(&other, &original).unwrap();
     assert!(
         e.import(std::slice::from_ref(&other))
@@ -176,9 +179,9 @@ fn identical_and_changed_containers_keep_imports_while_sharing_member_bytes() {
     *changed.last_mut().unwrap() ^= 1;
     std::fs::write(&other, changed).unwrap();
     assert!(e.import(&[other]).unwrap().pass.errors.is_empty());
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.input"), 5);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.revision"), 5);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.observation"), 12);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 5);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 5);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 12);
     assert_eq!(
         w.count("SELECT count(*) AS n FROM a.observation_container"),
         9
@@ -187,5 +190,5 @@ fn identical_and_changed_containers_keep_imports_while_sharing_member_bytes() {
         w.count("SELECT count(DISTINCT container_input) AS n FROM a.observation_container"),
         2
     );
-    assert_eq!(w.count("SELECT count(DISTINCT json_extract(o.details_json,'$.import.import_id')) AS n FROM a.observation_container c JOIN a.observation o ON o.id=c.observation_id"),3);
+    assert_eq!(w.count("SELECT count(DISTINCT json_extract(o.details_json,'$.import.import_id')) AS n FROM a.observation_container c JOIN inputs.observation o ON o.id=c.observation_id"),3);
 }

@@ -30,7 +30,7 @@ fn interrupted_import_keeps_committed_bytes_across_restart() {
             assert!(!report.pass.errors.is_empty(), "{point}");
             assert_catalogued(&engine, &hash, committed);
             assert_eq!(
-                home.count("SELECT count(*) AS n FROM a.revision"),
+                home.count("SELECT count(*) AS n FROM inputs.revision"),
                 i64::from(committed)
             );
             fault::clear();

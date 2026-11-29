@@ -102,7 +102,7 @@ fn array_order_and_parent_sessions_survive_rebuild() {
                 row["session"].as_str().unwrap()
             );
         }
-        assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
+        assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
         assert_eq!(
             w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
             7
@@ -255,7 +255,7 @@ fn stopped_array_delivery_replays_stored_bytes_when_the_parser_version_changes()
         w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
         4
     );
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
 }
 
 #[test]

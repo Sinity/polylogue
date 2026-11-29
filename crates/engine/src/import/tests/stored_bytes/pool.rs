@@ -26,7 +26,7 @@ fn refused_watched_bytes_commit_no_source_rows() {
         let pass = engine.run_pass().unwrap();
         assert!(!pass.errors.is_empty());
         assert_catalogued(&engine, &raw, true);
-        assert_eq!(home.count("SELECT count(*) AS n FROM a.extent"), 0);
+        assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 0);
         conn.execute_batch("DROP TRIGGER reject_pool").unwrap();
         let pass = engine.run_pass().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
@@ -119,7 +119,7 @@ fn failed_uncommitted_bytes_retry_the_current_file_without_preserving_a_stale_ta
             let (mut engine, _lock) = engine(&home, 1 << 20);
             fault::arm("segment.after_sync", "", Action::Fail, 0, 1);
             assert!(!engine.run_pass().unwrap().errors.is_empty());
-            assert_eq!(home.count("SELECT count(*) AS n FROM a.revision"), 0);
+            assert_eq!(home.count("SELECT count(*) AS n FROM inputs.revision"), 0);
             assert_catalogued(&engine, &raw, false);
             assert_catalogued(&engine, &image, false);
             fault::clear();
@@ -139,7 +139,7 @@ fn failed_uncommitted_bytes_retry_the_current_file_without_preserving_a_stale_ta
         let (mut engine, _lock) = engine(&home, 1 << 20);
         let pass = engine.run_pass().unwrap();
         assert!(pass.errors.is_empty(), "{edited}: {:?}", pass.errors);
-        assert_eq!(home.count("SELECT count(*) AS n FROM a.revision"), 1);
+        assert_eq!(home.count("SELECT count(*) AS n FROM inputs.revision"), 1);
         assert_catalogued(&engine, &raw, !edited);
         assert_catalogued(&engine, &image, !edited);
         if edited {

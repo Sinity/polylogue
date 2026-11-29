@@ -45,7 +45,7 @@ fn a_refused_import_commits_no_source_rows_and_keeps_its_put_blob() {
                 .unwrap();
             assert!(!rejected.pass.errors.is_empty());
             assert_catalogued(&engine, &hash, true);
-            assert_eq!(home.count("SELECT count(*) AS n FROM a.blob"), 1);
+            assert_eq!(home.count("SELECT count(*) AS n FROM inputs.blob"), 1);
             for table in ["input", "revision", "extent", "observation"] {
                 assert_eq!(
                     home.count(&format!("SELECT count(*) AS n FROM a.{table}")),
@@ -107,7 +107,7 @@ fn equal_small_bytes_share_one_segment_extent_across_inputs() {
     assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
     assert_eq!(engine.blobs.extent(&hash).unwrap(), extent);
     assert_eq!(std::fs::metadata(segment).unwrap().len(), before);
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.blob"), 1);
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.extent"), 2);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.blob"), 1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 2);
     assert_eq!(home.texts("small-session"), ["synthetic shared content"]);
 }

@@ -115,7 +115,7 @@ fn real_directory_and_zip_empty_members_survive_provider_removal_reopen_and_rebu
             assert!(pass.errors.is_empty(), "{pass:?}");
             assert_eq!(available(&engine).0, expected);
             assert_eq!(
-                home.count("SELECT count(*) AS n FROM a.extent WHERE length=0"),
+                home.count("SELECT count(*) AS n FROM inputs.extent WHERE length=0"),
                 0
             );
         }

@@ -202,8 +202,9 @@ fn scans_exactly_the_claude_code_layout() {
     names.sort();
     assert_eq!(
         names,
+        // `s1/other.jsonl` lies at a location but is no session the
+        // origin claims: it is declined, not found.
         [
-            PathBuf::from("s1/other.jsonl"),
             PathBuf::from("s1/s1.jsonl"),
             PathBuf::from("s1/subagents/agent-a.jsonl"),
             PathBuf::from("s1/subagents/workflows/wf_1/agent-b.jsonl"),
@@ -374,7 +375,11 @@ fn known_locations_fully_recognized() {
             .map(|row| row.files)
             .sum::<u64>()
     };
-    assert_eq!(total(Class::Collected), written.len() as u64);
+    // A file at a location whose origin does not claim `{}` is declined.
+    assert_eq!(
+        total(Class::Collected) + total(Class::Declined),
+        written.len() as u64
+    );
     assert_eq!(total(Class::Ignored), 0);
     let unknown: Vec<_> = rows
         .iter()

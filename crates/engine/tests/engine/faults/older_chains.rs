@@ -35,7 +35,7 @@ fn an_older_chain_parse_failure_waits_across_restart_until_the_parser_version_ch
         assert_eq!(first.errors.len(), 1, "{:?}", first.errors);
         assert!(first.errors[0].to_string().contains("panicked"));
         assert_eq!(w.texts("history"), ["current sibling"]);
-        assert_eq!(w.count("SELECT count(*) AS n FROM a.revision"), 2);
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 2);
         assert_eq!(
             w.count("SELECT count(*) AS n FROM parse_state WHERE state<>'failed'"),
             1,
@@ -65,7 +65,7 @@ fn an_older_chain_parse_failure_waits_across_restart_until_the_parser_version_ch
         assert!(after.errors.is_empty(), "{:?}", after.errors);
         assert_eq!(after.bytes_stored, 0, "{after:?}");
         assert_eq!(w.texts("history"), before);
-        assert_eq!(w.count("SELECT count(*) AS n FROM a.revision"), 2);
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 2);
     }
 }
 

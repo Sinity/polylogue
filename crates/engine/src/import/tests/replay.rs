@@ -171,7 +171,7 @@ fn immutable_imports_sharing_a_path_rebuild_every_source_and_never_become_watche
     let r = pool.reader().unwrap();
     assert_eq!(
         r.query(
-            "SELECT count(DISTINCT input) AS n FROM a.revision WHERE produced='imported'",
+            "SELECT count(DISTINCT input) AS n FROM inputs.revision WHERE produced='imported'",
             &[]
         )
         .unwrap()[0]["n"],
@@ -184,7 +184,7 @@ fn immutable_imports_sharing_a_path_rebuild_every_source_and_never_become_watche
     );
     assert_eq!(
         r.query(
-            "SELECT count(*) AS n FROM a.observation WHERE class='deleted'",
+            "SELECT count(*) AS n FROM inputs.observation WHERE class='deleted'",
             &[]
         )
         .unwrap()[0]["n"],
@@ -226,7 +226,7 @@ fn an_import_observation_does_not_replace_mutable_source_discovery_state() {
     assert_eq!(watched.len(), 1);
     let imported = r
         .query(
-            "SELECT DISTINCT input FROM a.revision WHERE produced='imported'",
+            "SELECT DISTINCT input FROM inputs.revision WHERE produced='imported'",
             &[],
         )
         .unwrap();
@@ -263,7 +263,7 @@ fn refused_import_can_be_imported_under_its_declared_structure() {
             .reader()
             .unwrap()
             .query(
-                "SELECT origin FROM a.input WHERE id=?1",
+                "SELECT origin FROM inputs.input WHERE id=?1",
                 &[polylogue_store::SqlValue::Text(id.clone())]
             )
             .unwrap()[0]["origin"],
@@ -294,7 +294,7 @@ fn refused_import_can_be_imported_under_its_declared_structure() {
             .reader()
             .unwrap()
             .query(
-                "SELECT origin FROM a.input WHERE id=?1",
+                "SELECT origin FROM inputs.input WHERE id=?1",
                 &[polylogue_store::SqlValue::Text(id)]
             )
             .unwrap()[0]["origin"],
@@ -310,7 +310,7 @@ fn unknown_bytes_are_refused_without_archive_rows() {
     let (mut e, _lock) = engine(&w, 1024);
     let report = e.import(std::slice::from_ref(&path)).unwrap();
     assert_eq!(report.refused.len(), 1);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.input"), 0);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
 }
 
 #[test]
@@ -326,7 +326,7 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
             .errors
             .is_empty()
     );
-    let before = w.count("SELECT count(*) AS n FROM a.observation");
+    let before = w.count("SELECT count(*) AS n FROM inputs.observation");
     let mut captured = Captured::stream(&e.archive, std::fs::File::open(&path).unwrap()).unwrap();
     captured.member = Some(polylogue_store::ImportMember {
         version: 1,
@@ -349,7 +349,10 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
             .to_string()
             .contains("already parsed as another origin")
     }));
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.observation"), before);
+    assert_eq!(
+        w.count("SELECT count(*) AS n FROM inputs.observation"),
+        before
+    );
 }
 
 /// Every revision, extent and observation row, in write order.

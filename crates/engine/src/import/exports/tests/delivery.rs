@@ -267,9 +267,9 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             .unwrap();
         assert_eq!(kept, raw.as_bytes());
         let archived_counts = [
-            home.count("SELECT count(*) AS n FROM a.revision"),
-            home.count("SELECT count(*) AS n FROM a.blob"),
-            home.count("SELECT sum(length) AS n FROM a.extent"),
+            home.count("SELECT count(*) AS n FROM inputs.revision"),
+            home.count("SELECT count(*) AS n FROM inputs.blob"),
+            home.count("SELECT sum(length) AS n FROM inputs.extent"),
         ];
         // A replacement is planned from the archive's immutable chain,
         // independently of the original import plan's capture outcome.
@@ -296,9 +296,9 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
         assert!(pass.errors.is_empty(), "{pass:?}");
         assert_eq!(
             [
-                home.count("SELECT count(*) AS n FROM a.revision"),
-                home.count("SELECT count(*) AS n FROM a.blob"),
-                home.count("SELECT sum(length) AS n FROM a.extent"),
+                home.count("SELECT count(*) AS n FROM inputs.revision"),
+                home.count("SELECT count(*) AS n FROM inputs.blob"),
+                home.count("SELECT sum(length) AS n FROM inputs.extent"),
             ],
             archived_counts
         );
@@ -456,7 +456,7 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
         home.count("SELECT parsed_to AS n FROM parse_state"),
         raw.len() as i64
     );
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.extent"), 1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 1);
     assert_eq!(
         engine
             .reads

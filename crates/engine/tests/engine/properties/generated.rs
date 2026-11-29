@@ -191,7 +191,7 @@ fn archive_row_counts(w: &ClaudeHome) -> Vec<(String, i64)> {
     let pool = w.reads();
     let r = pool.reader().unwrap();
     r.query(
-        "SELECT name FROM a.sqlite_master WHERE type = 'table' ORDER BY name",
+        "SELECT name FROM inputs.sqlite_master WHERE type = 'table' ORDER BY name",
         &[],
     )
     .unwrap()

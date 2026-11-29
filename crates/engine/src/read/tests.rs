@@ -44,7 +44,7 @@ fn stored_bytes_are_opened_at_their_first_read() {
     assert!(engine.run_pass().unwrap().errors.is_empty());
     let blobs = std::sync::Arc::clone(&engine.blobs);
     let (input, chain, length): (String, i64, i64) =
-        rusqlite::Connection::open(home.root.join("archive.db"))
+        rusqlite::Connection::open(home.root.join("archive/inputs.db"))
             .unwrap()
             .query_row("SELECT input, chain, length FROM revision", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))

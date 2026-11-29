@@ -173,7 +173,7 @@ fn stored_ai_studio_chunks_survive_source_deletion_and_index_rebuild() {
             w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
             4
         );
-        assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
+        assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
         let source_rows = r
             .query(
                 "SELECT source_start,source_start+source_length AS source_end FROM message_parse WHERE source_start>0 \
@@ -244,8 +244,8 @@ fn watched_ai_studio_prompt_revisions_are_stored_before_chunk_parsing() {
             .unwrap();
         assert_eq!(settings[0].range, Some((0, bytes.len() as u64)));
     }
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 2);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 2);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 2);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 2);
     assert_eq!(e.run_pass().unwrap().bytes_read, 0);
     drop(e);
     drop(_lock);
@@ -298,7 +298,7 @@ fn an_appended_ai_studio_suffix_reuses_the_stored_prefix_without_duplicate_bytes
     assert_eq!(kept(&e, &input, chain, length), full);
     assert_eq!(texts(&w, "ai-studio:incomplete"), ["now complete"]);
     assert_eq!(
-        w.count("SELECT SUM(length) AS n FROM a.extent"),
+        w.count("SELECT SUM(length) AS n FROM inputs.extent"),
         full.len() as i64
     );
     assert_eq!(
@@ -360,10 +360,10 @@ fn checked_export_append_stores_only_the_delta() {
     assert_eq!(kept(&e, &input, chain, length), full);
     assert_eq!(texts(&w, "ai-studio:append-check"), [text]);
     assert_eq!(
-        w.count("SELECT sum(length) AS n FROM a.extent"),
+        w.count("SELECT sum(length) AS n FROM inputs.extent"),
         full.len() as i64
     );
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.extent"), 2);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.extent"), 2);
 }
 
 #[test]
@@ -411,7 +411,7 @@ fn early_rewrite_with_an_unchanged_tail_keeps_both_export_chains() {
         [format!("new {}", "x".repeat(8192))]
     );
     assert_eq!(
-        w.count("SELECT sum(length) AS n FROM a.extent"),
+        w.count("SELECT sum(length) AS n FROM inputs.extent"),
         (incomplete.len() + current.len()) as i64
     );
 }
@@ -463,7 +463,7 @@ fn missing_stored_export_prefix_captures_a_full_rewrite() {
         .unwrap();
     assert_eq!(texts(&w, "ai-studio:missing"), ["complete"]);
     assert_eq!(
-        w.count("SELECT sum(length) AS n FROM a.extent"),
+        w.count("SELECT sum(length) AS n FROM inputs.extent"),
         (incomplete.len() + full.len()) as i64
     );
 }

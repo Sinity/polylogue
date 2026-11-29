@@ -93,8 +93,8 @@ fn capture_keeps_original_identity_after_the_source_is_rewritten_or_deleted() {
             .unwrap();
         assert_eq!(stored.stored, original.len() as u64);
         assert_eq!(stored.state.parsed_to(), original.len() as u64);
-        assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
-        assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.blob"), 1);
+        assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
+        assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 1);
     }
 }
 
@@ -133,9 +133,9 @@ fn a_registered_import_retries_after_restart_without_storing_part_blobs() {
     assert_eq!(retry.pass.bytes_stored, 0);
     assert_eq!(retry.readable, Readable::Now);
     assert_eq!(w.texts("s1"), ["stored before parse"]);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 1);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.blob"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 1);
 }
 
 fn commit_import_prefix(
@@ -239,7 +239,7 @@ fn a_claude_import_reopens_its_response_from_the_exact_committed_offset() {
             .unwrap(),
         original.as_bytes()
     );
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.extent"), 1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 1);
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn a_codex_import_retry_reads_only_after_its_committed_checkpoint() {
         original.as_bytes()
     );
     let expected = [serde_json::json!({"input": input.to_string()})];
-    for table in ["a.revision", "a.extent"] {
+    for table in ["inputs.revision", "inputs.extent"] {
         let rows = reader
             .query(&format!("SELECT input FROM {table} ORDER BY input"), &[])
             .unwrap();
@@ -362,7 +362,7 @@ fn file_of_declared_origin_without_parser_is_stored_by_import() {
     );
     drop(reader);
     assert_eq!(
-        w.count("SELECT COUNT(*) AS n FROM a.input WHERE origin = 'pi'"),
+        w.count("SELECT COUNT(*) AS n FROM inputs.input WHERE origin = 'pi'"),
         1
     );
     // Named explicitly, the same bytes are already stored.
@@ -412,7 +412,7 @@ fn dry_run_classifies_members_and_stores_nothing() {
     assert_eq!(report.refused.len(), 1);
     assert_eq!(report.refused[0].path, unknown);
     assert!(report.imported.is_empty() && report.already_stored.is_empty());
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.input"), 0);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
 }
 
 #[test]
@@ -438,8 +438,8 @@ fn capture_failure_leaves_no_catalog_input() {
     let w = polylogue_testkit::ClaudeHome::new();
     let (engine, _lock) = engine(&w, 64);
     assert!(Captured::stream(&engine.archive, Failed).is_err());
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.input"), 0);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 0);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 0);
 }
 
 pub(crate) fn engine(
@@ -489,9 +489,9 @@ fn line_import_keeps_a_partial_tail_without_duplicate_parts_on_retry() {
         if attempt == 1 {
             assert_eq!(report.pass.bytes_read, 0);
         }
-        assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
+        assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
         assert_eq!(
-            w.count("SELECT SUM(length) AS n FROM a.extent"),
+            w.count("SELECT SUM(length) AS n FROM inputs.extent"),
             original.len() as i64
         );
     }
@@ -544,9 +544,9 @@ fn container_members_keep_their_original_hash_and_duplicate_members_share_one_bl
             .stored,
         bytes.len() as u64
     );
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.input"), 3);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.blob"), 3);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 3);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 3);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 3);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 3);
 }
 
 #[test]
@@ -599,8 +599,8 @@ fn restart_replays_a_registered_import_after_the_original_is_deleted() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(w.texts("s1"), ["stored, source gone"]);
     assert_eq!(w.count(SHOWN_FROM_COPY), 1);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.blob"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 1);
 }
 
 /// Messages whose shown reading is an imported copy of a tool's file.
@@ -684,7 +684,10 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         receiver.store_import_group(items, &mut report).unwrap();
         assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
         assert_eq!(batched.texts("session"), expected);
-        assert_eq!(batched.count("SELECT COUNT(*) AS n FROM a.revision"), 2);
+        assert_eq!(
+            batched.count("SELECT COUNT(*) AS n FROM inputs.revision"),
+            2
+        );
         assert_eq!(report.pass.bytes_stored == 0, repeat);
     }
 }
@@ -751,7 +754,7 @@ fn repeated_explicit_import_keeps_a_failed_chain_until_its_parser_version_change
         home.count("SELECT count(*) AS n FROM parse_state WHERE state='parsed'"),
         1
     );
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.revision"), 1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.revision"), 1);
     drop(engine);
     drop(lock);
 }

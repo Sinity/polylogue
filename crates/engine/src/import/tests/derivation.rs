@@ -83,8 +83,8 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     assert!(initial.pass.errors.is_empty(), "{initial:?}");
     assert!(!details_pending(&home));
     unrelated_reading(&engine, &home);
-    let revisions = home.count("SELECT COUNT(*) AS n FROM a.revision");
-    let blobs = home.count("SELECT COUNT(*) AS n FROM a.blob");
+    let revisions = home.count("SELECT COUNT(*) AS n FROM inputs.revision");
+    let blobs = home.count("SELECT COUNT(*) AS n FROM inputs.blob");
     let commits = engine.writer.completion_commits();
     let (returned, held) = held_derivation(&engine);
 
@@ -106,10 +106,10 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     assert_eq!(repeat.pass.sessions_derived, 0, "{repeat:?}");
     assert!(pending);
     assert_eq!(
-        home.count("SELECT COUNT(*) AS n FROM a.revision"),
+        home.count("SELECT COUNT(*) AS n FROM inputs.revision"),
         revisions
     );
-    assert_eq!(home.count("SELECT COUNT(*) AS n FROM a.blob"), blobs);
+    assert_eq!(home.count("SELECT COUNT(*) AS n FROM inputs.blob"), blobs);
     assert_eq!(home.texts("selected"), ["kept original"]);
 
     // No further import, flush or derive request: the import's ordinary wake

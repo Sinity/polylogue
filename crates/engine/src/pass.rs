@@ -1509,14 +1509,10 @@ impl Engine {
         let Some(st) = self.inputs.get(path) else {
             return Ok(None);
         };
-        let Some(chain) = st.chain else {
-            return Ok(None);
-        };
-        if !has_reading(st.origin) || st.stored == 0 || st.unread.is_some() {
+        if st.chain.is_none() || !has_reading(st.origin) || st.stored == 0 || st.unread.is_some() {
             return Ok(None);
         }
         let (input_id, origin, facts) = (st.input_id.clone(), st.origin, st.facts);
-        let stored = st.stored;
         let latest = self
             .reads
             .reader()?
@@ -1524,6 +1520,13 @@ impl Engine {
             .ok_or_else(|| {
                 polylogue_store::StoreError::invalid("the stored revision disappeared")
             })?;
+        // The input's latest chain as the archive holds it: another path of
+        // the same input (a rollout compressed in place) can have stored
+        // and parsed more than this path's last read.
+        let (chain, stored) = (latest.chain, latest.stored);
+        if let Some(st) = self.inputs.get_mut(path) {
+            st.take_progress(&latest);
+        }
         let imported = latest.imported || origin.route.is_imported();
         // Parse on from the stored state where it can go on from there.
         let from = match crate::plan::chain_due(origin, stored, &latest) {
@@ -2462,7 +2465,7 @@ impl Engine {
             return Ok(false);
         };
         Ok(matches!(
-            crate::plan::chain_due(st.origin, st.stored, &latest),
+            crate::plan::chain_due(st.origin, latest.stored, &latest),
             polylogue_model::chain::Due::Extend { .. } | polylogue_model::chain::Due::Whole
         ))
     }

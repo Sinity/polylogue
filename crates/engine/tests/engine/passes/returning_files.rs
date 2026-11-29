@@ -7,8 +7,8 @@ fn observed(w: &ClaudeHome) -> Vec<(String, Option<i64>)> {
         .reader()
         .unwrap()
         .query(
-            "SELECT o.class, r.chain FROM a.observation o
-             LEFT JOIN a.revision r ON r.input = o.input AND r.number = o.revision
+            "SELECT o.kind, r.chain FROM inputs.observation o
+             LEFT JOIN inputs.revision r ON r.input = o.input AND r.number = o.revision
              ORDER BY o.id",
             &[],
         )
@@ -16,7 +16,7 @@ fn observed(w: &ClaudeHome) -> Vec<(String, Option<i64>)> {
         .into_iter()
         .map(|row| {
             (
-                row["class"].as_str().unwrap().to_owned(),
+                row["kind"].as_str().unwrap().to_owned(),
                 row["chain"].as_i64(),
             )
         })
@@ -24,7 +24,7 @@ fn observed(w: &ClaudeHome) -> Vec<(String, Option<i64>)> {
 }
 
 fn chains(w: &ClaudeHome) -> i64 {
-    w.count("SELECT count(DISTINCT chain) AS n FROM a.revision")
+    w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision")
 }
 
 /// A file that disappears and comes back, or is replaced by another inode
@@ -138,15 +138,15 @@ fn a_growing_capture_log_appends_to_one_chain() {
         .reads()
         .reader()
         .unwrap()
-        .query("SELECT produced FROM a.revision ORDER BY number", &[])
+        .query("SELECT kind FROM inputs.revision ORDER BY number", &[])
         .unwrap()
         .into_iter()
-        .map(|row| row["produced"].as_str().unwrap().to_owned())
+        .map(|row| row["kind"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(produced, ["first", "appended", "appended", "appended"]);
     assert_eq!(chains(&w), 1);
     assert_eq!(
-        w.count("SELECT sum(length) AS n FROM a.extent"),
+        w.count("SELECT sum(length) AS n FROM inputs.extent"),
         log.len() as i64
     );
     let reads = w.reads();
@@ -229,10 +229,10 @@ fn chains_with_the_same_bytes_store_them_once() {
         assert!(engine.run_pass().unwrap().errors.is_empty());
     }
     assert_eq!(chains(&w), 5);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.extent"), 5);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.blob"), 2);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.extent"), 5);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.blob"), 2);
     assert_eq!(
-        w.count("SELECT sum(size) AS n FROM a.blob"),
+        w.count("SELECT sum(size) AS n FROM inputs.blob"),
         (one.len() + other.len()) as i64
     );
 }

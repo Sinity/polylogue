@@ -81,7 +81,7 @@ fn grouped_piece(
 /// ([`READ_RANGES`]). A status count no chain has reads as absent.
 pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
     let conn = rusqlite::Connection::open_with_flags(
-        w.root.join("index.db"),
+        w.index_db(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
@@ -319,7 +319,7 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
         }
     }
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM (SELECT DISTINCT input, chain FROM a.revision)"),
+        w.count("SELECT count(*) AS n FROM (SELECT DISTINCT input, chain FROM inputs.revision)"),
         8
     );
     let history = || {
@@ -481,7 +481,7 @@ fn transcript_lines_are_the_same_whatever_order_inputs_arrive_in() {
             assert!(engine.run_pass().unwrap().errors.is_empty());
         }
         drop(engine);
-        let conn = rusqlite::Connection::open(w.root.join("index.db")).unwrap();
+        let conn = rusqlite::Connection::open(w.index_db()).unwrap();
         let messages: Vec<String> = conn
             .prepare("SELECT id FROM message ORDER BY pk")
             .unwrap()

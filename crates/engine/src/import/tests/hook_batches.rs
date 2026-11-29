@@ -174,11 +174,11 @@ fn older_hook_lines_and_browser_captures_import_when_named() {
         .unwrap();
     assert_eq!(captures.imported.len(), 1, "{captures:?}");
     assert_eq!(
-        w.count("SELECT COUNT(*) AS n FROM a.input WHERE origin = 'hook-spool'"),
+        w.count("SELECT COUNT(*) AS n FROM inputs.input WHERE origin = 'hook-spool'"),
         2
     );
     assert_eq!(
-        w.count("SELECT COUNT(*) AS n FROM a.input WHERE origin = 'browser-capture'"),
+        w.count("SELECT COUNT(*) AS n FROM inputs.input WHERE origin = 'browser-capture'"),
         1
     );
     assert_eq!(

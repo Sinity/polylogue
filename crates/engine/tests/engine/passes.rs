@@ -107,9 +107,9 @@ fn appends_verify_the_prefix_and_a_partial_line_waits() {
     );
     assert_eq!(pass.bytes_stored, rest.len() as u64);
     assert_eq!(w.texts("s1"), ["one", "two"]);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 3);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 3);
     assert_eq!(
-        w.count("SELECT SUM(length) AS n FROM a.extent"),
+        w.count("SELECT SUM(length) AS n FROM inputs.extent"),
         (first.len() + second.len()) as i64
     );
 }
@@ -188,7 +188,7 @@ fn after_restart_only_the_changed_input_resumes() {
     assert_eq!(w.texts("s1"), ["one", "two"]);
     assert_eq!(w.texts("s2"), ["other"]);
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM message"), 3);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 3);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 3);
 }
 
 #[test]
@@ -202,7 +202,7 @@ fn a_rewritten_file_starts_a_new_chain_and_its_content_wins() {
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(w.texts("s1"), ["final text, longer"]);
     assert_eq!(
-        w.count("SELECT COUNT(DISTINCT chain) AS n FROM a.revision"),
+        w.count("SELECT COUNT(DISTINCT chain) AS n FROM inputs.revision"),
         2
     );
 }
@@ -222,9 +222,9 @@ fn large_files_go_in_chunks_and_a_record_longer_than_a_chunk_still_parses() {
     let mut expected: Vec<String> = (0..40).map(|i| format!("message {i}")).collect();
     expected.push("x".repeat(2000));
     assert_eq!(w.texts("s1"), expected);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 1);
     assert_eq!(
-        w.count("SELECT SUM(length) AS n FROM a.extent"),
+        w.count("SELECT SUM(length) AS n FROM inputs.extent"),
         text.len() as i64
     );
     assert_eq!(
@@ -282,11 +282,11 @@ fn a_session_growing_across_range_boundaries_stays_one_chain() {
         .collect();
     assert_eq!(w.texts("grows"), expected);
     assert_eq!(
-        w.count("SELECT count(DISTINCT chain) AS n FROM a.revision"),
+        w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision"),
         1
     );
     assert_eq!(
-        w.count("SELECT SUM(length) AS n FROM a.extent"),
+        w.count("SELECT SUM(length) AS n FROM inputs.extent"),
         whole.len() as i64
     );
     assert_eq!(
@@ -314,7 +314,7 @@ fn a_vanished_file_is_observed_gone_and_its_messages_stay() {
     e.run_pass().unwrap();
     assert_eq!(w.texts("s1"), ["kept"]);
     assert_eq!(
-        w.count("SELECT COUNT(*) AS n FROM a.observation WHERE class = 'deleted'"),
+        w.count("SELECT COUNT(*) AS n FROM inputs.observation WHERE kind = 'deleted'"),
         1
     );
 }
@@ -508,7 +508,7 @@ fn a_zip_export_imports_its_conversations_and_keeps_its_other_files() {
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].text(), "look at this");
     assert_eq!(
-        w.count("SELECT COUNT(*) AS n FROM a.input WHERE origin = 'export-file'"),
+        w.count("SELECT COUNT(*) AS n FROM inputs.input WHERE origin = 'export-file'"),
         2,
         "the original ZIP and image are kept as bytes"
     );
