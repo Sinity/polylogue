@@ -734,3 +734,40 @@ fn a_stored_prefix_changes_shape_only_with_a_new_rule_version() {
         )
     );
 }
+
+#[test]
+fn compound_shell_calls_are_keyed_by_their_stages_command_names() {
+    let key = |command: &str| {
+        tool_time_key(
+            Some("shell"),
+            Some("Bash"),
+            Some(command),
+            polylogue_model::command::normalize(command).as_deref(),
+        )
+    };
+    // Two calls that differ only in their arguments share a key.
+    assert_eq!(
+        key("cd /work/a && cargo test -p store --lib"),
+        key("cd /work/b && cargo test -p model")
+    );
+    assert_eq!(key("cd /work/a && cargo test -p store"), "cd && cargo test");
+    // A single stage keeps its normalized command.
+    assert_eq!(key("cargo test --lib"), "cargo test");
+    // Two thousand distinct pipelines over a few programs give a few keys.
+    let keys: std::collections::BTreeSet<String> = (0..2_000)
+        .map(|n| {
+            key(&format!(
+                "cd /work/{n} && git add file{n}.rs && git commit -m 'change {n}' && {}",
+                ["cargo test", "cargo build --release", "rg pattern{n}"][n % 3]
+            ))
+        })
+        .collect();
+    assert_eq!(
+        keys.into_iter().collect::<Vec<_>>(),
+        [
+            "cd && git add && git commit && cargo build",
+            "cd && git add && git commit && cargo test",
+            "cd && git add && git commit && rg",
+        ]
+    );
+}

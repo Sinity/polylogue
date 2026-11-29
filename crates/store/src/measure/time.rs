@@ -162,7 +162,11 @@ pub(crate) enum TimeRow<'a> {
     Untimed(&'a UntimedRows),
 }
 
-/// Attribute the call as one interval even when its command contains several stages.
+/// The key a tool call's time is attributed under. A shell call of one
+/// stage is keyed by its normalized command; a compound one, attributed as
+/// one interval, by its stages' command names (program, and the subcommand
+/// of a multi-command program) in order, so calls that differ only in their
+/// arguments share a key (docs/measures.md, where the time went).
 pub(crate) fn tool_time_key(
     action: Option<&str>,
     tool: Option<&str>,
@@ -175,13 +179,18 @@ pub(crate) fn tool_time_key(
         .unwrap_or(polylogue_model::ToolAction::Other.as_str());
     if action == Some("shell") {
         if let Some(command) = command
-            && normalized != Some(command)
-            && matches!(
-                polylogue_model::command::parse(command),
-                polylogue_model::command::Line::Stages(stages) if stages.len() > 1
-            )
+            && let polylogue_model::command::Line::Stages(stages) =
+                polylogue_model::command::parse(command)
+            && stages.len() > 1
         {
-            return command.to_owned();
+            return stages
+                .iter()
+                .map(|stage| match stage.subcommand() {
+                    Some(subcommand) => format!("{} {subcommand}", stage.program),
+                    None => stage.program.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(" && ");
         }
         return normalized.unwrap_or(named).to_owned();
     }
