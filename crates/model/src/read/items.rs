@@ -318,6 +318,18 @@ pub enum ItemKind {
         until: u64,
         total: u64,
     },
+    /// A piece of a text item that a session page cut at one of its bounds.
+    /// The source is the text item's own; `position` names the item
+    /// (`item_hash` digests its complete encoding) and the piece's first
+    /// character; `position.character`, `until` and `total` count the
+    /// text's Unicode characters. Joining a text's pieces gives back the
+    /// text, and the item is that source with that text.
+    TextPiece {
+        text: String,
+        position: ItemPlace,
+        until: u64,
+        total: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
