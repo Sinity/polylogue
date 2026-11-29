@@ -69,8 +69,9 @@ pub struct OriginCensus {
     /// indexes.
     pub searchable_chars: u64,
     pub sessions: Sessions,
-    /// Messages whose identity an earlier input of this run already gave,
-    /// as cumulative exports repeat them.
+    /// Messages whose ID an earlier input of this run already gave, as
+    /// cumulative exports and resumed sessions repeat them; not counted in
+    /// `rows`, which hold each message once as the index does.
     pub copies: u64,
     /// Inputs whose parse failed, with their bytes counted.
     pub failed_inputs: u64,
@@ -128,7 +129,13 @@ struct Message {
 /// What one input's parse produced.
 #[derive(Default)]
 struct Figures {
-    messages: HashMap<u64, Message>,
+    /// Each record's message by (message, record): records of one message
+    /// add up, a record parsed again replaces itself.
+    messages: HashMap<(u64, u64), Message>,
+    /// The message a response key names in this input: rows of one session
+    /// with the same key are one message, named by the first, as the writer
+    /// composes them (a Claude Code response written as several records).
+    responses: HashMap<u64, u64>,
     events: u64,
     records: u64,
     attachment_bytes: u64,
@@ -162,8 +169,15 @@ impl Figures {
                     _ => {}
                 }
             }
-            let identity = hashed(&format!("{}\0{}", message.session, message.id));
-            self.messages.insert(identity, figures);
+            let record = hashed(&message.id.to_string());
+            let identity = match &row.response {
+                Some(key) => *self
+                    .responses
+                    .entry(hashed(&format!("{}\0{key}", message.session)))
+                    .or_insert(record),
+                None => record,
+            };
+            self.messages.insert((identity, record), figures);
         }
     }
 }
@@ -187,7 +201,7 @@ fn thread_cpu() -> f64 {
 /// A reader opened again for each rewind of an export scan; an opening
 /// failure is the first read's error.
 enum Opened {
-    Open(Box<dyn Read + Send>),
+    Open(Box<dyn Read>),
     Failed(Option<std::io::Error>),
 }
 
@@ -202,7 +216,7 @@ impl Read for Opened {
     }
 }
 
-type Open<'a> = dyn Fn() -> std::io::Result<Box<dyn Read + Send>> + Sync + 'a;
+type Open<'a> = dyn Fn() -> std::io::Result<Box<dyn Read>> + Sync + 'a;
 
 /// One input to parse: a watched file or an import member.
 struct Input<'a> {
@@ -368,19 +382,33 @@ impl Totals {
         origin.failed_inputs += u64::from(figures.failed);
         origin.parse_seconds += figures.seconds;
         origin.cpu_seconds += figures.cpu_seconds;
-        for (identity, message) in figures.messages {
+        let mut messages: HashMap<u64, Message> = HashMap::new();
+        for ((identity, _), record) in figures.messages {
+            let message = messages.entry(identity).or_insert(Message {
+                session: record.session,
+                blocks: 0,
+                tool_calls: 0,
+                chars: 0,
+            });
+            message.blocks += record.blocks;
+            message.tool_calls += record.tool_calls;
+            message.chars += record.chars;
+        }
+        // A message an earlier input gave is a copy; the index holds it,
+        // its blocks and tool calls once.
+        for (identity, message) in messages {
+            if !self.seen.insert(identity) {
+                origin.copies += 1;
+                continue;
+            }
             origin.rows.messages += 1;
             origin.rows.blocks += message.blocks;
             origin.rows.tool_calls += message.tool_calls;
             origin.searchable_chars += message.chars;
-            if self.seen.insert(identity) {
-                *self
-                    .sessions
-                    .entry((name.clone(), message.session))
-                    .or_default() += 1;
-            } else {
-                origin.copies += 1;
-            }
+            *self
+                .sessions
+                .entry((name.clone(), message.session))
+                .or_default() += 1;
         }
     }
 
@@ -426,7 +454,7 @@ impl Totals {
         let notes = vec![
             "transcript lines, transcript calls and texts are the index writer's rows, made by composition and derivation, not by the parse: not measured".to_owned(),
             format!(
-                "copies are counted against a set of 64-bit hashes of each message's session and ID: {} distinct messages held in about {} MiB (about 17 bytes each with the set's overhead); a new message is taken for a copy with probability about {:.1e}, and about {:.2} false copies are expected in this run",
+                "copies are counted against a set of 64-bit hashes of each message's ID (the first record's ID for records one response key joins): {} distinct messages held in about {} MiB (about 17 bytes each with the set's overhead); a new message is taken for a copy with probability about {:.1e}, and about {:.2} false copies are expected in this run",
                 self.seen.len(),
                 (distinct * 17.0 / 1_048_576.0).ceil(),
                 distinct / 2f64.powi(64),
@@ -466,15 +494,20 @@ pub fn census(
         )?;
         let mut inputs = Vec::new();
         for file in crate::collect::discover(&config) {
-            let Some(origin) = polylogue_sources::origin::by_name(file.origin) else {
+            let Some(found) = polylogue_sources::origin::by_name(file.origin) else {
                 continue;
             };
+            // A compressed rollout is read as the origin it is a compressed
+            // form of, through the capture path's own decoder.
+            let origin = crate::compressed::read_as(found);
+            let compressed = found.compressed_form_of.is_some();
             let path = file.path.clone();
             inputs.push(Input {
                 origin,
                 size: file.bytes,
                 open: Box::new(move || {
-                    Ok(Box::new(std::fs::File::open(&path)?) as Box<dyn Read + Send>)
+                    let file = std::fs::File::open(&path)?;
+                    Ok(Box::new(crate::compressed::decoded(&file, compressed)?) as Box<dyn Read>)
                 }),
                 path: file.path,
                 member: false,
@@ -531,7 +564,7 @@ pub fn census(
                 open: Box::new(move || {
                     bytes
                         .reader()
-                        .map(|reader| Box::new(reader) as Box<dyn Read + Send>)
+                        .map(|reader| Box::new(reader) as Box<dyn Read>)
                         .map_err(std::io::Error::other)
                 }),
                 path: member.path,

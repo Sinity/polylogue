@@ -190,13 +190,26 @@ impl Headline {
         let gaps: Vec<&Missing> = status.missing.iter().filter(|m| !m.is_note()).collect();
         if !gaps.is_empty() {
             let mut words = working_words(status, &gaps);
-            // The stages run at once: the longest decides.
-            if let Some(latest) = gaps
-                .iter()
-                .filter_map(|m| m.left_seconds)
-                .max_by_key(|[_, latest]| *latest)
-            {
-                words.push_str(&format!(" · {}", time_left(latest)));
+            // Status's own estimate, the longest kind since they run at
+            // once; without one, the longest stage.
+            match &status.time_left {
+                Some(left) => words.push_str(&format!(
+                    " · {}",
+                    if left.left_seconds.is_some() {
+                        left.words.trim_end_matches(" in all").to_owned()
+                    } else {
+                        "not enough yet to say how long".to_owned()
+                    }
+                )),
+                None => {
+                    if let Some(latest) = gaps
+                        .iter()
+                        .filter_map(|m| m.left_seconds)
+                        .max_by_key(|[_, latest]| *latest)
+                    {
+                        words.push_str(&format!(" · {}", time_left(latest)));
+                    }
+                }
             }
             return Self::Working(words);
         }
@@ -294,6 +307,11 @@ fn header(status: &Answer, problems: &[&String], view: &View<'_>) -> Vec<String>
 /// newest-first work has reached, and the stages inside it.
 fn now(status: &Answer, view: &View<'_>) -> Vec<String> {
     let mut lines = Vec::new();
+    // Status's estimate first: the whole, then each kind of work pending.
+    if let Some(left) = &status.time_left {
+        lines.push(view.bold(&clean(&left.words)));
+        lines.extend(left.kinds.iter().map(|kind| clean(&kind.words)));
+    }
     for stage in &status.work {
         if !lines.is_empty() {
             lines.push(String::new());

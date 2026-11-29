@@ -79,12 +79,16 @@ impl Items {
                 self.bytes += text.len();
                 if until == total {
                     let complete = self.pending.remove(&key).unwrap();
+                    let text_bytes = complete.text.len();
                     let item = ReadItem {
                         source: item.source.clone(),
                         kind: ItemKind::Text {
                             text: complete.text,
                         },
                     };
+                    // The source counts the item's encoding: its text came
+                    // piece by piece, the rest of the encoding comes now.
+                    self.bytes += item_json(&page.document.header, &item).len() - text_bytes;
                     assert_eq!(
                         BlobHash::of(item_json(&page.document.header, &item).as_bytes()),
                         position.item_hash,

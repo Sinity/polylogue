@@ -359,9 +359,17 @@ impl Pool {
             q = self.shared.room.wait(q).expect("pool lock");
         }
         q.in_flight += bytes;
-        match task.priority() {
-            Priority::Live => q.live.push_back(task),
-            Priority::Bulk => q.bulk.push_back(task),
+        // The reading of a rollout just captured takes the capture's turn:
+        // ranges submitted after the capture began would otherwise go first.
+        let followup = matches!(&task, Task::Range(job, _) if job.capture_followup);
+        let queue = match task.priority() {
+            Priority::Live => &mut q.live,
+            Priority::Bulk => &mut q.bulk,
+        };
+        if followup {
+            queue.push_front(task);
+        } else {
+            queue.push_back(task);
         }
         if let Some(worker) = q.idle.pop() {
             self.shared.wake[worker].notify_one();
