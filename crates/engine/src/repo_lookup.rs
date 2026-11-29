@@ -42,7 +42,7 @@ struct Cached {
     lookup: Lookup,
 }
 
-pub use git_identity::{repository_of, without_credentials};
+use git_identity::repository_of;
 
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new("git");

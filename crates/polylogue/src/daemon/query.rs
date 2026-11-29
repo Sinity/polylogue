@@ -300,7 +300,7 @@ fn saved_rows(
         Some(CapturedRows { rows, identities }) => (rows, identities),
         None => {
             let rows = reader.with_query_context(&program, ask.near, || {
-                Ok(match references {
+                Ok::<_, Failure>(match references {
                     Some(references) => reader.query_fixed_rows(&program, references)?,
                     None => reader.query_rows(&program)?,
                 })
@@ -349,7 +349,7 @@ fn saved_rows(
         match_schema = Some(match_plan.output_schema_for_columns(&matches_program.columns)?);
         reader.validate_selection(&matches_program)?;
         let mut matches = reader.with_query_context(&matches_program, ask.near, || {
-            Ok(reader.query_rows(&matches_program)?)
+            Ok::<_, Failure>(reader.query_rows(&matches_program)?)
         })?;
         for row in &mut matches {
             present(&matches_program, row)?;
