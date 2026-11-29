@@ -1306,15 +1306,15 @@ fn current_parsing_reports_saved_bytes_separately() {
     let mut status = answer();
     status.store = Some(crate::protocol::status::Store::from_snapshot(
         polylogue_store::Status {
-            parse_states: [("done".into(), 112_603), ("no_parser".into(), 34_800)].into(),
+            parse_states: [("done".into(), 80_000), ("no_parser".into(), 28_000)].into(),
             ..Default::default()
         },
         true,
         &[],
         "host",
     ));
-    status.freshness.local.kept_chains = Some(22_290);
-    status.freshness.local.raw_only_chains = Some(12_510);
+    status.freshness.local.kept_chains = Some(17_000);
+    status.freshness.local.raw_only_chains = Some(11_000);
     let text = plain(&status, &[]);
     let reading = text
         .split("\n\n")
@@ -1322,7 +1322,7 @@ fn current_parsing_reports_saved_bytes_separately() {
         .unwrap();
     assert_eq!(
         reading.trim_end(),
-        "READING    112,603 saved file copies parsed\n           22,290 kept as supporting data · 12,510 stored as bytes only\n           parsing current · session figures current · search current"
+        "READING    80,000 saved file copies parsed\n           17,000 kept as supporting data · 11,000 stored as bytes only\n           parsing current · session figures current · search current"
     );
 }
 
