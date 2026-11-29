@@ -881,22 +881,19 @@ impl Fixture {
 
     /// A kept result, as the writer stores one.
     pub fn kept_result(&mut self, id: &str, query: &str, rows_json: &str) -> Result<()> {
-        crate::selection::decode_kept_body(id, rows_json)?;
-        self.archive_conn.execute(
-            "INSERT INTO authored.saved_result(id, query, ran_at, read_position, rows_json, commit_number)
-             VALUES (?1, ?2, 0, '{}', ?3, 0)",
-            params![id, query, rows_json],
-        )?;
-        Ok(())
-    }
-
-    /// Replace a stored kept body with deliberately damaged bytes for read tests.
-    pub fn corrupt_kept_body(&mut self, id: &str, body: &str) -> Result<()> {
-        self.archive_conn.execute(
-            "UPDATE authored.saved_result SET rows_json=?1 WHERE id=?2",
-            params![body, id],
-        )?;
-        Ok(())
+        crate::authored_records::insert_kept(
+            &self.archive_conn,
+            &polylogue_model::authored::KeptResult {
+                id: id.into(),
+                name: None,
+                query: query.into(),
+                ran_at: polylogue_model::Timestamp::from_unix_ms(0)
+                    .expect("the epoch is a timestamp"),
+                read_position: "{}".into(),
+                rows_json: rows_json.into(),
+            },
+            0,
+        )
     }
 
     /// A catalog setting, as the operator would set it.
@@ -1089,9 +1086,11 @@ pub fn older_reading(archive: &Archive, origin: &str) -> Result<(u64, u64)> {
         &[crate::source::ArchiveSchema::Inputs],
     )?;
     let size = conn.query_row(
-        "SELECT count(*), coalesce(sum((SELECT max(length) FROM inputs.revision r
-             WHERE r.input = i.id AND r.chain = p.chain)), 0)
-         FROM parse_state p JOIN input_key i ON i.pk = p.input_pk WHERE i.origin = ?1",
+        &format!(
+            "SELECT count(*), coalesce(sum({}), 0)
+             FROM parse_state p JOIN input_key i ON i.pk = p.input_pk WHERE i.origin = ?1",
+            crate::source::chain_length_sql("i.id", "p.chain")
+        ),
         [origin],
         |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
     )?;

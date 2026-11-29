@@ -206,7 +206,7 @@ fn readers_share_one_budget_with_their_single_optional_vector_connection() {
     let readers: Vec<_> = (0..3).map(|_| pool.reader().unwrap()).collect();
     let mut total = 0;
     for reader in &readers {
-        for schema in ["main", "a"] {
+        for schema in ["main", "inputs", "authored", "queries"] {
             let row = reader
                 .query(&format!("PRAGMA {schema}.cache_size"), &[])
                 .unwrap();
@@ -215,11 +215,11 @@ fn readers_share_one_budget_with_their_single_optional_vector_connection() {
         let vectors = reader.vectors().unwrap();
         let cache: i64 = vectors
             .conn
-            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .pragma_query_value(Some("vectors"), "cache_size", |r| r.get(0))
             .unwrap();
         let mmap: i64 = vectors
             .conn
-            .pragma_query_value(None, "mmap_size", |r| r.get(0))
+            .pragma_query_value(Some("vectors"), "mmap_size", |r| r.get(0))
             .unwrap();
         assert!(cache < 0);
         assert_eq!(mmap, 0);
@@ -227,11 +227,12 @@ fn readers_share_one_budget_with_their_single_optional_vector_connection() {
         assert!(reader.vectors().is_err());
         assert!(reader.vectors_writer().is_err());
     }
-    // Each reader slot holds four equal shares: index, archive, the
-    // full-text files together, and vectors. Three are counted here.
-    let share = budget / (3 * 4 * 1024) * 1024;
+    // Each reader slot holds six equal shares: the index, the three
+    // attached archive files, the full-text files together, and vectors.
+    // All but the full-text share are counted here.
+    let share = budget / (3 * 6 * 1024) * 1024;
     assert!(total <= budget);
-    assert_eq!(total, 3 * 3 * share);
+    assert_eq!(total, 3 * 5 * share);
 }
 
 #[test]
@@ -245,13 +246,14 @@ fn vector_write_upgrade_keeps_its_cache_and_its_read_results() {
     let mut vectors = reader.vectors_writer().unwrap();
     let cache: i64 = vectors
         .conn
-        .pragma_query_value(None, "cache_size", |r| r.get(0))
+        .pragma_query_value(Some("vectors"), "cache_size", |r| r.get(0))
         .unwrap();
     let mmap: i64 = vectors
         .conn
-        .pragma_query_value(None, "mmap_size", |r| r.get(0))
+        .pragma_query_value(Some("vectors"), "mmap_size", |r| r.get(0))
         .unwrap();
-    assert_eq!(cache, -768);
+    // One reader slot of 3 MiB in six shares.
+    assert_eq!(cache, -512);
     assert_eq!(mmap, 0);
     vectors
         .put(
@@ -276,12 +278,12 @@ fn the_smallest_vector_writer_budget_gives_the_writer_one_cache_share() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(&dir.path().join("a")).unwrap();
     texts(&archive, &[&[1; 32], &[2; 32]]);
-    let pool = crate::ReadPool::with_budget(&archive, 1, 4 * 1024).unwrap();
+    let pool = crate::ReadPool::with_budget(&archive, 1, 6 * 1024).unwrap();
     let reader = pool.reader().unwrap();
     let mut vectors = reader.vectors_writer().unwrap();
     let main: i64 = vectors
         .conn
-        .pragma_query_value(None, "cache_size", |r| r.get(0))
+        .pragma_query_value(Some("vectors"), "cache_size", |r| r.get(0))
         .unwrap();
     assert_eq!(main, -1);
     vectors
@@ -860,8 +862,8 @@ fn a_stored_vector_of_another_length_is_named_by_its_values() {
     vectors
         .conn
         .execute(
-            "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, dims, vector, embedded_at)
-             VALUES (x'02', ?1, 0, 3, zeroblob(12), 0)",
+            "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
+             VALUES (x'02', ?1, 0, 6000, 3, zeroblob(12), 0)",
             [key],
         )
         .unwrap();

@@ -9,16 +9,22 @@ CREATE TABLE meta (
   value         TEXT NOT NULL
 ) STRICT;
 
--- One vector: one text, one embedding key, one chunk of the text.
+-- One vector: one text, one embedding key, one chunk of the text. Chunk n
+-- of a text cut at chunk_chars covers the NFC characters from
+-- n * chunk_chars up to (n + 1) * chunk_chars; a text no longer than
+-- chunk_chars is chunk 0, whole. text_hash and embedding_key are spelled as
+-- the predecessor's paid stores compute them, so their vectors import as
+-- they are.
 CREATE TABLE vector (
   id            INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused; the highest id is a read's view of this file
-  text_hash     BLOB NOT NULL,               -- BLAKE3 of the embedded text
+  text_hash     BLOB NOT NULL,               -- BLAKE3 of the NFC text
   embedding_key TEXT NOT NULL,               -- provider/model/dimensions/input type/normalization
   chunk         INTEGER NOT NULL DEFAULT 0,
+  chunk_chars   INTEGER NOT NULL CHECK (chunk_chars > 0), -- characters per chunk the text was cut at
   dims          INTEGER NOT NULL,
   vector        BLOB NOT NULL,               -- dims little-endian f32 values
   embedded_at   INTEGER NOT NULL,
-  UNIQUE (text_hash, embedding_key, chunk)
+  UNIQUE (text_hash, embedding_key, chunk_chars, chunk)
 ) STRICT;
 
 -- One text the provider permanently refused for one embedding key.

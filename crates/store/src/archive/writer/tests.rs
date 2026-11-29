@@ -68,7 +68,7 @@ fn writer_restore_changes_the_snapshot_once() {
         .unwrap();
     // The alternate's text reaches the index once the index writer follows.
     destination.writer.flush_rows().unwrap();
-    let first = pool.reader().unwrap().change_position().unwrap();
+    let first = pool.reader().unwrap().read_position().unwrap();
     assert!(
         destination
             .writer
@@ -77,7 +77,7 @@ fn writer_restore_changes_the_snapshot_once() {
             .unwrap()
             .repeat
     );
-    assert_eq!(pool.reader().unwrap().change_position().unwrap(), first);
+    assert_eq!(pool.reader().unwrap().read_position().unwrap(), first);
     // A request carries no record of which bundles delivered it, so a second
     // import of the same request changes nothing.
     assert!(
@@ -88,7 +88,7 @@ fn writer_restore_changes_the_snapshot_once() {
             .unwrap()
             .repeat
     );
-    assert_eq!(pool.reader().unwrap().change_position().unwrap(), first);
+    assert_eq!(pool.reader().unwrap().read_position().unwrap(), first);
     let mut copies = Vec::new();
     pool.reader()
         .unwrap()
@@ -192,11 +192,12 @@ fn fail_next_sync() {
     crate::fault::arm("write.register_sync", "", crate::fault::Action::Fail, 0, 1);
 }
 
-/// What a refused writer start names: the register's log, which failed.
-fn assert_refused_start(archive: &Archive) {
+/// What a refused writer start names: the log of the archive file whose
+/// sync failed.
+fn assert_refused_start(archive: &Archive, schema: crate::source::ArchiveSchema) {
     match Writer::start(archive) {
         Err(StoreError::StorageFailed(failure)) => {
-            let mut log = archive.archive_db().into_os_string();
+            let mut log = schema.path(&archive.paths).into_os_string();
             log.push("-wal");
             // The same file, whichever path names it.
             assert_eq!(
@@ -228,7 +229,7 @@ fn a_failed_sync_refuses_an_authored_retry_and_every_later_writer() {
         "a retry was answered after the failed sync: {retry:?}"
     );
     drop(writer);
-    assert_refused_start(&archive);
+    assert_refused_start(&archive, crate::source::ArchiveSchema::Authored);
     crate::fault::clear();
 }
 
@@ -251,7 +252,7 @@ fn a_failed_sync_refuses_a_repeated_import_and_every_later_writer() {
     );
     drop(sender);
     drop(writer);
-    assert_refused_start(&archive);
+    assert_refused_start(&archive, crate::source::ArchiveSchema::Inputs);
     crate::fault::clear();
 }
 
@@ -280,13 +281,12 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
     let before = serde_json::to_value(read()).unwrap();
     assert_eq!(before.as_array().unwrap().len(), 1);
     let conn = rusqlite::Connection::open(destination.archive.index_db()).unwrap();
-    let source_uri = format!(
-        "file:{}?mode=ro",
-        destination.archive.archive_db().display()
-    );
-    conn.execute("ATTACH DATABASE ?1 AS a", [&source_uri])
-        .unwrap();
-    crate::source::views(&conn).unwrap();
+    crate::source::attach(
+        &conn,
+        &destination.archive.paths,
+        &[crate::source::ArchiveSchema::Authored],
+    )
+    .unwrap();
     // Variant derivation can lag after an interrupted prior write. Recording an
     // unrelated delivery does not take over that pending derive work.
     conn.execute("DELETE FROM alternate_indexed", []).unwrap();
@@ -301,12 +301,12 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
             text: "A delivery unrelated to alternate history".into(),
             refs: vec![],
             left_out: vec![],
-            prepared_position: None,
+            read_position: None,
         };
         let request = crate::fixture::authored::operator_request(
             format!("delivery-{advice}"),
             if advice {
-                UserWrite::DeliveredAdvice(body)
+                UserWrite::Delivered(body)
             } else {
                 UserWrite::Deliver(body)
             },

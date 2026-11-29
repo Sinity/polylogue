@@ -37,7 +37,10 @@ use std::sync::{Arc, Mutex};
 static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Characters per chunk: a text longer than this is embedded in chunks of
-/// this many characters of its NFC form, and its best chunk ranks it.
+/// this many characters of its NFC form, and its best chunk ranks it. Every
+/// vector row records it (`vector.chunk_chars`), so a later change leaves
+/// earlier chunks meaning what they meant. A restored vector was cut at it
+/// too: the predecessor's vectors are of texts no longer than one chunk.
 pub const CHUNK_CHARS: usize = 6000;
 
 /// A vector bought for another store, as it was stored there.
@@ -110,7 +113,7 @@ row! {
         const QUERY = "SELECT vector FROM vectors.query_vector
              WHERE substr(embedding_key, 1, length(?1)) = ?1 AND text_hash = ?2
              ORDER BY embedding_key LIMIT 1";
-        const AT_ADDRESS = "SELECT vector FROM vectors.vector WHERE text_hash = ?1 AND embedding_key = ?2 AND chunk = ?3";
+        const AT_ADDRESS = "SELECT vector FROM vectors.vector WHERE text_hash = ?1 AND embedding_key = ?2 AND chunk = ?3 AND chunk_chars = ?4";
     }
 }
 
@@ -130,7 +133,7 @@ row! {
         chunk: u32,
     }
     statements {
-        const OF_TEXTS = "SELECT text_hash,chunk FROM vectors.vector WHERE embedding_key=?1 AND text_hash IN (?2)";
+        const OF_TEXTS = "SELECT text_hash,chunk FROM vectors.vector WHERE embedding_key=?1 AND chunk_chars=?2 AND text_hash IN (?3)";
     }
 }
 
@@ -151,7 +154,7 @@ row! {
         embedded_at: i64,
     }
     statements {
-        const AT_ADDRESS = "SELECT id,dims,vector,embedded_at FROM vectors.vector WHERE text_hash = ?1 AND embedding_key = ?2 AND chunk = ?3";
+        const AT_ADDRESS = "SELECT id,dims,vector,embedded_at FROM vectors.vector WHERE text_hash = ?1 AND embedding_key = ?2 AND chunk = ?3 AND chunk_chars = ?4";
     }
 }
 
@@ -424,10 +427,13 @@ impl Vectors {
             return Ok(missing);
         }
         let placeholders = (0..texts.len())
-            .map(|index| format!("?{}", index + 2))
+            .map(|index| format!("?{}", index + 3))
             .collect::<Vec<_>>()
             .join(",");
-        let mut arguments = vec![rusqlite::types::Value::Text(key.into())];
+        let mut arguments = vec![
+            rusqlite::types::Value::Text(key.into()),
+            rusqlite::types::Value::Integer(CHUNK_CHARS as i64),
+        ];
         arguments.extend(
             texts
                 .iter()
@@ -435,7 +441,7 @@ impl Vectors {
         );
         let select = TextChunk::OF_TEXTS;
         let statement = Statement::<TextChunk>::built(select.sql().replacen(
-            "IN (?2)",
+            "IN (?3)",
             &format!("IN ({placeholders})"),
             1,
         ));
@@ -477,14 +483,16 @@ impl Vectors {
         let mut stored = 0;
         {
             let mut insert = tx.prepare_cached(
-                "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, dims, vector, embedded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
+                 VALUES (?1, ?2, ?3, ?7, ?4, ?5, ?6)",
             )?;
             let now = clock.now_ms();
             for v in vectors {
                 let bytes: Vec<u8> = v.values.iter().flat_map(|f| f.to_le_bytes()).collect();
-                let known =
-                    tx.maybe(&VectorBytes::AT_ADDRESS, params![v.text_hash, key, v.chunk])?;
+                let known = tx.maybe(
+                    &VectorBytes::AT_ADDRESS,
+                    params![v.text_hash, key, v.chunk, CHUNK_CHARS as i64],
+                )?;
                 match known {
                     Some(known) if known.vector == bytes => {}
                     Some(_) => {
@@ -500,7 +508,8 @@ impl Vectors {
                             v.chunk,
                             v.values.len() as i64,
                             bytes,
-                            now
+                            now,
+                            CHUNK_CHARS as i64
                         ])?;
                         stored += 1;
                     }
@@ -531,8 +540,8 @@ impl Vectors {
         let mut changed: HashMap<&str, i64> = HashMap::new();
         {
             let mut insert = tx.prepare_cached(
-                "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, dims, vector, embedded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
+                 VALUES (?1, ?2, ?3, ?7, ?4, ?5, ?6)",
             )?;
             let mut update = tx
                 .prepare_cached("UPDATE vectors.vector SET vector=?2,embedded_at=?3 WHERE id=?1")?;
@@ -549,7 +558,7 @@ impl Vectors {
                 }
                 let known = tx.maybe(
                     &PurchasedVector::AT_ADDRESS,
-                    params![v.text_hash, v.model, v.chunk],
+                    params![v.text_hash, v.model, v.chunk, CHUNK_CHARS as i64],
                 )?;
                 out.push(match known {
                     Some(row) if row.dims != v.dims => Restored::Refused(
@@ -575,7 +584,8 @@ impl Vectors {
                             v.chunk,
                             v.dims,
                             v.vector,
-                            v.embedded_at
+                            v.embedded_at,
+                            CHUNK_CHARS as i64
                         ])?;
                         *changed.entry(v.model.as_str()).or_default() += 1;
                         Restored::Stored

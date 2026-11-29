@@ -583,7 +583,7 @@ pub enum Queued {
 fn is_delivery(write: &UserWrite) -> bool {
     matches!(
         write,
-        UserWrite::Deliver(_) | UserWrite::DeliveredAdvice(_) | UserWrite::DeliveryEvent { .. }
+        UserWrite::Deliver(_) | UserWrite::Delivered(_) | UserWrite::DeliveryEvent { .. }
     )
 }
 
@@ -612,7 +612,8 @@ impl Inner {
     /// The capture writer's loop: every group waiting commits together.
     fn run_capture(&mut self, rx: &Receiver<Capture>) {
         let _worker = crate::timing::worker();
-        while let Ok(first) = rx.recv() {
+        let mut idle = crate::archive::Idle::default();
+        while let Some(first) = idle.receive(rx, || self.restart_full_log(0)) {
             let _busy = crate::timing::start_stage(crate::timing::Stage::Writer);
             let _doing = crate::activity::doing("writing captured inputs");
             let mut stopping = false;
@@ -629,7 +630,7 @@ impl Inner {
             for reply in flushes {
                 let _ = reply.send(());
             }
-            self.restart_full_log();
+            self.restart_full_log(crate::archive::WAL_AUTOCHECKPOINT);
             if stopping {
                 break;
             }
@@ -640,7 +641,8 @@ impl Inner {
     /// a restored record commits in its own transaction.
     fn run_queue(&mut self, rx: &Receiver<Signal>, queue: Queue) {
         let _worker = crate::timing::worker();
-        while let Ok(signal) = rx.recv() {
+        let mut idle = crate::archive::Idle::default();
+        while let Some(signal) = idle.receive(rx, || self.restart_full_log(0)) {
             let _busy = crate::timing::start_stage(crate::timing::Stage::Writer);
             let _doing = crate::activity::doing(match queue {
                 Queue::Authored => "writing authored records",
@@ -655,7 +657,7 @@ impl Inner {
                 }
                 Signal::Stop => break,
             }
-            self.restart_full_log();
+            self.restart_full_log(crate::archive::WAL_AUTOCHECKPOINT);
         }
         // Writes accepted before the stop commit.
         self.serve_users(queue);
@@ -973,10 +975,10 @@ impl Inner {
         Ok(Committed { position, outcome })
     }
 
-    /// Between turns, starts over a write-ahead log grown past its
-    /// checkpoint size ([`crate::archive::restart_full_log`]). A log still in
-    /// use by a reader is tried again after the next turn.
-    fn restart_full_log(&mut self) {
+    /// Between turns, starts over a write-ahead log grown past `limit` pages
+    /// ([`crate::archive::restart_full_log`]); idle, any log (`limit` 0). A
+    /// log still in use by a reader is tried again after the next turn.
+    fn restart_full_log(&mut self, limit: i64) {
         if self.stop.is_cancelled() {
             return;
         }
@@ -984,7 +986,7 @@ impl Inner {
             &self.conn,
             self.schema.name(),
             &self.schema.path(&self.shared.location.paths),
-            crate::archive::WAL_AUTOCHECKPOINT,
+            limit,
             std::time::Duration::from_millis(100),
         ) {
             // A failed checkpoint loses nothing: the log stays and is copied

@@ -84,7 +84,7 @@ pub fn pending_delivery(
             text: occurrence.into(),
             refs: vec![],
             left_out: vec![],
-            prepared_position: None,
+            read_position: None,
         },
         metadata: Metadata {
             delivery: Delivery {

@@ -308,11 +308,6 @@ impl Verification {
 /// will block, so reads that need not wait keep their transaction.
 pub type Pace<'a> = dyn FnMut(&dyn Fn()) -> Result<()> + 'a;
 
-/// Runs the whole check. `pace` is called before each blob, between the
-/// frames of a large blob, and before each chain and each read of a chain
-/// while writing a manifest, holding no reader: the daemon
-/// waits there for foreground work and stops on cancellation. A manifest,
-/// when given, receives one line per revision.
 /// The check of the index alone: SQLite's `quick_check` of `index/index.db`
 /// and its full-text files, reading no stored byte. The archive files and
 /// segments are left out; `status --verify --index` runs it.
@@ -325,6 +320,11 @@ pub fn verify_index(pool: &ReadPool, pace: &mut Pace<'_>) -> Result<Verification
     Ok(found)
 }
 
+/// Runs the whole check. `pace` is called before each blob, between the
+/// frames of a large blob, and before each chain and each read of a chain
+/// while writing a manifest, holding no reader: the daemon
+/// waits there for foreground work and stops on cancellation. A manifest,
+/// when given, receives one line per revision.
 pub fn verify(
     pool: &ReadPool,
     blobs: &Arc<crate::blobs::Blobs>,

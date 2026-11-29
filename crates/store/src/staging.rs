@@ -1,6 +1,5 @@
 //! Input bytes are encoded once, off the writer thread; the writer appends
 //! that encoding to its segment.
-use crate::ConnExt as _;
 use crate::{Result, StoreError};
 use polylogue_model::BlobHash;
 use rusqlite::Connection;
@@ -197,13 +196,8 @@ pub(crate) fn require_range(
     if range.start > range.end {
         return Err(StoreError::stored_data("invalid stored range"));
     }
-    let length: Option<i64> = conn
-        .scalar_optional(
-            "SELECT max(length) FROM inputs.revision WHERE input=?1 AND chain=?2",
-            rusqlite::params![input, chain],
-        )?
-        .flatten();
-    if length.is_none_or(|length| length < 0 || range.end > length as u64) {
+    let length = crate::source::chain_length(conn, input, chain)?;
+    if length.is_none_or(|length| range.end > length) {
         return Err(StoreError::NotFound(format!(
             "stored input {input} chain {chain} range {}..{}",
             range.start, range.end

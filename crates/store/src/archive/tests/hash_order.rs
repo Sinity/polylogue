@@ -12,16 +12,18 @@ fn rows(conn: &Connection, sql: &str) -> Vec<Vec<Value>> {
         .unwrap()
 }
 
+/// Deleting `index/` starts the index empty; authored rows and paid vectors
+/// live in their own archive files and stay byte for byte.
 #[test]
-fn a_deliberate_index_rebuild_keeps_authored_rows_and_vectors() {
+fn a_deleted_index_keeps_authored_rows_and_vectors() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
-    let archive_conn = open_archive_writer(&archive).unwrap();
+    let authored = open_archive_writer(&archive, crate::source::ArchiveSchema::Authored).unwrap();
     let stored = BlobHash::of(b"synthetic stored embedded text");
     let removed = BlobHash::of(b"synthetic removed text");
     use polylogue_model::annotation::{AnnotationFact, AnnotationKind, AnnotationLink, LinkRole};
     crate::annotations::apply(
-        &archive_conn,
+        &authored,
         &[AnnotationFact {
             id: "authored".into(),
             root: "authored".into(),
@@ -43,40 +45,48 @@ fn a_deliberate_index_rebuild_keeps_authored_rows_and_vectors() {
         1,
     )
     .unwrap();
-    let vectors = open_write(&archive.embeddings_db(), cache::SETUP).unwrap();
+    let vectors = open_archive_writer(&archive, crate::source::ArchiveSchema::Vectors).unwrap();
     for (hash, value) in [(stored, 1.25f32), (removed, 2.5f32)] {
-        vectors.execute("INSERT INTO embedded(text_hash,model,chunk,dims,vector,embedded_at) VALUES (?1,'synthetic/model/1/document/unit',0,1,?2,5)", params![&hash.0[..], value.to_le_bytes().as_slice()]).unwrap();
+        vectors
+            .execute(
+                "INSERT INTO vectors.vector(text_hash,embedding_key,chunk,chunk_chars,dims,vector,embedded_at)
+                 VALUES (?1,'synthetic/model/1/document/unit',0,6000,1,?2,5)",
+                params![&hash.0[..], value.to_le_bytes().as_slice()],
+            )
+            .unwrap();
     }
     drop(vectors);
     let index = open_write(&archive.index_db(), cache::SETUP).unwrap();
-    index.pragma_update(None, "user_version", 29).unwrap();
     index
         .execute("INSERT INTO meta VALUES ('old-index-marker','old')", [])
         .unwrap();
     drop(index);
     let queries = [
-        "SELECT * FROM annotation ORDER BY id",
-        "SELECT * FROM annotation_link ORDER BY annotation,role,ref",
-        "SELECT * FROM revision_state ORDER BY id",
+        "SELECT * FROM authored.annotation ORDER BY id",
+        "SELECT * FROM authored.annotation_link ORDER BY 1,2,3",
+        "SELECT * FROM authored.annotation_current ORDER BY 1",
     ];
-    let before: Vec<_> = queries.iter().map(|sql| rows(&archive_conn, sql)).collect();
-    let vectors = open_read(&archive.embeddings_db()).unwrap();
-    let paid = rows(&vectors, "SELECT * FROM embedded ORDER BY id");
+    let before: Vec<_> = queries.iter().map(|sql| rows(&authored, sql)).collect();
+    assert_eq!(before[0].len(), 1);
+    let read_vectors = || {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::source::attach(
+            &conn,
+            &archive.paths,
+            &[crate::source::ArchiveSchema::Vectors],
+        )
+        .unwrap();
+        rows(&conn, "SELECT * FROM vectors.vector ORDER BY id")
+    };
+    let paid = read_vectors();
     assert_eq!(paid.len(), 2);
-    drop(vectors);
-    drop(archive_conn);
+    drop(authored);
     drop(lock);
 
-    // The test explicitly requests a fresh derived index.
-    for suffix in ["", "-wal", "-shm"] {
-        let path = archive.root.join(format!("index.db{suffix}"));
-        if path.exists() {
-            std::fs::remove_file(path).unwrap();
-        }
-    }
+    // The test removes the derived index, as a person may.
+    std::fs::remove_dir_all(archive.paths.index_dir()).unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let index = open_read(&archive.index_db()).unwrap();
-    assert_eq!(schema::version(&index).unwrap(), schema::INDEX_VERSION);
     assert_eq!(
         index
             .query_row(
@@ -87,14 +97,19 @@ fn a_deliberate_index_rebuild_keeps_authored_rows_and_vectors() {
             .unwrap(),
         0
     );
-    let archive_conn = open_read(&archive.archive_db()).unwrap();
-    let after: Vec<_> = queries.iter().map(|sql| rows(&archive_conn, sql)).collect();
+    let authored = Connection::open_in_memory().unwrap();
+    crate::source::attach(
+        &authored,
+        &archive.paths,
+        &[crate::source::ArchiveSchema::Authored],
+    )
+    .unwrap();
+    let after: Vec<_> = queries.iter().map(|sql| rows(&authored, sql)).collect();
     assert_eq!(after, before, "authored values stay verbatim");
-    let vectors = open_read(&archive.embeddings_db()).unwrap();
     assert_eq!(
-        rows(&vectors, "SELECT * FROM embedded ORDER BY id"),
+        read_vectors(),
         paid,
-        "existing text hash, model, vector bytes and row identity stay unchanged"
+        "existing text hash, key, vector bytes and row identity stay unchanged"
     );
     let pool = crate::ReadPool::open(&archive).unwrap();
     let reader = pool.reader().unwrap();

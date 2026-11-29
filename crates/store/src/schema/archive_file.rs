@@ -26,6 +26,9 @@ pub fn open(
     let current = file.format();
     let recorded = recorded.filter(|format| *format > 0);
     let stored = schema_rows(conn, schema)?;
+    if stored.is_empty() && recorded.is_none() {
+        reserve_page_bytes(conn, schema)?;
+    }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if stored.is_empty() {
         if let Some(format) = recorded {
@@ -86,13 +89,47 @@ pub fn open(
     if id.as_deref() != Some(archive_id.0.as_str()) {
         return Err(StoreError::OtherArchive { database: schema });
     }
-    for addition in &file.additions[found as usize - 1..] {
-        tx.execute_batch(&qualified(addition, schema))?;
+    // A file at this build's format is only read: opening a serving archive
+    // writes nothing into its log.
+    if found < current {
+        for addition in &file.additions[found as usize - 1..] {
+            tx.execute_batch(&qualified(addition, schema))?;
+        }
+        tx.pragma_update(Some(schema), "user_version", current)?;
     }
-    tx.pragma_update(Some(schema), "user_version", current)?;
     tx.commit()?;
     crate::source::use_log(conn, schema)?;
     Ok(current)
+}
+
+/// Bytes left free at the end of every page of an archive file, for a page
+/// checksum (SQLite's checksum VFS stores 8). They can be set only before a
+/// file's first page is written, so every archive file is created with them.
+pub(crate) const RESERVED_PAGE_BYTES: i32 = 8;
+
+/// Asks SQLite to create the empty file attached as `schema` with
+/// [`RESERVED_PAGE_BYTES`] free in each page.
+#[allow(unsafe_code)]
+fn reserve_page_bytes(conn: &Connection, schema: &str) -> Result<()> {
+    let name = std::ffi::CString::new(schema)
+        .map_err(|_| StoreError::internal("a schema name holds a NUL byte"))?;
+    let mut reserve: std::ffi::c_int = RESERVED_PAGE_BYTES;
+    // SAFETY: the handle is this live connection's; the file control reads
+    // and writes one int through the pointer, which outlives the call.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            name.as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_RESERVE_BYTES,
+            (&mut reserve as *mut std::ffi::c_int).cast(),
+        )
+    };
+    if rc != rusqlite::ffi::SQLITE_OK {
+        return Err(StoreError::internal(format!(
+            "SQLite refused to reserve page bytes in {schema}.db (code {rc})"
+        )));
+    }
+    Ok(())
 }
 
 /// The schema after the base and each prefix of the additions: index `n - 1`

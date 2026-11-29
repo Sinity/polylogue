@@ -1,4 +1,5 @@
 use super::*;
+use crate::source::ArchiveSchema;
 
 #[test]
 fn opening_a_fresh_archive_reports_initial_index_setup_separately() {
@@ -10,26 +11,144 @@ fn opening_a_fresh_archive_reports_initial_index_setup_separately() {
             Archive::open_for_serving_with_progress(&root, |step| steps.push(step)).unwrap();
     }
     let first_index = [
-        "checking for an interrupted index rebuild",
-        "creating the initial index schema",
-        "enabling the initial index write-ahead log",
-        "installing the initial index",
-        "opening the installed index writer",
+        "opening and checking the installed index reader",
+        "creating an empty index",
+        "enabling the empty index's write-ahead log",
+        "installing the empty index",
     ];
     assert!(
         steps
             .windows(first_index.len())
-            .any(|window| window == first_index)
+            .any(|window| window == first_index),
+        "{steps:?}"
     );
 
     steps.clear();
     let (_archive, _lock) =
         Archive::open_for_serving_with_progress(&root, |step| steps.push(step)).unwrap();
-    assert!(steps.windows(2).any(|window| window
-        == [
-            "checking for an interrupted index rebuild",
-            "opening the installed index writer",
-        ]));
+    let installed = [
+        "opening and checking the installed search files",
+        "opening the installed index writer",
+        "checking the installed index groups",
+    ];
+    assert!(
+        steps
+            .windows(installed.len())
+            .any(|window| window == installed),
+        "{steps:?}"
+    );
+    assert!(!steps.contains(&"creating an empty index"), "{steps:?}");
+}
+
+/// A new home: `archive.json` names every archive file at this build's
+/// format, and every file and the index record the archive's identity.
+#[test]
+fn a_new_home_creates_every_archive_file_under_one_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("home");
+    let (archive, _lock) = Archive::open_or_create(&root).unwrap();
+    let json = metadata::read(&archive.paths).unwrap().unwrap();
+    assert_eq!(json.mode, Mode::Standalone);
+    for file in schema::ARCHIVE_FILES {
+        assert_eq!(json.formats.get(file.schema), file.format());
+        let conn = Connection::open_in_memory().unwrap();
+        crate::source::attach(&conn, &archive.paths, &[file.schema]).unwrap();
+        let id: String = conn
+            .query_row(
+                &format!(
+                    "SELECT value FROM {}.meta WHERE key='archive_id'",
+                    file.schema.name()
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(id, json.archive_id.0, "{}", file.schema.name());
+        assert_eq!(crate::source::commit_number(&conn, file.schema).unwrap(), 0);
+        let mode: String = conn
+            .query_row(
+                &format!("PRAGMA {}.journal_mode", file.schema.name()),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mode, "wal", "{}", file.schema.name());
+        // Byte 20 of the header: bytes reserved at the end of each page.
+        let header = fs::read(file.schema.path(&archive.paths)).unwrap();
+        assert_eq!(
+            i32::from(header[20]),
+            schema::archive_file::RESERVED_PAGE_BYTES,
+            "{}",
+            file.schema.name()
+        );
+    }
+    assert!(archive.paths.segments_dir().is_dir());
+    let index = open_read(&archive.index_db()).unwrap();
+    assert_eq!(
+        crate::meta_get(&index, crate::index::file::ARCHIVE_ID)
+            .unwrap()
+            .as_deref(),
+        Some(json.archive_id.0.as_str())
+    );
+    assert!(archive.index_files().unwrap().serves());
+}
+
+/// A file `archive.json` records that is gone is refused, and nothing is made
+/// in its place; a file it does not record yet (a first open that stopped
+/// before recording it) is created.
+#[test]
+fn each_archive_file_absent_is_refused_unless_never_recorded() {
+    for schema in ArchiveSchema::ALL {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        let paths = crate::paths::HomePaths::of(&root);
+        drop(Archive::open_or_create(&root).unwrap());
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(crate::index::file::with_suffix(
+                &schema.path(&paths),
+                suffix,
+            ));
+        }
+        let refused = Archive::open_or_create(&root).unwrap_err().to_string();
+        assert!(
+            refused.contains(&format!(
+                "{}.db at format 1, but the file is missing",
+                schema.name()
+            )),
+            "{refused}"
+        );
+        assert!(!schema.path(&paths).exists());
+
+        let mut json = metadata::read(&paths).unwrap().unwrap();
+        json.formats.set(schema, 0);
+        metadata::write(&paths, &json).unwrap();
+        drop(Archive::open_or_create(&root).unwrap());
+        assert!(schema.path(&paths).exists());
+        assert_eq!(
+            metadata::read(&paths).unwrap().unwrap().formats.get(schema),
+            1
+        );
+    }
+}
+
+#[test]
+fn a_home_in_the_earlier_layout_is_refused_and_left_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("home");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("archive.db"), b"synthetic earlier archive").unwrap();
+    let error = Archive::open_or_create(&root).unwrap_err();
+    assert!(matches!(error, StoreError::EarlierLayout { .. }), "{error}");
+    let mut names: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["archive.db"]);
+    assert_eq!(
+        fs::read(root.join("archive.db")).unwrap(),
+        b"synthetic earlier archive"
+    );
 }
 
 #[test]
@@ -50,9 +169,13 @@ fn open_refuses_mode_mismatch_before_creating_files() {
     // An archive recorded as primary: this version opens it in no mode.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("archive");
-    fs::create_dir_all(&root).unwrap();
-    fs::write(root.join("meta.json"), "{\"mode\":\"primary\"}\n").unwrap();
-    fs::write(root.join("index.db"), b"synthetic primary index").unwrap();
+    fs::create_dir_all(root.join("archive")).unwrap();
+    fs::write(
+        root.join("archive/archive.json"),
+        "{\"mode\":\"primary\",\"archive_id\":\"0123456789abcdef0123456789abcdef\",\
+         \"formats\":{\"inputs\":0,\"authored\":0,\"queries\":0,\"vectors\":0}}\n",
+    )
+    .unwrap();
     let before = files(&root);
     let expected = format!(
         "archive {} is primary, but configuration requests standalone; select its recorded mode or another archive",
@@ -62,7 +185,12 @@ fn open_refuses_mode_mismatch_before_creating_files() {
         Archive::open_or_create(&root).unwrap_err().to_string(),
         expected
     );
-    assert_eq!(files(&root), before);
+    // The lock file is the only thing the refused open leaves.
+    let after: Vec<_> = files(&root)
+        .into_iter()
+        .filter(|(path, _)| path != &root.join("lock"))
+        .collect();
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -89,19 +217,22 @@ fn a_segment_log_without_its_record_is_refused_and_left_as_it_is() {
     assert!(!paths.inputs_db().exists());
     assert_eq!(fs::read(&segment).unwrap(), b"synthetic stored bytes");
 
-    // An archive whose first open stopped before any bytes were stored opens.
+    // An archive whose first open stopped before it recorded inputs.db and
+    // before any bytes were stored opens.
     fs::remove_file(&segment).unwrap();
+    let mut json = metadata::read(&paths).unwrap().unwrap();
+    json.formats.set(ArchiveSchema::Inputs, 0);
+    metadata::write(&paths, &json).unwrap();
     Archive::open_or_create(&root).unwrap();
 }
 
 #[test]
-fn a_new_archive_records_the_same_standalone_mode_bytes() {
+fn a_new_archive_records_standalone_mode() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
-    assert_eq!(
-        fs::read(archive.root.join("meta.json")).unwrap(),
-        b"{\"mode\":\"standalone\"}\n"
-    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(archive.paths.archive_json()).unwrap()).unwrap();
+    assert_eq!(json["mode"], "standalone");
     assert_eq!(
         Archive::recorded_mode(&archive.root).unwrap(),
         Some(Mode::Standalone)
@@ -142,52 +273,49 @@ fn a_refused_open_names_the_pid_of_the_holder() {
     assert_eq!(holder, Some(std::process::id()));
 }
 
+/// A refused archive file is left byte for byte as it was, in its own
+/// journal mode: the format is checked before the file is switched to WAL.
 #[test]
-fn an_archive_newer_or_with_unknown_tables_is_refused_and_left_as_it_is() {
-    let newer = format!("PRAGMA user_version = {}", schema::ARCHIVE_VERSION + 1);
-    let older = format!("PRAGMA user_version = {}", schema::ARCHIVE_VERSION - 1);
-    // The last as an archive written by a build that declared the current
-    // version with other tables.
-    for (change, newer) in [
-        (newer.as_str(), true),
-        (older.as_str(), false),
-        ("DROP TABLE revision", false),
-    ] {
+fn an_archive_file_newer_or_of_another_format_or_shape_is_refused_and_left_as_it_is() {
+    let mut cases: Vec<(ArchiveSchema, &str, &str)> = Vec::new();
+    for schema in ArchiveSchema::ALL {
+        cases.push((schema, "PRAGMA user_version = 2", "newer"));
+        cases.push((schema, "PRAGMA application_id = 7", "other"));
+    }
+    cases.push((ArchiveSchema::Inputs, "DROP TABLE revision", "differs"));
+    for (schema, change, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
         let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
         drop(lock);
-        let conn = open_write(&archive.archive_db(), cache::SETUP).unwrap();
+        let path = schema.path(&archive.paths);
+        let conn = Connection::open(&path).unwrap();
         conn.execute_batch(change).unwrap();
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-            .unwrap();
         // A rollback-journal file, as a backup copy can be: the refusal must
-        // come before a write connection switches it to WAL.
+        // come before anything switches it to WAL.
         let mode: String = conn
             .query_row("PRAGMA journal_mode=delete", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "delete");
         drop(conn);
-        let before = std::fs::read(archive.archive_db()).unwrap();
+        let before = fs::read(&path).unwrap();
         let error = Archive::open_or_create(dir.path()).unwrap_err();
-        let refused = if newer {
-            matches!(
+        let name = schema.name();
+        let refused = match expected {
+            "newer" => matches!(
                 error,
-                StoreError::NewerSchema {
-                    database: "archive",
-                    ..
-                }
-            )
-        } else {
-            matches!(
-                error,
-                StoreError::OtherFormat {
-                    database: "archive",
-                    ..
-                }
-            )
+                StoreError::NewerSchema { database, found: 2, current: 1 } if database == name
+            ),
+            "other" => {
+                matches!(error, StoreError::OtherFormat { database, .. } if database == name)
+            }
+            _ => matches!(error, StoreError::SchemaDiffers { database, .. } if database == name),
         };
-        assert!(refused, "{change}: {error}");
-        assert_eq!(std::fs::read(archive.archive_db()).unwrap(), before);
+        assert!(refused, "{name} {change}: {error}");
+        assert_eq!(fs::read(&path).unwrap(), before, "{name} {change}");
+        assert!(
+            !crate::index::file::with_suffix(&path, "-wal").exists(),
+            "{name} {change}"
+        );
         // The refusal released the lock: a second try gets the same answer.
         assert_eq!(
             Archive::open_or_create(dir.path()).unwrap_err().to_string(),
@@ -196,61 +324,17 @@ fn an_archive_newer_or_with_unknown_tables_is_refused_and_left_as_it_is() {
     }
 }
 
-/// `embeddings.db` holds paid vectors: the archive's open brings one from an
-/// earlier build to this build's schema in place rather than refusing it.
-#[test]
-fn an_archive_opens_with_an_embeddings_db_from_an_earlier_build() {
-    let dir = tempfile::tempdir().unwrap();
-    let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
-    drop(lock);
-    let path = archive.embeddings_db();
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(include_str!(
-        "../schema/tests/embeddings_before_revision.sql"
-    ))
-    .unwrap();
-    conn.execute_batch(
-        "PRAGMA user_version = 1;
-         INSERT INTO embedded(text_hash,model,chunk,dims,vector,embedded_at)
-           VALUES (x'01','m-a',0,2,x'0000803f000000c0',100);",
-    )
-    .unwrap();
-    drop(conn);
-    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
-    let conn = open_read(&archive.embeddings_db()).unwrap();
-    let stored: (Vec<u8>, String) = conn
-        .query_row(
-            "SELECT e.vector, group_concat(m.name) FROM embedded e,
-               (SELECT name FROM sqlite_master WHERE name IN ('embedding_revision','query_vector') ORDER BY name) m",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        stored,
-        (
-            vec![0, 0, 0x80, 0x3f, 0, 0, 0, 0xc0],
-            "embedding_revision,query_vector".to_owned()
-        )
-    );
-}
-
 #[test]
 fn an_exhausted_counter_refuses_instead_of_reusing_a_position() {
     let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT INTO meta VALUES ('write_counter','9223372036854775807')").unwrap();
+    conn.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT INTO meta VALUES ('commit_number','18446744073709551615')").unwrap();
     let tx = conn.transaction().unwrap();
-    assert_eq!(
-        bump_counter(&tx).unwrap_err().to_string(),
-        "write counter exhausted; this is a Polylogue bug; report it with the request ID"
-    );
+    let error = bump_counter(&tx).unwrap_err().to_string();
+    assert!(error.starts_with("commit number exhausted"), "{error}");
     assert_eq!(
         tx.query_row("SELECT value FROM meta", [], |r| r.get::<_, String>(0))
             .unwrap(),
-        "9223372036854775807"
+        "18446744073709551615"
     );
 }
 
@@ -261,11 +345,9 @@ fn a_stopped_process_resumes_its_committed_parse_positions() {
     const CHILD: &str = "POLYLOGUE_TEST_BUILD_RESUME";
     if let Some(path) = std::env::var_os(CHILD) {
         let (archive, _lock) = Archive::open_or_create(Path::new(&path)).unwrap();
+        // Committed positions survive a lost process (docs/architecture.md,
+        // Durability).
         let writer = crate::Writer::start(&archive).unwrap();
-        // Committed positions survive a lost process once the index is
-        // installed; a build lost with its process starts over
-        // (docs/architecture.md, Durability).
-        crate::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
         let output = polylogue_model::Output {
             sessions: vec![polylogue_model::Session::new(
                 crate::fixture::writer::sid("resume"),
@@ -319,123 +401,61 @@ fn a_stopped_process_resumes_its_committed_parse_positions() {
     writer.derive().unwrap();
     drop(writer);
     let index = open_read(&archive.index_db()).unwrap();
-    assert!(schema::same_schema(&index, &*schema::INDEX_SCHEMA).unwrap());
-    assert!(archive.index_build().is_none());
+    assert_eq!(
+        schema::groups::check_groups(&index).unwrap(),
+        schema::groups::GroupCheck::Current
+    );
 }
 
+/// A group whose rule version moved is dropped, recreated empty and queued
+/// with the groups that depend on it; the other groups keep their rows and
+/// the index keeps serving.
 #[test]
-fn opening_adds_a_missing_read_index_without_rebuilding_rows() {
+fn a_moved_group_rule_recomputes_only_that_group() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
-    // An installed index: a build in progress defers this index to its end.
-    crate::fixture::install_empty_rebuild(
-        &archive,
-        &crate::Writer::start(&archive).unwrap().sender(),
-    )
-    .unwrap();
-    let index = open_write(&archive.index_db(), cache::SETUP).unwrap();
-    index.execute_batch("DROP INDEX message_time;").unwrap();
-    let completion_plan = |index: &Connection| -> Vec<String> {
-        index
-            .prepare("EXPLAIN QUERY PLAN SELECT id FROM message WHERE at IS NOT NULL ORDER BY at, session_order, id")
-            .unwrap()
-            .query_map([], |r| r.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-    };
-    let before = completion_plan(&index);
-    assert!(
-        before.iter().any(|step| step.contains("SCAN message")),
-        "{before:?}"
-    );
-    assert!(
-        before.iter().any(|step| step.contains("TEMP B-TREE")),
-        "{before:?}"
-    );
-    index
-        .execute("INSERT INTO meta VALUES ('example', 'kept')", [])
-        .unwrap();
-    let generation: String = index
-        .query_row(
-            "SELECT value FROM meta WHERE key='index_instance'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    drop(index);
-    drop(lock);
-    for _ in 0..2 {
-        let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
-        let index = open_read(&archive.index_db()).unwrap();
-        assert_eq!(schema::version(&index).unwrap(), schema::INDEX_VERSION);
-        for (key, expected) in [("example", "kept"), ("index_instance", generation.as_str())] {
-            assert_eq!(
-                index
-                    .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r
-                        .get::<_, String>(0))
-                    .unwrap(),
-                expected
-            );
-        }
-        let plan = completion_plan(&index);
-        assert!(
-            plan.iter()
-                .any(|step| step.contains("COVERING INDEX message_time")),
-            "{plan:?}"
-        );
-        assert!(
-            !plan
-                .iter()
-                .any(|step| step == "SCAN message" || step.contains("TEMP B-TREE")),
-            "{plan:?}"
-        );
-        drop(index);
-        drop(lock);
-    }
-}
-
-#[test]
-fn missing_time_indexes_are_created_without_rebuilding_the_index() {
-    let dir = tempfile::tempdir().unwrap();
-    let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
-    // An installed index: a build in progress defers these to its end.
-    crate::fixture::install_empty_rebuild(
-        &archive,
-        &crate::Writer::start(&archive).unwrap().sender(),
-    )
-    .unwrap();
     let index = open_write(&archive.index_db(), cache::SETUP).unwrap();
     index
         .execute_batch(
-            "DROP INDEX message_time; DROP INDEX event_time;
-             DROP INDEX message_period; DROP INDEX event_period;
-        INSERT INTO input_ref(id) VALUES ('synthetic');
-        INSERT INTO meta VALUES ('index-marker','present');",
+            "INSERT INTO input_key(pk, id) VALUES (1, 'synthetic');
+             INSERT INTO repository(path, root_commits, input_pk, chain)
+               VALUES ('/synthetic/repo', '[]', 1, 0);
+             INSERT INTO file_walk(machine, observed_at, payload_json)
+               VALUES ('synthetic', 1, '{}');
+             INSERT INTO meta VALUES ('index-marker', 'present');",
         )
         .unwrap();
+    let generation = crate::meta_get(&index, "index_instance").unwrap();
+    let mut versions: serde_json::Value =
+        serde_json::from_str(&crate::meta_get(&index, "group_versions").unwrap().unwrap()).unwrap();
+    versions["capture_facts"]["rule"] = 0.into();
+    crate::meta_set(&index, "group_versions", versions.to_string()).unwrap();
     drop(index);
     drop(lock);
-    for _ in 0..2 {
-        let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
-        let index = open_read(&archive.index_db()).unwrap();
-        assert!(schema::same_schema(&index, &*schema::INDEX_SCHEMA).unwrap());
-        assert_eq!(
-            index
-                .query_row("SELECT value FROM meta WHERE key='index-marker'", [], |r| r
-                    .get::<_, String>(0))
-                .unwrap(),
-            "present"
-        );
-        assert_eq!(
-            index
-                .query_row("SELECT id FROM input_ref", [], |r| r.get::<_, String>(0))
-                .unwrap(),
-            "synthetic"
-        );
-        drop(index);
-        drop(lock);
+
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let index = open_read(&archive.index_db()).unwrap();
+    let count = |sql: &str| index.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM file_walk"), 0);
+    assert_eq!(count("SELECT count(*) FROM repository"), 1);
+    assert_eq!(count("SELECT count(*) FROM input_key"), 1);
+    assert_eq!(
+        crate::meta_get(&index, schema::groups::RECOMPUTE_QUEUE)
+            .unwrap()
+            .as_deref(),
+        Some("[\"capture_facts\"]")
+    );
+    for (key, expected) in [
+        ("index-marker", Some("present".to_owned())),
+        ("index_instance", generation),
+    ] {
+        assert_eq!(crate::meta_get(&index, key).unwrap(), expected, "{key}");
     }
+    assert_eq!(
+        schema::groups::check_groups(&index).unwrap(),
+        schema::groups::GroupCheck::Current
+    );
+    assert!(archive.index_files().unwrap().serves());
 }
 
 #[test]
@@ -590,33 +610,42 @@ fn runtime_connections_leave_committed_wal_for_reopen_while_setup_finishes_it() 
     }
 }
 
+/// Opening an archive checks every archive file on a connection of its own;
+/// closing it leaves a serving archive's committed log in place, for the
+/// writers' own checkpoints.
 #[test]
 fn serving_archive_setup_keeps_committed_wal_until_normal_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("archive");
-    let path = root.join("archive.db");
-    let log = root.join("archive.db-wal");
+    let paths = crate::paths::HomePaths::of(&root);
+    let path = paths.inputs_db();
+    let log = crate::index::file::with_suffix(&path, "-wal");
     let key = "fixture_wal_commit";
     let read = |path: &Path| crate::meta_get(&open_read(path).unwrap(), key).unwrap();
-    let checkpointed = fs::read({
-        let (archive, _lock) = Archive::open_or_create(&root).unwrap();
-        archive.archive_db()
-    })
-    .unwrap();
+    let set = |writer: &mut Connection, value: &str| {
+        let tx = writer.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO inputs.meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )
+        .unwrap();
+        crate::write_lock::commit(tx, &paths, ArchiveSchema::Inputs).unwrap();
+    };
+    drop(Archive::open_or_create(&root).unwrap());
+    let checkpointed = fs::read(&path).unwrap();
     {
         let (archive, _lock) = Archive::open_or_create(&root).unwrap();
-        let mut writer = open_archive_writer(&archive).unwrap();
-        let tx = writer.transaction().unwrap();
-        crate::meta_set(&tx, key, "committed").unwrap();
-        crate::write_lock::commit(tx).unwrap();
+        let mut writer = open_archive_writer(&archive, ArchiveSchema::Inputs).unwrap();
+        set(&mut writer, "committed");
     }
     let pending = fs::read(&log).unwrap();
     assert!(!pending.is_empty());
     assert_eq!(fs::read(&path).unwrap(), checkpointed);
 
     for _ in 0..2 {
-        let (archive, _lock) = Archive::open_or_create(&root).unwrap();
-        assert_eq!(read(&archive.archive_db()).as_deref(), Some("committed"));
+        let (_archive, _lock) = Archive::open_or_create(&root).unwrap();
+        assert_eq!(read(&path).as_deref(), Some("committed"));
         assert!(
             fs::read(&log).unwrap() == pending,
             "setup leaves the existing WAL"
@@ -627,247 +656,40 @@ fn serving_archive_setup_keeps_committed_wal_until_normal_checkpoint() {
     // A stopped file copy keeps the database and its log together.
     let copy = dir.path().join("copy");
     fs::create_dir(&copy).unwrap();
-    let copied = copy.join("archive.db");
+    let copied = copy.join("inputs.db");
     fs::copy(&path, &copied).unwrap();
-    fs::copy(&log, copy.join("archive.db-wal")).unwrap();
+    fs::copy(&log, copy.join("inputs.db-wal")).unwrap();
     assert_eq!(read(&copied).as_deref(), Some("committed"));
 
     let (archive, lock) = Archive::open_or_create(&root).unwrap();
-    let mut writer = open_archive_writer(&archive).unwrap();
-    assert!(restart_full_log(&writer, "main", &path, 0, std::time::Duration::ZERO).unwrap());
+    let mut writer = open_archive_writer(&archive, ArchiveSchema::Inputs).unwrap();
+    assert!(restart_full_log(&writer, "inputs", &path, 0, std::time::Duration::ZERO).unwrap());
     assert_eq!(fs::metadata(&log).unwrap().len(), 0);
     assert_eq!(read(&path).as_deref(), Some("committed"));
 
-    let tx = writer.transaction().unwrap();
-    crate::meta_set(&tx, key, "later commit").unwrap();
-    crate::write_lock::commit(tx).unwrap();
+    set(&mut writer, "later commit");
     drop(writer);
     drop(lock);
     assert!(fs::metadata(&log).unwrap().len() > 0);
-    drop(Archive::open_or_create(&root).unwrap());
-    match fs::metadata(&log) {
-        Ok(metadata) => assert_eq!(metadata.len(), 0),
-        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
-    }
     assert_eq!(read(&path).as_deref(), Some("later commit"));
 }
 
+/// Readers of the index never write: every connection they get is read-only.
 #[test]
-fn a_fresh_serving_archive_reopens_with_its_schema_in_the_wal() {
+fn index_readers_are_read_only() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("archive");
-    let archive_id = || {
-        let reader = open_read(&root.join("archive.db")).unwrap();
-        schema::check_archive(&reader).unwrap();
-        crate::meta_get(&reader, "archive_id").unwrap().unwrap()
-    };
-    let first = {
-        let (archive, _lock) = Archive::open_or_create(&root).unwrap();
-        assert!(archive.index_files().unwrap().serves());
-        archive_id()
-    };
-    let wal = fs::read(root.join("archive.db-wal")).unwrap();
-    assert!(!wal.is_empty());
-    {
-        let (_archive, _lock) = Archive::open_or_create(&root).unwrap();
-        assert_eq!(archive_id(), first);
-        assert!(fs::read(root.join("archive.db-wal")).unwrap() == wal);
-    }
-}
-
-/// A real unclosed transaction leaves a hot journal. Native recovery may
-/// restore the owned private index, while application readers stay read-only.
-#[test]
-fn private_index_readers_recover_journals_without_accepting_writes() {
-    const CHILD: &str = "POLYLOGUE_TEST_HOT_JOURNAL";
-    if let Some(path) = std::env::var_os(CHILD) {
-        let conn = Connection::open(path).unwrap();
-        conn.execute_batch(
-            "PRAGMA journal_mode=PERSIST; PRAGMA synchronous=FULL;
-            PRAGMA cache_size=5; BEGIN IMMEDIATE;
-            UPDATE recovery_probe SET value=1, payload=zeroblob(8192)",
-        )
-        .unwrap();
-        // Deliberately skip SQLite's destructor and rollback in this subprocess.
-        std::process::exit(0);
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (archive, _lock) = due_a_build(&dir.path().join("archive"));
-    let path = archive.index_db();
-    {
-        let conn = index_build::open_writer(&archive).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE recovery_probe(value INTEGER, payload BLOB);
-            WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100)
-            INSERT INTO recovery_probe SELECT 0,zeroblob(8192) FROM n",
-        )
-        .unwrap();
-    }
-    let provider = dir.path().join("provider.sqlite");
-    Connection::open(&provider)
-        .unwrap()
-        .execute_batch("CREATE TABLE source(value TEXT); INSERT INTO source VALUES('sentinel')")
-        .unwrap();
-    let original_provider = fs::read(&provider).unwrap();
-    for reader_kind in ["direct", "pool", "tool database"] {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "archive::tests::private_index_readers_recover_journals_without_accepting_writes",
-                "--nocapture",
-            ])
-            .env(CHILD, &path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        // The normal opener's schema-dependent cache pragma can itself meet
-        // the hot journal. A bare READONLY open isolates its SELECT refusal.
-        let original =
-            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let error = original
-            .query_row("SELECT sum(value) FROM recovery_probe", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap_err();
-        assert_eq!(error.sqlite_error().unwrap().extended_code, 776);
-        drop(original);
-        if reader_kind == "pool" {
-            let pool = crate::ReadPool::open(&archive).unwrap();
-            let reader = pool.reader().unwrap();
-            assert_eq!(
-                reader
-                    .query("SELECT sum(value) AS value FROM recovery_probe", &[])
-                    .unwrap()[0]["value"],
-                0
-            );
-            assert!(
-                reader
-                    .query("UPDATE recovery_probe SET value=2 RETURNING value", &[])
-                    .is_err()
-            );
-            assert!(
-                reader
-                    .query_each(
-                        "UPDATE recovery_probe SET value=2 RETURNING value",
-                        &[],
-                        |_| Ok::<_, StoreError>(())
-                    )
-                    .is_err()
-            );
-            assert!(
-                reader
-                    .query_counts(
-                        "UPDATE recovery_probe SET value=2 RETURNING value,value",
-                        &[]
-                    )
-                    .is_err()
-            );
-            assert_eq!(
-                reader
-                    .query("SELECT sum(value) AS value FROM recovery_probe", &[])
-                    .unwrap()[0]["value"],
-                0
-            );
-        } else if reader_kind == "tool database" {
-            let input = crate::InputKey {
-                id: "synthetic-db".into(),
-                format: "codex-database".into(),
-                route: polylogue_model::Route::Live,
-            };
-            let observation = crate::Observation {
-                machine: "test-machine".into(),
-                host: "test".into(),
-                path: provider.display().to_string(),
-                path_bytes: provider.as_os_str().as_encoded_bytes().to_vec(),
-                facts: None,
-                seen_at_ms: 1,
-                import: None,
-                container: None,
-                database: None,
-            };
-            let mut output = Vec::new();
-            let mut reader = crate::tool_databases::DatabaseReader::default();
-            reader
-                .recall(&provider, &archive, &input, &observation)
-                .unwrap();
-            let due = reader.observe(&provider).unwrap();
-            let report = reader
-                .read(
-                    &provider,
-                    &archive,
-                    &input,
-                    &observation,
-                    due,
-                    |bytes, _| {
-                        output.extend(bytes);
-                        Ok(())
-                    },
-                )
-                .unwrap();
-            assert_eq!(report.changed, 1);
-            assert!(String::from_utf8(output).unwrap().contains("sentinel"));
-            assert_eq!(fs::read(&provider).unwrap(), original_provider);
-        } else {
-            let reader = archive.open_index_read().unwrap();
-            assert_eq!(
-                reader
-                    .query_row("SELECT sum(value) FROM recovery_probe", [], |row| row
-                        .get::<_, i64>(0))
-                    .unwrap(),
-                0
-            );
-            assert!(
-                reader
-                    .execute("UPDATE recovery_probe SET value=2", [])
-                    .is_err()
-            );
-        }
-    }
-    let build = index_build::open_writer(&archive).unwrap();
-    build.execute_batch("DROP TABLE recovery_probe").unwrap();
-    drop(build);
-    crate::fixture::install_empty_rebuild(
-        &archive,
-        &crate::Writer::start(&archive).unwrap().sender(),
-    )
-    .unwrap();
-    assert!(archive.index_build().is_none());
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let direct = archive.open_index_read().unwrap();
+    assert!(direct.is_readonly(rusqlite::MAIN_DB).unwrap());
+    assert!(direct.execute("DELETE FROM meta", []).is_err());
+    let pool = crate::ReadPool::open(&archive).unwrap();
+    let reader = pool.reader().unwrap();
     assert!(
-        archive
-            .open_index_read()
-            .unwrap()
-            .is_readonly(rusqlite::MAIN_DB)
-            .unwrap()
-    );
-    assert!(
-        crate::ReadPool::serving(&archive, 1, 8 << 20)
-            .unwrap()
-            .reader()
-            .unwrap()
+        reader
             .conn()
             .unwrap()
             .is_readonly(rusqlite::MAIN_DB)
             .unwrap()
     );
-}
-
-/// An archive whose register records an input and whose index file is
-/// gone, opened so that a build is due.
-fn due_a_build(root: &std::path::Path) -> (Archive, crate::ArchiveLock) {
-    {
-        let (archive, _lock) = Archive::open_or_create(root).unwrap();
-        open_write(&archive.archive_db(), cache::SETUP)
-            .unwrap()
-            .execute(
-                "INSERT INTO input(id,origin) VALUES ('synthetic','claude-code')",
-                [],
-            )
-            .unwrap();
-    }
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = fs::remove_file(root.join(format!("index.db{suffix}")));
-    }
-    let (archive, lock) = Archive::open_or_create(root).unwrap();
-    assert!(archive.index_build().is_some());
-    (archive, lock)
+    assert!(reader.query("DELETE FROM meta RETURNING key", &[]).is_err());
 }

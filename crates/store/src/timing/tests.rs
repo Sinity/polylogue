@@ -26,9 +26,6 @@ fn stage_seconds_keeps_its_names_and_order() {
             "rows",
             "writer",
             "commit",
-            "search_index",
-            "trigram_index",
-            "secondary_indexes",
             "sync",
             "derive",
         ]

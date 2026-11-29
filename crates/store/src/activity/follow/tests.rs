@@ -178,7 +178,7 @@ fn failure_lines_carry_error_priority() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "follow::tests::failure_lines_carry_error_priority",
+            "activity::follow::tests::failure_lines_carry_error_priority",
             "--nocapture",
         ])
         .env(CHILD, "1")

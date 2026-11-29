@@ -93,9 +93,12 @@ fn old_prepared_notes_restore_without_new_text_interpretation() {
             assert_eq!(stored.fact, *fact);
         }
     }
-    let stored_hashes = reader.query(
-        "SELECT id,hex(content_hash) AS content_hash_hex FROM source_client_request ORDER BY id", &[]
-    ).unwrap();
+    let stored_hashes = reader
+        .query(
+            "SELECT id,hex(content_hash) AS content_hash_hex FROM authored.request ORDER BY id",
+            &[],
+        )
+        .unwrap();
     for row in stored_hashes {
         let old = packed.iter().find(|old| old["id"] == row["id"]).unwrap();
         assert_eq!(row["content_hash_hex"], old["content_hash_hex"]);

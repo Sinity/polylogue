@@ -1,5 +1,4 @@
 use super::*;
-use crate::archive::cache;
 
 fn index() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
@@ -78,34 +77,18 @@ fn a_missing_generation_is_created_and_a_failed_update_changes_nothing() {
 fn a_deliberately_replaced_index_establishes_its_boot_before_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, lock) = crate::Archive::open_or_create(dir.path()).unwrap();
-    // An installed index, which is then removed by hand.
-    crate::fixture::install_empty_rebuild(
-        &archive,
-        &crate::Writer::start(&archive).unwrap().sender(),
-    )
-    .unwrap();
     let before_replacement = archive.scope_token().unwrap();
-    let conn = super::super::open_write(&archive.index_db(), cache::SETUP).unwrap();
+    let conn = super::super::open_read(&archive.index_db()).unwrap();
     let before = value(&conn, "index_instance");
     drop(conn);
-    for suffix in ["", "-wal", "-shm"] {
-        let path = archive.root.join(format!("index.db{suffix}"));
-        if path.exists() {
-            std::fs::remove_file(path).unwrap();
-        }
-    }
-    super::super::index_build::prepare(&archive, false, |_| {}).unwrap();
+    // The installed index is removed by hand while the archive is held.
+    std::fs::remove_dir_all(archive.paths.index_dir()).unwrap();
+    super::super::index_build::prepare(&archive, |_| {}).unwrap();
     assert!(matches!(
         before_replacement.check(),
         Err(crate::StoreError::ScopeChanged)
     ));
-    // The replacement is built and installed; its generation is the one
-    // its build established.
-    crate::fixture::install_empty_rebuild(
-        &archive,
-        &crate::Writer::start(&archive).unwrap().sender(),
-    )
-    .unwrap();
+    // The empty replacement is installed with a generation of its own.
     let conn = super::super::open_read(&archive.index_db()).unwrap();
     let rebuilt = value(&conn, "index_instance");
     assert_ne!(rebuilt, before);
@@ -147,7 +130,8 @@ fn a_boot_generation_change_ends_earlier_reads() {
 fn transport_fixture_keeps_source_rows() {
     let root = tempfile::tempdir().unwrap();
     let (archive, _lock) = crate::Archive::open_or_create(root.path()).unwrap();
-    let source = super::super::open_write(&archive.archive_db(), cache::SETUP).unwrap();
+    let source =
+        super::super::open_archive_writer(&archive, crate::source::ArchiveSchema::Inputs).unwrap();
     crate::input_rows::InputRows {
         capture_read: None,
         input: "kept-source".into(),
@@ -170,7 +154,8 @@ fn transport_fixture_keeps_source_rows() {
     assert_ne!(value(&index, "index_instance"), old);
     assert_eq!(
         source
-            .query_row("SELECT id FROM input", [], |row| row.get::<_, String>(0))
+            .query_row("SELECT id FROM inputs.input", [], |row| row
+                .get::<_, String>(0))
             .unwrap(),
         "kept-source"
     );

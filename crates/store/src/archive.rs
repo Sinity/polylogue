@@ -280,9 +280,24 @@ impl Archive {
         let mut changed = false;
         for file in schema::ARCHIVE_FILES {
             step("opening and checking an archive file");
-            let conn = Connection::open_in_memory()?;
-            crate::source::attach_unopened(&conn, &archive.paths, file.schema)?;
             let recorded = json.formats.get(file.schema);
+            // A file archive.json records was lost; making it again empty
+            // would hide the loss.
+            if recorded != 0 && !file.schema.path(&archive.paths).try_exists()? {
+                return Err(StoreError::stored_data(format!(
+                    "archive.json names {}.db at format {recorded}, but the file is missing; \
+                     put archive/ back from the backup it was taken with",
+                    file.schema.name()
+                )));
+            }
+            let conn = Connection::open_in_memory()?;
+            // Closing the check must not copy a serving archive's committed
+            // log into its file; the writers checkpoint between turns.
+            conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )?;
+            crate::source::attach_unopened(&conn, &archive.paths, file.schema)?;
             let format = schema::archive_file::open(
                 &conn,
                 file,
@@ -477,6 +492,44 @@ pub(crate) fn restart_full_log(
     let busy = conn.scalar::<i64>(&format!("PRAGMA {schema}.wal_checkpoint(TRUNCATE)"), []);
     conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(busy? == 0)
+}
+
+/// How long an archive writer waits with nothing to do before it truncates
+/// its write-ahead log (docs/operations.md, idle and steady-state work).
+pub(crate) const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A writer thread's wait for its next message: once it has been idle for
+/// [`IDLE_AFTER`], its idle work runs once, and the wait then has no bound
+/// until a message comes.
+#[derive(Default)]
+pub(crate) struct Idle {
+    done: bool,
+}
+
+impl Idle {
+    /// The next message, or `None` when every sender is gone.
+    pub(crate) fn receive<T>(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<T>,
+        mut idle: impl FnMut(),
+    ) -> Option<T> {
+        use std::sync::mpsc::RecvTimeoutError;
+        loop {
+            if self.done {
+                let message = rx.recv().ok();
+                self.done = false;
+                return message;
+            }
+            match rx.recv_timeout(IDLE_AFTER) {
+                Ok(message) => return Some(message),
+                Err(RecvTimeoutError::Timeout) => {
+                    idle();
+                    self.done = true;
+                }
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
 }
 
 /// Prepared statements a write connection keeps.

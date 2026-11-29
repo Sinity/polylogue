@@ -30,7 +30,7 @@ struct State {
 fn state(v: &Vectors) -> State {
     let rows = v
         .conn
-        .prepare("SELECT id,vector,embedded_at FROM embedded ORDER BY id")
+        .prepare("SELECT id,vector,embedded_at FROM vectors.vector ORDER BY id")
         .unwrap()
         .query_map([], |r| {
             Ok(PaidRow {
@@ -45,7 +45,7 @@ fn state(v: &Vectors) -> State {
     let sequence = v
         .conn
         .query_row(
-            "SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='embedded'",
+            "SELECT coalesce(max(seq),0) FROM vectors.sqlite_sequence WHERE name='vector'",
             [],
             |r| r.get(0),
         )
@@ -171,7 +171,7 @@ fn paid_time_only_changes_are_written_and_ambiguous_or_dimension_conflicts_are_r
     );
     let addressed: Vec<(i64, i64, String, Vec<u8>, i64)> = v
         .conn
-        .prepare("SELECT id,chunk,model,vector,embedded_at FROM embedded ORDER BY id")
+        .prepare("SELECT id,chunk,embedding_key,vector,embedded_at FROM vectors.vector ORDER BY id")
         .unwrap()
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
@@ -266,12 +266,13 @@ fn delete_reinsert_does_not_keep_the_old_run_and_plain_append_stays_incremental(
     v.restore(&[paid(1, 10, &[1., 0.]), paid(2, 10, &[0., 1.])])
         .unwrap();
     let base = v.load(KEY).unwrap();
-    // The released schema has row-level delete triggers too.
+    // Nothing in the product deletes a vector; a delete raises the key's
+    // revision by one, as the writer raises it once per changed row.
     v.conn
-        .execute(
-            "DELETE FROM embedded WHERE text_hash=x'01' AND model=?1",
-            [KEY],
-        )
+        .execute_batch(&format!(
+            "DELETE FROM vectors.vector WHERE text_hash=x'01' AND embedding_key='{KEY}';
+             UPDATE vectors.key_revision SET revision = revision + 1 WHERE embedding_key='{KEY}';"
+        ))
         .unwrap();
     v.restore(&[paid(1, 20, &[-1., 0.])]).unwrap();
     let replaced = Arc::new(v.append(&base).unwrap());
@@ -286,16 +287,17 @@ fn delete_reinsert_does_not_keep_the_old_run_and_plain_append_stays_incremental(
 
 #[test]
 fn seeded_old_revision_and_failed_first_loads_do_not_loop() {
+    // Rows already stored under a revision of 1, as a restored vectors.db has.
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(include_str!(
-        "../../schema/tests/embeddings_before_revision.sql"
-    ))
-    .unwrap();
+    crate::authored_records::test_db::attach(&conn, "vectors", crate::schema::VECTORS.base);
     for hash in 1..=3u8 {
-        conn.execute("INSERT INTO embedded(text_hash,model,chunk,dims,vector,embedded_at) VALUES(?1,?2,0,2,x'0000803f00000000',10)",params![vec![hash],KEY]).unwrap();
+        conn.execute("INSERT INTO vectors.vector(text_hash,embedding_key,chunk,chunk_chars,dims,vector,embedded_at) VALUES(?1,?2,0,6000,2,x'0000803f00000000',10)",params![vec![hash],KEY]).unwrap();
     }
-    conn.pragma_update(None, "user_version", 1).unwrap();
-    crate::schema::ensure_embeddings(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO vectors.key_revision(embedding_key, revision) VALUES (?1, 1)",
+        [KEY],
+    )
+    .unwrap();
     let mut v = Vectors {
         conn,
         writable: true,

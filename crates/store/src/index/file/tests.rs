@@ -127,3 +127,56 @@ fn a_second_process_sees_the_index_the_open_made() {
         archive.index_files().unwrap()
     );
 }
+
+/// Full-text files that are missing or belong to another set keep the
+/// index: the open names a new set and queues the `search` group, and every
+/// other row stays.
+#[test]
+fn invalid_search_files_queue_the_search_group_and_keep_the_index() {
+    for damage in ["missing", "another set"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
+        let index = open_write(&archive.paths.index_db(), cache::SETUP).unwrap();
+        index
+            .execute("INSERT INTO meta VALUES ('index-marker', 'present')", [])
+            .unwrap();
+        let generation = index_generation(&index).unwrap();
+        let set = crate::meta_get(&index, "search_files").unwrap().unwrap();
+        drop(index);
+        drop(lock);
+        let file = archive.paths.search_file(&set, 1);
+        match damage {
+            "missing" => {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(with_suffix(&file, suffix));
+                }
+            }
+            _ => {
+                let conn = rusqlite::Connection::open(&file).unwrap();
+                conn.execute("UPDATE search_file SET id = 'another set'", [])
+                    .unwrap();
+            }
+        }
+
+        let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+        assert!(archive.index_files().unwrap().serves(), "{damage}");
+        let index = crate::archive::open_read(&archive.paths.index_db()).unwrap();
+        assert_eq!(index_generation(&index).unwrap(), generation, "{damage}");
+        assert_eq!(
+            crate::meta_get(&index, "index-marker").unwrap().as_deref(),
+            Some("present"),
+            "{damage}"
+        );
+        let replaced = crate::meta_get(&index, "search_files").unwrap().unwrap();
+        assert_ne!(replaced, set, "{damage}");
+        let queue: Vec<String> = serde_json::from_str(
+            &crate::meta_get(&index, crate::schema::groups::RECOMPUTE_QUEUE)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(queue, ["search"], "{damage}");
+        assert_eq!(recorded_start(&archive.paths), Some(IndexStart::NoIndex));
+        crate::search::files::verify_identity(&index).unwrap();
+    }
+}

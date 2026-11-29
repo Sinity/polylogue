@@ -4,7 +4,9 @@
 -- Rules for this file: STRICT everywhere; no CHECK list of enum values (the
 -- row codecs check them on write and refuse unknown values on read); no
 -- trigger that maintains a derived value; a change is a new table or a new
--- nullable column (OPEN.md).
+-- nullable column (OPEN.md). No row is deleted or rewritten, with one
+-- exception: in primary mode (not built yet), the rows of a material that
+-- Sinex tombstones are removed (docs/primary-mode.md).
 -- `commit_number` in every table is the value of meta `commit_number` in the
 -- transaction that inserted the row; it orders this file's commits.
 
@@ -49,7 +51,10 @@ CREATE TABLE input (
   origin        TEXT NOT NULL
 ) STRICT;
 
--- One distinct content of an input. Never deleted.
+-- One distinct content of an input. Never deleted. A chain's revisions never
+-- get shorter, so a chain's length is that of its latest revision
+-- (source::chain_length). A rewrite back to an earlier chain's exact bytes is
+-- a revision of that chain.
 CREATE TABLE revision (
   input         TEXT NOT NULL REFERENCES input(id),
   number        INTEGER NOT NULL,            -- 1, 2, ... in the order stored
