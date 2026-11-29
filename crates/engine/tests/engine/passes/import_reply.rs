@@ -1,0 +1,38 @@
+//! An import answers once its bytes are committed: what it has not parsed
+//! by `live_every` is left to catch-up, and its reply carries the position
+//! a client waits on.
+
+use super::*;
+
+#[test]
+fn an_import_answers_after_its_bytes_commit_and_catch_up_reads_the_rest() {
+    let w = ClaudeHome::new();
+    let file = w.dir.path().join("session.jsonl");
+    fs::write(
+        &file,
+        user("u1", "imported", "imported text") + &assistant("a1", "imported", "reply"),
+    )
+    .unwrap();
+    let mut config = w.config(64 << 20);
+    // No time to parse: the import answers as soon as its bytes commit.
+    config.live_every = std::time::Duration::ZERO;
+    config.reads_sources = false;
+    let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
+    let mut engine = Engine::new(config, archive).unwrap();
+    let report = engine
+        .import_with_options(std::slice::from_ref(&file), &ImportOptions::default())
+        .unwrap();
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert_eq!(report.imported, [file.clone()]);
+    assert!(report.position.inputs > 0, "{report:?}");
+    match &report.readable {
+        polylogue_engine::Readable::Incomplete { pending, failed } => {
+            assert_eq!(pending, &[file.clone()]);
+            assert!(failed.is_empty());
+        }
+        readable => panic!("parsed before the reply: {readable:?}"),
+    }
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    assert_eq!(w.texts("imported"), ["imported text", "reply"]);
+}

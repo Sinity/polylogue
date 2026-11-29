@@ -1755,6 +1755,8 @@ impl Engine {
         if plans.is_empty() && self.rollout_captures.is_empty() {
             return Ok(());
         }
+        // Live files first, the newest first; every other plan keeps the
+        // order its caller gave it (catch-up order, newest first).
         let mut plans = plans;
         plans.sort_by_key(|plan| {
             let source_mtime = plan
@@ -1766,7 +1768,6 @@ impl Engine {
             (
                 plan.priority == Priority::Bulk,
                 std::cmp::Reverse(source_mtime),
-                std::cmp::Reverse(plan.size),
             )
         });
         let mut pooled = Vec::new();

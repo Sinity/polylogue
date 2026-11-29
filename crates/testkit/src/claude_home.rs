@@ -132,10 +132,13 @@ pub fn install_empty_index(engine: &mut Engine) {
     assert!(pass.errors.is_empty(), "{pass:?}");
 }
 
-/// Deletes `index.db` (and its WAL files) of a closed archive.
+/// Deletes the index file (and its WAL files) of a closed archive.
 pub fn delete_index(root: &Path) {
+    let index = Archive::at(root).index_db();
     for suffix in ["", "-wal", "-shm"] {
-        let _ = fs::remove_file(root.join(format!("index.db{suffix}")));
+        let mut path = index.clone().into_os_string();
+        path.push(suffix);
+        let _ = fs::remove_file(path);
     }
 }
 
