@@ -78,6 +78,83 @@ fn a_session_without_a_title_is_named_by_its_first_prompt() {
 }
 
 #[test]
+fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let mut w = WriterArchive::new();
+    w.write("a", prose("a", 1, 1_000, "First prompt"));
+    w.write("b", prose("b", 1, 2_000, "Second prompt"));
+    let titles = "SELECT prompt_title FROM session ORDER BY id";
+    let lines = "SELECT session_pk, position, hex(source_key), hex(body)
+                 FROM transcript_line ORDER BY session_pk, position";
+    let expected = (w.rows(titles), w.rows(lines));
+    assert!(!expected.1.is_empty());
+    w.writer.stop();
+
+    let root = w.archive.index_db();
+    let open = || crate::archive::open_write(&root, crate::archive::cache::SETUP).unwrap();
+    let mut index = open();
+    index
+        .execute_batch(
+            "UPDATE summary_resume SET state=CAST(json_set(CAST(state AS TEXT),'$.title',NULL) AS BLOB);
+             UPDATE summary_state SET version='6' WHERE name='title';
+             UPDATE summary_state SET version='0' WHERE name='transcript_lines';
+             UPDATE meta SET value=json_set(value,'$.title','6','$.transcript_lines','0')
+                 WHERE key='summary_versions';
+             UPDATE session SET prompt_title='Old title';
+             UPDATE transcript_line SET source_key=X'00' WHERE source_key IS NOT NULL;
+             INSERT INTO summary_due (session_pk, from_order)
+                 SELECT pk, X'' FROM session WHERE id='claude-code:a';",
+        )
+        .unwrap();
+    super::mark_moved_versions(&mut index).unwrap();
+    drop(index);
+    assert_eq!(
+        w.rows(
+            "SELECT s.id, hex(d.from_order) AS mark FROM summary_due d
+                JOIN session s ON s.pk=d.session_pk ORDER BY s.id"
+        ),
+        vec![
+            json!({"id": "claude-code:a", "mark": ""}),
+            json!({"id": "claude-code:b", "mark": "FF"}),
+        ]
+    );
+
+    // While the upgrade work is still pending, reopening with the same
+    // binary must not even read the session or due population to plan it.
+    let mut index = open();
+    index
+        .authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "session" | "summary_due",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+    super::mark_moved_versions(&mut index).unwrap();
+    drop(index);
+    w.restart();
+    assert_eq!(w.writer.derive().unwrap(), 2);
+    assert_eq!((w.rows(titles), w.rows(lines)), expected);
+    assert_eq!(w.writer.derive().unwrap(), 0);
+
+    let versions = super::current_versions().unwrap();
+    let prefix = format!(
+        "summaries: rule changes (title 6 -> {}, transcript_lines 0 -> {}) made 2 sessions due (1 newly queued) in ",
+        versions["title"], versions["transcript_lines"],
+    );
+    let records = crate::log::recent(crate::log::KEPT);
+    let [elapsed]: [&str; 1] = records
+        .iter()
+        .filter_map(|record| record.text.strip_prefix(&prefix))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("the committed upgrade is logged once");
+    assert!(elapsed.strip_suffix('s').unwrap().parse::<f64>().unwrap() >= 0.0);
+}
+
+#[test]
 fn a_session_takes_its_repository_from_the_nearest_lookup() {
     let mut w = WriterArchive::new();
     let mut s = Session::new(sid("a"), SessionKind::Main);
