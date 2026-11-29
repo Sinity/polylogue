@@ -1,6 +1,6 @@
 use super::*;
 use polylogue_model::{
-    Author, ChangePosition, MessageRow, Output, Role, Session, SessionKind, Timestamp,
+    Author, MessageRow, Output, ReadPosition, Role, Session, SessionKind, Timestamp,
 };
 use polylogue_store::{
     ReadPool,
@@ -21,10 +21,12 @@ fn begin() -> ReadHeader {
             query: format!("query:{}", "a".repeat(64)),
             query_text: "sessions".into(),
             ran_at: Timestamp::from_unix_ms(1).unwrap(),
-            read_position: ChangePosition {
+            read_position: ReadPosition {
                 index_instance: "synthetic".into(),
                 index: 1,
-                archive: 1,
+                inputs: 1,
+                authored: 1,
+                queries: 1,
             },
             missing: Vec::new(),
             enabled_alternates: vec![],
