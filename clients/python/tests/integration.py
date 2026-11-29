@@ -180,7 +180,7 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(ran, first)
             for read_item in page["document"]["items"]:
                 item = read_item["kind"]
-                if item["kind"] != "fragment":
+                if item["kind"] not in ("fragment", "text_piece"):
                     self.assertNotIn(read_item, complete)
                     complete.append(read_item)
                     continue
@@ -192,7 +192,10 @@ class ClientTests(unittest.TestCase):
                 text += item["text"]
                 self.assertLessEqual(item["until"], item["total"])
                 if item["until"] == item["total"]:
-                    decoded = json.loads(text)
+                    # A text piece joins to the text of an item with the
+                    # piece's source; a fragment to the item's JSON encoding.
+                    decoded = ({"source": read_item["source"], "kind": {"kind": "text", "text": text}}
+                        if item["kind"] == "text_piece" else json.loads(text))
                     self.assertNotIn(decoded, complete)
                     complete.append(decoded)
                     partial.pop(key, None)
@@ -327,7 +330,8 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(following[-1]["replacement"])
         index_instance = first[-1]["position"].split(":")[0]
         with self.assertRaises(Refused) as raised:
-            list(self.direct.feed(f"{index_instance}:9223372036854775807:9223372036854775807"))
+            ahead = ":".join(["9223372036854775807"] * 4)
+            list(self.direct.feed(f"{index_instance}:{ahead}"))
         self.assertEqual(raised.exception.kind, "bad_request")
 
 

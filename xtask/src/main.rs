@@ -276,15 +276,14 @@ fn run(command: &str, args: &[String], steps: impl FnOnce(&mut Run) -> devkit::R
     run.finish()
 }
 
-/// The counters of the sccache server the development shell routes
-/// compilations through, when it does. A run neither starts, replaces nor
-/// stops that server: other runs in the checkout share it, and it stops
-/// itself after its idle time, so no run's job is held by a server it
-/// left behind. A server that stopped during the run costs the next
-/// compilation a cache lookup. At the end the run reports what changed in
-/// the counters while it ran, when the same server served all of it.
+/// The counters of the host's shared sccache server, when the development
+/// shell routes compilations through it. A run never starts or stops that
+/// server. The counters are the server's, so a run that overlaps other
+/// builds reports theirs too. A server that does not answer, or answers
+/// with fewer counts than at the start (it was restarted), is reported as
+/// a run the cache did not serve.
 struct CompilerCache {
-    before: CacheCounts,
+    before: Option<CacheCounts>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -295,8 +294,7 @@ struct CacheCounts {
 }
 
 impl CacheCounts {
-    /// The server's counters, or `None` when it does not answer. A server
-    /// started by this read has the shell's idle time, so it stops by itself.
+    /// The server's counters, or `None` when it does not answer.
     fn read() -> Option<Self> {
         let output = std::process::Command::new("sccache")
             .args(["--show-stats", "--stats-format", "json"])
@@ -328,24 +326,29 @@ impl CompilerCache {
             return None;
         }
         Some(Self {
-            before: CacheCounts::read().unwrap_or_default(),
+            before: CacheCounts::read(),
         })
     }
 
     fn report(self) {
-        let Some(after) = CacheCounts::read() else {
+        let socket = std::env::var("SCCACHE_SERVER_UDS").unwrap_or_default();
+        let (Some(before), Some(after)) = (self.before, CacheCounts::read()) else {
+            eprintln!(
+                "compiler cache: the server at {socket} did not answer; this run compiled without it"
+            );
             return;
         };
-        let before = self.before;
-        // Lower counters mean another server took over during the run.
         if after.hits < before.hits
             || after.misses < before.misses
             || after.not_cacheable < before.not_cacheable
         {
+            eprintln!(
+                "compiler cache: the server at {socket} restarted during this run; its counts are lost"
+            );
             return;
         }
         eprintln!(
-            "compiler cache (shared by this checkout's runs): {} hits, {} misses, {} not cacheable",
+            "compiler cache (the host's shared server): {} hits, {} misses, {} not cacheable",
             after.hits - before.hits,
             after.misses - before.misses,
             after.not_cacheable - before.not_cacheable

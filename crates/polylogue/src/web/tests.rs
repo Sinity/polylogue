@@ -1239,6 +1239,27 @@ async fn read_items(
                     assert!(!values.contains(&item), "duplicate reconstructed item");
                     values.push(item);
                 }
+            } else if let ItemKind::TextPiece {
+                text,
+                position,
+                until,
+                total,
+            } = &item.kind
+            {
+                // A text cut at a page bound: the item is its source with
+                // the joined text.
+                let key = (position.selection, position.item, position.item_hash);
+                let (joined, characters) = partial.entry(key).or_default();
+                assert_eq!(position.character, *characters, "text piece gap");
+                joined.push_str(text);
+                *characters = *until;
+                if until == total {
+                    let (joined, _) = partial.remove(&key).unwrap();
+                    values.push(ReadItem {
+                        source: item.source.clone(),
+                        kind: ItemKind::Text { text: joined },
+                    });
+                }
             } else {
                 assert!(!values.contains(item), "duplicate item");
                 values.push(item.clone());

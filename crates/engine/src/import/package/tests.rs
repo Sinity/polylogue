@@ -642,12 +642,6 @@ fn descriptor_window_child() {
     if std::env::var_os("POLYLOGUE_PACKAGE_FD_CHILD").is_none() {
         return;
     }
-    // This resource limit applies only to the synthetic child process.
-    let limit = libc::rlimit {
-        rlim_cur: 128,
-        rlim_max: 128,
-    };
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
     let home = polylogue_testkit::ClaudeHome::new();
     let source = home.dir.path().join("many.zip");
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&source).unwrap());
@@ -667,10 +661,26 @@ fn descriptor_window_child() {
     }
     zip.finish().unwrap();
     let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    // The store opens its connections and search files on first use: a
+    // small import first leaves the engine with what it holds at rest.
+    let warm = home.dir.path().join("conversations.json");
+    std::fs::write(&warm, CHAT).unwrap();
+    assert!(engine.import(&[warm]).unwrap().pass.errors.is_empty());
+    // The package import may open at most this many descriptors beyond
+    // that. The limit applies only to this child process.
+    let at_rest = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
+    eprintln!("descriptors open with the engine at rest: {at_rest}");
+    let limit = libc::rlimit {
+        rlim_cur: at_rest + 64,
+        rlim_max: at_rest + 64,
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
     let report = engine.import(&[source]).unwrap();
     assert!(report.refused.is_empty(), "{:?}", report.refused);
     assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
-    assert_eq!(report.imported.len(), 513);
+    // The zip's conversations hold the warm-up's bytes: stored already.
+    assert_eq!(report.imported.len(), 512);
+    assert_eq!(report.already_stored.len(), 1);
 }
 
 #[test]

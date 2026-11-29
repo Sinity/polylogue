@@ -638,10 +638,23 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         crate::test_daemon::Call::new("status", serde_json::json!({"details":details})).answer(d)
     };
     let mcp = crate::mcp::tests::call(&d.archive, "status", serde_json::Map::new()).unwrap();
+    // On failure, the size of each part says what to shorten.
+    let parts = || -> String {
+        let value: serde_json::Value = serde_json::from_str(&mcp).unwrap_or_default();
+        let mut sizes: Vec<(usize, String)> = value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, part)| (part.to_string().len(), key.clone()))
+            .collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        format!("{sizes:?}")
+    };
     assert!(
         mcp.chars().count() < 8000,
-        "{} MCP text characters",
-        mcp.chars().count()
+        "{} MCP text characters: {}",
+        mcp.chars().count(),
+        parts()
     );
     let default = request(false);
     let text = serde_json::to_string(&default).unwrap();

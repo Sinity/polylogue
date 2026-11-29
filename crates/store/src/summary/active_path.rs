@@ -75,7 +75,7 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>
                     CASE WHEN EXISTS (SELECT 1 FROM marker WHERE kind <> 'active_path_unknown') THEN
                       CASE WHEN id IN (SELECT id FROM path) THEN 1
                            WHEN (SELECT origin FROM marker) = 'hermes'
-                             AND (SELECT origin FROM input_ref WHERE pk=message.input_pk) = 'hermes-snapshot'
+                             AND (SELECT origin FROM input_key WHERE pk=message.input_pk) = 'hermes-snapshot'
                            THEN NULL ELSE 0 END
                     END
              FROM message WHERE session_pk = ?1)

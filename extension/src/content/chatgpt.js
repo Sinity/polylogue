@@ -228,8 +228,19 @@
         node instanceof Element && (node.matches(MESSAGE) || node.querySelector(MESSAGE)));
   }
 
+  // The Polylogue chip sits in the left rail directly above the Usage button
+  // (or the profile button), clear of the composer in the opposite corner.
+  function chipPlace(doc = document) {
+    const anchor = ["Usage", "Open profile menu"]
+      .map((label) => doc.querySelector(`nav button[aria-label="${label}"]`))
+      .find((button) => button && button.getBoundingClientRect().width > 0);
+    if (!anchor) return { left: 8, bottom: 96 };
+    const box = anchor.getBoundingClientRect();
+    return { left: Math.round(box.left), bottom: Math.round(doc.defaultView.innerHeight - box.top + 8) };
+  }
+
   globalThis.polylogueProvider = {
     name: "chatgpt", conversationId, temporary, currentConversation, fetchConversation, list, fetchFile, generating,
-    shownMessages, messageAt, messageChanged, messageAttributes: MESSAGE_ATTRIBUTES,
+    shownMessages, messageAt, messageChanged, messageAttributes: MESSAGE_ATTRIBUTES, chipPlace,
   };
 })();

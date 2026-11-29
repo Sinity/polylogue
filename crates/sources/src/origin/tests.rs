@@ -446,3 +446,33 @@ fn a_numeric_account_prefix_names_the_same_session() {
         assert_eq!(conversation_session(url), None, "{url}");
     }
 }
+
+/// A conversation URL names a session only when its authority is the bare
+/// declared host: user information, a port, a trailing dot or an encoded
+/// path separator make it no conversation link; the host's case does not
+/// matter.
+#[test]
+fn only_a_plain_host_url_names_a_conversation() {
+    let demo = Some(polylogue_model::SessionId::parse("chatgpt:demo").unwrap());
+    for url in [
+        "https://chatgpt.com/c/demo",
+        "https://ChatGPT.com/c/demo",
+        "https://chatgpt.com/c/demo?model=x",
+    ] {
+        assert_eq!(conversation_session(url), demo, "{url}");
+    }
+    for url in [
+        "https://u@chatgpt.com/c/demo",
+        "https://u:p@chatgpt.com/c/demo",
+        "https://chatgpt.com:443/c/demo",
+        "https://chatgpt.com./c/demo",
+        "https://chatgpt.com/c%2Fdemo",
+        "https://chatgpt.com/c%2fdemo",
+        "https://chatgpt.com/c%5Cdemo",
+        "https://chatgpt.com\\c\\demo",
+        "https://chatgpt.com.evil.invalid/c/demo",
+        "https:///c/demo",
+    ] {
+        assert_eq!(conversation_session(url), None, "{url}");
+    }
+}
