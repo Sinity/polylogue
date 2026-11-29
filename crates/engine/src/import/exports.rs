@@ -481,24 +481,42 @@ impl ExportStep {
         plan: &Plan,
         blobs: &Arc<polylogue_store::blobs::Blobs>,
     ) -> Result<(ParsePart, Option<ExportCursor>), EngineError> {
+        let compare: Option<Box<dyn std::io::Read + '_>> =
+            if self.done && plan.origin.is_row_dump(&plan.path) {
+                let pool::Bytes::Stored(chain) = &plan.source else {
+                    return Err(EngineError::internal(
+                        "a row dump must be stored before comparison",
+                    ));
+                };
+                Some(Box::new(chain.reader(Arc::clone(blobs))))
+            } else {
+                None
+            };
+        self.sealed(plan.size, plan.origin.parse_version(), compare)
+    }
+
+    /// The delivery as a parse part with its export cursor, for an export
+    /// of `size` bytes; `compare` is a completed row dump's whole bytes.
+    /// The census seals deliveries no archive stores this way.
+    pub(crate) fn sealed(
+        self,
+        size: u64,
+        parse_version: String,
+        compare: Option<Box<dyn std::io::Read + '_>>,
+    ) -> Result<(ParsePart, Option<ExportCursor>), EngineError> {
         let mut step = ParsePart::new(
             self.output,
             self.counts,
-            0..if self.done { plan.size } else { 0 },
+            0..if self.done { size } else { 0 },
             self.done,
         );
-        if self.done && plan.origin.is_row_dump(&plan.path) {
-            let pool::Bytes::Stored(chain) = &plan.source else {
-                return Err(EngineError::internal(
-                    "a row dump must be stored before comparison",
-                ));
-            };
-            step.compare_reader(std::io::BufReader::new(chain.reader(Arc::clone(blobs))))?;
+        if let Some(compare) = compare {
+            step.compare_reader(std::io::BufReader::new(compare))?;
         }
         step.order_from = Some(self.order_from);
         step.repeats_whole_conversations = self.repeats;
         step.reset = self.reset;
-        step.parse_version = plan.origin.parse_version();
+        step.parse_version = parse_version;
         if let Some(reason) = self.refused {
             step.failure = Some(polylogue_model::ChainFailure::refused(reason));
         }
@@ -521,16 +539,44 @@ pub(crate) fn parse_export(
     plan: &Plan,
     parser: &mut dyn ExportParser,
     blobs: &Arc<polylogue_store::blobs::Blobs>,
-    mut emit: impl FnMut(ExportStep) -> Result<Option<ExportCursor>, EngineError>,
+    emit: impl FnMut(ExportStep) -> Result<Option<ExportCursor>, EngineError>,
 ) -> Result<ExportRead, EngineError> {
-    let mut scratch = ExportItems::new()?;
     let pool::Bytes::Stored(chain) = &plan.source else {
         return Err(EngineError::internal(
             "an export must be stored before it is parsed",
         ));
     };
-    let mut reader = Counted::new(|| chain.reader(Arc::clone(blobs)));
-    let scanned = parser.scan(&plan.input.id, &mut reader, &mut ItemWriter(&mut scratch));
+    let source = ExportSource {
+        id: &plan.input.id,
+        path: &plan.path,
+        size: plan.size,
+        stored_length: chain.length,
+    };
+    parse_export_from(&source, || chain.reader(Arc::clone(blobs)), parser, emit)
+}
+
+/// An export's bytes as [`parse_export_from`] reads them: the input it is,
+/// its path and size, and how many bytes its source holds (the stored
+/// chain's length, or the file's for one no archive stores).
+pub(crate) struct ExportSource<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) path: &'a Path,
+    pub(crate) size: u64,
+    pub(crate) stored_length: u64,
+}
+
+/// The one export parse: scans `source` (opened again by `open` for each
+/// rewind) into items, orders them and hands each to `emit` as a delivery,
+/// whether the archive stores it or the census only counts it.
+pub(crate) fn parse_export_from<R: std::io::Read>(
+    source: &ExportSource<'_>,
+    open: impl FnMut() -> R,
+    parser: &mut dyn ExportParser,
+    mut emit: impl FnMut(ExportStep) -> Result<Option<ExportCursor>, EngineError>,
+) -> Result<ExportRead, EngineError> {
+    let mut scratch = ExportItems::new()?;
+    let mut reader = Counted::new(open);
+    let scanned = parser.scan(source.id, &mut reader, &mut ItemWriter(&mut scratch));
     let refusal = match scanned {
         Err(export::ScanError::Malformed(error)) => Some(error.to_string()),
         Err(error) => {
@@ -544,12 +590,12 @@ pub(crate) fn parse_export(
             // Rewinds count as IO, but only the final logical position can
             // establish that the scanner consumed this immutable container.
             let eof = reader.fill_buf()?.is_empty();
-            (chain.length != plan.size || reader.position != chain.length || !eof)
+            (source.stored_length != source.size || reader.position != source.stored_length || !eof)
                 .then(|| "export scanner returned before the immutable source EOF".to_owned())
         }
     };
     if let Some(error) = refusal {
-        let step = export::refused(error.clone(), plan.size);
+        let step = export::refused(error.clone(), source.size);
         // A refusal has no complete source range or parser checkpoint.
         // Staged prefix items are not delivered until the entire scan succeeds.
         delivered(
@@ -585,7 +631,7 @@ pub(crate) fn parse_export(
     let mut names = Formed::new(NoEarlierRows);
     if let Some(mut step) = parser
         .begin(
-            plan.size,
+            source.size,
             next.as_ref().map(|record| record.bytes.as_slice()),
         )
         .map_err(polylogue_model::ChainFailure::malformed)?
@@ -617,7 +663,7 @@ pub(crate) fn parse_export(
     while let Some(ExportRecord { range, bytes }) = next {
         // A stop ends a long export between items; what was delivered stays.
         polylogue_store::cancellation::check_current()?;
-        polylogue_store::fault::check("parse", &plan.path.to_string_lossy())?;
+        polylogue_store::fault::check("parse", &source.path.to_string_lossy())?;
         let mut state = StateLookup {
             items: &mut scratch,
             failure: None,
@@ -675,7 +721,7 @@ pub(crate) fn parse_export(
             repeats: repeats_whole_conversations,
             ordinal,
             source: Some(ExportDeliverySource::Complete {
-                length: plan.size,
+                length: source.size,
                 item_count,
                 delivery_count: ordinal,
             }),
