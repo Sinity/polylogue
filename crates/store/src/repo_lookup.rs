@@ -53,11 +53,18 @@ pub(crate) fn upsert_lookup(
     .execute(params![lookup.path, lookup.remote, roots, input_pk, chain])?;
     if previous != Some((lookup.remote.clone(), roots)) {
         // `cwd` under the directory sorts between `<path>/` and `<path>0`
-        // ('0' follows '/'), so the session index serves the range.
+        // ('0' follows '/'), so the session index serves the range. A
+        // session's `cwd` is written by its first summary, so a session
+        // still waiting for it may lie under the directory too: its mark is
+        // moved as well, so a summary computed before this lookup was stored
+        // is refused and computed again.
         tx.prepare_cached(
             "INSERT INTO summary_pending(session_pk, from_order, repo_lookup)
              SELECT pk, X'FF', 1 FROM session
              WHERE cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0')
+             UNION
+             SELECT s.pk, X'FF', 1 FROM summary_pending d JOIN session s ON s.pk = d.session_pk
+             WHERE s.cwd IS NULL
              ON CONFLICT(session_pk) DO UPDATE SET repo_lookup = 1, marked = marked + 1",
         )?
         .execute([&lookup.path])?;

@@ -253,7 +253,7 @@ impl Worker {
         };
         crate::fault::check("search.before_apply", kind)?;
         self.stop.check()?;
-        let written = crate::text_rows::write_file_entries(file, entries)?;
+        let written = crate::text_rows::write_file_entries(file, index, entries)?;
         self.queue
             .ask(|reply| Msg::SearchSettle(Box::new(written), reply))?;
         // A later commit that overtook this read leaves its queue row for

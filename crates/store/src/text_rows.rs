@@ -206,19 +206,35 @@ impl WrittenEntries {
 
 /// Writes computed changes into the full-text file `conn` has open as
 /// `main`, in one transaction of that file; the index is not written. The
-/// changes were read from one snapshot of the index and may be overtaken
-/// meanwhile: the writer settles only those still current, and the rest are
-/// read and written again. Writing an entry twice leaves one.
+/// changes were read from an earlier snapshot of the index: those a later
+/// write has overtaken, as a fresh read of `index` shows, are not written
+/// and stay queued, so a superseded entry is not brought back. One
+/// overtaken between that read and the file's commit is settled by no one
+/// ([`settle_entries`]) and is read and written again. Writing an entry
+/// twice leaves one.
 pub(crate) fn write_file_entries(
     conn: &Connection,
+    index: &Connection,
     computed: SearchEntries,
 ) -> Result<WrittenEntries> {
     if computed.is_empty() {
         return Ok(WrittenEntries::default());
     }
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let mut written = Vec::with_capacity(computed.entries.len());
+    let snapshot = index.unchecked_transaction()?;
+    let mut entries = Vec::with_capacity(computed.entries.len());
     for entry in computed.entries {
+        let hash = entry.text.as_ref().map(|text| text.hash.as_slice());
+        if current(&snapshot, entry.text_id, entry.fts_table, hash)? {
+            entries.push(entry);
+        }
+    }
+    snapshot.finish()?;
+    if entries.is_empty() {
+        return Ok(WrittenEntries::default());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let mut written = Vec::with_capacity(entries.len());
+    for entry in entries {
         write_entry(
             &tx,
             "main",

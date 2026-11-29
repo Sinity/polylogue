@@ -436,6 +436,10 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     };
     write("project:a:doc:first", "walrus tusk");
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
+    // Each full-text file has its own search thread; the others' ordinary
+    // upkeep is kept from running too, so only a finish request writes
+    // entries from here on.
+    fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
 
     w.store_reading(
         batch(
@@ -474,7 +478,6 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     assert!(matches!(finished.try_recv(), Err(TryRecvError::Empty)));
     write("project:a:doc:later", "porpoise fin");
     let commits = w.writer.completion_commits();
-    fault::arm("search.read_queue", "background", Action::Fail, 0, 30);
     fault::release();
     finished
         .recv_timeout(std::time::Duration::from_secs(30))
@@ -598,7 +601,7 @@ fn superseded_search_entry(pause: &str) {
     let w = test_archive();
     fault::clear();
     let _release = ReleaseSearch;
-    fault::arm("search.read_queue", "background", Action::Fail, 0, 30);
+    fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
     w.store_reading(
         doc_batch("changing", document("changing", "walrus", 1), true),
         Some(&SOURCE_RECORD),
