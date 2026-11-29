@@ -59,12 +59,7 @@ fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
     let names: Vec<_> = members.iter().map(|m| m.origin.map(|o| o.name)).collect();
     assert_eq!(
         names,
-        [
-            Some("export-file"),
-            Some("chatgpt"),
-            Some("export-file"),
-            Some("export-file")
-        ]
+        [Some("chatgpt"), Some("export-file"), Some("export-file")]
     );
     let unknown = scratch.path().join("unknown.jsonl");
     std::fs::write(&unknown, "{\"type\":\"user\",\"message\":{}}\n").unwrap();
@@ -92,12 +87,14 @@ fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
     );
 }
 
+/// A container is recorded, not stored, so its import names no stored
+/// original; a file imported on its own is its own original.
 #[test]
-fn import_receipt_names_the_stored_original_on_first_import_and_repeat() {
+fn import_receipt_names_a_stored_original_only_for_a_file_imported_alone() {
     let home = polylogue_testkit::ClaudeHome::new();
     let path = home.dir.path().join("export.zip");
     zip(&path, &[("conversations.json", CHAT.as_bytes())]);
-    let original = polylogue_model::BlobHash::of(&std::fs::read(&path).unwrap());
+    let container = polylogue_model::BlobHash::of(&std::fs::read(&path).unwrap());
     let (mut engine, _lock) = crate::import::tests::engine(&home, 64);
     let paths = std::slice::from_ref(&path);
 
@@ -114,13 +111,28 @@ fn import_receipt_names_the_stored_original_on_first_import_and_repeat() {
 
     let first = engine.import(paths).unwrap();
     assert!(first.pass.errors.is_empty(), "{first:?}");
-    assert!(first.imported.contains(&path), "{first:?}");
-    assert_eq!(first.packages[0].original, Some(original));
+    assert_eq!(first.packages[0].original, None);
+    let member = PathBuf::from(format!("{}!/conversations.json", path.display()));
+    assert_eq!(first.imported, [member.clone()]);
+    assert_eq!(
+        home.count(&format!(
+            "SELECT count(*) AS n FROM inputs.container WHERE hash = x'{container}'"
+        )),
+        1
+    );
 
     let repeated = engine.import(paths).unwrap();
     assert!(repeated.pass.errors.is_empty(), "{repeated:?}");
-    assert!(repeated.already_stored.contains(&path), "{repeated:?}");
-    assert_eq!(repeated.packages[0].original, Some(original));
+    assert_eq!(repeated.already_stored, [member]);
+    assert_eq!(repeated.packages[0].original, None);
+
+    let alone = home.dir.path().join("conversations.json");
+    std::fs::write(&alone, CHAT).unwrap();
+    let file = engine.import(std::slice::from_ref(&alone)).unwrap();
+    assert_eq!(
+        file.packages[0].original,
+        Some(polylogue_model::BlobHash::of(CHAT.as_bytes()))
+    );
 }
 
 #[test]
@@ -608,7 +620,7 @@ fn package_preflight_releases_refused_members() {
     // tar stream is written as a second plaintext scratch representation.
     let parts = archive.staging_dir();
     let files: Vec<_> = std::fs::read_dir(&parts).unwrap().collect();
-    assert_eq!(files.len(), 3);
+    assert_eq!(files.len(), 2);
     for file in files {
         let file = std::fs::File::open(file.unwrap().path()).unwrap();
         let prepared = hashed_blobs::Prepared::inspect(file, None, Default::default()).unwrap();
@@ -658,7 +670,7 @@ fn descriptor_window_child() {
     let report = engine.import(&[source]).unwrap();
     assert!(report.refused.is_empty(), "{:?}", report.refused);
     assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
-    assert_eq!(report.imported.len(), 514);
+    assert_eq!(report.imported.len(), 513);
 }
 
 #[test]

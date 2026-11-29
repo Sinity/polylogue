@@ -498,7 +498,7 @@ fn line_import_keeps_a_partial_tail_without_duplicate_parts_on_retry() {
 }
 
 #[test]
-fn container_members_keep_their_original_hash_and_duplicate_members_share_one_blob() {
+fn duplicate_container_members_share_one_blob_and_the_container_is_not_stored() {
     use std::io::Write;
     let w = polylogue_testkit::ClaudeHome::new();
     let path = w.dir.path().join("export.zip");
@@ -523,7 +523,6 @@ fn container_members_keep_their_original_hash_and_duplicate_members_share_one_bl
     assert_eq!(
         report.imported,
         [
-            path.clone(),
             PathBuf::from(format!("{}!/one.bin", path.display())),
             PathBuf::from(format!("{}!/conversations.json", path.display()))
         ]
@@ -544,9 +543,15 @@ fn container_members_keep_their_original_hash_and_duplicate_members_share_one_bl
             .stored,
         bytes.len() as u64
     );
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 3);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 3);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 3);
+    // The two equal members share one input and blob; the ZIP is recorded.
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 2);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 2);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 2);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.container"), 1);
+    assert_eq!(
+        w.count("SELECT COUNT(*) AS n FROM inputs.container_member"),
+        3
+    );
 }
 
 #[test]

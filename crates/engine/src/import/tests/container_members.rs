@@ -30,8 +30,11 @@ fn archive(w: &ClaudeHome) -> (PathBuf, Vec<u8>) {
     (path, bytes)
 }
 
+/// A ZIP is recorded by its hash, format and member count and not stored;
+/// each member is stored as its own input, and its bytes survive the
+/// provider file's removal and an index rebuilt from the archive.
 #[test]
-fn original_zip_bytes_survive_provider_removal_and_rebuild() {
+fn a_zip_is_recorded_and_its_members_survive_provider_removal_and_rebuild() {
     let w = ClaudeHome::new();
     let (path, original) = archive(&w);
     let id = blake3::hash(&original).to_hex().to_string();
@@ -53,18 +56,37 @@ fn original_zip_bytes_survive_provider_removal_and_rebuild() {
                     .is_empty()
             );
         }
-        let reader = engine.reads.reader().unwrap();
-        let stored = reader
-            .latest_chain(&id)
-            .unwrap()
-            .expect("original ZIP input must be stored");
-        let bytes = reader
-            .stored_range(&id, stored.chain, 0, stored.stored, &engine.blobs)
-            .unwrap();
         assert_eq!(
-            bytes, original,
-            "regenerating equal members does not preserve original ZIP metadata"
+            w.count(&format!(
+                "SELECT count(*) AS n FROM inputs.container
+                 WHERE hash = x'{id}' AND format = 'zip' AND member_count = 3 AND length = {}",
+                original.len()
+            )),
+            1
         );
+        assert_eq!(
+            w.count(&format!(
+                "SELECT count(*) AS n FROM inputs.container_member
+                 WHERE container = x'{id}' AND kind = 'file' AND input IS NOT NULL"
+            )),
+            3
+        );
+        let reader = engine.reads.reader().unwrap();
+        assert!(
+            reader.latest_chain(&id).unwrap().is_none(),
+            "the ZIP itself is no input"
+        );
+        for member in [b"first member".as_slice(), b"second member".as_slice()] {
+            let input = blake3::hash(member).to_hex().to_string();
+            let stored = reader
+                .latest_chain(&input)
+                .unwrap()
+                .expect("a stored member");
+            let bytes = reader
+                .stored_range(&input, stored.chain, 0, stored.stored, &engine.blobs)
+                .unwrap();
+            assert_eq!(bytes, member);
+        }
     }
 }
 
@@ -97,10 +119,11 @@ fn unreadable_or_encrypted_zip_population_refuses_before_any_public_install() {
             "extent",
             "blob",
             "observation",
-            "observation_container",
+            "container",
+            "container_member",
         ] {
             assert_eq!(
-                w.count(&format!("SELECT count(*) AS n FROM a.{table}")),
+                w.count(&format!("SELECT count(*) AS n FROM inputs.{table}")),
                 0,
                 "{table}"
             );
@@ -129,23 +152,30 @@ fn raw_name_bytes_stay_apart_from_the_decoded_name() {
     std::fs::write(&path, &original).unwrap();
     let (mut e, _lock) = engine(&w, 1024);
     assert!(e.import(&[path]).unwrap().pass.errors.is_empty());
-    let reader = e.reads.reader().unwrap();
+    let mut container = zip::ZipArchive::new(std::io::Cursor::new(&original)).unwrap();
+    let raw = container.by_index(0).unwrap().name_raw().to_vec();
+    assert_eq!(raw[0], 0xff);
+    assert!(std::str::from_utf8(&raw).is_err());
     let id = blake3::hash(&original).to_hex().to_string();
-    let input = reader.latest_chain(&id).unwrap().unwrap();
-    let stored = reader
-        .stored_range(&id, input.chain, 0, input.stored, &e.blobs)
+    let rows = e
+        .reads
+        .reader()
+        .unwrap()
+        .query(
+            &format!(
+                "SELECT lower(hex(m.path_bytes)) AS raw, json_extract(o.details_json, '$.import.member') AS name
+                 FROM inputs.container_member m JOIN inputs.observation o ON o.input = m.input
+                 WHERE m.container = x'{id}' AND m.position = 0"
+            ),
+            &[],
+        )
         .unwrap();
-    assert_eq!(stored, original);
-    let mut container = zip::ZipArchive::new(std::io::Cursor::new(stored)).unwrap();
-    let member = container.by_index(0).unwrap();
-    assert_eq!(member.name_raw()[0], 0xff);
-    assert!(std::str::from_utf8(member.name_raw()).is_err());
-    let names=reader.query("SELECT json_extract(o.details_json,'$.import.member') AS name FROM a.observation_container c JOIN inputs.observation o ON o.id=c.observation_id WHERE c.member_position=0",&[]).unwrap();
-    assert_eq!(
-        names[0]["name"],
-        member.name(),
-        "the scalar is a decoded display value, not raw name bytes"
-    );
+    // The record keeps the raw name bytes; the import member's name writes
+    // every byte of a name that is not UTF-8 as %XX.
+    let lower: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(rows[0]["raw"], lower);
+    let shown: String = raw.iter().map(|byte| format!("%{byte:02X}")).collect();
+    assert_eq!(rows[0]["name"], shown);
 }
 
 #[test]
@@ -179,16 +209,17 @@ fn identical_and_changed_containers_keep_imports_while_sharing_member_bytes() {
     *changed.last_mut().unwrap() ^= 1;
     std::fs::write(&other, changed).unwrap();
     assert!(e.import(&[other]).unwrap().pass.errors.is_empty());
-    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 5);
-    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 5);
-    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 12);
+    // Three members stored once; the two containers recorded, not stored.
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 3);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 3);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 9);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.container"), 2);
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.observation_container"),
-        9
+        w.count("SELECT count(*) AS n FROM inputs.container_member"),
+        6
     );
     assert_eq!(
-        w.count("SELECT count(DISTINCT container_input) AS n FROM a.observation_container"),
-        2
+        w.count("SELECT count(DISTINCT json_extract(details_json,'$.import.import_id')) AS n FROM inputs.observation"),
+        3
     );
-    assert_eq!(w.count("SELECT count(DISTINCT json_extract(o.details_json,'$.import.import_id')) AS n FROM a.observation_container c JOIN inputs.observation o ON o.id=c.observation_id"),3);
 }

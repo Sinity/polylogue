@@ -30,7 +30,7 @@ fn tar(path: &Path, members: &[(String, Vec<u8>)]) {
 
 fn membership(home: &polylogue_testkit::ClaudeHome) -> Vec<(String, i64, Vec<u8>, String)> {
     let db = rusqlite::Connection::open(home.root.join("archive/inputs.db")).unwrap();
-    db.prepare("SELECT c.container_input,c.member_position,c.path_bytes,o.input FROM observation_container c JOIN observation o ON o.id=c.observation_id ORDER BY c.member_position,o.input")
+    db.prepare("SELECT lower(hex(container)),position,path_bytes,input FROM container_member WHERE kind='file' ORDER BY position,input")
         .unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))
         .unwrap().collect::<rusqlite::Result<_>>().unwrap()
 }
@@ -80,7 +80,8 @@ fn hook_carrier_batches_keep_bytes_duplicate_paths_members_and_repeat() {
         home.count("SELECT count(*) AS n FROM event WHERE kind='hook_pre_tool_use'"),
         unique.len() as i64
     );
-    for bytes in std::iter::once(&original).chain(members.iter().map(|(_, bytes)| bytes)) {
+    // The tar is recorded, not stored; each member is stored.
+    for bytes in members.iter().map(|(_, bytes)| bytes) {
         let id = blake3::hash(bytes).to_hex().to_string();
         let chain = engine
             .reads

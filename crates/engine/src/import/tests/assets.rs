@@ -150,10 +150,12 @@ fn duplicate_zip_member_content_keeps_each_member_association() {
     let (mut engine, _lock) = engine(&w, 1024);
     let report = engine.import(&[path]).unwrap();
     assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
-    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 3);
-    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 4);
+    // Two inputs (the equal attachments share one), one observation per
+    // member, and the ZIP's three members recorded; the ZIP is no input.
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 2);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 3);
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.observation_container"),
+        w.count("SELECT count(*) AS n FROM inputs.container_member"),
         3
     );
     // Each member keeps its own zip index and name, though two share bytes.
@@ -164,8 +166,8 @@ fn duplicate_zip_member_content_keeps_each_member_association() {
     ] {
         assert_eq!(
             w.count(&format!(
-                "SELECT count(*) AS n FROM a.observation_container \
-                 WHERE member_position = {index} AND path_bytes = CAST('{name}' AS BLOB)"
+                "SELECT count(*) AS n FROM inputs.container_member \
+                 WHERE position = {index} AND path_bytes = CAST('{name}' AS BLOB)"
             )),
             1,
             "{name}"
@@ -211,12 +213,12 @@ fn sharded_export_keeps_an_archive_attachment_without_importing_its_contents() {
     let report = engine.import(std::slice::from_ref(&export)).unwrap();
     assert!(report.refused.is_empty(), "{:?}", report.refused);
     assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
-    assert_eq!(report.members.len(), 4);
+    assert_eq!(report.members.len(), 3);
     assert_eq!(w.count("SELECT count(*) AS n FROM message"), 2);
     let retry = engine.import(&[export]).unwrap();
     assert!(retry.refused.is_empty(), "{:?}", retry.refused);
     assert!(retry.imported.is_empty());
-    assert_eq!(retry.already_stored.len(), 4);
+    assert_eq!(retry.already_stored.len(), 3);
     assert_eq!(w.count("SELECT count(*) AS n FROM message"), 2);
 
     let reader = engine.reads.reader().unwrap();
