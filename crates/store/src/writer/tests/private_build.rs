@@ -540,10 +540,15 @@ fn a_failed_round_leaves_an_empty_build_file_for_the_next() {
                 "building parse indexes",
                 "assembling",
                 "indexing",
+                "deriving summaries",
                 "full text",
                 "installing"
             ],
             "{point}"
+        );
+        assert!(
+            phases[1].items > 0,
+            "keying the first input and its text, {point}"
         );
         let parse_indexes = &phases[3];
         assert_eq!(

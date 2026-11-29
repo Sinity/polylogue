@@ -149,7 +149,15 @@ pub(super) fn answer(
     // A snapshot from before a build that serves no index is of an index
     // that can no longer be read.
     if build_serves_no_index(d, &build) {
-        return unread(d, AnswersFrom::Build, build, vectors, whole_log, changes);
+        return unread(
+            d,
+            AnswersFrom::Build,
+            build,
+            vectors,
+            whole_log,
+            details,
+            changes,
+        );
     }
     let snapshot = match d.status_snapshot.latest() {
         Latest::Read(snapshot) => snapshot,
@@ -160,6 +168,7 @@ pub(super) fn answer(
                 build,
                 vectors,
                 whole_log,
+                details,
                 changes,
             );
         }
@@ -264,7 +273,7 @@ pub(super) fn answer(
     if let Some(error) = &totals_error {
         missing.push(format!("archive totals: {error}"));
     }
-    let index = d.archive.index_status().ok();
+    let index = index_status(d, details);
     if let Some(failure) = index
         .as_ref()
         .and_then(|index| index.install_failure.as_ref())
@@ -355,7 +364,7 @@ pub(super) fn answer(
             .map(Ok)
             .or_else(|| status.vectors_error.clone().map(Err))
     });
-    unread(d, source, build, vectors, whole_log, changes)
+    unread(d, source, build, vectors, whole_log, details, changes)
 }
 
 /// Answers with `answer` once the status it composes has caught up after
@@ -421,6 +430,26 @@ fn capture_note(
     answer
 }
 
+fn index_status(
+    d: &Daemon,
+    details: bool,
+) -> Option<polylogue_store::archive::index_build::IndexStatus> {
+    let mut index = d.archive.index_status().ok()?;
+    if !details {
+        // Ordinary status reports an active build. Its retained measurements
+        // can outlive it, and belong to the explicit detailed reply.
+        if matches!(
+            index.files.rebuilding,
+            polylogue_store::index::file::Rebuilding::No
+        ) {
+            index.stages.clear();
+        }
+        index.rebuild_reuse = None;
+        index.rebuild_search = None;
+    }
+    Some(index)
+}
+
 /// Status without a snapshot: while `index.db` is being built and no index
 /// can be read, or before a snapshot is read since the daemon started or an
 /// index was installed. It holds the daemon's own state and the build's
@@ -431,6 +460,7 @@ fn unread(
     build: Option<Build>,
     vectors: Option<Result<polylogue_store::vectors::VectorStatus, String>>,
     whole_log: bool,
+    details: bool,
     changes: u64,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
     use polylogue_model::freshness::{
@@ -478,7 +508,7 @@ fn unread(
         caught_up: false,
         store: None,
         index_build,
-        index: d.archive.index_status().ok(),
+        index: index_status(d, details),
         build_progress,
         totals_error: None,
         quota: Vec::new(),

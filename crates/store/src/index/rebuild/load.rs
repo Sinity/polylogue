@@ -152,6 +152,7 @@ impl Rebuild {
         self.archive.stop().check()?;
         let t = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let mut written = 0u64;
+        let mut keyed = 0u64;
         let mut values = Vec::new();
         let more = loop {
             if written == ROWS_PER_TRANSACTION {
@@ -171,7 +172,12 @@ impl Rebuild {
                 .split_first()
                 .ok_or_else(|| StoreError::Invalid("a build stream holds an empty key".into()))?;
             if load.stream != Some(kind) {
-                if kind >= TABLES {
+                if kind >= TABLES && load.stream.is_none_or(|prior| prior < TABLES) {
+                    // A single transaction can contain the end of keying
+                    // and the start of loading. Charge each stream's rows
+                    // to the stage that handled them.
+                    self.stages.count(written);
+                    keyed = written;
                     self.stages.start(RebuildStage::LoadingParses);
                 }
                 load.stream = Some(kind);
@@ -371,7 +377,7 @@ impl Rebuild {
             t.execute("DELETE FROM temp.build_text_group", [])?;
         }
         self.stages.measurements.commit.time(|| t.commit())?;
-        self.count(written);
+        self.count(written - keyed);
         Ok(more)
     }
 

@@ -698,7 +698,11 @@ impl Stages {
         if let Some(since) = polylogue_model::Timestamp::from_unix_ms(started_ms) {
             self.archive.record_build_step(stage.name(), since);
         }
-        crate::log!(info, "index: started {} at {started_ms} ms", stage.name());
+        crate::log!(
+            progress,
+            "index: started {} at {started_ms} ms",
+            stage.name()
+        );
         self.running = Some(Running {
             stage,
             started_ms,
@@ -754,7 +758,7 @@ impl Stages {
             derive_seconds: seconds_since(self.measurements.derive.snapshot(), running.derive),
         };
         crate::log!(
-            info,
+            progress,
             "index: {} took {:.1} s; {}process storage {:.1} MB read, {:.1} MB written{}; peak memory {:.0} MB{}, process peak {:.0} MB; ended {} ms, CPU {}, {:.3} s queue wait, {:.3} s in {} private commits, {:.3} s deriving, {} run bytes read and {} written",
             record.stage.name(),
             record.seconds,
