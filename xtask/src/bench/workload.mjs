@@ -410,10 +410,14 @@ async function runArm(corpus, build, surface) {
                 }
                 if (result.samples.length >= 2 && result.samples.slice(-2).every(sample => sample.error)) break;
             }
-            const warm = result.samples.filter(row => row.round > 0).map(row => row.ms).sort((a, b) => a - b);
-            result.warmP50Ms = warm[Math.ceil(warm.length * 0.50) - 1];
-            result.warmP95Ms = warm[Math.ceil(warm.length * 0.95) - 1];
-            result.warmMisses = result.samples.filter(row => row.round > 0 && (row.error || row.ms > budgetMs)).length;
+            const attempts = result.samples.filter(row => row.round > 0);
+            const warm = attempts.filter(row => !row.error).map(row => row.ms).sort((a, b) => a - b);
+            const complete = warm.length === report.repetitions;
+            result.warmAttempts = attempts.length;
+            result.warmVerified = warm.length;
+            result.warmP50Ms = complete ? warm[Math.ceil(warm.length * 0.50) - 1] : null;
+            result.warmP95Ms = complete ? warm[Math.ceil(warm.length * 0.95) - 1] : null;
+            result.warmMisses = attempts.filter(row => row.error || row.ms > budgetMs).length;
             result.firstProcessRequest = arm.cases.length === 1 && scenario.page !== 2;
         }
         const finalCounters = counters();
