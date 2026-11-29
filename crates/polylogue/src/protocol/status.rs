@@ -22,7 +22,7 @@ pub struct Arguments {
     /// Every log record the daemon keeps (200), not only the last 20
     #[serde(default)]
     pub log: bool,
-    /// Include per-pattern capture counts and unread source fields
+    /// Include per-pattern capture counts, unread fields and rebuild measurements
     #[serde(default)]
     pub details: bool,
     /// Redraw the view every 2 seconds until interrupted (CLI on a color terminal only)
