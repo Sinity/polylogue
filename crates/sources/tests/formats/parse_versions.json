@@ -48,7 +48,7 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::codex::VERSION=1,crate::hook_spool::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::codex::fields::VERSION=1,polylogue_sources::codex::index::VERSION=1,polylogue_sources::codex::items::VERSION=1,polylogue_sources::codex::usage::VERSION=1,polylogue_sources::codex::header::VERSION=1",
+    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::codex::VERSION=2,crate::hook_spool::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::codex::fields::VERSION=1,polylogue_sources::codex::index::VERSION=1,polylogue_sources::codex::items::VERSION=1,polylogue_sources::codex::usage::VERSION=1,polylogue_sources::codex::header::VERSION=1",
     "1cbb9232345e5eb5f4882228d511bae861c1f3ae98085440e670b209e80cf9b2"
   ],
   "codex-cloud": [
@@ -56,7 +56,7 @@
     "767cb3a07f133a813a21bff568ccf4bb6b0c6d2d4ca0be0dffe8e5ad85c016fd"
   ],
   "codex-database": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::codex::VERSION=1,crate::codex::database::VERSION=1,crate::hook_spool::VERSION=1,crate::row_dump::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::codex::fields::VERSION=1,polylogue_sources::codex::index::VERSION=1,polylogue_sources::codex::items::VERSION=1,polylogue_sources::codex::usage::VERSION=1,polylogue_sources::codex::header::VERSION=1",
+    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::codex::VERSION=2,crate::codex::database::VERSION=1,crate::hook_spool::VERSION=1,crate::row_dump::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::codex::fields::VERSION=1,polylogue_sources::codex::index::VERSION=1,polylogue_sources::codex::items::VERSION=1,polylogue_sources::codex::usage::VERSION=1,polylogue_sources::codex::header::VERSION=1",
     "216494f930aa51542df48f290173b83c01f6e19a6d99421a52acf80d98753629"
   ],
   "gemini-app": [
