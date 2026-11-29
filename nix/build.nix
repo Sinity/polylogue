@@ -35,6 +35,10 @@ let
     pname = "polylogue";
     version = workspace.version;
     CARGO_PROFILE = "release";
+    # Retain line tables through the final link so the package can split them
+    # out. Apply the same profile to the reusable compiler artifacts.
+    CARGO_PROFILE_RELEASE_DEBUG = "line-tables-only";
+    CARGO_PROFILE_RELEASE_STRIP = "none";
     nativeBuildInputs = [ pkgs.pkg-config ];
     buildInputs = [ pkgs.zstd ];
     strictDeps = true;
@@ -62,6 +66,15 @@ let
       POLYLOGUE_REVISION = revision;
       cargoArtifacts = packageArtifacts;
       cargoExtraArgs = packageArgs;
+      cargoBuildCommand = "cargoWithProfile rustc";
+      cargoBuildExtraArgs = "--bin polylogue -- -C link-arg=-Wl,--build-id=sha1";
+      separateDebugInfo = true;
+      # The standard strip hook can run before the debug output is extracted.
+      # Strip the runtime only after the fixup hooks have populated that output.
+      dontStrip = true;
+      postFixup = ''
+        "$STRIP" --strip-all "$out/bin/polylogue"
+      '';
       doCheck = false;
       doInstallCargoArtifacts = false;
       meta.mainProgram = "polylogue";

@@ -153,6 +153,9 @@ session start records `git identity: git could not be started` in place of the
 identity. The deployment modules' commands supply a fallback
 ([below](#deployment-modules)).
 
+The runtime is stripped and keeps unwinding. A separate `debug` output keeps
+the symbol table and line tables from the same build.
+
 The flake checks are the package (`polylogue`), extension packaging
 (`extension`), Rust formatting (`fmt`), Nix formatting (`nix-fmt`),
 deployment-file rendering (`settings`), module evaluation (`modules`) and two
@@ -371,6 +374,8 @@ then publish it with `gh workflow run package -f rev=<full-commit-sha>`. The man
 check records and asserts its checked commit and runs the full check. The package
 log records the fetched flake source path, revision and NAR hash before building,
 and the published runtime closure's size after.
+
+For profiling, use the exact package revision and fetch its debug output with `nix build --max-jobs 0 --no-link --print-out-paths "github:Sinity/polylogue/REV#default^debug"`. The package workflow publishes both outputs to the signed cache. Match the runtime's GNU build ID from `readelf -n` to the file under the debug output's `lib/debug/.build-id`. Point GDB's `debug-file-directory` at that output's `lib/debug`. A live service's `/proc/PID/exe` identifies its actual executable. Older packages without a build ID need a package built with the separate output.
 
 ## Deployment modules
 
