@@ -33,10 +33,7 @@ fn bundle_keeps_authorship_apart_from_import_observation() {
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.pass.errors.is_empty(), "{report:?}");
     assert_eq!(report.packages[0].sessions, 1);
-    assert_eq!(
-        (report.user_state.applied, report.user_state.pending),
-        (1, 0)
-    );
+    assert_eq!(report.user_state.applied, 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM a.annotation WHERE id='setting-request' AND kind='setting' AND key='browser.actions' AND json_extract(value,'$.value.value')=1 AND author='operator' AND via='cli' AND machine='exported-machine' AND created_at=1767225600000"),1);
     assert_eq!(import_actors(&engine), ["script:polylogue-import"]);

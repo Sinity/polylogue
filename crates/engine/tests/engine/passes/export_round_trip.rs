@@ -207,7 +207,7 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
             query: format!("query:{}", "0".repeat(64)),
             query_text: "synthetic session and authored state".into(),
             ran_at: Timestamp::from_unix_ms(1_790_000_000_000).unwrap(),
-            read_position: reader.change_position().unwrap(),
+            read_position: reader.read_position().unwrap(),
             missing: Vec::new(),
             enabled_alternates: Vec::new(),
             author: Author::Operator,

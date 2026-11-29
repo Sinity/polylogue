@@ -25,7 +25,6 @@ fn routes(
     let members = stage(&scratch.path().join(entry), &archive, named)?;
     Ok(members
         .iter()
-        .filter(|member| !member.container)
         .map(|member| {
             let path = member
                 .path

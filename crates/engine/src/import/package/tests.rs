@@ -13,6 +13,24 @@ fn zip(path: &Path, files: &[(&str, &[u8])]) {
     zip.finish().unwrap();
 }
 
+/// The origin of the member whose path ends in `suffix`.
+fn origin_of(members: &[Member], suffix: &str) -> Option<&'static str> {
+    members
+        .iter()
+        .find(|member| member.path.to_string_lossy().ends_with(suffix))
+        .expect("a member with that path")
+        .origin
+        .map(|origin| origin.name)
+}
+
+/// A member's raw name in its container.
+fn path_bytes(member: &Member) -> Option<Vec<u8>> {
+    member
+        .in_container
+        .as_ref()
+        .map(|container| container.path_bytes.clone())
+}
+
 #[test]
 fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
     let scratch = tempfile::tempdir().unwrap();
@@ -114,9 +132,27 @@ fn nested_tar_and_compressed_tar_keep_originals_and_decoded_members() {
         ],
     );
     let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
-    assert_eq!(members.len(), 4);
-    assert_eq!(members[2].origin.unwrap().name, "chatgpt");
-    assert_eq!(members[2].parent, Some((1, 0)));
+    // Only files are members; the zip and the tar inside it are records.
+    assert_eq!(members.len(), 2);
+    let nested = members
+        .iter()
+        .find(|member| {
+            member
+                .in_container
+                .as_ref()
+                .is_some_and(|container| container.format == "tar.zst")
+        })
+        .unwrap();
+    assert_eq!(nested.origin.unwrap().name, "chatgpt");
+    let within = nested
+        .in_container
+        .as_ref()
+        .and_then(|container| container.within.as_deref())
+        .unwrap();
+    assert_eq!(
+        (within.format.as_str(), within.kind.as_str()),
+        ("zip", "container")
+    );
 }
 
 #[test]
@@ -125,11 +161,12 @@ fn a_container_inside_its_own_bytes_is_refused() {
     let source = scratch.path().join("export.zip");
     zip(&source, &[("conversations.json", CHAT.as_bytes())]);
     let archive = Archive::at(&scratch.path().join("encoded"));
+    let hash = polylogue_model::BlobHash::of(&std::fs::read(&source).unwrap());
     let pending = prepare_source(source, &archive).unwrap();
     // As if this container had been reached through a chain of containers
     // that starts with these same bytes.
     let mut seen = Expansion {
-        ancestors: vec![pending.member.bytes.hash()],
+        ancestors: vec![hash],
         ..Expansion::default()
     };
     let error = expand(pending, &archive, None, &mut seen, &mut Vec::new()).unwrap_err();
@@ -137,7 +174,7 @@ fn a_container_inside_its_own_bytes_is_refused() {
 }
 
 #[test]
-fn a_repeated_container_is_kept_once_and_expanded_once() {
+fn a_repeated_container_is_expanded_once() {
     let scratch = tempfile::tempdir().unwrap();
     let inner = scratch.path().join("inner.zip");
     zip(&inner, &[("conversations.json", CHAT.as_bytes())]);
@@ -145,9 +182,7 @@ fn a_repeated_container_is_kept_once_and_expanded_once() {
     let source = scratch.path().join("outer.zip");
     zip(&source, &[("a/inner.zip", &inner), ("b/inner.zip", &inner)]);
     let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
-    let containers = members.iter().filter(|member| member.container).count();
-    let decoded = members.iter().filter(|member| !member.container).count();
-    assert_eq!((containers, decoded), (3, 1));
+    assert_eq!(members.len(), 1);
     assert!(members.iter().all(|member| member.origin.is_some()));
 }
 
@@ -180,32 +215,29 @@ fn fragmented_container_signatures_keep_the_exact_staged_bytes() {
         ("two", b"PK", None),
         ("three", b"PK\x03", None),
         ("zip", b"PK\x03\x04tail", Some("zip")),
-        ("gzip.tar.gz", b"\x1f\x8btail", Some("tar+gzip")),
-        ("zstd.tar.zst", b"\x28\xb5\x2f\xfdtail", Some("tar+zstd")),
+        ("gzip.tar.gz", b"\x1f\x8btail", Some("tgz")),
+        ("zstd.tar.zst", b"\x28\xb5\x2f\xfdtail", Some("tar.zst")),
         ("plain.tar", b"plain", Some("tar")),
     ] {
-        let pending = PendingMember::prepare(name.into(), &archive, OneByte(bytes)).unwrap();
-        assert_eq!(pending.format.unwrap().map(Container::kind), kind);
-        assert_eq!(
-            pending.member.bytes.hash(),
-            polylogue_model::BlobHash::of(bytes)
-        );
+        let pending = PendingMember::prepare(name.into(), &archive, OneByte(bytes), None).unwrap();
+        let staged = pending.bytes.as_ref().unwrap();
+        assert_eq!(staged.hash(), polylogue_model::BlobHash::of(bytes));
         let mut decoded = Vec::new();
-        pending
-            .member
-            .bytes
-            .reader()
-            .unwrap()
-            .read_to_end(&mut decoded)
-            .unwrap();
+        staged.reader().unwrap().read_to_end(&mut decoded).unwrap();
         assert_eq!(decoded, bytes);
+        assert_eq!(pending.format.unwrap().map(Container::format), kind);
     }
 
     let mut source = OneByte(b"PK\x03\x04");
-    let pending =
-        PendingMember::prepare("truncated.zip".into(), &archive, source.by_ref().take(3)).unwrap();
+    let pending = PendingMember::prepare(
+        "truncated.zip".into(),
+        &archive,
+        source.by_ref().take(3),
+        None,
+    )
+    .unwrap();
     assert_eq!(source.0, b"\x04");
-    assert_eq!(pending.member.bytes.len(), 3);
+    assert_eq!(pending.bytes.as_ref().unwrap().len(), 3);
     assert_eq!(
         pending.format.err().unwrap().kind(),
         std::io::ErrorKind::InvalidData
@@ -261,9 +293,12 @@ fn takeout_routes_only_declared_products() {
         ],
     );
     let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
-    assert_eq!(members[0].origin.unwrap().name, "export-file");
-    assert_eq!(members[1].origin.unwrap().name, "export-file");
-    assert!(members[2].origin.is_none());
+    assert_eq!(members.len(), 2);
+    assert_eq!(
+        origin_of(&members, "NotebookLM/data.bin"),
+        Some("export-file")
+    );
+    assert_eq!(origin_of(&members, "Mail/message.json"), None);
 }
 
 #[test]
@@ -324,9 +359,18 @@ fn sibling_packages_route_only_their_declared_origin() {
         ],
     );
     let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
-    assert_eq!(members[1].origin.unwrap().name, "chatgpt");
-    assert_eq!(members[2].origin.unwrap().name, "export-file");
-    assert_eq!(members[3].origin.unwrap().name, "claude-ai");
+    assert_eq!(
+        origin_of(&members, "chatgpt/conversations.json"),
+        Some("chatgpt")
+    );
+    assert_eq!(
+        origin_of(&members, "chatgpt/foreign.json"),
+        Some("export-file")
+    );
+    assert_eq!(
+        origin_of(&members, "claude/conversations.json"),
+        Some("claude-ai")
+    );
 }
 
 #[test]
@@ -348,8 +392,8 @@ fn aider_requires_its_declared_pair_and_codex_cloud_keeps_its_namespace() {
     );
     zip(&source,&[(".aider.llm.history",b"TO LLM 2026-01-01T10:00:00\n-------\nUSER hello\nLLM RESPONSE 2026-01-01T10:00:01\nASSISTANT hi\n"),(".aider.chat.history.md",b"# aider chat started at 2026-01-01 10:00:00\n")]);
     let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
-    assert_eq!(members[1].origin.unwrap().name, "aider");
-    assert_eq!(members[2].origin.unwrap().name, "aider");
+    assert_eq!(origin_of(&members, ".aider.llm.history"), Some("aider"));
+    assert_eq!(origin_of(&members, ".aider.chat.history.md"), Some("aider"));
     let cloud = scratch.path().join("codex.json");
     std::fs::write(&cloud,br#"[{"id":"task_e_one","turns":[{"id":"task_e_one~usertrn_e_one","role":"user","input_items":[]}]}]"#).unwrap();
     assert_eq!(
@@ -387,15 +431,9 @@ fn non_utf8_container_names_keep_distinct_original_bytes() {
     tar.finish().unwrap();
     drop(tar);
     let members = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
-    assert_eq!(
-        members[2].member_path_bytes.as_deref(),
-        Some([b'a', 0xff].as_slice())
-    );
-    assert_eq!(
-        members[3].member_path_bytes.as_deref(),
-        Some([b'a', 0xfe].as_slice())
-    );
-    assert_ne!(members[2].path, members[3].path);
+    assert_eq!(path_bytes(&members[1]), Some(vec![b'a', 0xff]));
+    assert_eq!(path_bytes(&members[2]), Some(vec![b'a', 0xfe]));
+    assert_ne!(members[1].path, members[2].path);
 }
 
 #[test]
@@ -415,18 +453,15 @@ fn member_names_are_never_filesystem_paths() {
         ],
     );
     let members = stage(&source, &Archive::at(&scratch), None).unwrap();
-    assert_eq!(members.len(), 4);
+    let mut names: Vec<_> = members.iter().filter_map(path_bytes).collect();
+    names.sort();
     assert_eq!(
-        members[1].member_path_bytes.as_deref(),
-        Some(b"../conversations.json".as_slice())
-    );
-    assert_eq!(
-        members[2].member_path_bytes.as_deref(),
-        Some(b"../asset.bin".as_slice())
-    );
-    assert_eq!(
-        members[3].member_path_bytes.as_deref(),
-        Some(b"/absolute/conversations.json".as_slice())
+        names,
+        [
+            b"../asset.bin".to_vec(),
+            b"../conversations.json".to_vec(),
+            b"/absolute/conversations.json".to_vec()
+        ]
     );
     assert_eq!(std::fs::read(&marker).unwrap(), b"untouched");
     assert!(!root.path().join("conversations.json").exists());
@@ -444,14 +479,14 @@ fn member_names_are_never_filesystem_paths() {
     tar.finish().unwrap();
     drop(tar);
     let members = stage(&source, &Archive::at(&scratch), None).unwrap();
-    assert_eq!(members.len(), 3);
+    assert_eq!(members.len(), 2);
     assert_eq!(
-        members[1].member_path_bytes.as_deref(),
-        Some(b"../conversations.json".as_slice())
+        path_bytes(&members[0]),
+        Some(b"../conversations.json".to_vec())
     );
     assert_eq!(
-        members[2].member_path_bytes.as_deref(),
-        Some(b"/absolute/conversations.json".as_slice())
+        path_bytes(&members[1]),
+        Some(b"/absolute/conversations.json".to_vec())
     );
     assert_eq!(std::fs::read(&marker).unwrap(), b"untouched");
     assert!(!root.path().join("conversations.json").exists());
@@ -473,9 +508,12 @@ fn package_preflight_releases_refused_members() {
         ],
     );
     let members = stage(&source, &archive, None).unwrap();
-    assert_eq!(members.len(), 3);
+    assert_eq!(members.len(), 2);
     let mut restored = Vec::new();
-    members[2]
+    members
+        .iter()
+        .find(|member| member.path.ends_with("asset.bin"))
+        .unwrap()
         .bytes
         .reader()
         .unwrap()

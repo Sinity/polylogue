@@ -236,10 +236,10 @@ fn a_corrupt_blob_fails_its_read() {
         w.file(".claude/projects/-home-op-morrow/7f3a2c10-0002-4000-8000-000000000002.jsonl");
     let bytes = fs::read(&file).unwrap();
     assert_eq!(w.stored_bytes(&file).unwrap(), bytes);
-    let archive = rusqlite::Connection::open(Archive::at(&w.root).archive_db()).unwrap();
+    let archive = rusqlite::Connection::open(Archive::at(&w.root).paths().inputs_db()).unwrap();
     let descriptors: Vec<Vec<u8>> = archive
         .prepare(
-            "SELECT DISTINCT b.storage FROM extent e JOIN blob b ON b.hash=e.blob
+            "SELECT DISTINCT b.location FROM extent e JOIN blob b ON b.hash=e.blob
          JOIN observation o ON o.input=e.input WHERE CAST(o.path_bytes AS TEXT)=?1
          AND e.chain=(SELECT chain FROM revision WHERE input=e.input ORDER BY number DESC LIMIT 1)
          ORDER BY e.offset LIMIT 1",

@@ -37,7 +37,7 @@ fn file_rewrites_record_the_longest_shared_prefix() {
             reader.known_watched_input_at("test-machine", path.as_os_str().as_encoded_bytes())
         })
         .expect("the engine stored the watched file");
-    let conn = open_read(&engine.archive.archive_db()).unwrap();
+    let conn = open_read(&engine.archive.paths().inputs_db()).unwrap();
     // The typed agreement reader expects the archive table under its source view name.
     conn.execute_batch("CREATE TEMP VIEW source_chain AS SELECT * FROM main.chain")
         .unwrap();

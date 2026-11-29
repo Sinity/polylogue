@@ -288,10 +288,18 @@ fn send_export_batch(
     let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
     batch.blobs = pending.blobs;
     batch.parse = pending.steps;
-    for result in writer.store_group(vec![polylogue_store::staging::PreparedBatch {
-        batch,
-        files: pending.files,
-    }])? {
+    let answer = pool::hand_over(
+        writer,
+        vec![polylogue_store::staging::PreparedBatch {
+            batch,
+            files: pending.files,
+        }],
+    )?;
+    // The cursor of the next batch extends this one's: wait for its commit.
+    for result in answer
+        .recv()
+        .map_err(|_| polylogue_store::StoreError::WriterGone)?
+    {
         result?;
     }
     Ok(())

@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::Batch;
 
 #[test]
 fn initial_database_capture_takes_one_snapshot_per_origin_before_the_next() {
@@ -38,7 +39,7 @@ fn initial_database_capture_takes_one_snapshot_per_origin_before_the_next() {
         jiff::Timestamp::from_millisecond(next).unwrap()
     });
     let machine = config.machine.clone();
-    let (archive, _lock) = Archive::open_for_serving(&dir.path().join("archive")).unwrap();
+    let (archive, _lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
     fault::clear();
     fault::arm("database.after_row", "snapshot", Action::Record, 0, 3);
     let mut engine = Engine::new(config, archive.clone()).unwrap();

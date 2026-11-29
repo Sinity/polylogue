@@ -273,7 +273,15 @@ fn an_appended_ai_studio_suffix_reuses_the_stored_prefix_without_duplicate_bytes
         Some(FileFacts::of(&fs::metadata(&path).unwrap()))
     );
     assert_eq!(e.inputs[&path].chain, Some(old_chain));
-    assert_eq!(e.inputs[&path].parsed_upto, 0);
+    assert_eq!(
+        e.reads
+            .reader()
+            .unwrap()
+            .chain_state(&input, old_chain)
+            .unwrap()
+            .parsed_to(),
+        0
+    );
     use std::io::Write;
     fs::OpenOptions::new()
         .append(true)

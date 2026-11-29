@@ -805,6 +805,22 @@ fn acknowledge_groups(pending: Receiver<Pending>, done: Sender<Finished>) {
     }
 }
 
+/// The writer's answer to parts handed over: one outcome per part, in order.
+pub(crate) type Answer = Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>;
+
+/// Hands prepared parts to the index writer: the one place parsed parts
+/// leave the engine, for range jobs and export deliveries alike. Each call is
+/// one capture group today; the batched write path (layout/WRITE-PATH.md)
+/// makes the writer form its batches from what arrives here, so callers
+/// keep only their own ordering: a range group is answered asynchronously,
+/// an export waits for each delivery batch before the next.
+pub(crate) fn hand_over(
+    writer: &WriterSender,
+    parts: Vec<PreparedBatch>,
+) -> polylogue_store::Result<Answer> {
+    writer.enqueue_group(parts)
+}
+
 /// A job's bytes count against the pool until the writer has stored them.
 fn flush(
     group: &mut Group,
@@ -832,7 +848,7 @@ fn flush(
         }
     }
     let queued_at = Instant::now();
-    let results = writer.enqueue_group(batches);
+    let results = hand_over(writer, batches);
     group.bytes = 0;
     let waiting = waiting.into_iter().map(|(_, result, _)| result).collect();
     acknowledge

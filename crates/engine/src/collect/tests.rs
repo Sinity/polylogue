@@ -177,7 +177,8 @@ fn scans_exactly_the_claude_code_layout() {
     fs::write(p.join("notes.txt"), "x").unwrap();
     fs::write(p.join("s1/subagents/other.jsonl"), "{}\n").unwrap();
     fs::write(p.join("s1/other.jsonl"), "{}\n").unwrap();
-    let (found, unreadable) = scan(&config(home.path()));
+    let scan = scan_with_coverage(&config(home.path()));
+    let (found, unreadable) = (scan.found, scan.unreadable);
     let names: Vec<_> = found
         .iter()
         .map(|f| f.path.strip_prefix(&p).unwrap().to_owned())
@@ -242,7 +243,7 @@ fn a_tool_directory_variable_moves_the_root() {
     fs::write(own.join("projects/-proj/s1.jsonl"), "{}\n").unwrap();
     let mut c = config(home.path());
     c.tool_dirs.insert("CLAUDE_CONFIG_DIR".into(), own.clone());
-    let (found, _) = scan(&c);
+    let found = scan_with_coverage(&c).found;
     assert_eq!(found.len(), 1);
     assert!(found[0].path.starts_with(&own));
     let own_roots: Vec<_> = roots(&c)
