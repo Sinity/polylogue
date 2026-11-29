@@ -706,6 +706,9 @@ pub enum LoopMsg {
         parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
         reply: SyncSender<Result<ImportReport, ImportFailure>>,
     },
+    /// Chains were made pending outside the loop (`dev reparse`): the next
+    /// turn runs a catch-up sweep, after the running one if any.
+    Sweep,
     /// Ends the loop at its next turn: a pass in progress yields as it does
     /// for an import, then [`Engine::run`] returns. The archive's stop
     /// request sends it to wake a loop waiting between passes; that request

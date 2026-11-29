@@ -2947,6 +2947,10 @@ impl Engine {
         pending: bool,
         summary: &mut RunSummary,
     ) {
+        if let LoopMsg::Sweep = message {
+            self.catch_up.sweep_again();
+            return;
+        }
         let LoopMsg::Import {
             paths,
             format,

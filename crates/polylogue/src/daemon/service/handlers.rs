@@ -1008,7 +1008,8 @@ impl Operation for Reparse {
         let commits = super::wait::Commits::every(d);
         let total = d.writes.again(Again::Origin(origin.clone()))?;
         if let Ok(loop_tx) = d.loop_tx.lock() {
-            let _ = loop_tx.send(polylogue_engine::LoopMsg::Changed);
+            // The loop's catch-up sweep parses the pending chains.
+            let _ = loop_tx.send(polylogue_engine::LoopMsg::Sweep);
         }
         again_stage(
             format!("parsing {origin} again"),
