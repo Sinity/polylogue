@@ -6,6 +6,7 @@
 //! things are computed afterwards from the parses present
 //! ([`super::shown`]).
 use super::*;
+use crate::keys_by_hash::KeysByHash;
 use polylogue_model::{FinishState, IdKind, Route};
 use rusqlite::types::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -642,9 +643,10 @@ fn write_texts(
         "DELETE FROM parse_text WHERE input_pk=?1 AND chain=?2 AND document=?3 AND item=?4",
     )?
     .execute(key)?;
+    let mut keys = chain.changes.keys(tx)?;
     for (idx, hash) in texts.iter().enumerate() {
         let Some(hash) = hash else { continue };
-        let id = crate::text_rows::resolve(tx, hash, packed.get(hash))?;
+        let id = crate::text_rows::resolve(tx, &mut keys, hash, packed.get(hash))?;
         tx.prepare_cached(
             "INSERT INTO parse_text(input_pk,chain,document,item,position,text_id) VALUES (?1,?2,?3,?4,?5,?6)",
         )?
@@ -828,10 +830,12 @@ fn write_new_messages(
         let (row, prepared) = (&step.output.messages[i], &step.prepared.messages[i]);
         let id = row.message.id.to_string();
         let session = row.message.session.to_string();
-        let content = groups.place(tx, prepared.content)?;
+        let mut keys = chain.changes.keys(tx)?;
+        let content = groups.place(tx, &mut keys, prepared.content)?;
         for (n, hash) in prepared.texts.iter().enumerate() {
             let Some(hash) = hash else { continue };
-            let text = crate::text_rows::resolve(tx, hash, step.prepared.texts.get(hash))?;
+            let text =
+                crate::text_rows::resolve(tx, &mut keys, hash, step.prepared.texts.get(hash))?;
             texts.push(vec![
                 Value::Integer(chain.input_pk),
                 Value::Integer(chain.chain),
@@ -841,6 +845,7 @@ fn write_new_messages(
                 Value::Integer(text),
             ]);
         }
+        drop(keys);
         let route = row.route(chain.route);
         let message = &row.message;
         let offset = position(row.offset)?;
@@ -993,8 +998,11 @@ fn write_messages(
                 let prepared =
                     PreparedMessage::projected(&mut message, &selection, stored, &mut packer)?;
                 let groups = packer.finish()?;
-                let content =
-                    crate::content::StoredGroupRows::new(&groups).place(tx, prepared.content)?;
+                let content = crate::content::StoredGroupRows::new(&groups).place(
+                    tx,
+                    &mut *chain.changes.keys(tx)?,
+                    prepared.content,
+                )?;
                 let mut packed = step.prepared.texts.clone();
                 packed.add(
                     message
@@ -1008,7 +1016,7 @@ fn write_messages(
             None => (
                 prepared,
                 &step.prepared.texts,
-                groups.place(tx, prepared.content)?,
+                groups.place(tx, &mut *chain.changes.keys(tx)?, prepared.content)?,
             ),
         };
         write_texts(tx, chain, false, &id, &prepared.texts, packed, touched)?;
@@ -1283,7 +1291,7 @@ fn write_events(
             .or(step
                 .repeats_whole_conversations
                 .then_some(step.start as i64));
-        let content = groups.place(tx, prepared.content)?;
+        let content = groups.place(tx, &mut *chain.changes.keys(tx)?, prepared.content)?;
         let fields = crate::content::ContentRange {
             length: prepared.fields_length as i64,
             ..content
@@ -1562,16 +1570,24 @@ fn restore_texts(
 }
 
 /// Removes the released content groups nothing names any more.
-pub(crate) fn remove_released_groups(tx: &Connection, released: &BTreeSet<i64>) -> Result<()> {
+pub(crate) fn remove_released_groups(
+    tx: &Connection,
+    keys: &mut KeysByHash,
+    released: &BTreeSet<i64>,
+) -> Result<()> {
     for &group in released {
-        crate::content::release(tx, group)?;
+        crate::content::release(tx, keys, group)?;
     }
     Ok(())
 }
 
 /// Removes the released texts no parse holds any more, with their search
 /// entries.
-pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -> Result<()> {
+pub(crate) fn remove_released_texts(
+    tx: &Connection,
+    keys: &mut KeysByHash,
+    released: &BTreeSet<i64>,
+) -> Result<()> {
     for &id in released {
         let unheld: bool = tx
             .prepare_cached(
@@ -1580,7 +1596,7 @@ pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -
             )?
             .query_row([id], |r| r.get(0))?;
         if unheld {
-            crate::text_rows::remove(tx, id)?;
+            crate::text_rows::remove(tx, keys, id)?;
         }
     }
     Ok(())

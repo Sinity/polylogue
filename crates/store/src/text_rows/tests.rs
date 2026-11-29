@@ -1,6 +1,7 @@
 use super::*;
 use crate::archive::{cache, open_write};
 use crate::fixture::Fixture;
+use crate::keys_by_hash::KeysByHash;
 
 fn count(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |row| row.get(0)).unwrap()
@@ -164,7 +165,7 @@ fn removal_and_rollback_do_not_leave_search_work() {
     assert_eq!(index_pending(&conn).unwrap(), 0);
     let tx = conn.transaction().unwrap();
     let id = text(&tx, "removed", 1, true);
-    remove(&tx, id).unwrap();
+    remove(&tx, &mut KeysByHash::load(&tx).unwrap(), id).unwrap();
     tx.commit().unwrap();
     // Its queue row settles to no entry.
     assert_eq!(index_pending(&conn).unwrap(), 1);
@@ -262,12 +263,24 @@ fn a_text_is_one_row_and_a_removed_texts_key_is_never_given_again() {
     assert_eq!(intern(&conn, "shared synthetic text").unwrap(), first);
     let prepared = PreparedTexts::pack(["shared synthetic text"]).unwrap();
     let hash = *blake3::hash(b"shared synthetic text").as_bytes();
-    assert_eq!(resolve(&conn, &hash, None).unwrap(), first);
-    assert_eq!(resolve(&conn, &hash, prepared.get(&hash)).unwrap(), first);
+    assert_eq!(
+        resolve(&conn, &mut KeysByHash::load(&conn).unwrap(), &hash, None).unwrap(),
+        first
+    );
+    assert_eq!(
+        resolve(
+            &conn,
+            &mut KeysByHash::load(&conn).unwrap(),
+            &hash,
+            prepared.get(&hash)
+        )
+        .unwrap(),
+        first
+    );
     let unknown = *blake3::hash(b"never stored").as_bytes();
-    assert!(resolve(&conn, &unknown, None).is_err());
+    assert!(resolve(&conn, &mut KeysByHash::load(&conn).unwrap(), &unknown, None).is_err());
     // The newest key leaves; the next text gets a new one.
-    remove(&conn, first).unwrap();
+    remove(&conn, &mut KeysByHash::load(&conn).unwrap(), first).unwrap();
     let second = intern(&conn, "another synthetic text").unwrap();
     assert!(second > first, "{second} reused {first}");
 }
@@ -457,7 +470,7 @@ fn computed_entries_apply_only_to_the_queue_and_text_they_were_read_from() {
     let orca = text(&conn, "orca", 1, true);
     let stale =
         pending_entries(&conn, SEARCH_BYTES, FIRST_SEARCH_KEY, LAST_SEARCH_KEY, None).unwrap();
-    remove(&conn, orca).unwrap();
+    remove(&conn, &mut KeysByHash::load(&conn).unwrap(), orca).unwrap();
     insert_alone(
         &conn,
         Some(orca),

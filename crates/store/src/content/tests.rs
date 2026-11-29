@@ -1,4 +1,5 @@
 use super::*;
+use crate::keys_by_hash::KeysByHash;
 
 fn index() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
@@ -67,11 +68,16 @@ fn parts_read_back_as_written_and_damaged_parts_refuse() {
 #[test]
 fn a_stored_group_is_one_row_per_body_and_leaves_once_nothing_names_it() {
     let conn = index();
+    let mut keys = KeysByHash::default();
     let mut packer = Packer::default();
     let placed = packer.add(b"{\"fields\":true}").unwrap();
     let groups = packer.finish().unwrap();
-    let first = StoredGroupRows::new(&groups).place(&conn, placed).unwrap();
-    let again = StoredGroupRows::new(&groups).place(&conn, placed).unwrap();
+    let first = StoredGroupRows::new(&groups)
+        .place(&conn, &mut keys, placed)
+        .unwrap();
+    let again = StoredGroupRows::new(&groups)
+        .place(&conn, &mut keys, placed)
+        .unwrap();
     assert_eq!(first, again);
     let count = |conn: &Connection| -> i64 {
         conn.query_row("SELECT count(*) FROM content_group", [], |r| r.get(0))
@@ -86,15 +92,17 @@ fn a_stored_group_is_one_row_per_body_and_leaves_once_nothing_names_it() {
         [first.group],
     )
     .unwrap();
-    release(&conn, first.group).unwrap();
+    release(&conn, &mut keys, first.group).unwrap();
     assert_eq!(count(&conn), 1);
     conn.execute("DELETE FROM text", []).unwrap();
-    release(&conn, first.group).unwrap();
+    release(&conn, &mut keys, first.group).unwrap();
     assert_eq!(count(&conn), 0);
     // The key of a removed group is never given to another.
     let mut packer = Packer::default();
     let placed = packer.add(b"{\"other\":true}").unwrap();
     let groups = packer.finish().unwrap();
-    let second = StoredGroupRows::new(&groups).place(&conn, placed).unwrap();
+    let second = StoredGroupRows::new(&groups)
+        .place(&conn, &mut keys, placed)
+        .unwrap();
     assert!(second.group > first.group);
 }

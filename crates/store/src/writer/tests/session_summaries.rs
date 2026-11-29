@@ -141,7 +141,7 @@ fn a_moved_or_removed_compaction_is_counted_where_it_is() {
         assert_eq!((count(&c, "s"), count(&c, "to")), (1, 0));
         {
             let tx = c.transaction().unwrap();
-            let changes = crate::change_summary::ChangeSummary::start(&tx).unwrap();
+            let changes = crate::change_summary::ChangeSummary::start(&tx, None).unwrap();
             let event = tx
                 .query_row("SELECT pk FROM event", [], |r| r.get::<_, i64>(0))
                 .unwrap();

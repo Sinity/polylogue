@@ -342,6 +342,7 @@ impl Writer {
             )?,
             location: archive.clone(),
             checkpoint: checkpoint::Checkpointer::start(archive.paths.index_db())?,
+            keys: None,
         };
 
         // Sessions left marked by an earlier run are summarized without a
@@ -646,6 +647,9 @@ struct IndexWriterThread {
     location: Archive,
     /// Copies the index's logs into its files beside the writer.
     checkpoint: checkpoint::Checkpointer,
+    /// Text and content group keys by hash ([`crate::keys_by_hash`]), as
+    /// committed; none until a transaction loads them or after one failed.
+    keys: Option<crate::keys_by_hash::KeysByHash>,
 }
 
 impl IndexWriterThread {
@@ -962,12 +966,13 @@ impl IndexWriterThread {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before = tx.total_changes();
         let mut counter = None;
+        let mut keys = self.keys.take();
         if followed.inputs > kept.inputs {
             capture::take_in_inputs(&tx, kept.inputs, followed.inputs)?;
             let moved = capture::take_in_revisions(&tx, kept.inputs, followed.inputs)?;
             if !moved.is_empty() {
                 let number = bump_counter(&tx)?;
-                recompute::recompose_inputs(&tx, number, &moved)?;
+                recompute::recompose_inputs(&tx, &mut keys, number, &moved)?;
                 counter = Some(number);
             }
             crate::meta_set(&tx, INPUTS_COMMIT, followed.inputs.to_string())?;
@@ -988,6 +993,7 @@ impl IndexWriterThread {
             bump_counter(&tx)?;
         }
         tx.commit()?;
+        self.keys = keys;
         self.published.publish(followed);
         if counter.is_some() {
             // Recomposed sessions wait for their summaries.
@@ -1392,7 +1398,7 @@ impl IndexWriterThread {
         let mut meter = record::TransactionMeter::start(&tx);
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
-        let changes = crate::change_summary::ChangeSummary::start(&tx)?;
+        let changes = crate::change_summary::ChangeSummary::start(&tx, self.keys.take())?;
         let mut touched = parses::ChangedNames::default();
         write(&tx, archive, &changes, &mut touched)?;
         let stated = touched.messages.len() as u64;
@@ -1405,6 +1411,8 @@ impl IndexWriterThread {
             crate::fault::check("reparse.commit", input)?;
         }
         crate::timing::time(crate::timing::PassStage::Commit, || tx.commit())?;
+        // The keys return only with a committed transaction.
+        self.keys = changes.into_keys();
         meter.committed(&self.index, stated, messages);
         if let Some(scope) = scope {
             self.census

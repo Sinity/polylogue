@@ -7,6 +7,7 @@
 //! Groups are made off the writer (the parse workers compress them) and
 //! never change once stored, and a group's key is never given to another
 //! group, so a reference read once stays valid while the group exists.
+use crate::keys_by_hash::KeysByHash;
 use crate::row::Rows as _;
 use crate::{Result, StoreError};
 use rusqlite::Connection;
@@ -141,18 +142,28 @@ impl Packer {
 }
 
 /// The row of a group, stored once: a group already stored with the same
-/// bytes is shared.
-pub(crate) fn store(conn: &Connection, group: &Group) -> Result<i64> {
-    let stored: Option<i64> = conn.value(
-        "SELECT id FROM content_group WHERE hash=?1",
-        [group.hash.as_slice()],
-    )?;
-    if let Some(id) = stored {
+/// bytes is shared. The writer's keys answer for groups it knows; a group
+/// stored by another connection (test archives) is found by the unique
+/// index on its hash.
+pub(crate) fn store(conn: &Connection, keys: &mut KeysByHash, group: &Group) -> Result<i64> {
+    if let Some(id) = keys.group(&group.hash) {
         return Ok(id);
     }
-    conn.prepare_cached("INSERT INTO content_group(hash,body) VALUES (?1,?2)")?
-        .execute(rusqlite::params![group.hash.as_slice(), group.body])?;
-    Ok(conn.last_insert_rowid())
+    let inserted: Option<i64> = conn.value(
+        "INSERT INTO content_group(hash,body) VALUES (?1,?2) ON CONFLICT(hash) DO NOTHING RETURNING id",
+        rusqlite::params![group.hash.as_slice(), group.body],
+    )?;
+    let id = match inserted {
+        Some(id) => id,
+        None => conn
+            .value(
+                "SELECT id FROM content_group WHERE hash=?1",
+                [group.hash.as_slice()],
+            )?
+            .ok_or_else(|| StoreError::internal("a group's insert conflicted with no row"))?,
+    };
+    keys.group_added(group.hash, id);
+    Ok(id)
 }
 
 /// The rows of one list of prepared groups, each stored when a row first
@@ -174,13 +185,14 @@ impl<'g> StoredGroupRows<'g> {
     pub(crate) fn place(
         &mut self,
         conn: &Connection,
+        keys: &mut KeysByHash,
         placed: PieceLocation,
     ) -> Result<ContentRange> {
         let group = self.groups.get(placed.group)?;
         let row = match self.rows[placed.group] {
             Some(row) => row,
             None => {
-                let row = store(conn, group)?;
+                let row = store(conn, keys, group)?;
                 self.rows[placed.group] = Some(row);
                 row
             }
@@ -268,14 +280,18 @@ pub(crate) fn sql_for(expression: &str, row: &str) -> String {
 /// Removes a group once no text, message parse or event parse names it.
 /// The session rows name only pieces of the parses present, so a group no
 /// reading names is named by nothing.
-pub(crate) fn release(conn: &Connection, group: i64) -> Result<()> {
-    conn.prepare_cached(
+pub(crate) fn release(conn: &Connection, keys: &mut KeysByHash, group: i64) -> Result<()> {
+    let removed: Option<[u8; 32]> = conn.value(
         "DELETE FROM content_group WHERE id=?1
          AND NOT EXISTS(SELECT 1 FROM text WHERE group_id=?1)
          AND NOT EXISTS(SELECT 1 FROM message_parse WHERE content_group=?1)
-         AND NOT EXISTS(SELECT 1 FROM event_parse WHERE content_group=?1)",
-    )?
-    .execute([group])?;
+         AND NOT EXISTS(SELECT 1 FROM event_parse WHERE content_group=?1)
+         RETURNING hash",
+        [group],
+    )?;
+    if let Some(hash) = removed {
+        keys.group_removed(&hash);
+    }
     Ok(())
 }
 
@@ -289,7 +305,9 @@ pub(crate) fn store_piece(
 ) -> Result<ContentPiece> {
     let mut bytes = body.to_vec();
     bytes.extend_from_slice(data.unwrap_or_default());
-    let group = store(conn, &Group::compress(&bytes)?)?;
+    // Test archives write beside the writer; the unique index finds a
+    // group already stored.
+    let group = store(conn, &mut KeysByHash::default(), &Group::compress(&bytes)?)?;
     Ok(ContentPiece {
         group,
         start: 0,

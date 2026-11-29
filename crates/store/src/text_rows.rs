@@ -8,34 +8,41 @@
 //! connection, and the writer settles the queue rows they answer
 //! ([`settle_entries`]).
 
+use crate::keys_by_hash::KeysByHash;
 use crate::{Result, StoreError};
 mod groups;
 use crate::row::{Rows as _, row};
 pub(crate) use groups::{PreparedTexts, column, joined, read};
 use rusqlite::{Connection, TransactionBehavior, params};
 
-/// The row of a complete text hash: the stored one, or a new row holding
-/// the prepared body.
+/// The row of a complete text hash: the stored one, which the writer's
+/// keys name, or a new row holding the prepared body.
 pub(crate) fn resolve(
     conn: &Connection,
+    keys: &mut KeysByHash,
     hash: &[u8; 32],
     prepared: Option<groups::PreparedTextInGroup<'_>>,
 ) -> Result<i64> {
-    let stored: Option<i64> = conn.value("SELECT id FROM text WHERE hash=?1", [hash.as_slice()])?;
-    if let Some(id) = stored {
+    if let Some(id) = keys.text(hash) {
         return Ok(id);
     }
     let prepared =
         prepared.ok_or_else(|| StoreError::Invalid("a new text has no prepared bytes".into()))?;
-    groups::insert(conn, hash, prepared)
+    groups::insert(conn, keys, hash, prepared)
 }
 
-/// The text row for `body`, stored once per distinct content.
+/// The text row for `body`, stored once per distinct content. Test
+/// archives write beside the writer, so the keys are read afresh.
 #[cfg(any(test, feature = "fixture"))]
 pub(crate) fn intern(conn: &Connection, body: &str) -> Result<i64> {
     let hash = blake3::hash(body.as_bytes());
     let prepared = PreparedTexts::pack([body])?;
-    resolve(conn, hash.as_bytes(), prepared.get(hash.as_bytes()))
+    resolve(
+        conn,
+        &mut KeysByHash::load(conn)?,
+        hash.as_bytes(),
+        prepared.get(hash.as_bytes()),
+    )
 }
 
 /// Makes text `id` a member of the search index `bit` names and queues its
@@ -409,14 +416,14 @@ fn entry_length(size: &[u8]) -> Option<i64> {
 
 /// Removes a text row and queues the removal of its search entries; its
 /// group leaves once nothing names it.
-pub(crate) fn remove(i: &Connection, id: i64) -> Result<()> {
+pub(crate) fn remove(i: &Connection, keys: &mut KeysByHash, id: i64) -> Result<()> {
     i.execute(
         "INSERT OR IGNORE INTO search_pending(text_id, fts_table)
          SELECT ?1, bit FROM (SELECT 1 AS bit UNION ALL SELECT 2)
          WHERE (SELECT indexed FROM text WHERE id = ?1) & bit <> 0",
         [id],
     )?;
-    groups::delete(i, id)
+    groups::delete(i, keys, id)
 }
 
 /// The rows this module declares statements for, for the every-statement test.

@@ -60,7 +60,7 @@ fn write_test_rows(
     batch.parse = vec![step.clone()];
     batch.parse[0].prepare();
     normalize_attachments_with(tx, &mut batch)?;
-    let changes = crate::change_summary::ChangeSummary::start(tx)?;
+    let changes = crate::change_summary::ChangeSummary::start(tx, None)?;
     let mut touched = ChangedNames::default();
     rows::write_append(
         tx,

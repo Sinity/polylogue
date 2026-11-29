@@ -433,8 +433,9 @@ impl<'c> CompositionWork<'_, 'c> {
         for session in session_work {
             self.settle_session(&session)?;
         }
-        parses::remove_released_texts(self.tx(), &released_texts)?;
-        parses::remove_released_groups(self.tx(), &released_groups)?;
+        let mut keys = self.context.changes.keys(self.tx())?;
+        parses::remove_released_texts(self.tx(), &mut keys, &released_texts)?;
+        parses::remove_released_groups(self.tx(), &mut keys, &released_groups)?;
         Ok(())
     }
 
@@ -1023,7 +1024,10 @@ impl<'c> CompositionWork<'_, 'c> {
         for (idx, (block, piece)) in m.blocks.iter().zip(&value.pieces).enumerate() {
             let text_id = value.texts[idx]
                 .as_ref()
-                .map(|hash| crate::text_rows::resolve(self.tx(), hash, None))
+                .map(|hash| {
+                    let mut keys = self.context.changes.keys(self.tx())?;
+                    crate::text_rows::resolve(self.tx(), &mut keys, hash, None)
+                })
                 .transpose()?;
             let (kind, call_id, attachment) = match block {
                 Block::Text { .. } => ("text", None, None),

@@ -5,9 +5,10 @@
 //! texts compressed one by one lose; reading one text decodes its group.
 //! Groups are made on the parse workers, before the writer.
 use crate::content::{Group, Packer};
+use crate::keys_by_hash::KeysByHash;
 use crate::row::{Rows as _, row};
 use crate::{Result, StoreError};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use std::collections::HashMap;
 
 /// Texts a parse step brings, compressed into groups on the worker. The
@@ -124,25 +125,32 @@ row! {
 /// ([`crate::content::store`]).
 pub(crate) fn insert(
     conn: &Connection,
+    keys: &mut KeysByHash,
     hash: &[u8; 32],
     prepared: PreparedTextInGroup<'_>,
 ) -> Result<i64> {
     let row = NewText {
         hash: *hash,
         normalized_hash: prepared.text.normalized_hash,
-        group_id: crate::content::store(conn, prepared.group)?,
+        group_id: crate::content::store(conn, keys, prepared.group)?,
         start: prepared.text.start as i64,
         length: prepared.text.length as i64,
     };
     conn.insert(&NewText::INSERT, &row)?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    keys.text_added(*hash, id);
+    Ok(id)
 }
 
 /// Removes a text row, and its group once nothing names it.
-pub(crate) fn delete(conn: &Connection, id: i64) -> Result<()> {
-    let group: Option<i64> = conn.value("DELETE FROM text WHERE id=?1 RETURNING group_id", [id])?;
-    if let Some(group) = group {
-        crate::content::release(conn, group)?;
+pub(crate) fn delete(conn: &Connection, keys: &mut KeysByHash, id: i64) -> Result<()> {
+    let removed: Option<([u8; 32], i64)> = conn
+        .prepare_cached("DELETE FROM text WHERE id=?1 RETURNING hash, group_id")?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    if let Some((hash, group)) = removed {
+        keys.text_removed(&hash);
+        crate::content::release(conn, keys, group)?;
     }
     Ok(())
 }

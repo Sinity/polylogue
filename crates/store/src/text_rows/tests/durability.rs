@@ -2,6 +2,7 @@
 //! queue, and applying it again gives the same entries.
 use super::*;
 use crate::fault::{self, Action};
+use crate::keys_by_hash::KeysByHash;
 
 #[test]
 fn a_crash_between_a_file_commit_and_the_queue_is_completed_by_a_flush() {
@@ -27,7 +28,7 @@ fn a_crash_between_a_file_commit_and_the_queue_is_completed_by_a_flush() {
     // One text joins, one leaves its index, and the files commit both
     // before the process dies.
     let beluga = text(&conn, "beluga tusk tusk", 1, true);
-    remove(&conn, orca).unwrap();
+    remove(&conn, &mut KeysByHash::load(&conn).unwrap(), orca).unwrap();
     fault::clear();
     fault::arm("search.before_queue", "", Action::Fail, 0, 1);
     assert!(index_pending(&conn).is_err());
@@ -54,7 +55,7 @@ fn a_crash_between_a_file_commit_and_the_queue_is_completed_by_a_flush() {
     }
     let removed = text(&once, "orca", 2, true);
     text(&once, "beluga tusk tusk", 1, true);
-    remove(&once, removed).unwrap();
+    remove(&once, &mut KeysByHash::load(&once).unwrap(), removed).unwrap();
     index_pending(&once).unwrap();
     assert_eq!(ranked(&conn), ranked(&once));
     assert_eq!(ranked(&conn).len(), 3);
