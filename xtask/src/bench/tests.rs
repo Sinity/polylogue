@@ -1269,3 +1269,45 @@ fn times_from_a_loaded_run_are_not_compared_and_what_ran_beside_is_measured() {
         &json!({"cpu_cores": 0.1, "disk_read_mb_per_s": 2.0, "disk_written_mb_per_s": 3.0})
     ));
 }
+
+#[test]
+fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
+    let poll = |seconds: f64, left: Option<[u64; 2]>, pending: u64, written: u64| {
+        let mut status = status(false, "incomplete", "complete", "complete", 0);
+        status["time_left"] = json!({"left_seconds": left, "kinds": [{"kind": "reading", "unit": "messages", "pending": pending, "estimated": true, "left_seconds": left}]});
+        status["since_start"] = json!({"messages_written": written});
+        observation(seconds, status, &[], &[])
+    };
+    let observations = [
+        poll(5.0, None, 0, 0),
+        poll(10.0, Some([80, 100]), 900, 100),
+        poll(50.0, Some([40, 60]), 500, 500),
+        poll(90.0, Some([15, 20]), 100, 900),
+        poll(100.0, None, 0, 1000),
+    ];
+    let check = cold::time_left_check(&observations, Some(100.0));
+    assert_eq!(check["at"]["10"]["actual_left"], 90.0);
+    assert_eq!(check["at"]["10"]["inside"], true);
+    assert_eq!(check["at"]["50"]["actual_over_midpoint"], 1.0);
+    assert_eq!(check["at"]["90"]["inside"], false);
+    assert_eq!(
+        check["at"]["50"]["messages"]["written_until_converged"],
+        500.0
+    );
+    assert_eq!(check["first_number_seconds"], 10.0);
+    assert_eq!(check["polls"], 5);
+    assert!(cold::time_left_check(&observations, None).is_null());
+    let mut renamed = status(true, "complete", "complete", "complete", 0);
+    renamed["store"]
+        .as_object_mut()
+        .unwrap()
+        .remove("summaries_due");
+    renamed["store"]["summaries_pending"] = json!(3);
+    assert!(
+        !cold::Judged {
+            status: &renamed,
+            walked: true
+        }
+        .summarized()
+    );
+}
