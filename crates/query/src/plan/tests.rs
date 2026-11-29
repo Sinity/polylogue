@@ -211,7 +211,7 @@ fn saved_outputs_expose_only_defined_columns() {
 #[test]
 fn kept_replay_keeps_its_typed_columns() {
     let mut bindings = Bindings::default();
-    bindings.saved_results.insert(
+    bindings.kept.insert(
         "kept-one".into(),
         crate::SavedResultSource {
             output_metadata: Default::default(),
@@ -244,10 +244,10 @@ fn kept_replay_keeps_its_typed_columns() {
     // The saved object stores the schema the rows were read with; a kept
     // result without a declaration reads with its physical column types, so
     // replay restores that schema as the declaration.
-    let mut expected = bindings.saved_results.clone();
-    let saved_result = expected.get_mut("kept-one").unwrap();
-    saved_result.output_metadata.rows = Some(saved_result.output_schema(ResultPart::Rows));
-    assert_eq!(restored.bindings().saved_results, expected);
+    let mut expected = bindings.kept.clone();
+    let kept = expected.get_mut("kept-one").unwrap();
+    kept.output_metadata.rows = Some(kept.output_schema(ResultPart::Rows));
+    assert_eq!(restored.bindings().kept, expected);
     assert_eq!(restored.query_id(), plan.query_id());
 }
 

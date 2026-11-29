@@ -853,7 +853,7 @@ struct FromStartCount {
     rows: u64,
 }
 
-/// Where one run over the due sessions stands: the newest (activity, session)
+/// Where one run over the pending sessions stands: the newest (activity, session)
 /// it has not reached yet, the waiting time before which a session waiting
 /// for its chain is taken anyway, and what it folded from the first row.
 struct Progress {
