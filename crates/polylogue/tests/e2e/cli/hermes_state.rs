@@ -1,7 +1,21 @@
 use super::claude_account_text::{messages, reading, records};
 use super::*;
 use polylogue_model::bundle::Record;
-use serde_json::json;
+use serde_json::{Value, json};
+
+fn serve_recorded_state(env: &crate::Fixture) -> (Daemon, Value) {
+    let daemon = serving(command(env), &["--no-sources"]);
+    let status = wait_caught_up(env);
+    (daemon, status)
+}
+
+// The fixture changes the provider database only between snapshots. A
+// watching daemon can start another SQLite capture during the CLI assertions.
+fn capture_state(env: &crate::Fixture) -> (Daemon, Value) {
+    let captured = cli(env, &["daemon", "--until-idle"]);
+    assert!(captured.status.success(), "{captured:?}");
+    serve_recorded_state(env)
+}
 
 #[test]
 fn hermes_query_read_export_keep_compression_parents() {
@@ -207,10 +221,10 @@ fn empty_active_path_differs_from_missing_flags() {
     let archive = dir.path().join("archive");
     let config = dir.path().join("config");
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let daemon = start_daemon(&env);
+    let (daemon, status) = capture_state(&env);
     // Seven messages are stored; the total counts those on a session's
     // active path or with an unknown one: 0 + 1 + 2.
-    wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(3));
+    assert_eq!(status["store"]["messages"], 3);
     let listed = cli(&env, &["--json", "sessions where origin:hermes"]);
     assert!(listed.status.success(), "{listed:?}");
     let listed = listing(json(&listed));
@@ -315,20 +329,23 @@ fn empty_active_path_differs_from_missing_flags() {
         db.execute("UPDATE messages SET active=?1 WHERE id=2", [flag])
             .unwrap();
         drop(db);
-        let daemon = start_daemon(&env);
-        caught_up_rows(
+        let (daemon, _) = capture_state(&env);
+        let out = cli(
             &env,
-            &format!("messages where session:{empty} {condition}"),
-            |rows| rows["count"] == expected,
+            &[
+                "--json",
+                &format!("messages where session:{empty} {condition}"),
+            ],
         );
+        assert_eq!(query_rows(&out)["count"], expected, "{condition}");
         assert_eq!(messages(&env, &empty).len(), 2);
         drop(daemon);
     }
     std::fs::remove_file(&state_db).unwrap();
     polylogue_testkit::delete_index(&archive);
-    let _rebuilt = start_daemon(&env);
+    let (_rebuilt, status) = serve_recorded_state(&env);
     // The last flag written left `empty` wholly inactive: 0 + 1 + 2 counted.
-    wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(3));
+    assert_eq!(status["store"]["messages"], 3);
     for (sid, expected, active) in states {
         let query = format!("messages where session:{sid} active:*");
         let out = cli(&env, &["--json", &query]);

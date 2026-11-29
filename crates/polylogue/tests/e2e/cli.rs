@@ -127,14 +127,14 @@ pub(super) fn start_daemon(env: &crate::Fixture) -> Daemon {
 /// Starts `command`, already holding the fixture's arguments, as the daemon,
 /// waits for it to serve and then for it to catch up ([`wait_caught_up`]).
 fn start_daemon_with(env: &crate::Fixture, command: Command) -> Daemon {
-    let daemon = serving(command);
+    let daemon = serving(command, &[]);
     wait_caught_up(env);
     daemon
 }
 
 /// Starts `command` as the daemon and waits for its readiness line.
-fn serving(mut command: Command) -> Daemon {
-    command.arg("daemon").stderr(Stdio::piped());
+fn serving(mut command: Command, args: &[&str]) -> Daemon {
+    command.arg("daemon").args(args).stderr(Stdio::piped());
     let mut daemon = Daemon(polylogue_testkit::spawn_daemon(&mut command).unwrap());
     use std::os::fd::AsRawFd;
     let mut stderr = daemon.0.stderr.take().unwrap();
