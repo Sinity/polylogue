@@ -45,14 +45,14 @@ impl Collectors {
         }
         if collector.background {
             let home = paths.home.to_path_buf();
-            let archive = paths.archive.to_path_buf();
+            let state = paths.state.to_path_buf();
             let spool = paths.spool.to_path_buf();
             let stop = Arc::clone(&self.stop);
             let task = polylogue_model::spawn_named(format!("collect-{name}"), move || {
                 (collector.sync)(
                     &CollectorPaths {
                         home: &home,
-                        archive: &archive,
+                        state: &state,
                         spool: &spool,
                     },
                     &stop,

@@ -33,9 +33,6 @@ fn stage_record(
             .map_err(|error| error.to_string())?;
     }
     if let Record::Authored(authored) = &record {
-        if authored.prepared.outcome.pending {
-            return Err("a bundle cannot contain an unconfirmed authored outcome".into());
-        }
         polylogue_store::authored_records::validate(&authored.prepared)
             .map_err(|error| error.to_string())?;
     }

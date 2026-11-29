@@ -357,7 +357,7 @@ fn known_locations_fully_recognized() {
     let c = config(home.path());
     let mut written = std::collections::BTreeSet::new();
     for tool in polylogue_sources::locations::TOOLS {
-        for pattern in tool.locations {
+        for pattern in tool.locations.iter().map(|location| location.pattern) {
             let relative = pattern.replace("**", "nested").replace('*', "one");
             let path = c.root(tool.root).join(relative);
             fs::create_dir_all(path.parent().unwrap()).unwrap();

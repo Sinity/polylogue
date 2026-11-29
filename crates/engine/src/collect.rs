@@ -170,7 +170,7 @@ pub fn scan_paths(
     }
     for tool in polylogue_sources::locations::TOOLS {
         for root in tool_roots(config, tool, &mut unreadable) {
-            for pattern in tool.locations {
+            for pattern in tool.locations.iter().map(|location| location.pattern) {
                 let mut matched = Vec::new();
                 let segs: Vec<_> = pattern.split('/').collect();
                 walk_paths(&root, &segs, paths, &mut matched, &mut unreadable);
@@ -420,8 +420,8 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
                         tool.and_then(|tool| {
                             tool.locations
                                 .iter()
-                                .find(|p| matches_location(relative, p))
-                                .map(|pattern| (context_origin(tool, &path), *pattern))
+                                .find(|l| matches_location(relative, l.pattern))
+                                .map(|l| (context_origin(tool, &path), l.pattern))
                         })
                     })
             } else {
@@ -515,9 +515,9 @@ fn git_metadata(relative: &Path, tool: Option<&polylogue_sources::locations::Too
     relative.components().any(|p| p.as_os_str() == ".git")
         // A location that names git data makes that data the tool's.
         && !tool.is_some_and(|tool| {
-            tool.locations
-                .iter()
-                .any(|pattern| pattern.contains(".git/") && matches_path(relative, pattern))
+            tool.locations.iter().any(|location| {
+                location.pattern.contains(".git/") && matches_path(relative, location.pattern)
+            })
         })
 }
 

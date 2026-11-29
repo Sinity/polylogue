@@ -143,7 +143,7 @@ pub(crate) enum RolloutStep {
 }
 
 /// The writer's answer to a stored group.
-type GroupReply = Receiver<Vec<polylogue_store::Result<polylogue_store::staging::StoredInput>>>;
+type GroupReply = Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>;
 
 struct RolloutReply {
     receiver: GroupReply,
@@ -187,7 +187,6 @@ pub(crate) struct CapturedRollout {
 }
 
 struct Captured {
-    previous: Option<polylogue_store::LatestChain>,
     original_added: u64,
     added: u64,
     /// Bytes of the file read to capture it.
@@ -502,7 +501,6 @@ impl RolloutCapture {
         let reply = writer.enqueue_group(group)?;
         Ok(Some((
             Captured {
-                previous,
                 original_added,
                 added,
                 read: facts.size,

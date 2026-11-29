@@ -75,8 +75,7 @@ impl Engine {
         }
         report.user_state.applied += report.pass.authored.applied;
         report.user_state.present += report.pass.authored.present;
-        report.user_state.pending += report.pass.authored.pending;
-        self.refresh_import_assets(&mut report.pass, None)?;
+        self.refresh_import_assets(&mut report.pass)?;
         report.position = self.writer.archive().committed_position();
         if stored_packages.iter().any(|package| !package.is_empty()) {
             self.read_import_receipt(&stored_packages, &mut report)?;
@@ -104,9 +103,9 @@ impl Engine {
 
         // Summary writes end the earlier read. All evidence for the receipt
         // comes from one subsequent snapshot of the installed index.
-        let archive_position = reader.change_position()?.archive;
+        let inputs_position = reader.read_position()?.inputs;
         let includes_import =
-            u64::try_from(archive_position).is_ok_and(|position| position >= report.position.0);
+            u64::try_from(inputs_position).is_ok_and(|position| position >= report.position.inputs);
         let summaries_pending = reader.import_inputs_with_pending_summaries(&inputs)?;
         let mut pending = Vec::new();
         let mut failed = Vec::new();
@@ -311,7 +310,12 @@ impl Engine {
         if group.is_empty() {
             return Ok((BTreeSet::new(), Vec::new()));
         }
-        let outcomes = self.writer.store_group(group)?;
+        let outcomes = self
+            .writer
+            .store_group(group)?
+            .into_iter()
+            .map(|outcome| outcome.map(|committed| committed.stored))
+            .collect();
         self.finish_import_group(metadata, outcomes, report)
     }
 
@@ -414,9 +418,7 @@ impl Engine {
                 restore_failed = Some(error);
                 text
             })?;
-            if outcome.pending {
-                pass.authored.pending += 1;
-            } else if outcome.repeat {
+            if outcome.repeat {
                 pass.authored.present += 1;
             } else {
                 pass.authored.applied += 1;
@@ -444,9 +446,7 @@ impl Engine {
                 restore_failed = Some(error);
                 text
             })?;
-            if outcome.pending {
-                report.user_state.pending += 1;
-            } else if outcome.repeat {
+            if outcome.repeat {
                 report.user_state.present += 1;
             } else {
                 report.user_state.applied += 1;

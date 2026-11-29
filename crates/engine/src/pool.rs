@@ -228,8 +228,6 @@ pub(crate) struct Shared {
 
 pub struct Pool {
     shared: Arc<Shared>,
-    /// Nanoseconds each worker has spent on a CPU, as of its last task.
-    cpu: Arc<Vec<std::sync::atomic::AtomicU64>>,
     workers: Vec<JoinHandle<()>>,
     acknowledgments: Option<JoinHandle<()>>,
     /// Wakes submitters waiting for room when the stop request is made.
@@ -278,14 +276,8 @@ impl Pool {
         })
         .expect("spawn acknowledgment reader");
         let chains = Arc::new(chains);
-        let cpu: Arc<Vec<std::sync::atomic::AtomicU64>> = Arc::new(
-            (0..workers)
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
-        );
         let workers = (0..workers)
             .map(|i| {
-                let cpu = Arc::clone(&cpu);
                 let shared = Arc::clone(&shared);
                 let writer = writer.clone();
                 let blobs = Arc::clone(&blobs);
@@ -294,16 +286,7 @@ impl Pool {
                 let chains = Arc::clone(&chains);
                 spawn_named(format!("polylogue-parse-{i}"), move || {
                     polylogue_store::cancellation::under(archive.stop(), || {
-                        work(
-                            i,
-                            &shared,
-                            &writer,
-                            &blobs,
-                            &archive,
-                            &acknowledge,
-                            &chains,
-                            &cpu[i],
-                        );
+                        work(i, &shared, &writer, &blobs, &archive, &acknowledge, &chains);
                     });
                 })
                 .expect("spawn a parse worker")
@@ -312,19 +295,10 @@ impl Pool {
         drop(acknowledge);
         Self {
             shared,
-            cpu,
             workers,
             acknowledgments: Some(acknowledgments),
             _stop_wake: stop_wake,
         }
-    }
-
-    /// Seconds each worker has spent on a CPU so far, as of its last task.
-    pub(crate) fn worker_cpu_seconds(&self) -> Vec<f64> {
-        self.cpu
-            .iter()
-            .map(|nanos| nanos.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9)
-            .collect()
     }
 
     /// Whether submitting a job of `bytes` would return without waiting for
@@ -465,10 +439,8 @@ fn work(
     archive: &polylogue_store::Archive,
     acknowledge: &Sender<Pending>,
     chains: &ChainSettings,
-    cpu: &std::sync::atomic::AtomicU64,
 ) {
     let _worker = polylogue_store::timing::worker();
-    let started = polylogue_store::timing::thread_cpu_nanos();
     let mut group = Group {
         waiting: Vec::new(),
         bytes: 0,
@@ -510,12 +482,6 @@ fn work(
                 woken = true;
             }
         };
-        if let (Some(started), Some(now)) = (started, polylogue_store::timing::thread_cpu_nanos()) {
-            cpu.store(
-                now.saturating_sub(started),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
         let Some(task) = task else {
             if !flush(&mut group, shared, writer, acknowledge) {
                 return;
@@ -712,7 +678,7 @@ enum Pending {
 struct PendingGroup {
     queued_at: Instant,
     results: polylogue_store::Result<
-        Receiver<Vec<polylogue_store::Result<polylogue_store::staging::StoredInput>>>,
+        Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>,
     >,
     waiting: Vec<Done>,
     queued: Vec<bool>,
@@ -795,9 +761,9 @@ fn acknowledge_groups(pending: Receiver<Pending>, done: Sender<Finished>) {
                                 }
                                 result.error = Some(error.into());
                             }
-                            Some(Ok(stored)) => {
-                                result.chain = Some(stored.chain);
-                                result.stored = stored.bytes_written;
+                            Some(Ok(committed)) => {
+                                result.chain = Some(committed.stored.chain);
+                                result.stored = committed.stored.bytes_written;
                             }
                             None => {
                                 result.error =

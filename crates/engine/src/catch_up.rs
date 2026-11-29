@@ -60,10 +60,16 @@ impl CatchUp {
     }
 }
 
+/// The inputs.db commit the index has taken in: a sweep's bound.
+fn inputs_commit(reader: &polylogue_store::Reader<'_>) -> Result<u64, EngineError> {
+    u64::try_from(reader.read_position()?.inputs)
+        .map_err(|_| EngineError::internal("the inputs commit is negative"))
+}
+
 impl Engine {
     /// Whether the catch-up sweep has work to look at.
     pub(crate) fn catch_up_due(&self) -> Result<bool, EngineError> {
-        let through = self.reads.reader()?.inputs_commit()?;
+        let through = inputs_commit(&self.reads.reader()?)?;
         Ok(self.catch_up.due(through, &crate::parser_versions()))
     }
 
@@ -73,7 +79,7 @@ impl Engine {
     /// after the last page it finished.
     pub(crate) fn catch_up(&mut self, pass: &mut Pass) -> Result<bool, EngineError> {
         let versions = crate::parser_versions();
-        let through = self.reads.reader()?.inputs_commit()?;
+        let through = inputs_commit(&self.reads.reader()?)?;
         if !self.catch_up.due(through, &versions) {
             return Ok(false);
         }
@@ -102,13 +108,14 @@ impl Engine {
             let failed = pass.errors[errors_before..]
                 .iter()
                 .any(|failure| failure.cause != polylogue_model::Cause::Content);
-            let sweep = self.catch_up.running.as_mut().expect("a sweep runs");
-            sweep.failed |= failed;
+            self.catch_up.running.as_mut().expect("a sweep runs").failed |= failed;
             if self.yielding() || self.archive.stop().is_cancelled() {
                 return Ok(false);
             }
             match page.next {
-                Some(next) => sweep.after = Some(next),
+                Some(next) => {
+                    self.catch_up.running.as_mut().expect("a sweep runs").after = Some(next);
+                }
                 None => {
                     let sweep = self.catch_up.running.take().expect("a sweep runs");
                     if sweep.failed {

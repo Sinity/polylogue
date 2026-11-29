@@ -424,7 +424,6 @@ impl Pass {
     pub fn add(&mut self, next: Pass) {
         self.authored.applied += next.authored.applied;
         self.authored.present += next.authored.present;
-        self.authored.pending += next.authored.pending;
         self.full_scans += next.full_scans;
         self.inputs_seen += next.inputs_seen;
         self.inputs_changed += next.inputs_changed;
@@ -676,8 +675,6 @@ pub enum Readable {
     Debug, Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
 pub struct UserStateReport {
-    /// Accepted and saved, awaiting the confirmed stream.
-    pub pending: u64,
     /// Written into this archive.
     pub applied: u64,
     /// Already here, from an earlier import or the archive's own history.

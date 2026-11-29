@@ -676,7 +676,7 @@ impl Engine {
         // after an index rebuild it is in place before any message that
         // names an asset is parsed. The import operation refreshes its new members.
         if !continuing {
-            self.refresh_import_assets(&mut pass, None)?;
+            self.refresh_import_assets(&mut pass)?;
         }
 
         let mut seen = HashSet::new();
@@ -1296,7 +1296,7 @@ impl Engine {
     }
 
     /// Reconcile notifications or a missed-event backstop between stored pages.
-    fn source_changes_waiting(&self) -> bool {
+    pub(crate) fn source_changes_waiting(&self) -> bool {
         self.watcher.as_ref().is_some_and(watch::Roots::has_changes)
             || self.source_reconciliation_due()
     }
@@ -1308,9 +1308,9 @@ impl Engine {
                 .is_some_and(|walk| walk.elapsed() >= SOURCE_RECONCILE_EVERY)
     }
 
-    fn reparse_chains(
+    pub(crate) fn reparse_chains(
         &mut self,
-        behind: Vec<polylogue_store::read::BehindChain>,
+        behind: Vec<polylogue_store::read::PendingChain>,
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
         let mut replacements = Vec::new();
@@ -1329,7 +1329,7 @@ impl Engine {
                 c.imported || !self.config.reads_sources || !watched.contains_key(&c.input);
             // Where the parse starts: on from the stored state, or from the
             // first byte replacing the parse whole.
-            let from = match c.due {
+            let from = match c.pending {
                 polylogue_model::chain::Due::Extend { from } => Some(from),
                 _ => None,
             };
@@ -1417,7 +1417,7 @@ impl Engine {
             }
             parse.push(plan);
         }
-        self.execute_pool(Vec::new(), replacements, &[], pass, false, &mut None)?;
+        self.execute_pool(Vec::new(), replacements, Vec::new(), &[], pass)?;
         if self.yielding() {
             return Ok(());
         }
@@ -1641,7 +1641,7 @@ impl Engine {
             self.finish_plan(plan, pass);
             return Ok(None);
         }
-        if let Err(error) = self.observe_local_references(&plan, pass, None) {
+        if let Err(error) = self.observe_local_references(&plan, pass) {
             self.chain_failed(&mut plan, "local references", error, pass);
             self.finish_plan(plan, pass);
             return Ok(None);
@@ -2818,7 +2818,7 @@ impl Engine {
         let _ = reply.send(report);
     }
 
-    fn stopped(&mut self, mut summary: RunSummary) -> RunSummary {
+    fn stopped(&mut self, summary: RunSummary) -> RunSummary {
         self.captures = Databases::default();
         self.wake = None;
         self.requests = None;

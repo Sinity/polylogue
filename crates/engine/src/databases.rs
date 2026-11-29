@@ -241,7 +241,7 @@ impl Drop for Databases {
     }
 }
 
-type Acknowledgment = Receiver<Vec<polylogue_store::Result<polylogue_store::staging::StoredInput>>>;
+type Acknowledgment = Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>;
 struct InputWriter<'a> {
     archive: &'a Archive,
     writer: &'a polylogue_store::WriterSender,
