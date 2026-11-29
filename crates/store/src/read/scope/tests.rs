@@ -1,10 +1,9 @@
-use crate::{ReadPool, StoreError, fixture::Fixture, read::limit::ReadLimit};
+use crate::{ReadPool, StoreError, read::limit::ReadLimit};
 use std::time::{Duration, Instant};
 
 #[test]
 fn reset_invalidates_pinned_reads_and_prepared_delivery_before_cache_changes() {
-    let root = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(root.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 2, 8 << 20).unwrap();
     let reader = pool.reader().unwrap();
     assert!(reader.query("SELECT 1", &[]).is_ok());
@@ -23,8 +22,7 @@ fn reset_invalidates_pinned_reads_and_prepared_delivery_before_cache_changes() {
 
 #[test]
 fn scope_reset_interrupts_a_statement_without_a_deadline() {
-    let root = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(root.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     let limit = ReadLimit::without_deadline(Default::default());
     std::thread::scope(|threads| {
@@ -57,8 +55,7 @@ fn scope_reset_interrupts_a_statement_without_a_deadline() {
 
 #[test]
 fn waiting_for_an_unlimited_reader_slot_stops_when_scope_changes() {
-    let root = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(root.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     let _held = pool.reader().unwrap();
     std::thread::scope(|threads| {

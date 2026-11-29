@@ -1,10 +1,8 @@
 use super::*;
-use crate::fixture::Fixture;
 
 #[test]
 fn row_visit_preserves_query_values_and_stops_at_callback_failure() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let sql = "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000) SELECT x, NULL AS absent, x'007fff' AS bytes, 'é' AS word FROM n";
@@ -45,8 +43,7 @@ fn row_visit_preserves_query_values_and_stops_at_callback_failure() {
 
 #[test]
 fn counts_read_aggregate_columns_by_position() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(
@@ -63,8 +60,7 @@ fn counts_read_aggregate_columns_by_position() {
 
 #[test]
 fn caller_sql_may_only_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(
