@@ -93,7 +93,7 @@ const IN_POOL_PER_WORKER: usize = 64;
 /// Live work gets the first turn. Give eligible older work one turn per burst.
 pub(super) const LIVE_BURST: usize = 8;
 /// Reconcile sources at a lower rate in case the watcher silently missed an event.
-const SOURCE_RECONCILE_EVERY: Duration = Duration::from_secs(5 * 60);
+pub(crate) const SOURCE_RECONCILE_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// The export parser that reads `plan`'s input item by item, when its
 /// origin opens the path as an export. Every plan is routed by it before
@@ -2841,7 +2841,7 @@ impl Engine {
             let mut early = None;
             if !pending && summarizing {
                 let wake = self.wake.clone().expect("the running loop's inbox");
-                let _commits = self.writer.completion_commits_with_wake(
+                let commits = self.writer.completion_commits_with_wake(
                     polylogue_store::completion::Committed::CONTENT,
                     move || {
                         let _ = wake.try_send(LoopMsg::Changed);
@@ -2853,6 +2853,10 @@ impl Engine {
                         // A commit, or the watcher: a watched change ends
                         // the wait and the next turn takes it.
                         Ok(LoopMsg::Changed) => {
+                            // Taking the subscription's cue re-arms it: a
+                            // subscriber whose cue is still pending is not
+                            // woken again.
+                            let _ = commits.try_recv();
                             if self.watcher.as_ref().is_some_and(watch::Roots::has_changes) {
                                 early = Some(Err(RecvTimeoutError::Timeout));
                                 break;
