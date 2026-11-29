@@ -25,7 +25,9 @@ GitHub runs these jobs in parallel for pull requests, pushes to master and manua
 | `nix` | `cargo xtask nix` checks Nix formatting, settings rendering and module evaluation. |
 | `browser` | `npm --prefix extension run check` runs lint, manifest validation and the JavaScript suite, including generating and checking release archives. |
 
-On a pull request, the test and Nix jobs add `--base HEAD^1` to compare GitHub's merge commit with the base branch tip it was tested against. Rust tests cover changed packages and their dependents, with narrower selection where the changed files or test functions allow it. Workspace-wide inputs can select every test. Markdown outside packages selects tests only when a test declares it as an input. Nix checks run when changes touch `nix/`, `flake.nix` or `flake.lock`. Master pushes and exact-revision manual runs check everything.
+On a pull request, the test and Nix jobs add `--base HEAD^1` to compare GitHub's merge commit with the base branch tip it was tested against. Rust tests cover changed packages and their dependents, with narrower selection where the changed files or test functions allow it. Workspace-wide inputs can select every test. Markdown outside packages selects tests only when a test declares it as an input. Nix checks run when changes touch `nix/`, `flake.nix` or `flake.lock`. Exact-revision dispatches check everything, including the landing queue's combined tree.
+
+On a master push, `check` links to the successful staging attempt when its final pull request and Git tree match the push. Direct pushes, different trees and unavailable results run every check. Master still runs lint and publishes the shared build cache for subsequent runs.
 
 Read the test job summary for failed tests and tests taking at least 10 s. Logs include failure output, and artifacts `junit-K` record outcomes and durations when nextest writes a report. Use `gh run view RUN --log-failed` to open the failing logs and compare with the same test on master. For local results use `cargo xtask status` and `cargo xtask history runs`.
 
