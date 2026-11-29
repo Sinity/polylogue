@@ -611,6 +611,8 @@ fn respond<O: Operation>(
     if policy.changes_archive && daemon.blocked() {
         return daemon.write_refusal().answer();
     }
+    let started = (policy.pages && policy.bound == Bound::Whole && !policy.changes_archive)
+        .then(std::time::Instant::now);
     let limit = limit(request.deadline, &policy, row.latency, caller);
     let scope = if policy.changes_archive || !policy.pin_scope {
         None
@@ -694,6 +696,21 @@ fn respond<O: Operation>(
     };
     let degraded = matches!(answer.outcome, Outcome::Degraded { .. });
     answer.envelope.mark_lower_bounds(degraded);
+    if let Some(started) = started
+        && answer.value().is_some()
+        && let Some(message) = super::execution::slow_read(
+            started.elapsed(),
+            row.name,
+            &request.request_id,
+            degraded,
+            &limit,
+        )
+        && answer
+            .value()
+            .is_some_and(|value| O::failure(value).is_none())
+    {
+        polylogue_store::log!(info, "{message}");
+    }
     answer
 }
 
