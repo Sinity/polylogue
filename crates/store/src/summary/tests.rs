@@ -158,7 +158,8 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     let mut index = open();
     index
         .execute_batch(
-            "UPDATE summary_state SET version='7' WHERE name='title';
+            "UPDATE summary_resume SET state=CAST(json_set(CAST(state AS TEXT),'$.title',NULL) AS BLOB);
+             UPDATE summary_state SET version='7' WHERE name='title';
              UPDATE summary_state SET version='1' WHERE name='transcript_lines';
              UPDATE meta SET value=json_set(value,'$.title','7','$.transcript_lines','1')
                  WHERE key='summary_versions';
