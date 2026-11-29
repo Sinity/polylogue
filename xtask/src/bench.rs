@@ -622,7 +622,7 @@ fn available(path: &Path) -> Option<u64> {
         .ok()
 }
 
-/// The sample's manifest, with its home checked against it.
+/// The sample's manifest, with its copied inputs checked and warmed.
 fn drawn_sample(drawn: &Drawn) -> Result<Manifest, String> {
     let path = drawn.manifest();
     let manifest = Manifest::read(&path).map_err(|e| {
@@ -635,7 +635,9 @@ fn drawn_sample(drawn: &Drawn) -> Result<Manifest, String> {
     let home = drawn.home();
     for entry in &manifest.entries {
         let at = home.join(&entry.rel);
-        if fs::metadata(&at).map(|m| m.len()).ok() != Some(entry.size) {
+        if fs::metadata(&at).map(|m| m.len()).ok() != Some(entry.size)
+            || bench::hash_file(&at).as_deref().ok() != Some(entry.blake3.as_str())
+        {
             return Err(format!(
                 "{} does not match the manifest; draw the sample again",
                 at.display()
@@ -643,18 +645,6 @@ fn drawn_sample(drawn: &Drawn) -> Result<Manifest, String> {
         }
     }
     Ok(manifest)
-}
-
-/// Reads every sample file once, so each repetition starts with the same
-/// page cache rather than the first paying for cold reads.
-fn warm(home: &Path, manifest: &Manifest) -> Result<(), String> {
-    for entry in &manifest.entries {
-        let path = home.join(&entry.rel);
-        let mut file = fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        std::io::copy(&mut file, &mut std::io::sink())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(())
 }
 
 /// The checkout the runs are recorded against.
@@ -743,7 +733,6 @@ fn measure_builds(
             })
         })
         .collect::<Result<_, String>>()?;
-    warm(&home, &manifest)?;
     let limit = Limit::memory(&conditions.memory_max);
     let input_bytes = manifest.bytes();
     eprintln!(
