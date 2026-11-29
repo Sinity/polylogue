@@ -27,7 +27,7 @@ fn options() -> Options {
         seen_marks_of: Some(polylogue_model::Author::Operator.to_string()),
         saved: Default::default(),
         fields: vec![],
-        saved_results: Default::default(),
+        kept: Default::default(),
         provider_catalog: None,
     }
 }

@@ -37,7 +37,7 @@ runtime and its tests. The target card and tool descriptions are
 | [page text](page-text.md) | Markdown with references; links, citations, embeds and inclusions; cite by quote and the quote check; backlinks; when a source changes; grounding |
 | [page working copy](page-working-copy.md) | a page as one Markdown file: editing in your editor, grammar, check-in and conflicts, importing Markdown, writing pages out as a site |
 | [page templates](page-templates.md) | templates and parameters, built-in pages and templates, investigations, experiments |
-| [judging](judging.md) | `judge`: verdicts, comparisons, blind judging, rankings, agreement, sampled judging, forecasts, rubrics and rubric runs |
+| [judging](judging.md) | `judge`: verdicts, comparisons, blind judging, rankings, agreement, sampled judging, forecasts, rubrics and passes |
 | [measures](measures.md) | session summaries and measures, and the catalog of derived products |
 | [agents](agents.md) | the agent contract, trust rendering, the skill file, the three MCP tools |
 | [live sessions](live-sessions.md) | live state, the process watcher, peers, tasks, control channels |

@@ -322,9 +322,9 @@ impl QueryBinding {
                 (
                     Some(0),
                     binder
-                        .saved_results
+                        .kept
                         .get(id)
-                        .and_then(|saved_result| Unit::from_name(&saved_result.unit)),
+                        .and_then(|kept| Unit::from_name(&kept.unit)),
                 )
             }
             (None, _) => (None, None),

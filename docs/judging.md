@@ -1,6 +1,6 @@
 # Judging
 
-Judgments, comparisons, blind and sampled judging, rankings and agreement, forecasts, and rubrics and rubric runs. Judgments and comparisons are annotations ([annotations.md](annotations.md)), written through the one write path ([annotations.md](annotations.md#the-write-path)) by the `judge` verb; blind reading is the `compare` view ([reading.md](reading.md#compare-and-blind)); the computations behind rankings and agreement are measures ([measures.md](measures.md#rankings-and-agreement)).
+Judgments, comparisons, blind and sampled judging, rankings and agreement, forecasts, and rubrics and passes. Judgments and comparisons are annotations ([annotations.md](annotations.md)), written through the one write path ([annotations.md](annotations.md#the-write-path)) by the `judge` verb; blind reading is the `compare` view ([reading.md](reading.md#compare-and-blind)); the computations behind rankings and agreement are measures ([measures.md](measures.md#rankings-and-agreement)).
 
 Judgment is optional and never a gate: most agent annotations will never be seen by a person, and nothing waits for one.
 
@@ -37,12 +37,12 @@ A reproducible sample is a transform ([query.md](query.md#transforms)): `| sampl
 
 ```console
 $ polylogue 'sessions where repo:sinex | sample 20 seed 7' save
-rows    result:01JD8A2K (20 rows, 16 Nov 15:10)
+kept    result:01JD8A2K (20 rows, 16 Nov 15:10)
 $ polylogue result:01JD8A2K read --view compare --blind
 $ polylogue result:01JD8A2K judge 'C>A>B' --on correctness --seed 3
 ```
 
-The saved result records the query with its seed, so the sample can be drawn again and checked. A saved sample is also the population of a rubric run ([Rubrics and rubric runs](#rubrics-and-rubric-runs)).
+The saved result records the query with its seed, so the sample can be drawn again and checked. A kept sample is also the population of a pass ([Rubrics and passes](#rubrics-and-passes)).
 
 ## Rankings
 
@@ -50,20 +50,20 @@ Many comparisons on one dimension give an order: `polylogue 'annotations where k
 
 ## Agreement
 
-How far a rubric run agrees with a reference judge: `polylogue 'annotations where rubric_run:01JD9B3C | measure agreement'`. The reference is the operator's judgments unless another judge is named. The reply gives the agreement with its denominator and the counts of excluded, incompatible and conflicting items, so a high figure over few comparable items reads as what it is ([measures.md](measures.md#rankings-and-agreement)). Labelled samples stay private annotations in the archive; only the figures leave it.
+How far a pass agrees with a reference judge: `polylogue 'annotations where pass:01JD9B3C | measure agreement'`. The reference is the operator's judgments unless another judge is named. The reply gives the agreement with its denominator and the counts of excluded, incompatible and conflicting items, so a high figure over few comparable items reads as what it is ([measures.md](measures.md#rankings-and-agreement)). Labelled samples stay private annotations in the archive; only the figures leave it.
 
 ## Forecasts
 
 A `forecast` names an event, a probability, a horizon and what resolves it; the resolution is an annotation that `replies_to` it with the outcome. Calibration uses only forecasts written before their event resolved (by the resolving record's time) and is reported with its count.
 
-## Rubrics and rubric runs
+## Rubrics and passes
 
-Systematic agent annotation is a rubric run: annotation lines governed by a rubric, recording what was covered and where the annotator abstained:
+Systematic agent annotation is a pass of annotation lines governed by a rubric, recording what was covered and where the annotator abstained:
 
 1. A `rubric` declares instructions, a unit query, and fields with types, enums or ranges, plus whether abstaining, a confidence and a rationale are allowed.
-2. A rubric run first saves its population as `result:<id>` (`save` with no name), then imports one `rubric_run` line, the `origin` of everything that follows, and one `rubric_value` per row and field, each `derived_from` the rubric's exact revision.
+2. A pass first keeps its population as `result:<id>` (`save` with no name), then imports one `pass` line, the `origin` of everything that follows, and one `rubric_value` per row and field, each `derived_from` the rubric's exact revision.
 3. A value the rubric does not allow is refused and returned, not stored. An abstention is a `rubric_value` keyed `abstain` with its reason.
 4. **Rubric progress** is the population's rows minus the rows with a value or abstention, computed at read.
-5. Withdrawing a rubric run's whole set is one withdrawal.
-6. A marker cannot open a rubric run; `::rubric_value` names a rubric revision and a rubric run the same author opened.
+5. Withdrawing a pass's whole set is one withdrawal.
+6. A marker cannot open a pass; `::rubric_value` names a rubric revision and a pass the same author opened.
 7. **Built-in rubrics:** Python Polylogue's six annotation schemas (`delegation.discourse`, `seed.activity`, `seed.goal-event`, `seed.outcome-evidence`, `seed.knowledge-artifact`, `seed.reusability`) ship as rubric data, resolved by name like built-in saved queries; a rubric of one's own with the same name takes precedence.

@@ -47,7 +47,7 @@ pub fn options() -> Options {
         seen_marks_of: None,
         saved: Default::default(),
         fields: vec![],
-        saved_results: Default::default(),
+        kept: Default::default(),
         provider_catalog: None,
     }
 }

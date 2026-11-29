@@ -64,7 +64,7 @@ fn history(page: &ReadPage) -> polylogue_model::saved_queries::SavedQueryRecord 
     for item in history_items(page) {
         match item {
             SavedQueryItem::Revision(revision) => record.revisions.push(revision.clone()),
-            SavedQueryItem::SavedResult(kept) => record.saved_rows.push(kept.clone()),
+            SavedQueryItem::Kept(kept) => record.saved_rows.push(kept.clone()),
             SavedQueryItem::Watch { reference } => record.watch.clone_from(reference),
             SavedQueryItem::Dependent { reference, .. } => {
                 record.dependents.push(reference.clone())
@@ -167,7 +167,7 @@ fn saved_query_read_lists_dependents_with_executable_resave_lines() {
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("Saved query: focus"), "{text}");
         assert!(text.contains("Revision 1:"));
-        assert!(text.contains("Saved result:"));
+        assert!(text.contains("Kept:"));
         assert!(text.contains("Watch:"));
         assert!(text.contains("Dependent:"));
         assert!(text.contains("save summary"));

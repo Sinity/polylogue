@@ -367,7 +367,7 @@ fn result_output_schemas_require_the_kept_columns() {
     };
     archive.writer.archive().user(request).unwrap();
     let mut bindings = polylogue_query::Bindings::default();
-    bindings.saved_results.insert(
+    bindings.kept.insert(
         "kept".into(),
         polylogue_query::SavedResultSource {
             output_metadata: Default::default(),
@@ -382,7 +382,7 @@ fn result_output_schemas_require_the_kept_columns() {
         .unwrap()
         .query_object()
         .unwrap();
-    bindings.saved_results.get_mut("kept").unwrap().columns[0].name = "invented".into();
+    bindings.kept.get_mut("kept").unwrap().columns[0].name = "invented".into();
     let forged = polylogue_query::plan::prepare("result:kept", &bindings, |_| Ok(()))
         .unwrap()
         .query_object()
