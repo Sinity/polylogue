@@ -483,6 +483,7 @@ pub static COMMANDS: &[Command] = &[
         name: "dev recompute",
         examples: &["polylogue dev recompute summary --json"],
         help: "Recompute one index table group (session, summary, live, capture_facts, search) as a stage status shows, and reply with how it ended and how long it took",
+        reason: "Measure or redo the recompute of one index table group on demand",
         run: Run::Daemon(daemon::<H::Recompute>()),
         writes: true,
         ..CLI
@@ -491,6 +492,7 @@ pub static COMMANDS: &[Command] = &[
         name: "dev reparse",
         examples: &["polylogue dev reparse codex --json"],
         help: "Parse every stored input of one origin again, newest first, as a stage status shows, and reply when done with how long it took",
+        reason: "Measure or redo the parse of one origin's stored inputs on demand",
         run: Run::Daemon(daemon::<H::Reparse>()),
         writes: true,
         ..CLI
