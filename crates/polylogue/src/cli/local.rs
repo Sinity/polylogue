@@ -318,23 +318,41 @@ pub fn census(
             );
         }
     };
-    if arguments.roots.is_empty() && arguments.import.is_empty() {
+    let mut imports: Vec<polylogue_engine::ImportItem> =
+        arguments.import.into_iter().map(Into::into).collect();
+    for named in &arguments.import_as {
+        let Some((origin, path)) = named
+            .split_once('=')
+            .filter(|(o, p)| !o.is_empty() && !p.is_empty())
+        else {
+            return fail(
+                output,
+                json,
+                polylogue_model::Code::BadRequest,
+                &format!("--import-as takes ORIGIN=PATH, not {named:?}"),
+            );
+        };
+        imports.push(polylogue_engine::ImportItem {
+            path: path.into(),
+            origin: Some(origin.to_owned()),
+        });
+    }
+    if arguments.roots.is_empty() && imports.is_empty() {
         return fail(
             output,
             json,
             polylogue_model::Code::BadRequest,
-            "name at least one root or --import item",
+            "name at least one root, --import or --import-as item",
         );
     }
     let engine = &startup.engine;
-    let census =
-        match polylogue_engine::census(&arguments.roots, &arguments.import, engine, engine.workers)
-        {
-            Ok(census) => census,
-            Err(error) => {
-                return fail(output, json, polylogue_model::Code::Io, &error.to_string());
-            }
-        };
+    let census = match polylogue_engine::census(&arguments.roots, &imports, engine, engine.workers)
+    {
+        Ok(census) => census,
+        Err(error) => {
+            return fail(output, json, polylogue_model::Code::Io, &error.to_string());
+        }
+    };
     let text = serde_json::to_string_pretty(&census).expect("a census serializes");
     if writeln!(std::io::stdout().lock(), "{text}").is_err() {
         return ExitCode::FAILURE;

@@ -22,10 +22,10 @@ for name, path in expected.items():
         assert environment[name.encode()].decode() == path, (name, environment)
 argv = (process / "cmdline").read_bytes().split(b"\0")
 assert argv[argv.index(b"--archive") + 1].decode() == expected["archive"], argv
-# The first index is built in private files and installed when its build
-# ends, which can be after the unit reports ready.
+# The open installs an empty index at index/index.db (docs/archive.md); it
+# can appear after the unit reports ready.
 deadline = time.monotonic() + 30
-while not Path(expected["archive"], "index.db").is_file():
+while not Path(expected["archive"], "index", "index.db").is_file():
     assert time.monotonic() < deadline, sorted(os.listdir(expected["archive"]))
     time.sleep(0.1)
 config = Path(os.fsdecode(argv[argv.index(b"--config") + 1]))

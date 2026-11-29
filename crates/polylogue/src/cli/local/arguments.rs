@@ -47,6 +47,10 @@ pub struct Census {
     /// Files or folders read as `polylogue import` reads them
     #[serde(default)]
     pub import: Vec<std::path::PathBuf>,
+    /// Files or folders read as one origin, `ORIGIN=PATH`, as `polylogue
+    /// import --origin ORIGIN PATH` reads them
+    #[serde(default)]
+    pub import_as: Vec<String>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
