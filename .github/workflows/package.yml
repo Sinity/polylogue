@@ -1,11 +1,11 @@
 name: package
 
-# Builds the Nix package of each master commit and publishes its runtime
+# Builds the Nix package at the tip of master and publishes its runtime
 # closure and separate debug output to sinity.cachix.org. Sinnix fetches the
 # runtime when it moves its pin to that commit. The build is the flake at
 # the pushed revision, so it is the same derivation Sinnix evaluates (the
 # product keeps its own nixpkgs). Sinnix can pin a revision master does not
-# contain, such as a deployment branch's head: build it with
+# contain, or an intermediate commit superseded by another push: build it with
 # `gh workflow run package -f rev=<commit>`.
 on:
   push:
@@ -20,7 +20,10 @@ env:
   REV: ${{ inputs.rev || github.sha }}
 
 concurrency:
-  group: package-${{ inputs.rev || github.sha }}
+  # A landing batch pushes its squash commits seconds apart. Only the
+  # newest automatic build is needed; explicit release requests own their SHA.
+  group: package-${{ github.event_name }}-${{ inputs.rev || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   package:

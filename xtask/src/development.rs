@@ -1,12 +1,15 @@
 //! `cargo xtask run`: the checkout's daemon, standalone, in a sandbox on a
 //! scratch root, until the command is stopped.
-use devkit::process::{Process, development_lock, source_hash_excluding};
+mod watch;
+
+use devkit::process::{Process, development_lock};
 use polylogue_testkit::Sandbox;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
+use watch::SourceWatch;
 
 #[derive(Debug, clap::Args)]
 pub struct Development {
@@ -25,8 +28,8 @@ pub struct Development {
     watch: bool,
 }
 
-/// How often `--watch` hashes the sources.
-const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// How often to check the daemon when waiting for a source event or build.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub fn execute(options: Development) -> Result<(), String> {
     let checkout = std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
@@ -53,9 +56,23 @@ pub fn execute(options: Development) -> Result<(), String> {
         .create_directories()
         .and_then(|()| sandbox.write_deployment(&archive))
         .map_err(|e| format!("sandbox {}: {e}", sandbox.root().display()))?;
-    let binary = match options.binary {
+    // Register before building. An edit made during startup is still pending
+    // when the first daemon starts serving.
+    let watching = if options.watch {
+        let mut sources = SourceWatch::new(&checkout, sandbox.root())?;
+        let observed = sources.fingerprint()?;
+        Some((sources, observed))
+    } else {
+        None
+    };
+    let mut binary = match options.binary {
         Some(binary) => std::path::absolute(binary).map_err(|e| e.to_string())?,
-        None => build(&checkout)?,
+        None => {
+            let output = build_command(&checkout)
+                .output()
+                .map_err(|e| format!("cargo build: {e}"))?;
+            artifact(output.status, &output.stdout)?.path
+        }
     };
     let cli = sandbox.root().join("polylogue");
     write_cli(&cli, &sandbox, &binary)?;
@@ -67,40 +84,52 @@ pub fn execute(options: Development) -> Result<(), String> {
     );
     println!("cli: {}", cli.display());
     std::io::stdout().flush().map_err(|e| e.to_string())?;
-    if !options.watch {
+    let Some((mut sources, mut observed)) = watching else {
         return stopped(daemon.wait()?);
-    }
-    // Paths compare as the walk from the canonical checkout names them.
-    let excluded = [
-        std::fs::canonicalize(sandbox.root()).map_err(|e| e.to_string())?,
-        checkout.join("extension"),
-    ];
-    let mut observed = source_hash_excluding(&checkout, &excluded)?;
+    };
     loop {
         if let Some(status) = daemon.poll()? {
             return stopped(status);
         }
-        let current = source_hash_excluding(&checkout, &excluded)?;
-        if current != observed {
-            observed = current;
-            match build(&checkout) {
-                Ok(binary) => {
-                    daemon.stop()?;
-                    write_cli(&cli, &sandbox, &binary)?;
-                    daemon = start(&sandbox, &binary)?;
+        if !sources.changed(POLL_INTERVAL)? {
+            continue;
+        }
+        // Coalesce editor saves. Changes that arrive during the scan or build
+        // stay queued for the next comparison.
+        std::thread::sleep(POLL_INTERVAL);
+        sources.take_pending();
+        let current = match sources.fingerprint() {
+            Ok(current) => current,
+            Err(error) => {
+                eprintln!("could not read changed sources: {error}");
+                continue;
+            }
+        };
+        if current == observed {
+            continue;
+        }
+        observed = current;
+        match rebuild(&checkout, sandbox.root(), &mut daemon) {
+            Ok(Some(artifact)) if !artifact.fresh || artifact.path != binary => {
+                if let Some(status) = daemon.poll()? {
+                    return stopped(status);
                 }
-                Err(error) => {
-                    eprintln!("the rebuild failed; the daemon keeps its build: {error}");
-                }
+                daemon.stop()?;
+                binary = artifact.path;
+                write_cli(&cli, &sandbox, &binary)?;
+                daemon = start(&sandbox, &binary)?;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("the rebuild failed; the daemon keeps its build: {error}");
             }
         }
-        std::thread::sleep(WATCH_INTERVAL);
     }
 }
 
-/// Builds the checkout's `polylogue` and returns the executable Cargo wrote.
-fn build(checkout: &Path) -> Result<PathBuf, String> {
-    let output = devkit::cargo_command()
+fn build_command(checkout: &Path) -> Command {
+    let mut command = devkit::cargo_command();
+    command
         .current_dir(checkout)
         .args([
             "build",
@@ -112,20 +141,58 @@ fn build(checkout: &Path) -> Result<PathBuf, String> {
             "--message-format",
             "json-render-diagnostics",
         ])
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| format!("cargo build: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("cargo build: {}", output.status));
+        .stderr(Stdio::inherit());
+    command
+}
+
+/// Cargo's output goes to an unlinked file so it cannot block on the runner
+/// reading it. Dropping the owned build also stops its group if the daemon ends.
+fn rebuild(
+    checkout: &Path,
+    scratch: &Path,
+    daemon: &mut Process,
+) -> Result<Option<Artifact>, String> {
+    let mut log = tempfile::tempfile_in(scratch).map_err(|e| format!("cargo build output: {e}"))?;
+    let mut command = build_command(checkout);
+    command.stdout(log.try_clone().map_err(|e| e.to_string())?);
+    let mut build = Process::start(&mut command)?;
+    loop {
+        if daemon.poll()?.is_some() {
+            return Ok(None);
+        }
+        if let Some(status) = build.poll()? {
+            let mut output = Vec::new();
+            log.rewind()
+                .and_then(|()| log.read_to_end(&mut output))
+                .map_err(|e| format!("cargo build output: {e}"))?;
+            return artifact(status, &output).map(Some);
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+struct Artifact {
+    path: PathBuf,
+    fresh: bool,
+}
+
+/// The executable Cargo chose and whether it reused the previous build.
+fn artifact(status: ExitStatus, output: &[u8]) -> Result<Artifact, String> {
+    if !status.success() {
+        return Err(format!("cargo build: {status}"));
     }
     output
-        .stdout
         .split(|byte| *byte == b'\n')
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
         .filter(|message| {
             message["reason"] == "compiler-artifact" && message["target"]["name"] == "polylogue"
         })
-        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .find_map(|message| {
+            Some(Artifact {
+                path: PathBuf::from(message["executable"].as_str()?),
+                fresh: message["fresh"].as_bool()?,
+            })
+        })
         .ok_or_else(|| "cargo build named no polylogue executable".to_owned())
 }
 

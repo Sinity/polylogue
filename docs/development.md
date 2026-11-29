@@ -49,9 +49,29 @@ Use `--once` for one cycle or `--dry-run` to see its batch without pushing or me
 
 ## A daemon to probe
 
-`cargo xtask run` builds and starts a standalone daemon on a scratch root under `$TMPDIR` and removes the temporary root at shutdown. Give `--root DIR` to reuse a root and reopen its archive. Put session files in the printed home, open the printed web address, or use the printed CLI script with `status`. The testkit sandbox passes through `PATH`, sets home, XDG, source and temporary directories under the root, and chooses a free web port.
+For everyday development, enter `nix develop` in the checkout and start
+its daemon in a scratch home.
 
-Use `--watch` to rebuild on source changes and restart on success. A failed build leaves the previous daemon serving. Each checkout builds and serves one development daemon at a time from its own sources. Use `--binary PATH` instead of `--watch` to serve a prebuilt binary. Stopping the command stops the daemon, including on Ctrl-C or SIGTERM.
+```sh
+dev_root=$(mktemp -d "${TMPDIR:?}/polylogue-dev.XXXXXXXX")
+cargo xtask run --root "$dev_root" --watch
+```
+
+Put a representative source file in the printed home. Use the printed CLI
+path from a second terminal to read the conversation, or open the printed web
+address. Reuse `"$dev_root"` to keep the archive and inputs across restarts.
+Omit `--root` for a temporary archive removed on shutdown. The sandbox passes
+through `PATH`, sets home, XDG, source and temporary directories under the
+root, and chooses a free web port.
+
+Use a fresh root when testing first capture. For a replay comparison,
+start both binaries from separate copies of the same stopped archive and
+check which parser and conversation calculation versions the copies contain.
+A version change can schedule work across the entire archive even for a
+small append. For installation, service configuration and real-client
+acceptance, deploy the selected package and repeat the relevant client probe.
+
+Use `--watch` to subscribe to source changes before the first build and restart after a successful rebuild. The watcher skips the scratch root and build outputs. A failed build leaves the previous daemon serving. Each checkout builds and serves one development daemon at a time from its own sources. Use `--binary PATH` instead of `--watch` to serve a prebuilt binary. Stopping the command stops the daemon, including on Ctrl-C or SIGTERM.
 
 ## Measuring
 
@@ -73,7 +93,7 @@ Start shared changes in polylogue-sinex-common. Use `cargo xtask link-common PAT
 
 `nix build .#polylogue-extension` produces Chrome and Firefox archives and an unpacked Chrome extension. The overlay exports both packages. Standalone setups using the bare package need Git on `PATH` for repository identity and commit capture. For a local artifact use `npm --prefix extension run build -- --out DIR`, with `--version VERSION` after the separator to override the artifact version only. The builder strips development suffixes and validates the browser version. Output includes `build-manifest.json`. For a source release use `npm --prefix extension version VERSION --no-git-tag-version`, then update `extension/manifest.json` to the browser version and review it with the package and lock. Test the unpacked extension in a browser to qualify runtime behaviour.
 
-The `package` workflow publishes each master commit's runtime closure and the `polylogue-dependencies` compiler artifacts to `sinity.cachix.org` for deployment and subsequent builds. For a separate revision use `gh workflow run check -f rev=SHA` with its full commit hash, then `gh workflow run package -f rev=SHA`. The check verifies the requested commit. Deploy a revision after its package is published. The package log records the source path, revision, Nix archive hash and closure size.
+The `package` workflow publishes the tip of master's runtime closure and the `polylogue-dependencies` compiler artifacts to `sinity.cachix.org`. During a batch of merges, a newer master push supersedes an unfinished automatic package build. To publish a selected release, including an intermediate commit, use `gh workflow run package -f rev=SHA` with its full commit hash. Later master pushes leave this explicit build running. Use the existing successful check for the selected revision, or dispatch `gh workflow run check -f rev=SHA` when it still needs verification. Deploy after the package is published. The package log records the source path, revision, Nix archive hash and closure size.
 
 For profiling, use the exact package revision and fetch its debug output with `nix build --max-jobs 0 --no-link --print-out-paths "github:Sinity/polylogue/REV#default^debug"`. The package workflow publishes both outputs to the signed cache. Match the runtime's GNU build ID from `readelf -n` to the file under the debug output's `lib/debug/.build-id`. Point GDB's `debug-file-directory` at that output's `lib/debug`. A live service's `/proc/PID/exe` identifies its actual executable. Older packages without a build ID need a package built with the separate output.
 
