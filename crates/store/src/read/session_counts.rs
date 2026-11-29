@@ -8,13 +8,11 @@ use polylogue_model::LockExt as _;
 use rusqlite::Connection;
 use std::sync::LazyLock;
 
-pub(crate) const TRANSCRIPTS_REVISION: &str = "session_transcripts_revision";
 pub(crate) const LINKS_REVISION: &str = "session_ancestry_revision";
 
 pub(super) struct CachedCounts {
     scope: scope::ReadScopeToken,
     index_instance: String,
-    physical: Count,
     linked: Count,
 }
 
@@ -31,9 +29,9 @@ impl Count {
 }
 
 impl Reader<'_> {
-    pub(super) fn session_counts(&self) -> Result<(u64, u64)> {
+    pub(super) fn session_counts(&self, physical: u64) -> Result<(u64, u64)> {
         let conn = self.conn()?;
-        let (physical, linked) = self.unfiltered_session_counts()?;
+        let linked = self.linked_session_count()?;
         let logical = physical
             .checked_sub(linked)
             .ok_or_else(|| StoreError::internal("linked sessions exceed the session count"))?;
@@ -63,98 +61,62 @@ impl Reader<'_> {
         ))
     }
 
-    fn unfiltered_session_counts(&self) -> Result<(u64, u64)> {
+    fn linked_session_count(&self) -> Result<u64> {
         let conn = self.conn()?;
         if self.pool.reads_build() {
-            return base_counts(conn, None, None);
+            return count_linked(conn);
         }
-        let (transcripts_revision, links_revision): (i64, i64) = conn
-            .prepare_cached(
-                "SELECT coalesce((SELECT cast(value AS INTEGER) FROM main.meta WHERE key=?1),0),
-                        coalesce((SELECT cast(value AS INTEGER) FROM main.meta WHERE key=?2),0)",
-            )?
-            .query_row([TRANSCRIPTS_REVISION, LINKS_REVISION], |row| {
-                <(i64, i64)>::try_from(row)
-            })?;
+        let links_revision = conn.scalar(
+            "SELECT coalesce((SELECT cast(value AS INTEGER) FROM main.meta WHERE key=?1),0)",
+            [LINKS_REVISION],
+        )?;
         let scope = self.scope_token();
         let index_instance = self.change_position()?.index_instance;
         let cache = &self.pool.session_counts;
         let current =
             |held: &CachedCounts| held.scope.same(&scope) && held.index_instance == index_instance;
-        let (physical, linked) =
-            cache
-                .locked()
-                .as_ref()
-                .filter(|held| current(held))
-                .map_or((None, None), |held| {
-                    (
-                        held.physical.at(transcripts_revision),
-                        held.linked.at(links_revision),
-                    )
-                });
-        let (physical_total, linked_total) = base_counts(conn, physical, linked)?;
-        self.check()?;
-        if physical.is_none() || linked.is_none() {
-            let physical = Count {
-                revision: transcripts_revision,
-                value: physical_total,
-            };
-            let linked = Count {
-                revision: links_revision,
-                value: linked_total,
-            };
-            let mut held = cache.locked();
-            if let Some(counts) = held.as_mut().filter(|held| current(held)) {
-                if counts.physical.revision < physical.revision {
-                    counts.physical = physical;
-                }
-                if counts.linked.revision < linked.revision {
-                    counts.linked = linked;
-                }
-            } else {
-                *held = Some(CachedCounts {
-                    scope,
-                    index_instance,
-                    physical,
-                    linked,
-                });
-            }
+        if let Some(linked) = cache
+            .locked()
+            .as_ref()
+            .filter(|held| current(held))
+            .and_then(|held| held.linked.at(links_revision))
+        {
+            return Ok(linked);
         }
-        Ok((physical_total, linked_total))
+        let linked_total = count_linked(conn)?;
+        self.check()?;
+        let mut held = cache.locked();
+        if !held
+            .as_ref()
+            .is_some_and(|held| current(held) && held.linked.revision >= links_revision)
+        {
+            *held = Some(CachedCounts {
+                scope,
+                index_instance,
+                linked: Count {
+                    revision: links_revision,
+                    value: linked_total,
+                },
+            });
+        }
+        Ok(linked_total)
     }
 }
 
-fn base_counts(
-    conn: &Connection,
-    physical: Option<u64>,
-    linked: Option<u64>,
-) -> Result<(u64, u64)> {
-    let physical: u64 = match physical {
-        Some(count) => count,
-        None => conn.scalar(
-            "SELECT count(*) FROM main.session WHERE has_transcript=1",
-            [],
-        )?,
-    };
+fn count_linked(conn: &Connection) -> Result<u64> {
     // With no structural parent the session is its own root. A session
     // with unresolved ancestry also lists as itself, so only linked
     // sessions whose root resolves to a different ID are subtracted.
-    let linked: u64 = match linked {
-        Some(count) => count,
-        None => {
-            let root = fields::logical_root("s");
-            conn.scalar(
-                &format!(
-                    "SELECT count(*) FROM (
+    let root = fields::logical_root("s");
+    conn.scalar(
+        &format!(
+            "SELECT count(*) FROM (
                        SELECT DISTINCT child_id FROM main.session_link WHERE kind IN ({})
                      ) AS child
                      CROSS JOIN main.session s ON s.id=child.child_id
                      WHERE s.has_transcript=1 AND s.pk <> {root}",
-                    fields::STRUCTURAL_KINDS,
-                ),
-                [],
-            )?
-        }
-    };
-    Ok((physical, linked))
+            fields::STRUCTURAL_KINDS,
+        ),
+        [],
+    )
 }

@@ -95,10 +95,7 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
     let revision = || {
         let reader = pool.reader().unwrap();
         let conn = reader.conn().unwrap();
-        (
-            crate::meta_get(conn, crate::read::session_counts::TRANSCRIPTS_REVISION).unwrap(),
-            crate::meta_get(conn, crate::read::session_counts::LINKS_REVISION).unwrap(),
-        )
+        crate::meta_get(conn, crate::read::session_counts::LINKS_REVISION).unwrap()
     };
     assert_eq!(current(), (0, 0));
 
@@ -133,12 +130,21 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
     assert_eq!(revision(), before, "an event-only session is still a stub");
     assert_eq!(current(), (1, 1));
 
-    let parent = batch("parent", Route::Live, 0, vec![], &["parent"]);
+    let parent = batch(
+        "parent",
+        Route::Live,
+        0,
+        vec![row(
+            10,
+            text_message("p", "parent", Role::User, "a visible prompt", None),
+        )],
+        &["parent"],
+    );
     w.store_reading(parent, Some(&SOURCE_RECORD)).unwrap();
     w.writer.flush().unwrap();
-    assert_ne!(revision().0, before.0);
-    assert_ne!(revision().1, before.1);
+    assert_ne!(revision(), before);
     assert_eq!(current(), (1, 2));
+    assert_eq!(pool.reader().unwrap().status(&[]).unwrap().messages, 1);
     assert_eq!(totals(&pinned), (1, 1), "the older read stays pinned");
     drop(pinned);
 
@@ -177,12 +183,12 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
         .unwrap();
     assert_eq!(revision(), before, "visibility is read from authored rows");
     assert_eq!(current(), (1, 1));
+    assert_eq!(pool.reader().unwrap().status(&[]).unwrap().messages, 0);
 
     let unlinked = batch("unlinked", Route::Live, 0, vec![], &["unlinked"]);
     w.store_reading(unlinked, Some(&SOURCE_RECORD)).unwrap();
     w.writer.flush().unwrap();
-    assert_ne!(revision().0, before.0);
-    assert_eq!(revision().1, before.1);
+    assert_eq!(revision(), before);
     assert_eq!(current(), (2, 2));
 }
 
