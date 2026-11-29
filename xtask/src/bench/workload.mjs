@@ -20,17 +20,30 @@ const normalized = value => value.normalize('NFC').replace(/\s+/gu, ' ').trim();
 function canonical(value) {
     if (Array.isArray(value)) return value.map(canonical);
     if (value && typeof value === 'object') {
-        return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+        const ready = typeof value.operation === 'string' && value.arguments && typeof value.arguments === 'object';
+        const keys = Object.keys(value).sort()
+            .filter(key => !(ready && (key === 'request_id' || key === 'format')));
+        return Object.fromEntries(keys.map(key => [key, canonical(value[key])]));
     }
     return value;
 }
 
-function privateOptions(home) {
+function privateEnvironment(home) {
     return {
-        env: { PATH: process.env.PATH, LANG: 'C.UTF-8', HOME: home, XDG_CONFIG_HOME: home,
-               XDG_STATE_HOME: home, XDG_DATA_HOME: home, XDG_CACHE_HOME: home },
-        timeout: 15000, maxBuffer: 8 << 20,
+        PATH: process.env.PATH, LANG: 'C.UTF-8', HOME: home, XDG_CONFIG_HOME: home,
+        XDG_STATE_HOME: home, XDG_DATA_HOME: home, XDG_CACHE_HOME: home,
     };
+}
+
+function scratchParent(archive) {
+    // Subvolumes can have different st_dev values yet share one reflink
+    // filesystem. The mount device reported by findmnt is common to them.
+    const device = path => execFileSync('findmnt', ['-n', '-o', 'MAJ:MIN', '-T', path],
+                                      { encoding: 'utf8', timeout: 5000 }).trim();
+    const source = device(archive);
+    const parent = [tmpdir(), outDir].find(path => device(path) === source);
+    if (!parent) throw Error('choose managed scratch or a bench root on the archive filesystem');
+    return parent;
 }
 
 async function waitUntil(check, failure) {
@@ -132,9 +145,10 @@ async function browserClient(child, profile, base) {
                     && performance.timeOrigin !== ${previous},
                 text: document.querySelector('main')?.innerText,
                 outcome: document.querySelector('main [role="alert"], main .read-incomplete') ? 'degraded' : 'ok',
-                refs: Array.from(document.querySelectorAll('main [data-row], main a[href]'),
+                refs: Array.from(document.querySelectorAll('main [data-reference], main a[href]'),
                     node => {
-                        const value = node.dataset.row ?? node.getAttribute('href');
+                        const value = node.dataset.reference || node.getAttribute('href');
+                        if (!value) return '';
                         try { return decodeURIComponent(value); } catch { return value; }
                     }),
             }))()`);
@@ -222,11 +236,15 @@ function cache(index) {
 }
 
 async function runArm(corpus, build, surface) {
-    const scratch = mkdtempSync(join(tmpdir(), 'pl-w-'));
+    const scratch = mkdtempSync(join(scratchParent(corpus.archive), 'pl-w-'));
     const home = join(scratch, 'a');
-    const options = privateOptions(scratch);
+    const env = privateEnvironment(scratch);
+    const options = { env, timeout: 15000, maxBuffer: 8 << 20 };
     let daemon, mcp, chrome, web;
     try {
+        if (Buffer.byteLength(join(home, 'daemon.sock')) > 107) {
+            throw Error('archive socket path is too long; choose a shorter managed scratch path');
+        }
         // Only take a copy while the native writer lock is free. Reflinks give
         // the benchmark a private store and distinct page-cache identities.
         mkdirSync(home, { mode: 0o700 });
@@ -261,26 +279,35 @@ async function runArm(corpus, build, surface) {
             const profile = join(scratch, 'browser');
             chrome = spawn(browser, ['--headless=new', '--no-first-run', '--no-default-browser-check',
                 '--disable-background-networking', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
-                '--user-data-dir=' + profile, 'about:blank'], { ...options, stdio: 'ignore' });
+                '--user-data-dir=' + profile, 'about:blank'], { env, stdio: 'ignore' });
             web = await browserClient(chrome, profile, base);
             clientSetupMs += elapsed(began);
         }
         const started = performance.now();
         daemon = spawn(build.path, [...shared, 'daemon', '--no-sources',
             ...(listen ? ['--listen', '127.0.0.1:' + listen, '--auth-token-file', tokenFile] : [])],
-            { ...options, stdio: 'ignore' });
+            { env, stdio: 'ignore' });
         await waitUntil(() => daemon.exitCode === null && existsSync(join(home, 'daemon.sock')),
                         'isolated daemon did not serve its archive');
         const startupMs = elapsed(started);
         if (web) {
             const began = performance.now();
+            await waitUntil(async () => {
+                try {
+                    const probe = await fetch(new URL('/auth', base), { signal: AbortSignal.timeout(500) });
+                    await probe.body?.cancel();
+                    return probe.ok;
+                } catch {
+                    return false;
+                }
+            }, 'isolated HTTP listener did not become ready');
             await web.authorize(token);
             clientSetupMs += elapsed(began);
         }
         let tool;
         if (surface === 'mcp') {
             const began = performance.now();
-            mcp = spawn(build.path, ['mcp', ...shared], { ...options, stdio: ['pipe', 'pipe', 'ignore'] });
+            mcp = spawn(build.path, ['mcp', ...shared], { env, stdio: ['pipe', 'pipe', 'ignore'] });
             tool = await mcpClient(mcp);
             clientSetupMs = elapsed(began);
         }
