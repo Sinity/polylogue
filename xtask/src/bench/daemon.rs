@@ -569,14 +569,19 @@ impl Wrapper {
 
 /// The instruction count in `perf stat -x ,` output.
 pub fn perf_instructions(text: &str) -> Option<f64> {
-    text.lines()
+    // A hybrid CPU reports one line per core type (`cpu_core/instructions/u`,
+    // `cpu_atom/instructions/u`); the count is their sum.
+    let counts: Vec<f64> = text
+        .lines()
         .filter(|line| !line.starts_with('#'))
-        .find_map(|line| {
+        .filter_map(|line| {
             let fields: Vec<&str> = line.split(',').collect();
-            (fields.len() > 2 && fields[2].starts_with("instructions"))
+            (fields.len() > 2 && fields[2].contains("instructions"))
                 .then(|| fields[0].trim().parse().ok())
                 .flatten()
         })
+        .collect();
+    (!counts.is_empty()).then(|| counts.iter().sum())
 }
 
 /// The daemon's opening steps and their seconds, from its log lines
