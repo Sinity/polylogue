@@ -680,6 +680,12 @@ pub fn verification(found: &polylogue_store::verify::Verification, _style: TextS
         "blobs checked: {} ({} bytes, {} stored), {} with problems",
         found.blobs.checked, found.blobs.bytes, found.blobs.stored_bytes, found.blobs.mismatched
     );
+    let timing = &found.timings;
+    let _ = writeln!(
+        out,
+        "elapsed: rows {} ms, database pages {} ms, blob checks {} ms",
+        timing.rows_ms, timing.databases_ms, timing.blobs_ms
+    );
     for format in &found.formats {
         let _ = writeln!(
             out,
@@ -699,9 +705,10 @@ pub fn verification(found: &polylogue_store::verify::Verification, _style: TextS
     for database in &found.databases {
         let _ = writeln!(
             out,
-            "{}: {}",
+            "{}: {} ({} ms)",
             polylogue_render::terminal::escape(&database.file),
-            polylogue_render::terminal::escape(&database.result.join("; "))
+            polylogue_render::terminal::escape(&database.result.join("; ")),
+            database.elapsed_ms
         );
     }
     if let Some(manifest) = &found.manifest {
@@ -713,6 +720,9 @@ pub fn verification(found: &polylogue_store::verify::Verification, _style: TextS
     }
     if found.problems.is_empty() {
         out.push_str("no problems\n");
+    }
+    if let Some(ms) = timing.manifest_ms {
+        let _ = writeln!(out, "manifest elapsed: {ms} ms");
     }
     for problem in &found.problems {
         let kind = name_of(&problem.kind);

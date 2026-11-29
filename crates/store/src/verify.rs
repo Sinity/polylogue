@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Blobs read per catalog query; the reader is released between batches so
 /// a long check pins no snapshot.
@@ -93,14 +94,14 @@ row! {
                FROM source_extent x) g
          WHERE g.start != g.previous_end
          ORDER BY g.input, g.chain, g.start";
-        const UNCOVERED_REVISIONS = "SELECT r.input || '#' || r.number AS subject,
+        const UNCOVERED_REVISIONS = "WITH coverage AS (
+            SELECT input, chain, max(offset + length) AS end_offset FROM source_extent GROUP BY input, chain
+         )
+         SELECT r.input || '#' || r.number AS subject,
                 'length ' || r.length || ', extents of chain ' || r.chain || ' cover '
-                || coalesce((SELECT max(e.offset + e.length) FROM source_extent e
-                             WHERE e.input = r.input AND e.chain = r.chain), 0) AS detail
-         FROM source_revision r
-         WHERE r.length < 0
-            OR r.length > coalesce((SELECT max(e.offset + e.length) FROM source_extent e
-                                    WHERE e.input = r.input AND e.chain = r.chain), 0)
+                || coalesce(c.end_offset, 0) AS detail
+         FROM source_revision r LEFT JOIN coverage c ON c.input = r.input AND c.chain = r.chain
+         WHERE r.length < 0 OR r.length > coalesce(c.end_offset, 0)
          ORDER BY r.input, r.number";
     }
 }
@@ -127,14 +128,15 @@ row! {
 
 row! {
     struct BlobRow {
+        rowid: i64,
         hash: Vec<u8>,
         size: i64,
         stored_size: i64,
         storage: Vec<u8>,
     }
     statements {
-        const BATCH = "SELECT hash, size, stored_size, storage FROM source_blob
-            WHERE hash > ?1 ORDER BY hash LIMIT ?2";
+        const BATCH = "SELECT rowid, hash, size, stored_size, storage FROM source_blob
+            WHERE rowid BETWEEN ?1 AND ?2 ORDER BY rowid LIMIT ?3";
     }
 }
 
@@ -177,6 +179,9 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
 pub struct Verification {
     /// Row counts in one consistent read, taken before the bytes are read.
     pub counts: Counts,
+    /// Elapsed milliseconds including waits for foreground work.
+    #[serde(default)]
+    pub timings: VerificationTimings,
     /// Inputs, revisions and revision bytes per input format.
     pub formats: Vec<FormatCount>,
     /// Observations per class (`first`, `appended`, `rewritten`, `deleted`, …).
@@ -190,6 +195,18 @@ pub struct Verification {
     pub manifest: Option<ManifestSummary>,
     /// Everything that does not match, in the order found.
     pub problems: Vec<Problem>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerificationTimings {
+    pub rows_ms: u64,
+    pub databases_ms: u64,
+    pub blobs_ms: u64,
+    pub manifest_ms: Option<u64>,
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -237,6 +254,8 @@ pub struct DatabaseCheck {
     pub file: String,
     /// `["ok"]`, or SQLite's messages.
     pub result: Vec<String>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -311,16 +330,38 @@ pub fn verify(
     pace: &mut Pace<'_>,
 ) -> Result<Verification> {
     let mut found = Verification::default();
-    {
+    let rows_started = Instant::now();
+    let last_blob = {
         let _checking = crate::activity::doing("checking archive rows");
         pace(&|| ())?;
-        rows(pool, &mut found)?;
-    }
+        rows(pool, &mut found)?
+    };
+    found.timings.rows_ms = elapsed_ms(rows_started);
+    crate::log!(
+        info,
+        "verified archive rows in {} ms",
+        found.timings.rows_ms
+    );
+    let pages_started = Instant::now();
     pace(&|| ())?;
     databases(pool, &mut found)?;
-    blob_bytes(pool, blobs.root(), &mut found, pace)?;
+    found.timings.databases_ms = elapsed_ms(pages_started);
+    let blobs_started = Instant::now();
+    blob_bytes(pool, blobs.root(), last_blob, &mut found, pace)?;
+    found.timings.blobs_ms = elapsed_ms(blobs_started);
+    crate::log!(
+        info,
+        "verified {} blobs ({} stored bytes) in {} ms",
+        found.blobs.checked,
+        found.blobs.stored_bytes,
+        found.timings.blobs_ms
+    );
     if let Some(out) = manifest {
+        let started = Instant::now();
         found.manifest = Some(write_manifest(pool, blobs, out, &mut found, pace)?);
+        let ms = elapsed_ms(started);
+        found.timings.manifest_ms = Some(ms);
+        crate::log!(info, "hashed archive revision manifest in {ms} ms");
     }
     Ok(found)
 }
@@ -332,7 +373,7 @@ fn count(n: i64) -> u64 {
 }
 
 /// Counts, per-class counts, counters and extent structure, in one read.
-fn rows(pool: &ReadPool, found: &mut Verification) -> Result<()> {
+fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
     let reader = pool.reader()?;
     let conn = reader.conn()?;
     let one = |sql: &str| -> Result<i64> { conn.scalar(sql, []) };
@@ -403,7 +444,7 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<()> {
             found.problem(kind, subject, detail);
         }
     }
-    Ok(())
+    conn.scalar("SELECT max(rowid) FROM source_blob", [])
 }
 
 /// SQLite's `quick_check` of every attached database but the temporary one.
@@ -422,6 +463,7 @@ fn databases(pool: &ReadPool, found: &mut Verification) -> Result<()> {
             continue;
         }
         let _checking = crate::activity::doing_on("checking database pages", schema.clone());
+        let started = Instant::now();
         let attached;
         let statement = if schema == "main" {
             &QuickCheck::MAIN
@@ -437,7 +479,10 @@ fn databases(pool: &ReadPool, found: &mut Verification) -> Result<()> {
         if result != ["ok"] {
             found.problem(ProblemKind::Database, &file, result.join("; "));
         }
+        let elapsed_ms = elapsed_ms(started);
+        crate::log!(info, "checked {schema} database pages in {elapsed_ms} ms");
         found.databases.push(DatabaseCheck {
+            elapsed_ms,
             schema,
             file,
             result,
@@ -446,38 +491,44 @@ fn databases(pool: &ReadPool, found: &mut Verification) -> Result<()> {
     Ok(())
 }
 
-/// Reads every blob in the catalog, in hash order, checking its stored
+/// Reads the initial catalog in append order, sorting each page by segment and
+/// offset for archives whose catalog was reconstructed. Checks each stored
 /// descriptor against the catalog's sizes, its encoded bytes against the
 /// committed digest and, for a plain blob, its decoded bytes against its name.
 fn blob_bytes(
     pool: &ReadPool,
     root: &Path,
+    last_blob: Option<i64>,
     found: &mut Verification,
     pace: &mut Pace<'_>,
 ) -> Result<()> {
     let _checking = crate::activity::doing("checking archive blobs");
     let segments = hashed_blobs::Reader::new(root);
-    let mut after: Vec<u8> = Vec::new();
+    let Some(last_blob) = last_blob else {
+        return Ok(());
+    };
+    let mut first = i64::MIN;
     loop {
         let batch = {
             let reader = pool.reader()?;
             reader
                 .conn()?
-                .all(&BlobRow::BATCH, params![after, BLOB_BATCH])?
+                .all(&BlobRow::BATCH, params![first, last_blob, BLOB_BATCH])?
         };
         let Some(last) = batch.last() else {
             return Ok(());
         };
-        after = last.hash.clone();
+        let last_rowid = last.rowid;
+        let mut extents = Vec::with_capacity(batch.len());
         for BlobRow {
             hash,
             size,
             stored_size,
             storage,
+            ..
         } in batch
         {
             pace(&|| ())?;
-            let name = hex(&hash);
             found.blobs.checked += 1;
             let extent = match hashed_blobs::Extent::decode(&storage) {
                 Ok(extent) => extent,
@@ -485,7 +536,7 @@ fn blob_bytes(
                     found.blobs.mismatched += 1;
                     found.problem(
                         ProblemKind::BlobCatalog,
-                        name,
+                        hex(&hash),
                         format!("descriptor: {error}"),
                     );
                     continue;
@@ -500,7 +551,7 @@ fn blob_bytes(
                 found.blobs.mismatched += 1;
                 found.problem(
                     ProblemKind::BlobCatalog,
-                    name,
+                    hex(&hash),
                     format!(
                         "catalog size {size} stored {stored_size}; descriptor size {} stored {}",
                         extent.decoded_len, extent.len
@@ -508,23 +559,32 @@ fn blob_bytes(
                 );
                 continue;
             }
-            let mut stopped = None;
-            let scanned = segments.scan_checked(&[extent], || {
-                pace(&|| ()).map_err(|error| {
-                    stopped = Some(error);
-                    hashed_blobs::Error::Refused("verification stopped".into())
-                })
-            });
-            if let Some(error) = stopped {
-                return Err(error);
-            }
-            let mismatches = scanned?;
-            if let Some(mismatch) = mismatches.first() {
-                found.blobs.mismatched += 1;
-                found.problem(ProblemKind::BlobBytes, name, mismatch.error.clone());
-            }
+            extents.push(extent);
+        }
+        extents.sort_unstable_by(|a, b| (&a.segment, a.offset).cmp(&(&b.segment, b.offset)));
+        let mut stopped = None;
+        let scanned = segments.scan_checked(&extents, || {
+            pace(&|| ()).map_err(|error| {
+                stopped = Some(error);
+                hashed_blobs::Error::Refused("verification stopped".into())
+            })
+        });
+        if let Some(error) = stopped {
+            return Err(error);
+        }
+        for mismatch in scanned? {
+            found.blobs.mismatched += 1;
+            found.problem(
+                ProblemKind::BlobBytes,
+                hex(&mismatch.extent.hash.0),
+                mismatch.error,
+            );
         }
         crate::activity::progressed();
+        if last_rowid == last_blob {
+            return Ok(());
+        }
+        first = last_rowid + 1;
     }
 }
 
