@@ -438,6 +438,7 @@ pub fn create(
         .iter()
         .map(|(part, key)| (key.as_str(), *part))
         .collect();
+    let mut vanished = Vec::new();
     let mut entries = Vec::new();
     for row in &inventory.rows {
         let Some(part) = part_of.get(row.group.as_str()) else {
@@ -445,7 +446,14 @@ pub fn create(
         };
         let rel = copy_path(&row.rel);
         let destination = dir.join(&rel);
-        copy_input(&inventory.root.join(&row.rel), &destination, row.database)?;
+        let source = inventory.root.join(&row.rel);
+        // A live population changes: a file gone since the inventory is
+        // left out and counted.
+        if !source.exists() {
+            vanished.push(row.rel.clone());
+            continue;
+        }
+        copy_input(&source, &destination, row.database)?;
         let (bytes, blake3) = size_and_hash(&destination)?;
         entries.push(json!({
             "rel": rel, "source": row.rel, "part": part.name(), "import_origin": row.import_origin, "group": row.group, "origin": row.origin,
@@ -458,7 +466,7 @@ pub fn create(
     let manifest = json!({
         "schema": SCHEMA, "name": name, "target_bytes": target, "seed": seed,
         "inventory_blake3": inventory.blake3, "population_root": inventory.root,
-        "manifest_hash": hash, "report": report, "entries": entries,
+        "manifest_hash": hash, "report": report, "vanished_since_inventory": vanished, "entries": entries,
     });
     let path = dir.join("manifest.json");
     fs::write(
