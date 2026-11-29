@@ -161,22 +161,22 @@ fn declarations_guard_complete_records_and_reject_unknown_kind_names() {
                 "polylogue.delivery"
                 | "polylogue.delivery_outcome"
                 | "polylogue.request"
-                | "polylogue.request_restore" => 12,
+                | "polylogue.request_restore" => 13,
                 "polylogue.session" | "polylogue.parse_progress" | "polylogue.document" => 9,
                 "polylogue.link" => 10,
-                "polylogue.input_observation" => 8,
+                "polylogue.input_observation" => 9,
                 "polylogue.event" | "polylogue.background" | "polylogue.repository" => 8,
-                "polylogue.query_run" => 12,
+                "polylogue.query_run" => 13,
                 "polylogue.query_run_outcome" => 2,
                 "polylogue.blob" | "polylogue.coverage" => 3,
                 "polylogue.fragment" => 6,
-                "polylogue.annotation" => 3,
-                "polylogue.attachment_binding" | "polylogue.annotation_restore" => 2,
+                "polylogue.annotation" => 4,
+                "polylogue.annotation_restore" => 3,
                 "polylogue.historical_restore" => 1,
                 "polylogue.query" => 4,
                 "polylogue.tool_call" | "polylogue.prefix_copy" | "polylogue.prefix_member" => 4,
-                "polylogue.line_resolution" | "polylogue.line_resolution_restore" => 10,
-                "polylogue.line_save" | "polylogue.line_save_restore" => 6,
+                "polylogue.line_resolution" | "polylogue.line_resolution_restore" => 11,
+                "polylogue.line_save" | "polylogue.line_save_restore" => 7,
                 other => panic!("undeclared successor kind/version expectation: {other}"),
             }
         );
@@ -463,7 +463,7 @@ fn assert_versioned_transition(
     retired: &[&str],
 ) {
     let old = previous["kinds"].as_array().unwrap();
-    assert_eq!(current.len(), old.len());
+    assert_eq!(current.len() + retired.len(), old.len() + introduced.len());
     let mut wrong = Vec::new();
     for (name, version, hash) in current {
         let expected = match old.iter().find(|old| old["name"] == name.as_str()) {
@@ -558,12 +558,30 @@ fn stored_keys_version_every_changed_declaration() {
 /// Source 18 names link reasons and adds message windows. Source 19 adds
 /// attachment failures to the previously unchanged message and document kinds.
 #[test]
-fn current_source_versions_declarations_that_changed_after_source17() {
-    let previous: serde_json::Value =
+fn source19_versions_declarations_that_changed_after_source17() {
+    let source17: serde_json::Value =
         serde_json::from_str(include_str!("tests/source17-kind-hashes.json")).unwrap();
+    let source19: serde_json::Value =
+        serde_json::from_str(include_str!("tests/source19-kind-hashes.json")).unwrap();
+    assert_eq!(
+        source19["source"]["version"].as_u64().unwrap(),
+        source17["source"]["version"].as_u64().unwrap() + 2
+    );
+    assert_versioned_transition(&source17, &recorded_kinds(&source19), &[], &[]);
+}
+
+/// Source 20 follows Polylogue's fresh archive layout: input observations
+/// without their container membership, the five-part read position in
+/// requests and query runs, annotation values without Python Polylogue's
+/// `predecessor`, write outcomes without `pending`, and no attachment binding
+/// kind (Polylogue keeps no binding table of its own).
+#[test]
+fn current_source_versions_declarations_that_changed_after_source19() {
+    let previous: serde_json::Value =
+        serde_json::from_str(include_str!("tests/source19-kind-hashes.json")).unwrap();
     assert_eq!(
         u64::from(crate::source_reference().version),
-        previous["source"]["version"].as_u64().unwrap() + 2
+        previous["source"]["version"].as_u64().unwrap() + 1
     );
     let current: Vec<_> = declarations("polylogue")
         .iter()
@@ -575,5 +593,5 @@ fn current_source_versions_declarations_that_changed_after_source17() {
             )
         })
         .collect();
-    assert_versioned_transition(&previous, &current, &[], &[]);
+    assert_versioned_transition(&previous, &current, &[], &["polylogue.attachment_binding"]);
 }

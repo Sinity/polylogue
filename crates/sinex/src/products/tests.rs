@@ -41,7 +41,6 @@ fn the_save_transition_versions_changed_authored_kinds_and_keeps_the_old_manifes
         outcome: UserOutcome {
             id: "declared-line".into(),
             repeat: false,
-            pending: false,
         },
         effect: AuthoredEffect::default(),
     };
@@ -108,7 +107,6 @@ fn the_save_transition_versions_changed_authored_kinds_and_keeps_the_old_manifes
             saved: None,
             request: "declared-line".into(),
             repeat: false,
-            pending: false,
             saved_rows: polylogue_model::saved_queries::KeptSummary {
                 result: "result:declared-line".into(),
                 rows: 0,

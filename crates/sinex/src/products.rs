@@ -407,7 +407,6 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
     use sinex_model::kinds::{FieldHint, KeyRule, Normalization, RemovedRule, Search, TimeRule};
     use sinex_model::{Class, KindDeclaration, KindRef, ReplaceRule, TimeQuality};
     const KINDS: &[(&str, &str)] = &[
-        ("polylogue.attachment_binding", "attachment_binding"),
         (crate::kinds::INPUT_KIND, "input"),
         ("polylogue.blob", "blob"),
         ("polylogue.session", "session"),
@@ -636,32 +635,31 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
                 kind: KindRef {
                     name: (*name).into(),
                     version: if *name == "polylogue.annotation_restore" {
-                        2
-                    } else if *name == "polylogue.annotation" {
                         3
+                    } else if *name == "polylogue.annotation" {
+                        4
                     } else if matches!(*name, "polylogue.line_save" | "polylogue.line_save_restore")
                     {
-                        6
+                        7
                     } else if matches!(
                         *name,
                         "polylogue.line_resolution" | "polylogue.line_resolution_restore"
                     ) {
-                        10
+                        11
                     } else {
                         match *product {
                             "message" => 12,
-                            "request" | "restored_request" => 12,
+                            "request" | "restored_request" => 13,
                             "session" | "parse_progress" => 9,
                             "link" => 10,
-                            "input" => 8,
+                            "input" => 9,
                             "document" => 9,
                             "event" | "background" | "repository" => 8,
                             "fragment" => 6,
-                            "query_run" => 12,
+                            "query_run" => 13,
                             "tool_call" | "prefix_copy" | "prefix_member" => 4,
                             "query" => 4,
                             "query_run_outcome" => 2,
-                            "attachment_binding" => 2,
                             "restored_history" => 1,
                             _ => 3,
                         }
@@ -676,8 +674,7 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
                 replace_rule: Some(
                     if matches!(
                         *product,
-                        "attachment_binding"
-                            | "request"
+                        "request"
                             | "restored_request"
                             | "restored_annotation"
                             | "blob"
@@ -709,7 +706,7 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
                             }
                             .into(),
                         }
-                    } else if source || *product == "attachment_binding" {
+                    } else if source {
                         TimeRule::Unknown
                     } else {
                         TimeRule::FirstPresent {
