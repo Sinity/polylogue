@@ -296,6 +296,52 @@ pub fn discover(
     ExitCode::SUCCESS
 }
 
+/// `dev census`: what the roots and import items would add, per origin,
+/// counted by the product's own discovery, member walk and parsers with
+/// nothing stored. Runs here, without a daemon or an archive.
+pub fn census(
+    _: &Command,
+    v: &command_surface::ParsedCommand,
+    startup: &crate::config::Startup,
+    json: bool,
+) -> ExitCode {
+    use std::io::Write as _;
+    let output = startup.client.output;
+    let arguments: arguments::Census = match serde_json::from_value(v.request.arguments.clone()) {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            return fail(
+                output,
+                json,
+                polylogue_model::Code::BadRequest,
+                &error.to_string(),
+            );
+        }
+    };
+    if arguments.roots.is_empty() && arguments.import.is_empty() {
+        return fail(
+            output,
+            json,
+            polylogue_model::Code::BadRequest,
+            "name at least one root or --import item",
+        );
+    }
+    let engine = &startup.engine;
+    let census =
+        match polylogue_engine::census(&arguments.roots, &arguments.import, engine, engine.workers)
+        {
+            Ok(census) => census,
+            Err(error) => {
+                return fail(output, json, polylogue_model::Code::Io, &error.to_string());
+            }
+        };
+    let text = serde_json::to_string_pretty(&census).expect("a census serializes");
+    if writeln!(std::io::stdout().lock(), "{text}").is_err() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
 /// Install harness hooks, browser or shell integration, or Drive authorization.
 pub fn install(
     _: &Command,

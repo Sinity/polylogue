@@ -42,6 +42,7 @@ mod databases;
 mod failure_log;
 mod import;
 pub use import::python_polylogue::{ClassCount, PythonImportReport, RefusedRow};
+pub use import::census::{Band, Census, OriginCensus, Refused, Rows, Sessions, census};
 mod pass;
 mod plan;
 

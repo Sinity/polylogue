@@ -39,6 +39,17 @@ pub struct Discover {
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Census {
+    /// Directories to walk as if each were the home directory
+    #[serde(default)]
+    #[schemars(extend("argument_form" = "words"))]
+    pub roots: Vec<std::path::PathBuf>,
+    /// Files or folders read as `polylogue import` reads them
+    #[serde(default)]
+    pub import: Vec<std::path::PathBuf>,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Tour {
     /// A new directory for the example home, archive and transcript
     #[schemars(extend("argument_form" = "positional"))]
