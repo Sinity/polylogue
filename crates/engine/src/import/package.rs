@@ -445,13 +445,13 @@ fn expand(
             // bytes: its container was read without fault.
             Err(_) if bytes.is_some() => {
                 drop(file);
-                return sink(Walked::Member(Member {
+                return sink(Walked::Member(Box::new(Member {
                     path,
                     bytes: bytes.expect("checked"),
                     origin: polylogue_sources::origin::by_name(KEPT),
                     in_container,
                     refusal: None,
-                }));
+                })));
             }
             Err(error) => return Err(std::io::Error::other(error)),
         };
