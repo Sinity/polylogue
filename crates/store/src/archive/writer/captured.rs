@@ -339,7 +339,7 @@ pub(crate) fn write_bytes(
 pub(crate) fn stored_parse_chain(conn: &Connection, batch: &Batch) -> Result<i64> {
     let Change::Reparse { chain } = batch.change else {
         return Err(StoreError::Invalid(
-            "a stored reading must name its chain".into(),
+            "a stored parse must name its chain".into(),
         ));
     };
     let length = crate::to_i64(batch.length, "input exceeds archive address space")?;

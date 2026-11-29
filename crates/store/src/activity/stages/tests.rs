@@ -3,7 +3,7 @@ use super::*;
 /// A stage counted every ten seconds through `seconds`, with `done(at)`
 /// units done by each sample, of `total`.
 fn sampled(start: Instant, seconds: u64, total: u64, done: impl Fn(u64) -> u64) -> State {
-    let mut state = State::new("reading stored files".into());
+    let mut state = State::new("parsing stored files".into());
     state.total = Some(total);
     for at in (0..=seconds).step_by(10) {
         state.done = done(at);

@@ -583,7 +583,7 @@ fn a_capture_rewritten_in_place_is_parsed_again_whole() {
     assert_eq!(texts(&w.root), ["one", "two"]);
 }
 
-/// A reading declares one field shapes per record kind and path (docs/archive.md,
+/// A parse declares one field shapes per record kind and path (docs/archive.md,
 /// the wire-shape tables), and every declaration has a kind of its own. A
 /// rollout read in small ranges, with a record nothing reads in an early
 /// range and a response item of a type the parser does not know in a later
@@ -782,7 +782,7 @@ fn equal_timestamps_order_by_input_and_position_through_a_rebuild() {
     }
     // The three messages share one timestamp, so docs/sessions.md orders
     // them by a digest of the input's ID, then position in the input; the
-    // shared message is placed by the earliest of its two readings.
+    // shared message is placed by the earliest of its two parses.
     let reads = w.reads();
     let r = reads.reader().unwrap();
     let input_of = |native: &str| -> Vec<u8> {
@@ -1004,7 +1004,7 @@ fn copied_tool_history_keeps_items_after_restart() {
 }
 
 /// A rate-limit reading that returns to an earlier value is a new report in
-/// its own place: appending it marks the session due from the appended
+/// its own place: appending it marks the session pending from the appended
 /// rows, so the summary worker reads those rows, not the session from the
 /// earlier report's place.
 #[test]
@@ -1033,7 +1033,7 @@ fn a_repeated_rate_limit_reading_costs_the_appended_rows() {
         "session_meta",
         serde_json::json!({"id": thread, "timestamp": "2026-03-03T00:00:00.000Z", "cwd": "/work/q"}),
     );
-    // The first reading, then 1,200 prompts with the limits moving on.
+    // The first parse, then 1,200 prompts with the limits moving on.
     codex += &env(1, "event_msg", limits(10.0));
     for n in 2..1_202 {
         codex += &env(n, "response_item", prompt(n));
@@ -1046,7 +1046,7 @@ fn a_repeated_rate_limit_reading_costs_the_appended_rows() {
     let (mut e, _lock) = w.engine(64 << 20);
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    // A prompt and the first reading again.
+    // A prompt and the first parse again.
     let appended =
         env(1_300, "response_item", prompt(1_300)) + &env(1_301, "event_msg", limits(10.0));
     fs::OpenOptions::new()

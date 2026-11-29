@@ -10,7 +10,7 @@
 //! ([`crate::bytes`]) and their rows committed by the archive writer
 //! ([`crate::archive::writer`]) before their parsed rows reach this writer
 //! ([`WriterSender::store_group`] does both in order). A crash between the
-//! two leaves the index behind its bytes; each chain stays due from the
+//! two leaves the index behind its bytes; each chain stays pending from the
 //! state the index stored, and a step planned from any other state is
 //! refused (`rows/state.rs`). What follows from
 //! archive commits alone (chain progress of stored chains, alternate text)
@@ -96,7 +96,7 @@ enum IndexWriterMessage {
     /// waits for them.
     Batch(capture::ParsedGroup),
     Flush(SyncSender<Result<WriteReport>>, Option<SearchReply>),
-    /// Wait for the summary pass over the sessions marked due; answered with
+    /// Wait for the summary pass over the sessions marked pending; answered with
     /// the number of sessions summarized. The summary worker runs on its own
     /// after each commit; this only waits for it.
     Derive(SyncSender<Result<u64>>, Option<SearchReply>),
@@ -504,15 +504,15 @@ impl WriterSender {
         input: InputKey,
         chain: i64,
         length: u64,
-        mut reading: Replacement,
+        mut replacement: Replacement,
         reply: SyncSender<Result<u64>>,
     ) -> Result<()> {
-        reading.finish()?;
-        reading.check(&input.id, chain)?;
-        // Bytes the reading decoded (inline images) are stored first: the
+        replacement.finish()?;
+        replacement.check(&input.id, chain)?;
+        // Bytes the parse decoded (inline images) are stored first: the
         // index receives parses of stored bytes only.
-        if !reading.decoded.is_empty() {
-            for result in self.store_group(std::mem::take(&mut reading.decoded))? {
+        if !replacement.decoded.is_empty() {
+            for result in self.store_group(std::mem::take(&mut replacement.decoded))? {
                 result?;
             }
         }
@@ -522,7 +522,7 @@ impl WriterSender {
                 input,
                 chain,
                 length,
-                Box::new(reading),
+                Box::new(replacement),
                 reply,
             ))
             .is_err()
@@ -730,8 +730,8 @@ impl IndexWriterThread {
                     live_clock.push((sessions, reply));
                     false
                 }
-                IndexWriterMessage::ReplaceChain(input, chain, length, reading, reply) => {
-                    replacements.push((input, chain, length, *reading, reply));
+                IndexWriterMessage::ReplaceChain(input, chain, length, replacement, reply) => {
+                    replacements.push((input, chain, length, *replacement, reply));
                     false
                 }
                 IndexWriterMessage::Stop => {
@@ -827,10 +827,10 @@ impl IndexWriterThread {
                 }
                 let _ = reply.send(result);
             }
-            for (input, chain, length, reading, reply) in replacements.drain(..) {
-                let _doing = crate::activity::doing("replacing a chain reading");
+            for (input, chain, length, replacement, reply) in replacements.drain(..) {
+                let _doing = crate::activity::doing("replacing a chain's parse");
                 let _ = reply.send(crate::timing::time(crate::timing::PassStage::Rows, || {
-                    self.replace_chain(input, chain, length, reading)
+                    self.replace_chain(input, chain, length, replacement)
                 }));
             }
             for (again, reply) in agains.drain(..) {
@@ -840,7 +840,7 @@ impl IndexWriterThread {
                 let _doing = crate::activity::doing("recomputing an index group");
                 let _ = reply.send(self.recompute_step(budget));
             }
-            if let Some(counts) = censuses.drain(..).last() {
+            if let Some(counts) = censuses.drain(..).next_back() {
                 let written = (|| -> Result<()> {
                     let tx = self.index.transaction()?;
                     capture::write_census(&tx, &counts)?;
@@ -1128,8 +1128,8 @@ impl IndexWriterThread {
                     .push(polylogue_model::Failure::new("derive", &e));
                 let _ = reply.send(Ok(*report));
             }
-            (Err(e), derive_thread::DeriveWaiter::Session(question)) => {
-                question.answer(Err(StoreError::Failed(polylogue_model::Failure::new(
+            (Err(e), derive_thread::DeriveWaiter::Session(request)) => {
+                request.answer(Err(StoreError::Failed(polylogue_model::Failure::new(
                     "derive", &e,
                 ))));
             }
@@ -1369,7 +1369,7 @@ impl IndexWriterThread {
     /// Writes parse rows in one index transaction: `write` puts the steps'
     /// rows into their chains' parse rows (given the attached archive and the
     /// transaction's change record); then the session rows of what they state
-    /// are composed and their sessions marked due. Returns the messages
+    /// are composed and their sessions marked pending. Returns the messages
     /// composed. `reparsed` names the input of a chain replacement.
     fn commit_parse_rows(
         &mut self,

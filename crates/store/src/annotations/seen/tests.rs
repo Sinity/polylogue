@@ -377,7 +377,7 @@ fn seen_session_items_use_recorded_copy_membership_and_share_readers_ambiguity()
     ));
     drop(pool);
 
-    // Two original copied readings disagree. The reader exposes neither
+    // Two original copied parses disagree. The reader exposes neither
     // invented order, and neither can become a seen checkpoint.
     let conflict_own = message("own", "conflict", Role::User, 0, vec![]);
     archive.links.push(relation("parent", "conflict", None));

@@ -165,7 +165,7 @@ fn quota(q: &Json) -> Option<QuotaSample> {
             })
         })
         .collect();
-    let reading = QuotaSample {
+    let sample = QuotaSample {
         plan: q
             .str("plan_type")
             .filter(|s| !s.is_empty())
@@ -176,7 +176,7 @@ fn quota(q: &Json) -> Option<QuotaSample> {
             .map(str::to_owned),
         windows,
     };
-    (reading != QuotaSample::default()).then_some(reading)
+    (sample != QuotaSample::default()).then_some(sample)
 }
 
 /// `codex resume <id>`.
@@ -1115,7 +1115,7 @@ impl Rollout {
                     p,
                 ));
                 if let Some(info) = p.get("info").filter(|info| !info.is_null())
-                    && let Some(reading) = parser_state.usage.read(
+                    && let Some(sample) = parser_state.usage.read(
                         info,
                         report_id,
                         parser_state.model.clone(),
@@ -1124,32 +1124,32 @@ impl Rollout {
                 {
                     self.event_by_time(
                         parser_state,
-                        &serde_json::to_value(reading).expect("usage reading"),
+                        &serde_json::to_value(sample).expect("usage reading"),
                         polylogue_model::reports::USAGE_REPORT,
                         at,
                         out,
                     );
                 }
-                if let Some(reading) = p.get("rate_limits").and_then(quota) {
-                    let identity = crate::content_ids::untagged_hash(&reading);
+                if let Some(sample) = p.get("rate_limits").and_then(quota) {
+                    let identity = crate::content_ids::untagged_hash(&sample);
                     if parser_state.limits.as_ref() != Some(&identity) {
                         parser_state.limits = Some(identity);
-                        // A report is this reading observed at this time: a
+                        // A report is this sample observed at this time: a
                         // reading that returns to an earlier value is a new
-                        // report in its own place, while the same reading at
+                        // report in its own place, while the same sample at
                         // the same instant stays one report.
                         let report_id = crate::content_ids::untagged_hash(&(
                             at.map(crate::time::SourceTime::timestamp),
-                            &reading,
+                            &sample,
                         ));
-                        let reading = polylogue_model::QuotaReport {
+                        let sample = polylogue_model::QuotaReport {
                             report_id,
-                            reading,
+                            sample,
                             measured_at: None,
                         };
                         self.event_by_time(
                             parser_state,
-                            &serde_json::to_value(reading).expect("quota reading"),
+                            &serde_json::to_value(sample).expect("quota reading"),
                             polylogue_model::reports::QUOTA_REPORT,
                             at,
                             out,

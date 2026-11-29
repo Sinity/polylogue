@@ -154,7 +154,7 @@ pub(crate) fn prepare_with(
             seen_marks_of: None,
             saved: Default::default(),
             fields: Vec::new(),
-            kept: Default::default(),
+            saved_results: Default::default(),
             provider_catalog: None,
         };
         let program = polylogue_store::query::compile(&text, &opts)?;

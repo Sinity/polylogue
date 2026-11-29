@@ -112,7 +112,7 @@ impl MessageArrival {
 }
 
 row! {
-    /// Where one reading of a message's version ends in its chain.
+    /// Where one parse of a message's version ends in its chain.
     struct MessageVersionParse {
         input: String,
         chain: i64,
@@ -125,18 +125,18 @@ row! {
 }
 
 /// The commit of a message's version: the latest of the commits of the
-/// readings that state it, since a shown version can join the blocks of
-/// several (a sparse export's union). Each reading's commit is the
+/// parses that state it, since a shown version can join the blocks of
+/// several (a sparse export's union). Each parse's commit is the
 /// archive's for its byte range.
 fn version_commit(conn: &Connection, id: &str, hash: &[u8]) -> Result<Option<u64>> {
     let mut latest = None;
-    for reading in conn.all(
+    for parse in conn.all(
         &MessageVersionParse::OF_VERSION,
         rusqlite::params![id, hash],
     )? {
-        let end = u64::try_from(reading.source_end)
+        let end = u64::try_from(parse.source_end)
             .map_err(|_| StoreError::stored(0, "negative message source endpoint"))?;
-        let commit = crate::source::committed_through(conn, &reading.input, reading.chain, end)?;
+        let commit = crate::source::committed_through(conn, &parse.input, parse.chain, end)?;
         latest = latest.max(commit);
     }
     Ok(latest)
@@ -162,7 +162,7 @@ row! {
 }
 
 row! {
-    /// The shown message and the input and chain its reading came from.
+    /// The shown message and the input and chain its parse came from.
     struct SessionMessageSource {
         pk: MessagePk,
         input: String,
@@ -545,7 +545,7 @@ pub struct Status {
     pub unused: Vec<(String, u64)>,
     /// The number of distinct unread fields.
     pub unused_fields: u64,
-    /// Unreadable record and field faults in the indexed readings.
+    /// Unreadable record and field faults in the indexed parses.
     #[serde(default)]
     pub capture_faults: Vec<CaptureFault>,
     /// Texts stored but not yet in the search index: how far search lags
@@ -553,9 +553,9 @@ pub struct Status {
     pub search_pending: u64,
     /// The count stopped at its bound: more texts than `search_pending` wait.
     pub search_pending_is_minimum: bool,
-    /// Sessions whose summaries are due: until they are folded, their
+    /// Sessions whose summaries are pending: until they are folded, their
     /// messages and tool calls are missing from the totals.
-    pub summaries_due: u64,
+    pub summaries_pending: u64,
     /// The latest confirmed full discovery walk from each source machine.
     pub file_walks: Vec<polylogue_model::capture::FileWalk>,
     /// Why this index started empty, as its creation recorded.
@@ -1295,7 +1295,7 @@ impl Reader<'_> {
     pub fn open_cursor(
         &self,
         cursor: &query_language::cursor::SealedCursor,
-        question: query_language::identity::QuestionId,
+        query_id: query_language::identity::QueryId,
         resolve_zone: impl FnOnce(
             &str,
         )
@@ -1309,7 +1309,7 @@ impl Reader<'_> {
             &seal,
             &index_instance,
             cursor,
-            question,
+            query_id,
             resolve_zone,
             available,
         )?)
@@ -1384,8 +1384,8 @@ impl Reader<'_> {
             return Ok(None);
         };
         let (mut message, selection) = crate::writer::session_message(conn, pk.0)?
-            .ok_or_else(|| StoreError::stored(0, "the message has no source reading"))?;
-        // A message read whole shows what its reading left in the stored
+            .ok_or_else(|| StoreError::stored(0, "the message has no source parse"))?;
+        // A message read whole shows what its parse left in the stored
         // bytes. Reading a message does not depend on those bytes being at
         // hand (docs/archive.md, text): without them the value keeps its
         // place, which still reads as encrypted reasoning or restated history.
@@ -1401,7 +1401,7 @@ impl Reader<'_> {
     }
 
     /// Commit of the shown stored rows, including all contributing sparse
-    /// readings. A reading of a source file uses its source extent commit; an
+    /// parses. A parse of a source file uses its source extent commit; an
     /// older record without one stays unknown.
     pub fn message_commit(&self, id: &MessageId) -> Result<Option<u64>> {
         let conn = self.conn()?;
@@ -1538,7 +1538,7 @@ impl Reader<'_> {
             } else {
                 Vec::new()
             };
-            // A read of whole values shows what the reading left in the
+            // A read of whole values shows what the parse left in the
             // stored bytes.
             if content.structured
                 && let (Some(input), Some(chain)) = (&row.source_input, row.source_chain)
@@ -1714,7 +1714,7 @@ impl Reader<'_> {
             capture_faults: capture.faults.clone(),
             search_pending,
             search_pending_is_minimum,
-            summaries_due: count("SELECT count(*) FROM main.summary_pending")?,
+            summaries_pending: count("SELECT count(*) FROM main.summary_pending")?,
             file_walks: self.all_file_walks()?,
             index_start: crate::index::file::IndexStart::recorded(c)?,
         })
@@ -1746,7 +1746,7 @@ impl Reader<'_> {
         self.stored_chain_range(input, chain, 0..length)
     }
 
-    /// Puts back the values a reading of `input`'s chain `chain` left in the
+    /// Puts back the values a parse of `input`'s chain `chain` left in the
     /// stored bytes (docs/archive.md, content): each block value that reads
     /// as a stored marker is read from the record the marker names.
     pub(crate) fn resolve_stored_blocks(

@@ -48,7 +48,7 @@ pub use import::python_polylogue::{ClassCount, PythonImportReport, RefusedRow};
 mod pass;
 mod plan;
 
-/// An origin has a reading only when its declared parser or generic row-dump
+/// An origin has a parse only when its declared parser or generic row-dump
 /// reader supplies one. Unparsed provider bytes have no parser version to invent.
 fn has_parse(origin: &OriginSpec) -> bool {
     origin.support == Support::Parsed
@@ -97,7 +97,7 @@ pub(crate) fn parser_versions() -> Vec<(String, String)> {
 pub enum EngineError {
     #[error(transparent)]
     Store(polylogue_store::StoreError),
-    /// A chain's bytes cannot be read under its reading version: it stands
+    /// A chain's bytes cannot be read under its parse version: it stands
     /// until either changes, and is the only error recorded against a chain.
     #[error("{0}")]
     Chain(polylogue_model::ChainFailure),
@@ -411,9 +411,9 @@ pub struct Pass {
     #[serde(default)]
     pub derivation_pending: bool,
     pub seconds: f64,
-    /// Each phase's name and total seconds, in order of first use.
+    /// Each stage's name and total seconds, in order of first use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub phases: Vec<(String, f64)>,
+    pub stages: Vec<(String, f64)>,
     pub unreadable_roots: Vec<PathBuf>,
     /// What failed in the pass, each with what it happened to and its cause.
     pub errors: Vec<polylogue_model::Failure>,
@@ -646,13 +646,18 @@ pub struct ImportReport {
     /// When what the import stored can be read.
     #[serde(default)]
     pub readable: Readable,
-    /// Current readings with skipped or unreadable records. Known skips do not reduce readability.
+    /// Current parses with skipped or unreadable records. Known skips do not reduce readability.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub record_outcomes: Vec<ImportRecordOutcome>,
     /// The archive position after the import's commits. `readable` describes
     /// the accepted inputs as seen by a serving reader at or beyond this cut.
     #[serde(default)]
     pub position: polylogue_store::archive::writer::Position,
+    /// The most encoded bytes held in scratch at once while members were
+    /// handed on (`polylogue_store::staging::held_bytes`, sampled as each
+    /// member arrives and before each group is stored).
+    #[serde(skip)]
+    pub scratch_peak: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]

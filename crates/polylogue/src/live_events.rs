@@ -377,7 +377,7 @@ impl Watcher {
         out
     }
 
-    /// Reads the descendants of every root whose sample is due and returns
+    /// Reads the descendants of every root whose sample is pending and returns
     /// lines for what changed.
     pub(crate) fn sample(&mut self, now: jiff::Timestamp, instant: Instant) -> Vec<Value> {
         let mut out = Vec::new();

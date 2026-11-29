@@ -106,7 +106,7 @@ impl From<crate::daemon::Failure> for HeldNoticeBody {
     }
 }
 fn report(d: &Daemon, hold: &HeldNoticeBody) {
-    *d.signals.locked() = json!({"held":[hold]});
+    *d.notice_rules.locked() = json!({"held":[hold]});
 }
 
 struct LocalAttention {
@@ -137,7 +137,7 @@ fn initial(
             HostSettings {
                 product: "polylogue".into(),
                 quiet_hours: a.quiet,
-                away_command: d.config.signals.notifications.away_command.is_some(),
+                away_command: d.config.notices.notifications.away_command.is_some(),
                 ..HostSettings::default()
             },
             InterruptBudget {
@@ -210,7 +210,7 @@ fn persist(
     let id = canonical_json::canonical_hash("polylogue-signal-commit", &commit)
         .map_err(|e| e.to_string())?;
     let id = format!("signal:{}", id.to_hex());
-    let request = context.request(id, UserWrite::SignalCommit(Box::new(commit)));
+    let request = context.request(id, UserWrite::NoticeCommit(Box::new(commit)));
     writes.archive().user(request)?;
     Ok(true)
 }
@@ -238,7 +238,7 @@ fn tick(
     let mut unusable = Vec::new();
     let mut held_rules = Vec::new();
     for annotation in annotations {
-        match definition(&annotation, &d.config.signals.rule_configuration()) {
+        match definition(&annotation, &d.config.notices.rule_configuration()) {
             Ok(definition) => {
                 let id = format!("authored:{}", definition.family);
                 held_rules.push(held_rule(&id));
@@ -259,7 +259,7 @@ fn tick(
             held_rules.push(held_rule(&kept.version.id));
         }
     }
-    *d.signals.locked() = json!({"rules":definitions,"unusable":unusable,"held":held_rules});
+    *d.notice_rules.locked() = json!({"rules":definitions,"unusable":unusable,"held":held_rules});
     drop(reader);
     let bootstrap = prior.is_none();
     if bootstrap {

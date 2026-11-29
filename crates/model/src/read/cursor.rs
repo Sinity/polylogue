@@ -4,7 +4,7 @@
 //! session never stales a cursor; a rewrite of anything already indexed does.
 use crate::{BlobHash, MessageId, SessionId, hex, unhex};
 use query_language::cursor::OrderPosition;
-pub use query_language::identity::QuestionId;
+pub use query_language::identity::QueryId;
 use serde::{Deserialize, Serialize};
 
 /// One place in a session's transcript lines: a message header (no block), one of
@@ -305,7 +305,7 @@ pub struct ItemPlace {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadFraming {
-    Query { query_id: QuestionId },
+    Query { query_id: QueryId },
     Object { run: crate::RunId },
 }
 impl ReadFraming {

@@ -235,7 +235,7 @@ impl ExportCursor {
 pub enum ExportDeliveryError {
     #[error("unsupported export delivery protocol version {version}")]
     UnsupportedVersion { version: u32 },
-    #[error("export reading source range is reversed")]
+    #[error("export parse source range is reversed")]
     InvalidSourceRange,
     #[error("export completion counts disagree with the optional single header")]
     InvalidCompletionCounts,

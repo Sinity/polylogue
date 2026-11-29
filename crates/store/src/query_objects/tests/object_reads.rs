@@ -5,7 +5,7 @@ use polylogue_model::Reference;
 #[test]
 fn run_objects_distinguish_missing_pending_and_complete_records() {
     let archive = WriterArchive::new();
-    let object = question("sessions");
+    let object = sample_object("sessions");
     archive
         .writer
         .archive()
@@ -56,7 +56,7 @@ fn run_objects_distinguish_missing_pending_and_complete_records() {
 #[test]
 fn run_completion_without_its_beginning_is_incomplete() {
     let archive = WriterArchive::new();
-    let object = question("sessions");
+    let object = sample_object("sessions");
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let position = pool.reader().unwrap().read_position().unwrap();
     let beginning = run(&object, "completion-before-begin", 1, position);
@@ -77,7 +77,7 @@ fn run_completion_without_its_beginning_is_incomplete() {
 #[test]
 fn run_object_read_checks_the_completion_identity() {
     let archive = WriterArchive::new();
-    let object = question("sessions");
+    let object = sample_object("sessions");
     archive
         .writer
         .archive()

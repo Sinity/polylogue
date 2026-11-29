@@ -33,6 +33,14 @@ fn export_row(rel: &str, provider: &str, bytes: u64, modified_unix: u64) -> Row 
 
 // Results and the command line.
 
+/// The bench command a parsed command line holds.
+fn bench_of(cli: crate::Cli) -> Bench {
+    match cli {
+        crate::Cli::Bench(bench) => *bench,
+        _ => panic!("not a bench command"),
+    }
+}
+
 #[test]
 fn a_results_file_reads_back_and_is_never_replaced() {
     let dir = tempfile::tempdir().unwrap();
@@ -112,7 +120,7 @@ fn pair_and_profile_take_a_workload_with_its_own_options() {
         "doing:import",
     ])
     .unwrap();
-    let crate::Cli::Bench(Bench {
+    let Bench {
         command:
             BenchCommand::Pair {
                 workload: Workload::Restart(args),
@@ -120,7 +128,7 @@ fn pair_and_profile_take_a_workload_with_its_own_options() {
                 ..
             },
         ..
-    }) = parsed
+    } = bench_of(parsed)
     else {
         panic!("a pair of restarts");
     };
@@ -136,19 +144,21 @@ fn pair_and_profile_take_a_workload_with_its_own_options() {
         .is_ok()
     );
     assert!(crate::Cli::try_parse_from(["xtask", "bench", "restart", "--sample", "/s"]).is_err());
-    let crate::Cli::Bench(Bench {
+    let Bench {
         command: BenchCommand::Reindex(reindex),
         ..
-    }) = crate::Cli::try_parse_from([
-        "xtask",
-        "bench",
-        "reindex",
-        "--archive",
-        "/a",
-        "--sample",
-        "/s",
-    ])
-    .unwrap()
+    } = bench_of(
+        crate::Cli::try_parse_from([
+            "xtask",
+            "bench",
+            "reindex",
+            "--archive",
+            "/a",
+            "--sample",
+            "/s",
+        ])
+        .unwrap(),
+    )
     else {
         panic!("a reindex");
     };
@@ -749,7 +759,7 @@ fn status(caught_up: bool, parsing: &str, search: &str, derivation: &str, pendin
         "pid": 9, "caught_up": caught_up, "changes": 3,
         "index": {"installed": {"position": {"inputs": 5, "authored": 0, "queries": 0}}},
         "missing": missing,
-        "store": {"search_pending": pending, "summaries_due": 0, "stored_bytes": 600, "messages": 40},
+        "store": {"search_pending": pending, "summaries_pending": 0, "stored_bytes": 600, "messages": 40},
         "threads": [{"doing": [{"what": "answering a request"}]}],
     })
 }
@@ -1131,25 +1141,27 @@ fn import_items_and_a_recorded_listing_make_a_population_without_a_lister() {
 #[test]
 fn the_measured_unit_takes_its_priority_from_arguments() {
     use clap::Parser;
-    let crate::Cli::Bench(Bench {
+    let Bench {
         command: BenchCommand::Cold(args),
         ..
-    }) = crate::Cli::try_parse_from([
-        "xtask",
-        "bench",
-        "cold",
-        "--sample",
-        "/s",
-        "--io-weight",
-        "500",
-        "--io-class",
-        "best-effort",
-        "--io-level",
-        "2",
-        "--nice",
-        "-5",
-    ])
-    .unwrap()
+    } = bench_of(
+        crate::Cli::try_parse_from([
+            "xtask",
+            "bench",
+            "cold",
+            "--sample",
+            "/s",
+            "--io-weight",
+            "500",
+            "--io-class",
+            "best-effort",
+            "--io-level",
+            "2",
+            "--nice",
+            "-5",
+        ])
+        .unwrap(),
+    )
     else {
         panic!("a cold run");
     };
@@ -1286,7 +1298,7 @@ fn times_from_a_loaded_run_are_not_compared_and_what_ran_beside_is_measured() {
 fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
     let poll = |seconds: f64, left: Option<[u64; 2]>, pending: u64, written: u64| {
         let mut status = status(false, "incomplete", "complete", "complete", 0);
-        status["time_left"] = json!({"left_seconds": left, "kinds": [{"kind": "reading", "unit": "messages", "pending": pending, "estimated": true, "left_seconds": left}]});
+        status["time_left"] = json!({"left_seconds": left, "kinds": [{"kind": "parsing", "unit": "messages", "pending": pending, "estimated": true, "left_seconds": left}]});
         status["since_start"] = json!({"messages_written": written});
         observation(seconds, status, &[], &[])
     };
@@ -1309,15 +1321,11 @@ fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
     assert_eq!(check["first_number_seconds"], 10.0);
     assert_eq!(check["polls"], 5);
     assert!(cold::time_left_check(&observations, None).is_null());
-    let mut renamed = status(true, "complete", "complete", "complete", 0);
-    renamed["store"]
-        .as_object_mut()
-        .unwrap()
-        .remove("summaries_due");
-    renamed["store"]["summaries_pending"] = json!(3);
+    let mut pending = status(true, "complete", "complete", "complete", 0);
+    pending["store"]["summaries_pending"] = json!(3);
     assert!(
         !cold::Judged {
-            status: &renamed,
+            status: &pending,
             walked: true
         }
         .summarized()

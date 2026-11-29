@@ -76,7 +76,7 @@ fn matches_declarations_follow_the_producer_columns() {
         assert!(!String::from_utf8_lossy(&bytes).contains("match_outputs"));
         let restored = serde_json::from_slice(&bytes).unwrap();
         let replay = polylogue_query::plan::rerun(&restored).unwrap();
-        assert_eq!(replay.question_id(), plan.question_id());
+        assert_eq!(replay.query_id(), plan.query_id());
         assert_eq!(
             lower(&replay, &options).unwrap().columns,
             lower(&plan, &options).unwrap().columns,
@@ -199,7 +199,7 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
             .iter()
             .any(|field| field.name == "session.repo")
     );
-    assert_eq!(replay.question_id(), plan.question_id());
+    assert_eq!(replay.query_id(), plan.query_id());
     let mut forged = restored.clone();
     forged.source_outputs[0]
         .schema
@@ -254,7 +254,7 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
             .any(|field| field.name == "codex")
     );
     polylogue_query::plan::rerun(&scoped_object).unwrap();
-    options.kept.insert(
+    options.saved_results.insert(
         "artifact".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -346,7 +346,7 @@ fn forwarded_saved_conditions_keep_suffixes_defaults_and_reject_cycles() {
 fn an_error_inside_an_expanded_saved_query_names_its_position_in_the_saved_text() {
     let options = opts(&[("by-kind", "sessions where repo:x kind:$kind")]);
     let text = "repo:y OR query:by-kind(kind=bogus)";
-    // Positions are in the questions as binding writes them out.
+    // Positions are in the queries as binding writes them out.
     let written = polylogue_query::compile(text, &options).unwrap();
     let saved = options.saved["by-kind"][0].executable_text().unwrap();
     match compile(text, &options) {
@@ -390,7 +390,7 @@ fn replay_recovers_kept_declarations_and_lowers_matching() {
         },
     ];
     let schema = polylogue_query::compile::columns_schema("sessions", &columns);
-    options.kept.insert(
+    options.saved_results.insert(
         "kept".into(),
         SavedResultSource {
             output_metadata: OutputMetadata::captured(schema, None),
@@ -416,10 +416,14 @@ fn replay_recovers_kept_declarations_and_lowers_matching() {
             let encoded = serde_json::to_vec(&plan.query_object().unwrap()).unwrap();
             let object = serde_json::from_slice(&encoded).unwrap();
             let replay = polylogue_query::plan::rerun(&object).unwrap();
-            assert_eq!(replay.bindings().kept, options.kept, "{text}");
+            assert_eq!(
+                replay.bindings().saved_results,
+                options.saved_results,
+                "{text}"
+            );
             // Lower using only the recovered immutable declaration.
             let mut recovered = options.clone();
-            recovered.kept = replay.bindings().kept.clone();
+            recovered.saved_results = replay.bindings().saved_results.clone();
             assert!(lower(&replay, &recovered).is_ok(), "{text}");
         }
     }

@@ -82,3 +82,35 @@ fn hook_with_unusable_configuration_exits_0_after_valued_globals() {
     assert!(stderr.starts_with("polylogue hook: "), "{stderr}");
     assert!(stderr.contains("missing-token"), "{stderr}");
 }
+
+/// Help and the version are what a person runs when the configuration is
+/// broken: they answer with an unparsable file at the default location and
+/// at `--config`, with no archive and no daemon.
+#[test]
+fn help_and_version_answer_with_an_unreadable_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let explicit = dir.path().join("deployment.toml");
+    for args in [&["--version"][..], &["--help"], &["help"]] {
+        let mut command = std::process::Command::new(crate::BIN);
+        fixture.environment(&mut command);
+        // The environment writes a valid default file; both are broken now.
+        std::fs::write(fixture.sandbox().deployment(), "invalid = [").unwrap();
+        std::fs::write(&explicit, "invalid = [").unwrap();
+        let out = command
+            .arg("--archive")
+            .arg(fixture.archive())
+            .arg("--config")
+            .arg(&explicit)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+        assert!(!out.stdout.is_empty(), "{args:?}: {out:?}");
+    }
+}

@@ -7,7 +7,7 @@ pub(super) struct SavedQuery {
     pub header: SavedQueryHeader,
     pub seed: BlobHash,
     query: SavedQueryRecord,
-    selection_query_id: query_language::identity::QuestionId,
+    selection_query_id: query_language::identity::QueryId,
     dependents: Vec<DependentSavedQuery>,
 }
 
@@ -69,12 +69,12 @@ pub(super) fn prepare(
         return Ok(None);
     }
     let dependents = reader.dependent_saved_queries(&query.dependents)?;
-    let self_query_id = format!("query:{}", selection.question_id());
+    let self_query_id = format!("query:{}", selection.query_id());
     if !dependents
         .iter()
         .any(|dependent| format!("query:{}", dependent.value.hash) == self_query_id)
     {
-        // Queuing this read's own question must not change its own history.
+        // Queuing this read's own query must not change its own history.
         // A current saved query remains a real dependent with its Save call.
         query
             .dependents
@@ -86,18 +86,18 @@ pub(super) fn prepare(
             name: query.name.clone(),
             selected_revision,
             query_id: Reference::Query {
-                key: definition.question_id.to_string(),
+                key: definition.query_id.to_string(),
                 parameters: vec![],
             },
         },
-        selection_query_id: selection.question_id(),
+        selection_query_id: selection.query_id(),
         query,
         dependents,
     }))
 }
 
 impl SavedQuery {
-    /// Immutable authored revisions and kept/query IDs witness their complete
+    /// Immutable authored revisions and saved result and query IDs witness their complete
     /// bodies. Version work follows their count, never the length of their text.
     fn version_material(&self) -> Result<Vec<u8>, Error> {
         serde_json::to_vec(&(
@@ -111,7 +111,7 @@ impl SavedQuery {
             self.query
                 .saved_rows
                 .iter()
-                .map(|kept| &kept.result)
+                .map(|saved_result| &saved_result.result)
                 .collect::<Vec<_>>(),
             &self.query.watch,
             &self.query.dependents,
@@ -138,8 +138,11 @@ impl SavedQuery {
         } else {
             let ordinal = ordinal - self.query.revisions.len();
             if ordinal < self.query.saved_rows.len() {
-                let kept = self.query.saved_rows[ordinal].clone();
-                (kept.result.clone(), SavedQueryItem::Kept(kept))
+                let saved_result = self.query.saved_rows[ordinal].clone();
+                (
+                    saved_result.result.clone(),
+                    SavedQueryItem::SavedResult(saved_result),
+                )
             } else {
                 let ordinal = ordinal - self.query.saved_rows.len();
                 if ordinal == 0 {

@@ -295,7 +295,7 @@ reasons! {
     WatchDuration "watch_duration" => BadValue { text: String }
         "a watch needs a duration such as 20m, not `{text}`";
     SavedRowsMissing "saved_rows_missing" => BadRequest {}
-        "a kept result needs its rows";
+        "a saved result needs its rows";
     BadSavedName "bad_saved_name" => BadValue { name: String }
         "`{name}` is not a saved query name";
     /// A reference that names an annotation family where one exact
@@ -329,12 +329,12 @@ reasons! {
     /// value, an abstention, a confidence or a rationale.
     NotAllowedByRubric "not_allowed_by_rubric" => BadRequest { key: String, part: String }
         "the rubric does not allow {part} for `{key}`";
-    PassNotByAuthor "pass_not_by_author" => BadRequest {}
-        "a rubric value's origin must be a pass opened by its author";
-    PassForAnotherRubric "pass_for_another_rubric" => BadRequest {}
-        "the rubric value's pass names another rubric";
-    PassRequired "pass_required" => BadRequest {}
-        "a rubric value needs an exact pass origin";
+    RubricRunNotByAuthor "rubric_run_not_by_author" => BadRequest {}
+        "a rubric value's origin must be a rubric run opened by its author";
+    RubricRunForAnotherRubric "rubric_run_for_another_rubric" => BadRequest {}
+        "the rubric value's rubric run names another rubric";
+    RubricRunRequired "rubric_run_required" => BadRequest {}
+        "a rubric value needs an exact rubric run origin";
     BasesSpanFamilies "bases_span_families" => BadRequest {}
         "one revision must name bases of one annotation family, or of families holding one slot";
     /// A revision that would take a uniqueness slot other records hold.
@@ -418,7 +418,7 @@ reasons! {
         "withdrawals of {revision} form a cycle";
     /// A saved result whose stored body does not have the kept shape.
     BadSavedResult "bad_saved_result" => BadRequest { id: String, field: String, problem: String }
-        "kept result `{id}` field {field}: {problem}";
+        "saved result `{id}` field {field}: {problem}";
     /// The daemon did not answer a request a surface forwarded to it.
     DaemonDidNotAnswer "daemon_did_not_answer" => DaemonRequired {}
         "the Polylogue daemon did not answer; it is stopped or busy";

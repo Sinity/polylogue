@@ -89,7 +89,10 @@ fn authored_crash_child() {
         machine: "test-machine".into(),
         host: "test".into(),
         chunk: 64,
-        live_every: std::time::Duration::from_secs(2),
+        // An import here answers once what it started is parsed, however
+        // slow the machine: these tests assert parse outcomes, not the
+        // reply deadline (`passes::import_reply` tests that).
+        live_every: std::time::Duration::from_secs(3600),
         reads_sources: true,
     };
     let mut engine = Engine::new(config, archive).unwrap();

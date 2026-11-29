@@ -347,7 +347,7 @@ fn mcp_and_cli_print_the_same_step_text() {
         "harness command:    cd /home/op/project && codex resume step-text\n\
          with context:       polylogue session:codex:step-text brief\n\
          \nsaved   query:open-work (revision 1): runs again each time you use it\n\
-         kept    result:kept-1 (3 rows, {at}), now result:open-work\n\
+         rows    result:kept-1 (3 rows, {at}), now result:open-work\n\
          \ntagged 2 rows\n"
     );
     assert_eq!(line_text(&line).unwrap(), expected);

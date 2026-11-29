@@ -224,10 +224,10 @@ pub enum StoreError {
     Internal(String),
     /// A batch's bytes were stored and its parsed rows refused, for a cause
     /// that writing them again would meet again: the bytes are in
-    /// `stored`'s chain, the reading of them is not. `cause` is the
+    /// `stored`'s chain, the parse of them is not. `cause` is the
     /// refusal's own: only a `Content` one (the parser's reading of these
     /// bytes) stands as the chain's failure; a stale or inconsistent step
-    /// (`Request`, `Bug`) leaves the chain due.
+    /// (`Request`, `Bug`) leaves the chain pending.
     #[error("{reason}")]
     RowsRefused {
         stored: staging::StoredInput,
@@ -262,7 +262,7 @@ pub enum StoreError {
     SourceChanged(&'static str),
     /// A part of a chain's parse that does not start where the chain's
     /// stored parse ends: it was planned from an earlier state. Nothing is
-    /// written, and the chain stays due from its stored state.
+    /// written, and the chain stays pending from its stored state.
     #[error(
         "the part of {input} chain {chain} starts at byte {start} under {version}, where its stored parse ends at {parsed_to} under {}",
         stored_version.as_deref().unwrap_or("no parser version")

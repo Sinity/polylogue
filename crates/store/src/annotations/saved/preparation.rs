@@ -8,7 +8,7 @@ use crate::{
 };
 use polylogue_model::{query_objects::QueryObject, user::UserRequest};
 use polylogue_query::QueryError;
-use query_language::identity::QuestionId;
+use query_language::identity::QueryId;
 
 pub(crate) struct SavedPreparation<'a> {
     original: &'a Connection,
@@ -60,7 +60,7 @@ impl<'a> SavedPreparation<'a> {
         self.admit_plan(&plan)?;
         Ok(plan)
     }
-    fn object(&self, hash: QuestionId) -> Result<QueryObject> {
+    fn object(&self, hash: QueryId) -> Result<QueryObject> {
         if let Some(found) =
             crate::query_objects::query_object_on(self.original, &hash.to_string())?
         {
@@ -82,25 +82,22 @@ impl<'a> SavedPreparation<'a> {
                 .map_err(SelectionError::into_store_error)?;
             return Ok(());
         }
-        let object = self.object(plan.question_id())?;
+        let object = self.object(plan.query_id())?;
         crate::query_objects::validate_result_bindings(self.authored, &object)?;
         let prepared = plan.query_object()?;
         if !crate::query_objects::equivalent(&object, &prepared) {
-            return Err(StoreError::Conflict(format!(
-                "query:{}",
-                plan.question_id()
-            )));
+            return Err(StoreError::Conflict(format!("query:{}", plan.query_id())));
         }
         Ok(())
     }
-    fn saved_plan(&mut self, hash: QuestionId) -> Result<Plan> {
+    fn saved_plan(&mut self, hash: QueryId) -> Result<Plan> {
         self.context()?;
         let object = self.object(hash)?;
         let plan = polylogue_query::plan::rerun(&object)?;
         self.admit_plan(&plan)?;
         Ok(plan)
     }
-    fn denominator(&mut self, reference: Option<&str>) -> Result<Option<QuestionId>> {
+    fn denominator(&mut self, reference: Option<&str>) -> Result<Option<QueryId>> {
         reference
             .map(|reference| {
                 let hash = polylogue_query::plan::query_id_from_reference(reference)?;
@@ -109,7 +106,7 @@ impl<'a> SavedPreparation<'a> {
             })
             .transpose()
     }
-    fn figure_denominator(plan: &Plan, denominator: Option<QuestionId>) -> Result<()> {
+    fn figure_denominator(plan: &Plan, denominator: Option<QueryId>) -> Result<()> {
         if plan.requires_denominator() && denominator.is_none() {
             return Err(QueryError::Invalid {
                 message: "a saved measure or aggregate figure requires a denominator query".into(),
@@ -124,23 +121,23 @@ impl<'a> SavedPreparation<'a> {
             SavedInput::Text { text, denominator } => {
                 let plan = self.prepare(text)?;
                 let denominator = denominator
-                    .map(|text| self.prepare(text).map(|plan| plan.question_id()))
+                    .map(|text| self.prepare(text).map(|plan| plan.query_id()))
                     .transpose()?;
                 Self::figure_denominator(&plan, denominator)?;
                 Ok(values::SavedQuery {
                     text: text.into(),
-                    hash: BlobHash(plan.question_id().0),
+                    hash: BlobHash(plan.query_id().0),
                     denominator: denominator.map(|hash| format!("query:{hash}")),
                 })
             }
             SavedInput::Stored { value, changed } => {
-                let expected = QuestionId(value.hash.0);
+                let expected = QueryId(value.hash.0);
                 let plan = if changed {
                     self.prepare(&value.text)?
                 } else {
                     self.saved_plan(expected)?
                 };
-                if plan.question_id() != expected {
+                if plan.query_id() != expected {
                     return Err(crate::StoreError::internal(
                         "saved_query hash does not identify its prepared text",
                     ));

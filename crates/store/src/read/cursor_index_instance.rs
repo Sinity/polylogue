@@ -9,7 +9,7 @@ use polylogue_model::unhex;
 use query_language::cursor::{
     AuthenticatedCursor, Continuation, CursorContext, CursorSeal, SealedCursor,
 };
-use query_language::identity::QuestionId;
+use query_language::identity::QueryId;
 use query_language::time::ClockWire;
 use query_language::{Error, ErrorKind};
 
@@ -25,14 +25,14 @@ pub fn open_cursor(
     seal: &CursorSeal,
     current: &str,
     cursor: &SealedCursor,
-    question: QuestionId,
+    query_id: QueryId,
     resolve_zone: impl FnOnce(&str) -> Result<jiff::tz::TimeZone, Error>,
     available: impl FnOnce(&CursorContext) -> bool,
 ) -> Result<Continuation, Error> {
-    authenticate(seal, current, cursor)?.bind(question, resolve_zone, available)
+    authenticate(seal, current, cursor)?.bind(query_id, resolve_zone, available)
 }
 
-/// Authenticate a cursor before resolving the run that owns its question.
+/// Authenticate a cursor before resolving the run that owns its query.
 pub fn authenticate(
     seal: &CursorSeal,
     current: &str,

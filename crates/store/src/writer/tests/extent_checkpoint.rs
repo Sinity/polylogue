@@ -139,7 +139,7 @@ fn a_step_cannot_place_bytes_over_a_stored_extent() {
     assert_eq!(stored_bytes(&w), b"abcdefghi");
 }
 
-/// A step that does not start at the committed reading's position is a
+/// A step that does not start at the committed parse's position is a
 /// stale step from its sender, not a fault of the bytes: the writer keeps
 /// the stored bytes and refuses the rows with the refusal's own cause, so
 /// the chain is planned again instead of failing until its bytes change

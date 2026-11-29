@@ -509,7 +509,7 @@ fn resolve(
             key: name.clone(),
             parameters: vec![],
         })
-        .question_id()
+        .query_id()
         .is_none()
     {
         let target = call.reader()?.saved_query_target(name)?.ok_or_else(|| {
@@ -525,7 +525,7 @@ fn resolve(
         selection.given = given;
         return Ok(selection);
     }
-    let question = match &given {
+    let query = match &given {
         LineSubject::Query(text) => Some(text.clone()),
         _ => None,
     };
@@ -574,7 +574,7 @@ fn resolve(
             };
             return Ok(Selection {
                 given,
-                query: question,
+                query,
                 resolved,
                 retained: Some(Box::new(retained)),
             });
@@ -606,7 +606,7 @@ fn resolve(
     Ok(Selection {
         given,
         resolved,
-        query: question,
+        query,
         retained: None,
     })
 }

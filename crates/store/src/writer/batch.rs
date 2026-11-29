@@ -13,7 +13,7 @@ pub struct InputKey {
     pub id: String,
     /// The origin that parses it (`claude-code`).
     pub format: String,
-    /// Which route its readings are: the route precedence composes a
+    /// Which route its parses are: the route precedence composes a
     /// message seen through several routes from them.
     pub route: polylogue_model::Route,
 }

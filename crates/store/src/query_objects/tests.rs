@@ -17,7 +17,7 @@ use query_language::{
     time::{Clock, DaySetting},
 };
 
-pub(super) fn question(text: &str) -> QueryObject {
+pub(super) fn sample_object(text: &str) -> QueryObject {
     polylogue_query::plan::prepare(text, &polylogue_query::Bindings::default(), |_| Ok(()))
         .unwrap()
         .query_object()
@@ -80,7 +80,7 @@ pub(super) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPositio
                     source_outputs: object.source_outputs.clone(),
                     definitions: vec![],
                     context: CursorContext {
-                        question: object.id,
+                        query: object.id,
                         clock: clock.wire(),
                         resolved_times: vec![],
                         random_seed: 7,
@@ -117,7 +117,7 @@ fn outcome(run: &QueryRun, count: u64) -> QueryRunOutcome {
 #[test]
 fn query_objects_keep_one_body_and_reject_forged_identity() {
     let archive = WriterArchive::new();
-    let first = question("sessions where title:focus | limit 5");
+    let first = sample_object("sessions where title:focus | limit 5");
     archive
         .writer
         .archive()
@@ -144,7 +144,7 @@ fn query_objects_keep_one_body_and_reject_forged_identity() {
             .query_object(&first.id.to_string()[..7])
             .is_err()
     );
-    let equivalent = question("sessions  where title:focus | limit 5");
+    let equivalent = sample_object("sessions  where title:focus | limit 5");
     assert_eq!(equivalent.id, first.id);
     archive
         .writer
@@ -152,7 +152,7 @@ fn query_objects_keep_one_body_and_reject_forged_identity() {
         .query_object(equivalent, None)
         .unwrap();
     assert_eq!(pool.reader().unwrap().read_position().unwrap(), position);
-    let mut forged = question("sessions where title:focus | limit 6");
+    let mut forged = sample_object("sessions where title:focus | limit 6");
     forged.id = first.id;
     assert!(archive.writer.archive().query_object(forged, None).is_err());
     assert_eq!(
@@ -168,7 +168,7 @@ fn query_objects_keep_one_body_and_reject_forged_identity() {
 #[test]
 fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     let archive = WriterArchive::new();
-    let object = question("sessions where since:7d");
+    let object = sample_object("sessions where since:7d");
     archive
         .writer
         .archive()
@@ -292,7 +292,7 @@ fn a_large_question_and_replay_body_survive_writer_restart_whole() {
         "synthetic-word ".repeat(3_000)
     );
     assert!(text.len() > 25_000);
-    let object = question(&text);
+    let object = sample_object(&text);
     let expected;
     {
         let (archive, _lock) = crate::Archive::open_or_create(&path).unwrap();
@@ -367,7 +367,7 @@ fn result_output_schemas_require_the_kept_columns() {
     };
     archive.writer.archive().user(request).unwrap();
     let mut bindings = polylogue_query::Bindings::default();
-    bindings.kept.insert(
+    bindings.saved_results.insert(
         "kept".into(),
         polylogue_query::SavedResultSource {
             output_metadata: Default::default(),
@@ -382,7 +382,7 @@ fn result_output_schemas_require_the_kept_columns() {
         .unwrap()
         .query_object()
         .unwrap();
-    bindings.kept.get_mut("kept").unwrap().columns[0].name = "invented".into();
+    bindings.saved_results.get_mut("kept").unwrap().columns[0].name = "invented".into();
     let forged = polylogue_query::plan::prepare("result:kept", &bindings, |_| Ok(()))
         .unwrap()
         .query_object()
@@ -474,7 +474,7 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
         assert_eq!(binding.replay.access_fingerprint, None);
         assert_eq!(binding.replay.original_text, text);
         let restored = polylogue_query::plan::rerun_binding(&binding.replay).unwrap();
-        assert_eq!(restored.question_id(), object.id);
+        assert_eq!(restored.query_id(), object.id);
         assert_eq!(restored.query_object().unwrap(), object);
         let rerun_options = crate::query::execute::options_from_snapshot(
             &binding.query_options,
@@ -530,7 +530,7 @@ fn writer_keeps_normalized_span_metadata_bound_to_the_accepted_direct_target() {
     };
     use polylogue_model::query_objects::NormalizedReadSpan;
     let archive = WriterArchive::new();
-    let object = question("messages");
+    let object = sample_object("messages");
     archive
         .writer
         .archive()
@@ -650,7 +650,7 @@ fn writer_keeps_normalized_span_metadata_bound_to_the_accepted_direct_target() {
 #[test]
 fn object_run_has_no_question_and_query_run_cannot_omit_one() {
     use polylogue_model::query_objects::ObjectExecutionBinding;
-    let object = question("sessions");
+    let object = sample_object("sessions");
     let position = ReadPosition {
         index_instance: "synthetic".into(),
         index: 1,
@@ -709,7 +709,7 @@ fn query_commit_positions_share_the_source_cursor() {
     let archive = WriterArchive::new();
     let reads = crate::ReadPool::open(&archive.archive).unwrap();
     let subscription = archive.writer.completion_commits();
-    let first = question("sessions");
+    let first = sample_object("sessions");
     let before = reads.reader().unwrap().read_position().unwrap();
     archive
         .writer
@@ -743,7 +743,7 @@ fn query_commit_positions_share_the_source_cursor() {
         after.queries
     );
     conn.execute_batch("CREATE TRIGGER stop_query BEFORE INSERT ON query BEGIN SELECT raise(ABORT,'stop query'); END").unwrap();
-    let second = question("messages");
+    let second = sample_object("messages");
     let error = archive
         .writer
         .archive()

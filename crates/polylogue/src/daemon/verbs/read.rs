@@ -117,9 +117,9 @@ pub(crate) fn target(selection: &Selection) -> Result<String, Failure> {
     // The fixed empty population supplies membership; its question still
     // supplies the reading's unit and recorded query identity.
     if selection.resolved.as_ref().is_some_and(Vec::is_empty)
-        && let Some(question) = &selection.query
+        && let Some(query) = &selection.query
     {
-        return Ok(question.clone());
+        return Ok(query.clone());
     }
     selection
         .query_text()
@@ -228,13 +228,13 @@ pub(crate) fn page(
     if displayed {
         record_seen(call.daemon, call.invocation, marks);
     }
-    let behind = page.snapshot.missing.clone();
+    let pending = page.snapshot.missing.clone();
     let missing = page.snapshot.incomplete.clone();
     let empty = page.document.footer.shown == 0
         && page.document.footer.coverage.is_empty()
         && matches!(&page.document.header.kind,
             HeaderKind::Record { record_type } if record_type == "query");
-    let mut answer = crate::protocol::read(page, &behind);
+    let mut answer = crate::protocol::read(page, &pending);
     if !missing.is_empty() {
         answer.outcome = match answer.outcome {
             command_surface::Outcome::Ok(value) | command_surface::Outcome::Empty(value) => {

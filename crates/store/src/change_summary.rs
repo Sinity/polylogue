@@ -1,7 +1,7 @@
 //! What one index transaction changed in the rows sessions show. The code
 //! that writes a message, event or link row records it here before it
 //! changes the row. When the transaction ends, each session it touched is
-//! marked due for its summaries from the earliest row key its changes
+//! marked pending for its summaries from the earliest row key its changes
 //! reached ([`ChangeSummary::mark_due`]). A summary lives for one
 //! transaction and is never stored; nothing here is a value of a session.
 use crate::summary::Key;
@@ -49,18 +49,18 @@ fn event_position(conn: &Connection, pk: i64) -> Result<Option<EventPosition>> {
 
 #[derive(Default)]
 struct ChangedMessages {
-    /// Messages whose row, blocks, place, readings or visibility changed,
+    /// Messages whose row, blocks, place, parses or visibility changed,
     /// with the session, parent and place each had before the change (none
     /// for a new one).
     messages: BTreeMap<i64, Option<MessageBefore>>,
     /// Events whose row changed, with the session and row key each had
     /// before.
     events: BTreeMap<i64, Option<EventPosition>>,
-    /// Sessions whose rows or readings the transaction touched.
+    /// Sessions whose rows or parses the transaction touched.
     sessions: BTreeSet<i64>,
     /// Sessions whose links as a child changed, by session ID.
     link_children: BTreeMap<String, String>,
-    /// Sessions due from their first row: a change the writer does not
+    /// Sessions pending from their first row: a change the writer does not
     /// describe row by row.
     whole: BTreeSet<i64>,
     linked_sessions_changed: bool,
@@ -76,7 +76,7 @@ impl ChangeSummary {
     }
 
     /// Records a message before its row changes or is inserted, or one the
-    /// transaction composed without changing its row: its readings may have
+    /// transaction composed without changing its row: its parses may have
     /// changed, which its session's summaries read.
     pub(crate) fn message(&self, conn: &Connection, pk: i64) -> Result<()> {
         if self.changed.borrow().messages.contains_key(&pk) {
@@ -180,7 +180,7 @@ impl ChangeSummary {
         self.changed.borrow_mut().whole.insert(pk);
     }
 
-    /// Records that the transaction touched a session's rows or readings.
+    /// Records that the transaction touched a session's rows or parses.
     pub(crate) fn session(&self, pk: i64) {
         self.changed.borrow_mut().sessions.insert(pk);
     }
@@ -223,8 +223,8 @@ impl ChangeSummary {
 
     /// Ends the transaction's part in the sessions' summaries: each session
     /// it touched takes `counter` as the change of its own rows and is
-    /// marked due from the earliest row key its changes reached, before or
-    /// after them. A session composed whole is due from the start. A reply
+    /// marked pending from the earliest row key its changes reached, before or
+    /// after them. A session composed whole is pending from the start. A reply
     /// that arrives, goes or moves can change whether its parent is a
     /// branch point, so the parent's key is reached too when the parent
     /// has more than one reply or the reply existed before.

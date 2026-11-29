@@ -353,7 +353,7 @@ fn conversation_with_sessions(
         sink.records.fields(&kind, msg, &MESSAGE_FIELDS);
         match message(&sid, node_id, msg, &tree, default_model.as_deref()) {
             Ok(m) => {
-                // The same reading as the stored time, so a string time
+                // The same parse as the stored time, so a string time
                 // orders a message where it is stored.
                 let time = msg
                     .get("create_time")

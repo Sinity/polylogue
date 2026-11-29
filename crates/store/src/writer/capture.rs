@@ -162,7 +162,25 @@ impl WriterSender {
     /// consistent database read) succeeds or fails as a whole.
     pub fn enqueue_group(
         &self,
+        group: Vec<PreparedBatch>,
+    ) -> Result<Receiver<Vec<Result<Committed>>>> {
+        self.enqueue(group, false)
+    }
+
+    /// As [`Self::enqueue_group`], for a live input's group: the capture
+    /// thread closes the commit it is forming when this group arrives, so a
+    /// live change waits for at most the groups already taken.
+    pub fn enqueue_live_group(
+        &self,
+        group: Vec<PreparedBatch>,
+    ) -> Result<Receiver<Vec<Result<Committed>>>> {
+        self.enqueue(group, true)
+    }
+
+    fn enqueue(
+        &self,
         mut group: Vec<PreparedBatch>,
+        live: bool,
     ) -> Result<Receiver<Vec<Result<Committed>>>> {
         let mut batches: Vec<_> = group.iter_mut().map(|item| &mut item.batch).collect();
         prepare_batches(&self.0.location, &mut batches)?;
@@ -177,6 +195,7 @@ impl WriterSender {
             group,
             atomic,
             replay,
+            live,
             reply,
         })?;
         Ok(wait)
@@ -188,6 +207,8 @@ pub(super) struct CaptureJob {
     group: Vec<PreparedBatch>,
     atomic: bool,
     replay: bool,
+    /// A live input's group: it closes the commit being formed.
+    live: bool,
     reply: SyncSender<Vec<Result<Committed>>>,
 }
 
@@ -275,12 +296,13 @@ impl WriterSender {
                 },
             };
             let mut jobs = vec![first];
-            if !jobs[0].atomic {
+            if !jobs[0].atomic && !jobs[0].live {
                 let mut bytes = jobs[0].new_bytes();
-                // Every group waiting now, never waiting for more.
+                // Every group waiting now, never waiting for more. A live
+                // group closes the commit: it is stored next, on its own.
                 while bytes < CAPTURE_BYTES {
                     match receiver.try_recv() {
-                        Ok(job) if !job.atomic => {
+                        Ok(job) if !job.atomic && !job.live => {
                             bytes += job.new_bytes();
                             jobs.push(job);
                         }
@@ -348,6 +370,7 @@ impl WriterSender {
             group,
             atomic,
             replay,
+            live: _,
             reply,
         } = job;
         let mut parsed = Vec::new();
@@ -625,7 +648,7 @@ pub(crate) fn take_in_inputs(tx: &Transaction<'_>, after: u64, through: u64) -> 
 /// new revision of a chain, an append or a rewrite back to its bytes, makes
 /// it its input's latest. Returns the inputs whose current chain (the most
 /// recent parsed one) changed; their sessions are composed again, as a newly
-/// current chain shows other readings.
+/// current chain shows other parses.
 pub(crate) fn take_in_revisions(
     tx: &Transaction<'_>,
     after: u64,
@@ -661,7 +684,7 @@ pub(crate) fn take_in_revisions(
         crate::parse_state::take_in_latest_revision(tx, input_pk, chain)?;
     }
     // An append moves its own chain's revision and leaves it current; only
-    // a change of the current chain shows other readings.
+    // a change of the current chain shows other parses.
     let mut moved = Vec::new();
     for (input_pk, was) in before {
         if current(input_pk)? != was {

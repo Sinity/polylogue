@@ -15,7 +15,7 @@ fn replayed_evaluation_time_never_rewrites_the_accepting_invocation() {
             "2026-10-29T08:00:00.123456789Z".parse().unwrap()
         }),
     );
-    let authorship = Context::worker_authorship("polylogue-signals");
+    let authorship = Context::worker_authorship("polylogue-notices");
     let invocation = Invocation::capture(&metadata, &authorship);
     let day = DaySetting::new(
         jiff::tz::TimeZone::UTC,

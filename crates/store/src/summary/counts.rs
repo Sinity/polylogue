@@ -105,7 +105,7 @@ impl OrderedSummary for Counts {
 }
 
 /// The counts computed from all the session's rows in SQL: what a read of a
-/// session whose summaries are due shows.
+/// session whose summaries are pending shows.
 pub(crate) fn compute(conn: &Connection, pk: i64) -> Result<Value> {
     let own = own_messages("m", Some("=?1"));
     let aggregates = crate::session_sql::MESSAGE_COUNTS

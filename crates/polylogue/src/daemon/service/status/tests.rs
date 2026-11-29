@@ -3,7 +3,7 @@ use super::*;
 /// The reply without a snapshot, as `answer` composes it while none is read.
 fn unread(
     d: &Daemon,
-    figures_from: crate::protocol::status::AnswersFrom,
+    figures_from: crate::protocol::status::FiguresFrom,
     vectors: Option<Result<polylogue_store::vectors::VectorStatus, String>>,
     whole_log: bool,
     details: bool,
@@ -24,11 +24,11 @@ fn unread(
 
 /// Before a snapshot is read, status says since when: the daemon's start,
 /// or a built index's install; once read, it answers from the snapshot with
-/// the time it was read. Whether the map of sessions by directory is loaded is `warm`'s
+/// the time it was read. Whether the map of sessions by directory is loaded is `cache`'s
 /// (docs/operations.md#status).
 #[test]
 fn status_says_what_it_answers_from() {
-    use crate::protocol::status::{AnswersFrom, NotReadSince};
+    use crate::protocol::status::{FiguresFrom, NotReadSince};
     let daemon = crate::test_daemon::start("synthetic source");
     let d = &daemon.daemon;
     assert!(matches!(
@@ -37,7 +37,7 @@ fn status_says_what_it_answers_from() {
     ));
     let started = unread(
         d,
-        AnswersFrom::NotReadYet {
+        FiguresFrom::NotReadYet {
             since: NotReadSince::Start,
         },
         None,
@@ -67,7 +67,7 @@ fn status_says_what_it_answers_from() {
     };
     assert_eq!(
         value.figures_from,
-        AnswersFrom::NotReadYet {
+        FiguresFrom::NotReadYet {
             since: NotReadSince::Install
         }
     );
@@ -75,13 +75,13 @@ fn status_says_what_it_answers_from() {
         missing,
         &["figures not read yet since the new index was installed"]
     );
-    assert!(value.warm.scope_index_loaded);
+    assert!(value.cache.sessions_by_directory_loaded);
 
     let before = polylogue_model::Timestamp::from(d.clock.now());
     d.status_snapshot.refresh(d, &d.reads.reader().unwrap(), 0);
     let read = answer(d, None, false, false);
     let value = read.value().unwrap();
-    let AnswersFrom::Snapshot { read_at } = value.figures_from else {
+    let FiguresFrom::Snapshot { read_at } = value.figures_from else {
         panic!("{:?}", value.figures_from);
     };
     assert!(read_at >= before, "{read_at:?} {before:?}");
@@ -105,6 +105,10 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     use serde_json::json;
 
     let daemon = crate::test_daemon::start("synthetic source");
+    // The summary worker commits on its own after the pass. A commit after
+    // the waits below start would refresh the snapshot and answer the deep
+    // wait before the index changes, so it is settled first.
+    daemon.wait_for(|status| status["store"]["summaries_pending"] == 0);
     let d = &daemon.daemon;
     let mut old = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     old.store.as_mut().unwrap().messages = 42;
@@ -553,7 +557,7 @@ fn lasting_worker_failure_is_a_status_problem() {
             answer(&daemon.daemon, None, false, false),
             unread(
                 &daemon.daemon,
-                crate::protocol::status::AnswersFrom::NotReadYet {
+                crate::protocol::status::FiguresFrom::NotReadYet {
                     since: crate::protocol::status::NotReadSince::Start,
                 },
                 None,

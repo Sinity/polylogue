@@ -117,11 +117,11 @@ fn latest_is_the_newest_session_and_its_identity_ignores_execution() {
     changed.page_size = Some(300);
     changed.random_seed = Some(999);
     assert_eq!(
-        latest.question_id(),
+        latest.query_id(),
         reader
             .prepare_selection("latest", &changed)
             .unwrap()
-            .question_id()
+            .query_id()
     );
 }
 #[test]
@@ -328,7 +328,7 @@ fn saved_aliases_bind_to_definition_hashes_and_keep_revision_metadata() {
     let reader = pool.reader().unwrap();
     let a = reader.prepare_selection("query:alpha", &options()).unwrap();
     let b = reader.prepare_selection("query:beta", &options()).unwrap();
-    assert_eq!(a.question_id(), b.question_id());
+    assert_eq!(a.query_id(), b.query_id());
     assert_eq!(a.definitions()[0].revision, first);
     assert_eq!(b.definitions()[0].revision, second);
     assert!(
@@ -336,9 +336,9 @@ fn saved_aliases_bind_to_definition_hashes_and_keep_revision_metadata() {
     );
 }
 
-/// docs/saved-queries.md, Identity and Saved definitions: a question names
+/// docs/saved-queries.md, Identity and Saved definitions: a query names
 /// a saved query by the hash it resolved to, so a new revision of the name
-/// never changes what a prepared question runs.
+/// never changes what a prepared query runs.
 #[test]
 fn a_saved_query_used_as_a_condition_runs_the_body_its_plan_identity_hashed() {
     let (_dir, mut f) = fixture();
@@ -354,7 +354,7 @@ fn a_saved_query_used_as_a_condition_runs_the_body_its_plan_identity_hashed() {
         ids.sort();
         ids
     };
-    let questions = [
+    let queries = [
         "sessions where query:mine",
         "sessions where query:mine OR id:test:three",
         "sessions where NOT query:mine",
@@ -362,7 +362,7 @@ fn a_saved_query_used_as_a_condition_runs_the_body_its_plan_identity_hashed() {
     let plans = {
         let pool = f.reads().unwrap();
         let reader = pool.reader().unwrap();
-        questions.map(|text| reader.prepare_query_plan(text, &options()).unwrap())
+        queries.map(|text| reader.prepare_query_plan(text, &options()).unwrap())
     };
     let revised = {
         let pool = f.reads().unwrap();
@@ -380,13 +380,13 @@ fn a_saved_query_used_as_a_condition_runs_the_body_its_plan_identity_hashed() {
         vec!["test:one", "test:three"],
         vec!["test:three", "test:two"],
     ];
-    for ((text, plan), expected) in questions.iter().zip(&plans).zip(&expected) {
+    for ((text, plan), expected) in queries.iter().zip(&plans).zip(&expected) {
         assert_eq!(&ids(&reader, plan), expected, "{text}");
-        // The name now resolves to the revision, and a new question runs it.
+        // The name now resolves to the revision, and a new query runs it.
         let current = reader.prepare_query_plan(text, &options()).unwrap();
-        assert_ne!(current.question_id(), plan.question_id(), "{text}");
+        assert_ne!(current.query_id(), plan.query_id(), "{text}");
     }
-    let current = reader.prepare_query_plan(questions[0], &options()).unwrap();
+    let current = reader.prepare_query_plan(queries[0], &options()).unwrap();
     assert_eq!(ids(&reader, &current), ["test:two"]);
 }
 
@@ -626,7 +626,7 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
         quoted.direct_target().map(ReadTarget::reference),
         Some(reference.clone())
     );
-    assert_eq!(opaque.question_id(), quoted.question_id());
+    assert_eq!(opaque.query_id(), quoted.query_id());
     let explicit = reader
         .prepare_selection(
             &format!(
@@ -832,7 +832,7 @@ fn annotation_values_are_decoded_once_and_predicates_match_recorded_text() {
 }
 
 /// The prepared selection that annotation writes use and the listing the query
-/// command shows must select the same rows for one question.
+/// command shows must select the same rows for one query.
 #[test]
 fn selection_and_listing_agree_when_every_row_is_committed() {
     let (_dir, f) = fixture();

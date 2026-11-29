@@ -132,7 +132,7 @@ pub(crate) struct AiStudio {
     drive_id: Option<String>,
     /// The session's native ID, set when the document is scanned.
     native: String,
-    /// The content key of this reading: a copy's own name, and an alias of
+    /// The content key of this parse: a copy's own name, and an alias of
     /// a Drive prompt's session.
     content_key: String,
     /// The file name, used as the title when the document names none.

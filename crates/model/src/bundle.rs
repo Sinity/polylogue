@@ -526,7 +526,7 @@ impl Manifest {
         if !crate::Reference::parse(&self.query)
             .ok()
             .is_some_and(|reference| {
-                reference.question_id().is_some() || matches!(reference, crate::Reference::Run(_))
+                reference.query_id().is_some() || matches!(reference, crate::Reference::Run(_))
             })
         {
             return Err(BundleError::InvalidQuery);

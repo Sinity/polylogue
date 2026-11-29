@@ -177,7 +177,7 @@ pub(crate) fn options(
     let mut options = execution_options(reader, ask, seed)?;
     let named = reader.selection_definitions(ask.text, &options.origins)?;
     options.saved = named.saved;
-    options.kept = named.kept;
+    options.saved_results = named.saved_results;
     Ok(options)
 }
 
@@ -207,7 +207,7 @@ pub(crate) fn execution_options(
             .transpose()?,
         seen_marks_of: Some(ask.context.authorship.author.to_string()),
         saved: Default::default(),
-        kept: Default::default(),
+        saved_results: Default::default(),
         fields: ask.fields.to_vec(),
         provider_catalog: Some(polylogue_sources::origin::conversation_catalog()),
     })
@@ -330,9 +330,9 @@ fn saved_rows(
     } else {
         program.unit.name()
     };
-    let mut kept_matches = None;
+    let mut saved_matches = None;
     if let Some(matches) = retained.matches.as_ref() {
-        kept_matches = Some((matches["columns"].clone(), matches["rows"].clone()));
+        saved_matches = Some((matches["columns"].clone(), matches["rows"].clone()));
         match_columns =
             serde_json::from_value(matches["columns"].clone()).map_err(Failure::internal)?;
         match_schema =
@@ -345,7 +345,7 @@ fn saved_rows(
                     .map_err(Failure::bad_value)?;
             let mut match_options = opts.clone();
             match_options.saved = plan.bindings().saved.clone();
-            match_options.kept = plan.bindings().kept.clone();
+            match_options.saved_results = plan.bindings().saved_results.clone();
             polylogue_query::compile(&format!("{syntax} | matches"), &match_options)
         }
     {
@@ -359,7 +359,7 @@ fn saved_rows(
             present(&matches_program, row)?;
         }
         match_columns = matches_program.columns.clone();
-        kept_matches = Some((json!(matches_program.columns), json!(matches)));
+        saved_matches = Some((json!(matches_program.columns), json!(matches)));
     }
     let output_metadata =
         polylogue_model::saved_result::OutputMetadata::captured(schema, match_schema);
@@ -373,7 +373,7 @@ fn saved_rows(
         match_columns,
     }
     .validate_output_metadata()?;
-    let (match_columns, matches) = kept_matches.unzip();
+    let (match_columns, matches) = saved_matches.unzip();
     Ok(SavedRows {
         unit: unit.into(),
         shape: program.shape,
@@ -530,7 +530,7 @@ pub(crate) fn accepted_population(
         .into_iter()
         .map(|row| match row {
             Value::Object(fields) => Ok(fields),
-            _ => Err(Failure::internal("a kept row is not a record")),
+            _ => Err(Failure::internal("a saved row is not a record")),
         })
         .collect::<Result<_, _>>()?;
     let empty = rows.is_empty();
@@ -555,7 +555,7 @@ pub(crate) fn accepted_population(
                 .run
                 .as_ref()
                 .map(|_| polylogue_model::Reference::Query {
-                    key: retained.binding.replay.context.question.to_string(),
+                    key: retained.binding.replay.context.query.to_string(),
                     parameters: Vec::new(),
                 }),
         },
@@ -601,7 +601,7 @@ fn save_measure(
     let index = reader.index_identity()?;
     let seal = CursorSeal::new(reader.cursor_key()?);
     let context = page::context(
-        plan.question_id(),
+        plan.query_id(),
         &position,
         index,
         options,
@@ -654,7 +654,7 @@ fn save_measure(
         let Some(next) = next else {
             break;
         };
-        let cursor = page::open(&next, &seal, plan.question_id(), &position, index, options)?;
+        let cursor = page::open(&next, &seal, plan.query_id(), &position, index, options)?;
         after = Some(page::check(&cursor, &program, options, false)?);
     }
     let columns = vec![
@@ -906,11 +906,11 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     } else {
         reader.prepare_query_plan(ask.text, &opts)?
     };
-    let question = plan.question_id();
+    let query_id = plan.query_id();
     let cursor = ask
         .cursor
         .map(|text| {
-            page::open(text, &seal, question, &position, index_file, &opts)
+            page::open(text, &seal, query_id, &position, index_file, &opts)
                 .map_err(|failure| cursor_failure(failure, ask.text))
         })
         .transpose()?;
@@ -961,7 +961,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     let mut context = match cursor {
         Some(cursor) => cursor.context,
         None => page::context(
-            question, &position, index_file, &opts, &program, seed, ask.why,
+            query_id, &position, index_file, &opts, &program, seed, ask.why,
         )?,
     };
     context.versions.extend(operation_versions);
@@ -997,7 +997,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             context: evaluation.run_context(),
             times: program.resolved_times.clone(),
             query: run.as_ref().map(|_| polylogue_model::Reference::Query {
-                key: question.to_string(),
+                key: query_id.to_string(),
                 parameters: Vec::new(),
             }),
             run,

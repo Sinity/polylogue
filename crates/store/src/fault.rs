@@ -14,6 +14,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "export.delivery",
     "import.after_authored_restore",
     "import.before_authored_restore",
+    "import.member",
     "import.rows",
     "index.after_creation",
     "index.install.after_rename",

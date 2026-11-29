@@ -8,7 +8,7 @@ fn archive_state(w: &TestArchive) -> (i64, i64, i64, String) {
 #[test]
 fn queued_stored_reading_changes_only_the_index() {
     let w = test_archive();
-    let reading = w
+    let batch = w
         .commit_source(
             batch(
                 "kept",
@@ -16,13 +16,7 @@ fn queued_stored_reading_changes_only_the_index() {
                 0,
                 vec![row(
                     0,
-                    text_message(
-                        "message",
-                        "session",
-                        Role::User,
-                        "Kept source reading",
-                        None,
-                    ),
+                    text_message("message", "session", Role::User, "Kept source parse", None),
                 )],
                 &["session"],
             ),
@@ -30,7 +24,7 @@ fn queued_stored_reading_changes_only_the_index() {
         )
         .unwrap();
     let before = archive_state(&w);
-    let stored = w.store_reading(reading, None).unwrap();
+    let stored = w.store_reading(batch, None).unwrap();
     assert!(stored.already_stored);
     assert_eq!(stored.bytes_written, 0);
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
@@ -54,7 +48,7 @@ fn queued_stored_reading_changes_only_the_index() {
 fn stored_reading_index_failure_keeps_source_and_can_retry() {
     crate::fault::clear();
     let w = test_archive();
-    let reading = w
+    let batch = w
         .commit_source(
             batch(
                 "retry",
@@ -77,7 +71,7 @@ fn stored_reading_index_failure_keeps_source_and_can_retry() {
         .unwrap();
     let before = archive_state(&w);
     crate::fault::arm("write.index_commit", "", crate::fault::Action::Fail, 0, 1);
-    assert!(w.store_reading(reading.clone(), None).is_err());
+    assert!(w.store_reading(batch.clone(), None).is_err());
     assert_eq!(archive_state(&w), before);
     let reads = ReadPool::open(&w.archive).unwrap();
     assert!(
@@ -88,7 +82,7 @@ fn stored_reading_index_failure_keeps_source_and_can_retry() {
             .unwrap()
             .is_empty()
     );
-    w.store_reading(reading, None).unwrap();
+    w.store_reading(batch, None).unwrap();
     assert_eq!(archive_state(&w), before);
     assert_eq!(
         reads
@@ -105,7 +99,7 @@ fn stored_reading_index_failure_keeps_source_and_can_retry() {
 fn sparse_stored_readings_commit_their_diagnosis_during_stop() {
     for missing in ["prefix", "tail"] {
         let w = test_archive();
-        let mut reading = w
+        let mut batch = w
             .commit_source(
                 batch("partial", Route::Live, 0, Vec::new(), &[]),
                 &SOURCE_RECORD,
@@ -130,10 +124,10 @@ fn sparse_stored_readings_commit_their_diagnosis_during_stop() {
         step.failure = Some(polylogue_model::ChainFailure::refused(format!(
             "missing source {missing}"
         )));
-        reading.parse = vec![step];
+        batch.parse = vec![step];
         let before = archive_state(&w);
         w.archive.stop().cancel();
-        w.store_reading(reading, None).unwrap();
+        w.store_reading(batch, None).unwrap();
         assert_eq!(archive_state(&w), before);
         let reads = ReadPool::open(&w.archive.reopened()).unwrap();
         assert_eq!(

@@ -319,7 +319,7 @@ impl Bundle {
         let counts = self.write_blob_members(&mut inventory)?;
         let mut manifest = Manifest::from_snapshot(
             self.snapshot.clone(),
-            counts.clone(),
+            counts,
             Flags {
                 format: self.format,
                 with_blobs: self.with_blobs,

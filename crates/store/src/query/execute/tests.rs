@@ -1,5 +1,7 @@
 use super::*;
+use crate::fixture::writer::{WriterArchive, message_in, result_block};
 use crate::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
+use polylogue_model::{Block, Message, Role, Session, SessionId, SessionKind, ToolOutcome};
 
 mod hidden_totals;
 mod lineage;
@@ -14,6 +16,37 @@ fn options() -> crate::query::Options {
         fields: vec!["id".into(), "at".into()],
         ..crate::fixture::options::query_options("2026-10-29T12:00:00Z", "Etc/UTC", 0, &["test"])
     }
+}
+
+/// A person's prompt in `session` (full IDs).
+fn prompt(session: &str, id: &str, at: i64) -> Message {
+    message_in(
+        session,
+        id,
+        Role::User,
+        at,
+        vec![Block::Text {
+            text: "synthetic".into(),
+        }],
+    )
+}
+
+/// An archive holding `sessions` (full IDs with their messages), each
+/// written through the real writer.
+fn archive_of(sessions: Vec<(&str, Vec<Message>)>) -> WriterArchive {
+    let mut w = WriterArchive::new();
+    for (id, messages) in sessions {
+        w.write_session(
+            Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+            messages,
+        );
+    }
+    w
+}
+
+/// A session holding one prompt, for tests that count sessions.
+fn one_prompt(id: &str) -> (&str, Vec<Message>) {
+    (id, vec![prompt(id, &format!("{id}-prompt"), 1_000)])
 }
 
 fn group_rows(reader: &crate::Reader<'_>, query: &str) -> Vec<Value> {
@@ -44,16 +77,11 @@ fn group_rows(reader: &crate::Reader<'_>, query: &str) -> Vec<Value> {
 
 #[test]
 fn group_rows_carry_only_declared_columns() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    for id in ["test:first", "test:second", "codex:third"] {
-        fixture
-            .session(SessionFacts {
-                id,
-                ..Default::default()
-            })
-            .unwrap();
-    }
+    let fixture = archive_of(vec![
+        one_prompt("test:first"),
+        one_prompt("test:second"),
+        one_prompt("codex:third"),
+    ]);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(
@@ -67,45 +95,39 @@ fn group_rows_carry_only_declared_columns() {
 
 #[test]
 fn sort_by_count_after_group() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:paths",
-            ..Default::default()
-        })
-        .unwrap();
-    let message = fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "test:reads",
-                role: "assistant",
-                written_by: "model",
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    for path in [
+    let paths = [
         "src/a.rs", "src/b.rs", "src/c.rs", "src/b.rs", "src/c.rs", "src/b.rs",
-    ] {
-        fixture
-            .tool_call(
-                session,
-                message,
-                CallFacts {
-                    tool: "Read",
-                    action: "file_read",
-                    command: None,
-                    path: Some(path),
-                    outcome: "ok",
-                    exit_code: None,
-                    at: None,
-                    output: Some("synthetic contents"),
-                },
-            )
-            .unwrap();
-    }
+    ];
+    let calls = message_in(
+        "test:paths",
+        "test:reads",
+        Role::Assistant,
+        1_000,
+        paths
+            .iter()
+            .enumerate()
+            .map(|(n, path)| Block::ToolCall {
+                written_text: None,
+                run_by_script: false,
+                call_id: Some(format!("read{n}")),
+                tool: Some("Read".into()),
+                action: polylogue_model::ToolAction::FileRead,
+                input: serde_json::Value::Null,
+                command: None,
+                path: Some((*path).into()),
+            })
+            .collect(),
+    );
+    let results = message_in(
+        "test:paths",
+        "test:results",
+        Role::User,
+        1_001,
+        (0..paths.len())
+            .map(|n| result_block(&format!("read{n}"), ToolOutcome::Ok, "synthetic contents"))
+            .collect(),
+    );
+    let fixture = archive_of(vec![("test:paths", vec![calls, results])]);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(
@@ -119,30 +141,14 @@ fn sort_by_count_after_group() {
 }
 #[test]
 fn stored_pages_keep_total_count_and_format_only_declared_values() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:session",
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, at) in [("test:c", 3000), ("test:a", 1000), ("test:b", 2000)] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "user",
-                    written_by: "human",
-                    prompt_kind: Some("prose"),
-                    at: Some(at),
-                    text: Some("synthetic"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
+    let fixture = archive_of(vec![(
+        "test:session",
+        vec![
+            prompt("test:session", "test:c", 3000),
+            prompt("test:session", "test:a", 1000),
+            prompt("test:session", "test:b", 2000),
+        ],
+    )]);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let program = crate::query::compile("messages | sort by id", &options()).unwrap();
@@ -199,8 +205,7 @@ fn a_stored_instant_out_of_range_is_an_error() {
 
 #[test]
 fn zero_transfer_size_is_a_typed_refusal() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(dir.path()).unwrap();
+    let fixture = WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -230,15 +235,29 @@ fn run_namespace_never_falls_back_to_an_origin() {
 
 #[test]
 fn source_time_tests_accept_a_fixture_event_instant() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:session",
+    let mut fixture = WriterArchive::new();
+    let session = SessionId::parse("test:session").unwrap();
+    fixture.write_output(
+        "input-session",
+        "claude-code",
+        "/p/session",
+        polylogue_model::Output {
+            sessions: vec![Session::new(session.clone(), SessionKind::Main)],
+            events: vec![polylogue_model::Event {
+                session: Some(session),
+                kind: "synthetic".into(),
+                at: polylogue_model::Timestamp::from_unix_ms(1000),
+                at_quality: polylogue_model::TimeQuality::Intrinsic,
+                at_precision: Some(polylogue_model::Precision::Instant),
+                at_until: None,
+                after: None,
+                range: None,
+                data: serde_json::Value::Null,
+            }],
             ..Default::default()
-        })
-        .unwrap();
-    fixture.event(session, "synthetic", Some(1000)).unwrap();
+        },
+        1,
+    );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let program =
@@ -257,43 +276,36 @@ fn source_time_tests_accept_a_fixture_event_instant() {
 fn a_time_bound_tests_periods_by_their_end_and_instants_by_their_time() {
     use polylogue_model::{Precision, TimeAccuracy, TimeQuality, Timestamp};
     let ms = |text: &str| Timestamp::parse_rfc3339(text).unwrap().unix_ms();
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let message = |fixture: &mut Fixture, name: &str, at: &str, until: Option<&str>| {
-        let session = fixture
-            .session(SessionFacts {
-                id: &format!("test:{name}"),
-                last: Some(ms(at)),
-                ..Default::default()
-            })
-            .unwrap();
-        let pk = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: &format!("test:{name}-message"),
-                    role: "assistant",
-                    written_by: "model",
-                    at: Some(ms(at)),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        fixture
-            .message_time(
-                pk,
-                Some(Timestamp::parse_rfc3339(at).unwrap()),
-                TimeAccuracy {
-                    quality: TimeQuality::Intrinsic,
-                    precision: Some(if until.is_some() {
-                        Precision::Bounded
-                    } else {
-                        Precision::Instant
-                    }),
-                    until: until.map(|until| Timestamp::parse_rfc3339(until).unwrap()),
-                },
-            )
-            .unwrap();
+    let mut fixture = WriterArchive::new();
+    let message = |fixture: &mut WriterArchive, name: &str, at: &str, until: Option<&str>| {
+        let session = format!("test:{name}");
+        let mut message = message_in(
+            &session,
+            &format!("test:{name}-message"),
+            Role::Assistant,
+            ms(at),
+            vec![Block::Text {
+                text: "synthetic".into(),
+            }],
+        );
+        // The source's own time, sub-millisecond digits included.
+        message.at = Some(Timestamp::parse_rfc3339(at).unwrap());
+        let accuracy = TimeAccuracy {
+            quality: TimeQuality::Intrinsic,
+            precision: Some(if until.is_some() {
+                Precision::Bounded
+            } else {
+                Precision::Instant
+            }),
+            until: until.map(|until| Timestamp::parse_rfc3339(until).unwrap()),
+        };
+        message.at_quality = accuracy.quality;
+        message.at_precision = accuracy.precision;
+        message.at_until = accuracy.until;
+        fixture.write_session(
+            Session::new(SessionId::parse(&session).unwrap(), SessionKind::Main),
+            vec![message],
+        );
     };
     message(&mut fixture, "before", "2026-10-01T00:00:00Z", None);
     message(&mut fixture, "after", "2026-10-20T00:00:00Z", None);
@@ -362,17 +374,17 @@ fn a_time_bound_tests_periods_by_their_end_and_instants_by_their_time() {
 
 #[test]
 fn source_time_without_metadata_stays_unknown() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "test:parent",
-            ..Default::default()
-        })
-        .unwrap();
-    fixture
-        .link("test:parent", "test:missing-child", "spawn", None)
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    fixture.links.push(crate::fixture::writer::link(
+        polylogue_model::LinkKind::Spawn,
+        "test:parent",
+        "test:missing-child",
+    ));
+    let (id, messages) = one_prompt("test:parent");
+    fixture.write_session(
+        Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+        messages,
+    );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -460,17 +472,10 @@ fn delivery_filters_read_string_refs_and_structured_omissions_without_reparsing_
 }
 
 /// The count cache keeps its newest 64 answers at one read position and
-/// every count still comes from its own question.
+/// every count still comes from its own query.
 #[test]
 fn the_count_cache_holds_at_most_64_answers() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "test:a",
-            ..Default::default()
-        })
-        .unwrap();
+    let fixture = archive_of(vec![one_prompt("test:a")]);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -493,16 +498,7 @@ fn the_count_cache_holds_at_most_64_answers() {
 #[cfg(feature = "faults")]
 #[test]
 fn a_cached_count_is_reused_by_the_next_reader_and_page() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    for id in ["test:a", "test:b"] {
-        fixture
-            .session(SessionFacts {
-                id,
-                ..Default::default()
-            })
-            .unwrap();
-    }
+    let fixture = archive_of(vec![one_prompt("test:a"), one_prompt("test:b")]);
     let mut options = options();
     options.fields = vec!["id".into()];
     let program = crate::query::compile("sessions | sort by id", &options).unwrap();
@@ -534,8 +530,7 @@ fn a_cached_count_is_reused_by_the_next_reader_and_page() {
 
 #[test]
 fn cached_counts_follow_the_resolved_calendar() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(dir.path()).unwrap();
+    let fixture = WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options();
@@ -565,14 +560,7 @@ fn cached_counts_follow_the_resolved_calendar() {
 #[test]
 fn slow_count_still_returns_rows() {
     use crate::{cancellation::Cancellation, read::limit::ReadLimit};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "test:only",
-            ..Default::default()
-        })
-        .unwrap();
+    let fixture = archive_of(vec![one_prompt("test:only")]);
     let mut options = options();
     options.fields = vec!["id".into()];
     let mut program = crate::query::compile("sessions", &options).unwrap();
@@ -598,14 +586,7 @@ fn slow_count_still_returns_rows() {
 #[test]
 fn cancellation_is_not_a_deferred_count() {
     use crate::{cancellation::Cancellation, read::limit::ReadLimit};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "test:only",
-            ..Default::default()
-        })
-        .unwrap();
+    let fixture = archive_of(vec![one_prompt("test:only")]);
     let pool = fixture.reads().unwrap();
     let cancellation = Cancellation::default();
     let limit = ReadLimit::without_deadline(cancellation.clone());
@@ -626,26 +607,11 @@ fn cancellation_is_not_a_deferred_count() {
 #[test]
 fn cached_counts_follow_the_vector_snapshot() {
     use std::sync::Arc;
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:only",
-            ..Default::default()
-        })
-        .unwrap();
-    fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "test:message",
-                role: "user",
-                written_by: "human",
-                text: Some("synthetic stored text"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let mut stored = prompt("test:only", "test:message", 1_000);
+    stored.blocks = vec![Block::Text {
+        text: "synthetic stored text".into(),
+    }];
+    let fixture = archive_of(vec![("test:only", vec![stored])]);
     let pool = fixture.reads().unwrap();
     let old_reader = pool.reader().unwrap();
     let key = "local/count-test/2/document/unit";

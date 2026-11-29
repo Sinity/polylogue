@@ -1,7 +1,7 @@
 //! How long the remaining work will take, computed by status itself.
 //!
 //! Each kind of pending work status counts is measured in the unit it is
-//! paid in: reading stored files by messages written (the writer's own
+//! paid in: parsing stored files by messages written (the writer's own
 //! record, since parsing and composing cost per message and per row, not
 //! per byte), session details by sessions, search by texts, a table group's
 //! recompute by its own stage's rows. A sample of each kind's work done and
@@ -43,7 +43,7 @@ polylogue_model::stored_names! {
     /// A kind of pending work status estimates.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum WorkKind {
-        Reading => "reading",
+        Parsing => "parsing",
         SessionDetails => "session_details",
         Search => "search",
         Recompute => "recompute",
@@ -54,7 +54,7 @@ impl WorkKind {
     /// The work in words, after "left for".
     fn words(self) -> &'static str {
         match self {
-            Self::Reading => stages::READING,
+            Self::Parsing => stages::PARSING,
             Self::SessionDetails => "titles, counts and transcript lines",
             Self::Search => "search",
             Self::Recompute => "recomputing tables",
@@ -64,7 +64,7 @@ impl WorkKind {
     /// The unit it is paid in.
     fn unit(self) -> &'static str {
         match self {
-            Self::Reading => "messages",
+            Self::Parsing => "messages",
             Self::SessionDetails => "sessions",
             Self::Search => "texts",
             Self::Recompute => "rows",
@@ -109,7 +109,7 @@ pub(crate) struct Samples {
     latest: BTreeMap<WorkKind, Measured>,
     /// Messages written and bytes read when reading was first measured in
     /// this run: the start of the run's own messages-per-byte ratio.
-    reading_start: Option<(u64, u64)>,
+    parsing_start: Option<(u64, u64)>,
 }
 
 impl Samples {
@@ -138,8 +138,8 @@ impl Samples {
             {
                 samples.pop_front();
             }
-            if m.kind == WorkKind::Reading && self.reading_start.is_none() {
-                self.reading_start = Some((m.done as u64, m.read_bytes));
+            if m.kind == WorkKind::Parsing && self.parsing_start.is_none() {
+                self.parsing_start = Some((m.done as u64, m.read_bytes));
             }
             self.latest.insert(m.kind, m);
         }
@@ -150,7 +150,8 @@ impl Samples {
         let kinds: Vec<KindLeft> = self
             .latest
             .values()
-            .filter(|m| !(m.pending <= 0.))
+            // A NaN count is pending work whose size is not known yet.
+            .filter(|m| m.pending > 0. || m.pending.is_nan())
             .map(|m| {
                 let samples: Vec<Sample> = self
                     .kinds
@@ -269,7 +270,7 @@ fn kind_left(m: &Measured, samples: &[Sample], now: Instant) -> KindLeft {
     };
     if unknown {
         left.words = format!(
-            "not enough read yet to say how many {} are left for {what} ({counted})",
+            "not enough parsed yet to say how many {} are left for {what} ({counted})",
             left.unit
         );
         return left;
@@ -449,7 +450,7 @@ pub(crate) fn measure(
         if files_pending > 0 {
             let run =
                 previous
-                    .and_then(|samples| samples.reading_start)
+                    .and_then(|samples| samples.parsing_start)
                     .and_then(|(messages, read)| {
                         let (messages, read) = (
                             messages_written.saturating_sub(messages),
@@ -462,7 +463,7 @@ pub(crate) fn measure(
                 .map(|n| n as f64 / read_bytes as f64);
             let ratio = run.or(archive);
             measured.push(Measured {
-                kind: WorkKind::Reading,
+                kind: WorkKind::Parsing,
                 done: messages_written as f64,
                 // With no file read to judge their messages by, the count
                 // is unknown, and so is the time.
