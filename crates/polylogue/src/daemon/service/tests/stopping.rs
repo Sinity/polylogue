@@ -553,7 +553,15 @@ fn status_reports_a_source_walk_and_the_finished_pass() {
         let id = format!("pass-source-{n}");
         std::fs::write(
             project.join(format!("{id}.jsonl")),
-            polylogue_testkit::claude_user(&id, &id, "one message"),
+            polylogue_testkit::claude_user(
+                &id,
+                &id,
+                if n == 0 {
+                    "walrus one message"
+                } else {
+                    "one message"
+                },
+            ),
         )
         .unwrap();
     }
@@ -646,7 +654,21 @@ fn status_reports_a_source_walk_and_the_finished_pass() {
             "{session}"
         );
     }
+    assert_eq!(
+        reader
+            .status(&polylogue_engine::reading_contracts())
+            .unwrap()
+            .search_pending,
+        0
+    );
     drop(reader);
+    let hits = test_daemon::call(
+        &runtime.daemon,
+        "rows",
+        json!({"selection": "sessions where walrus"}),
+    );
+    let rows = hits.value().unwrap()["reply"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{hits:?}");
     assert!(
         pass.phases
             .iter()

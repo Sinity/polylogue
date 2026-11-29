@@ -445,6 +445,10 @@ impl Engine {
             paths.extend(seen);
             total.add(next);
         }
+        if !total.capture_pending {
+            progress.enter("finishing search");
+            self.writer.finish_search()?;
+        }
         progress.finish(&mut total);
         let planned = std::mem::take(&mut self.planned);
         self.failure_log.pass_ended(
@@ -1804,7 +1808,7 @@ impl Engine {
             self.reparse_chains(behind, &mut pass, false)?;
             last = Some(end);
         }
-        pass.sessions_derived += self.derive()?;
+        pass.sessions_derived += self.writer.derive()?;
         pass.seconds = started.elapsed().as_secs_f64();
         Ok(pass)
     }
@@ -3235,23 +3239,48 @@ impl Engine {
                         Err(RecvTimeoutError::Timeout) => {}
                     }
                 }
+                let mut searched = false;
                 loop {
-                    match self.requests.as_mut().expect("running inbox").try_recv() {
-                        Ok(LoopMsg::Stop) | Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                            return Ok(self.stopped(summary));
+                    loop {
+                        match self.requests.as_mut().expect("running inbox").try_recv() {
+                            Ok(LoopMsg::Stop)
+                            | Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                                return Ok(self.stopped(summary));
+                            }
+                            Ok(message) => {
+                                more = true;
+                                self.answer(message, &busy, pending, &mut summary);
+                            }
+                            Err(crossbeam_channel::TryRecvError::Empty) => break,
                         }
-                        Ok(message) => {
-                            more = true;
-                            self.answer(message, &busy, pending, &mut summary);
-                        }
-                        Err(crossbeam_channel::TryRecvError::Empty) => break,
                     }
-                }
-                let watch_requested_discovery = self.take_watched(&mut changed, &mut watch_errors);
-                discover |= watch_requested_discovery;
-                more |= watch_requested_discovery || !changed.is_empty();
-                if !more {
-                    return Ok(self.stopped(summary));
+                    let watch_requested_discovery =
+                        self.take_watched(&mut changed, &mut watch_errors);
+                    discover |= watch_requested_discovery;
+                    more |= watch_requested_discovery || !changed.is_empty();
+                    if more {
+                        break;
+                    }
+                    if searched {
+                        return Ok(self.stopped(summary));
+                    }
+
+                    // Search may finish after another input reached the
+                    // watcher. Check for it before declaring the run idle.
+                    let _doing = activity::doing("finishing search");
+                    let began = Instant::now();
+                    let search = self.writer.finish_search();
+                    summary.work.seconds += began.elapsed().as_secs_f64();
+                    if let Err(error) = search {
+                        if !self.archive.stop().is_cancelled() {
+                            summary
+                                .work
+                                .errors
+                                .push(polylogue_model::Failure::new("finishing search", &error));
+                        }
+                        return Ok(self.stopped(summary));
+                    }
+                    searched = true;
                 }
                 continue;
             }

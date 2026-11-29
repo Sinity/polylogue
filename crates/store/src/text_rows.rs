@@ -67,6 +67,10 @@ pub(crate) struct SearchEntries {
     entries: Vec<SearchEntry>,
 }
 
+pub(crate) type SearchKey = (i64, i64);
+pub(crate) const FIRST_SEARCH_KEY: SearchKey = (i64::MIN, i64::MIN);
+pub(crate) const LAST_SEARCH_KEY: SearchKey = (i64::MAX, i64::MAX);
+
 #[derive(Debug)]
 struct SearchEntry {
     text_id: i64,
@@ -89,6 +93,13 @@ impl SearchEntries {
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// The last key read by this batch.
+    pub(crate) fn last_key(&self) -> Option<SearchKey> {
+        self.entries
+            .last()
+            .map(|last| (last.text_id, last.fts_table))
+    }
 }
 
 row! {
@@ -98,20 +109,30 @@ row! {
         fts_table: i64,
     }
     statements {
-        const NEXT = "SELECT text_id, fts_table FROM search_pending ORDER BY text_id, fts_table LIMIT ?1";
+        const NEXT = "SELECT text_id, fts_table FROM search_pending
+            WHERE (text_id, fts_table) > (?1, ?2) AND (text_id, fts_table) <= (?3, ?4)
+            ORDER BY text_id, fts_table LIMIT ?5";
     }
 }
 
 /// Reads the next queued changes to search entries and the folded text of
 /// those that enter, up to `byte_limit` of text, in one read transaction.
 /// Writes nothing.
-pub(crate) fn pending_entries(conn: &Connection, byte_limit: usize) -> Result<SearchEntries> {
+pub(crate) fn pending_entries(
+    conn: &Connection,
+    byte_limit: usize,
+    after: SearchKey,
+    through: SearchKey,
+) -> Result<SearchEntries> {
     let tx = conn.unchecked_transaction()?;
     // Read the ordered queue first; a join can instead scan all historical
     // texts and sort on every batch. Finish the cursor before reading
     // bodies, which are fetched individually, so the row limit does not
     // multiply text held.
-    let pending = tx.all(&PendingEntry::NEXT, [SEARCH_ROWS])?;
+    let pending = tx.all(
+        &PendingEntry::NEXT,
+        params![after.0, after.1, through.0, through.1, SEARCH_ROWS],
+    )?;
     let mut entries = Vec::new();
     let mut bytes = 0;
     for PendingEntry { text_id, fts_table } in pending {
@@ -194,8 +215,8 @@ pub(crate) fn apply_entries(conn: &Connection, computed: &SearchEntries) -> Resu
     Ok(applied.len() as u64)
 }
 
-/// Drains committed search work in bounded transactions on one connection
-/// that both reads and writes the index.
+/// Drains a fixture's committed search work without a running writer.
+#[cfg(any(test, feature = "fixture"))]
 pub(crate) fn index_pending(conn: &Connection) -> Result<u64> {
     let mut written = 0;
     loop {
@@ -207,8 +228,10 @@ pub(crate) fn index_pending(conn: &Connection) -> Result<u64> {
     }
 }
 
+#[cfg(any(test, feature = "fixture"))]
 fn pending_batch(conn: &Connection, byte_limit: usize) -> Result<u64> {
-    apply_entries(conn, &pending_entries(conn, byte_limit)?)
+    let entries = pending_entries(conn, byte_limit, FIRST_SEARCH_KEY, LAST_SEARCH_KEY)?;
+    apply_entries(conn, &entries)
 }
 
 /// A stored text as the search indexes hold it, and its length in bytes.

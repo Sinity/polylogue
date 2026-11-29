@@ -417,8 +417,8 @@ CREATE INDEX block_text   ON block(text_id) WHERE text_id IS NOT NULL;   -- sear
 -- search thread reads the text and the writer brings the text's entry in its
 -- full-text file to what the text is now: present and holding the text while
 -- it is a member, absent otherwise. Applying a row twice changes nothing, so
--- the row leaves only after its file has committed. A flush applies every
--- waiting row before it returns. A first build queues nothing until its
+-- the row leaves only after its file has committed. A derived flush waits
+-- for its committed queue boundary. A first build queues nothing until its
 -- composition ends: it fills the files while it composes.
 CREATE TABLE search_pending (
   text_id           INTEGER NOT NULL,       -- text.id
