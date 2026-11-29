@@ -29,7 +29,7 @@ pub const SHIPPED_QUERIES: &[ShippedQuery] = &[
     },
     ShippedQuery {
         name: "notices",
-        text: "deliveries where sender:signal | sort by at desc",
+        text: "deliveries where sender:notice | sort by at desc",
         help: "Signal notices, newest first",
     },
     ShippedQuery {
@@ -59,12 +59,12 @@ pub const SHIPPED_QUERIES: &[ShippedQuery] = &[
     },
 ];
 
-/// A named question's authored history and its immutable kept results.
+/// A named question's authored history and its immutable saved results.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct SavedQueryRecord {
     pub name: String,
     pub revisions: Vec<SavedRevision>,
-    pub saved_rows: Vec<KeptSummary>,
+    pub saved_rows: Vec<SavedResultSummary>,
     pub watch: Option<String>,
     pub dependents: Vec<String>,
 }
@@ -80,7 +80,7 @@ pub struct SavedRevision {
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
-pub struct KeptSummary {
+pub struct SavedResultSummary {
     pub result: String,
     pub rows: u64,
     pub at: crate::Timestamp,

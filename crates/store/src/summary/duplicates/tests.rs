@@ -36,11 +36,11 @@ fn empty_prompts_are_never_paired() {
 
 #[test]
 fn hermes_leaves_repeated_or_different_messages_unpaired() {
-    fn readings(messages: &[(&str, &[(&'static str, i64)])]) -> Vec<Reading> {
+    fn readings(messages: &[(&str, &[(&'static str, i64)])]) -> Vec<DuplicateCandidate> {
         messages
             .iter()
             .enumerate()
-            .map(|(i, (role, pieces))| Reading {
+            .map(|(i, (role, pieces))| DuplicateCandidate {
                 pk: i as i64,
                 id: i.to_string(),
                 text: Some(TextMessage {

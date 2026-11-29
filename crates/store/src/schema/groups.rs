@@ -133,7 +133,7 @@ pub(crate) fn create_groups(conn: &Connection) -> Result<()> {
         conn.execute_batch(group.sql)?;
     }
     crate::search::files::create(conn)?;
-    crate::archive::generation::create(conn)?;
+    crate::archive::index_instance::create(conn)?;
     conn.pragma_update(None, "application_id", FORMAT_ID)?;
     let versions: BTreeMap<&str, GroupIdentity> =
         GROUPS.iter().map(|g| (g.name, identity(g))).collect();

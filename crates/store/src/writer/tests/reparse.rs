@@ -180,7 +180,7 @@ fn write(w: &TestArchive, batches: impl IntoIterator<Item = Batch>) {
 
 #[test]
 fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
-    use polylogue_model::chain::Due;
+    use polylogue_model::chain::ParseNeed;
     let w = test_archive();
     write(
         &w,
@@ -235,9 +235,9 @@ fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
     assert_eq!(
         selected(Some("synthetic=1")),
         [
-            ("changed".into(), Due::Whole),
-            ("partial".into(), Due::Whole),
-            ("unparsed".into(), Due::Whole)
+            ("changed".into(), ParseNeed::Whole),
+            ("partial".into(), ParseNeed::Whole),
+            ("unparsed".into(), ParseNeed::Whole)
         ]
     );
     // An origin with no parser is never due.
@@ -245,7 +245,7 @@ fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
     assert_eq!(
         selected(Some("synthetic=2")),
         ["changed", "current", "partial", "unparsed", "waiting"]
-            .map(|input| (input.into(), Due::Whole))
+            .map(|input| (input.into(), ParseNeed::Whole))
     );
 }
 

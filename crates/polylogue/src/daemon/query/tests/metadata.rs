@@ -6,7 +6,7 @@ fn selected_money_field_keeps_the_declared_dollar_unit() {
     let fields = vec!["id".into(), "cost".into()];
     let answer = run_q(
         &archive,
-        Ask {
+        QueryRequest {
             fields: &fields,
             ..ask("sessions where id:claude-code:7f3a2c10-0001-4000-8000-000000000001")
         },
@@ -162,7 +162,7 @@ fn grouped_aggregate_keeps_partial_count_and_nullable_key_order() {
             loop {
                 let page = run_q(
                     &archive,
-                    Ask {
+                    QueryRequest {
                         page_size: Some(page_size),
                         cursor: cursor.as_deref(),
                         ..ask(&text)

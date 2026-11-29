@@ -73,18 +73,24 @@ fn every_group_ranks_routes_in_the_documented_order() {
 #[test]
 fn completion_has_three_values() {
     let user = message(Role::User);
-    assert_eq!(Completion::of(&user, Route::Live), Completion::Finished);
+    assert_eq!(FinishState::of(&user, Route::Live), FinishState::Finished);
     let mut answer = message(Role::Assistant);
-    assert_eq!(Completion::of(&answer, Route::Live), Completion::InProgress);
     assert_eq!(
-        Completion::of(&answer, Route::PageText),
-        Completion::Unknown
+        FinishState::of(&answer, Route::Live),
+        FinishState::InProgress
+    );
+    assert_eq!(
+        FinishState::of(&answer, Route::PageText),
+        FinishState::Unknown
     );
     answer.stop_reason = Some("end_turn".into());
-    assert_eq!(Completion::of(&answer, Route::Live), Completion::Finished);
+    assert_eq!(FinishState::of(&answer, Route::Live), FinishState::Finished);
     let mut export = message(Role::Assistant);
     export.id = MessageId::parse("chatgpt:m1").unwrap();
-    assert_eq!(Completion::of(&export, Route::Export), Completion::Unknown);
-    assert!(Completion::Finished < Completion::Unknown);
-    assert!(Completion::Unknown < Completion::InProgress);
+    assert_eq!(
+        FinishState::of(&export, Route::Export),
+        FinishState::Unknown
+    );
+    assert!(FinishState::Finished < FinishState::Unknown);
+    assert!(FinishState::Unknown < FinishState::InProgress);
 }

@@ -13,7 +13,7 @@ fn load_prefix(
     input: &str,
     chain: i64,
     version: &str,
-) -> Result<Option<Reading>> {
+) -> Result<Option<ChainParse>> {
     let previous: Option<String> = conn.scalar_optional(
         "SELECT w.state FROM field_shape_parse w JOIN input_key i ON i.pk=w.input_pk WHERE i.id=?1 AND w.chain=?2 AND w.parser_version=?3",
         params![input,chain,version])?;
@@ -36,7 +36,7 @@ pub(crate) fn admit_export(
     )
 }
 
-fn accept(previous: Option<&Reading>, length: u64, step: &ParsePart) -> Result<bool> {
+fn accept(previous: Option<&ChainParse>, length: u64, step: &ParsePart) -> Result<bool> {
     // A failure carries no records and moves no cursor, so it switches
     // neither an export reading nor a byte-range reading.
     if step.failure.is_some() && !is_refusal(step) {

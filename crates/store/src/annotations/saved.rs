@@ -42,7 +42,7 @@ row! {
 }
 
 row! {
-    struct KeptSummaryRow {
+    struct SavedResultSummaryRow {
         id: String,
         rows: Option<u64>,
         ran_at: i64,
@@ -471,7 +471,7 @@ impl crate::Reader<'_> {
         &self,
         name: &str,
     ) -> Result<Option<polylogue_model::saved_queries::SavedQueryRecord>> {
-        use polylogue_model::saved_queries::{KeptSummary, SavedQueryRecord, SavedRevision};
+        use polylogue_model::saved_queries::{SavedQueryRecord, SavedResultSummary, SavedRevision};
         let conn = self.conn()?;
         let rows = numbered_named_revisions(conn, name)?;
         if rows.is_empty() {
@@ -494,8 +494,8 @@ impl crate::Reader<'_> {
             });
         }
         let mut kept = Vec::new();
-        let _ = conn.each(&KeptSummaryRow::OF_NAME, [name], |row| {
-            kept.push(KeptSummary {
+        let _ = conn.each(&SavedResultSummaryRow::OF_NAME, [name], |row| {
+            kept.push(SavedResultSummary {
                 result: Reference::Result {
                     id: row.id.clone(),
                     row: None,
@@ -547,6 +547,6 @@ pub(super) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<SavedRootRow>();
     check.row::<NamedRevisionRow>();
     check.row::<SavedNameRow>();
-    check.row::<KeptSummaryRow>();
+    check.row::<SavedResultSummaryRow>();
     check.row::<DependentQueryRow>();
 }

@@ -35,7 +35,7 @@ impl Snapshot {
     fn read(d: &Daemon, reader: &polylogue_store::Reader<'_>, commits_read: u64) -> Self {
         let read_at = d.clock.now();
         let now = read_at.as_millisecond();
-        let contracts = polylogue_engine::reading_contracts();
+        let contracts = polylogue_engine::parser_contracts();
         // Measures the census once; the file counts reuse it.
         let missing = reader.missing(&contracts);
         let text = |error: polylogue_store::StoreError| error.to_string();
@@ -45,7 +45,7 @@ impl Snapshot {
             commits_read,
             missing_context: crate::hook::missing_context(reader).ok(),
             store: reader.status(&contracts).map_err(text),
-            notices: serde_json::from_value(crate::signals::recent(reader, now))
+            notices: serde_json::from_value(crate::notices::recent(reader, now))
                 .map_err(|problem| problem.to_string()),
             running: reader.running_candidates(now).map_err(text),
             quota: polylogue_store::measure::quota::current_cached(
@@ -68,21 +68,21 @@ impl Snapshot {
 
 /// The latest [`Snapshot`], or since when there is none.
 #[derive(Clone)]
-enum Latest {
+enum LatestSnapshot {
     Read(std::sync::Arc<Snapshot>),
     NotRead(crate::protocol::status::NotReadSince),
 }
 
 /// The latest snapshot, replaced whole after content or authored changes.
 pub(crate) struct StatusSnapshot {
-    latest: std::sync::Mutex<Latest>,
-    quota: std::sync::Mutex<polylogue_store::measure::quota::CurrentReadings>,
+    latest: std::sync::Mutex<LatestSnapshot>,
+    quota: std::sync::Mutex<polylogue_store::measure::quota::CurrentQuotaSamples>,
 }
 
 impl Default for StatusSnapshot {
     fn default() -> Self {
         Self {
-            latest: std::sync::Mutex::new(Latest::NotRead(
+            latest: std::sync::Mutex::new(LatestSnapshot::NotRead(
                 crate::protocol::status::NotReadSince::Start,
             )),
             quota: Default::default(),
@@ -105,8 +105,8 @@ impl StatusSnapshot {
     ) {
         let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read));
         let previous = match &*self.latest.locked() {
-            Latest::Read(previous) => previous.files.clone().ok(),
-            Latest::NotRead(_) => None,
+            LatestSnapshot::Read(previous) => previous.files.clone().ok(),
+            LatestSnapshot::NotRead(_) => None,
         };
         if let Ok(files) = &snapshot.files
             && previous.as_ref() != Some(files)
@@ -120,14 +120,15 @@ impl StatusSnapshot {
         if let Ok(runs) = reader.stage_runs() {
             polylogue_store::activity::set_earlier_runs(runs);
         }
-        *self.latest.locked() = Latest::Read(snapshot);
+        *self.latest.locked() = LatestSnapshot::Read(snapshot);
         d.status.changed();
     }
 
     /// The index was replaced (a new empty index, or a group emptied for
     /// recompute): its figures are not read yet until the next snapshot.
     pub(crate) fn clear(&self, d: &Daemon) {
-        *self.latest.locked() = Latest::NotRead(crate::protocol::status::NotReadSince::Install);
+        *self.latest.locked() =
+            LatestSnapshot::NotRead(crate::protocol::status::NotReadSince::Install);
         d.status.changed();
     }
 
@@ -135,15 +136,15 @@ impl StatusSnapshot {
     /// index was last replaced.
     #[cfg(test)]
     pub(crate) fn is_read(&self) -> bool {
-        matches!(self.latest(), Latest::Read(_))
+        matches!(self.latest(), LatestSnapshot::Read(_))
     }
 
-    fn latest(&self) -> Latest {
+    fn latest(&self) -> LatestSnapshot {
         let latest = self.latest.locked().clone();
-        if let Latest::Read(snapshot) = &latest
+        if let LatestSnapshot::Read(snapshot) = &latest
             && snapshot.scope.check().is_err()
         {
-            return Latest::NotRead(crate::protocol::status::NotReadSince::Install);
+            return LatestSnapshot::NotRead(crate::protocol::status::NotReadSince::Install);
         }
         latest
     }
@@ -161,14 +162,14 @@ pub(super) fn answer(
     use crate::protocol::status::AnswersFrom;
     // Counted first, so a change while the answer is composed counts after it.
     let changes = d.status.changes();
-    let parts = Parts {
+    let parts = StatusParts {
         vectors,
         whole_log,
         details,
         changes,
     };
     match d.status_snapshot.latest() {
-        Latest::Read(snapshot) => compose(
+        LatestSnapshot::Read(snapshot) => compose(
             d,
             AnswersFrom::Snapshot {
                 read_at: snapshot.read_at,
@@ -176,12 +177,14 @@ pub(super) fn answer(
             Some(snapshot.as_ref()),
             parts,
         ),
-        Latest::NotRead(since) => compose(d, AnswersFrom::NotReadYet { since }, None, parts),
+        LatestSnapshot::NotRead(since) => {
+            compose(d, AnswersFrom::NotReadYet { since }, None, parts)
+        }
     }
 }
 
 /// What a status request asked for beside the daemon's state.
-struct Parts {
+struct StatusParts {
     /// The counts a deep request read, or why they could not be read.
     vectors: Option<Result<polylogue_store::vectors::VectorStatus, String>>,
     whole_log: bool,
@@ -251,9 +254,9 @@ fn compose(
     d: &Daemon,
     figures_from: crate::protocol::status::AnswersFrom,
     snapshot: Option<&Snapshot>,
-    parts: Parts,
+    parts: StatusParts,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
-    let Parts {
+    let StatusParts {
         vectors,
         whole_log,
         details,
@@ -376,7 +379,7 @@ fn fill_from_snapshot(
                 &status.loop_status.last_pass.errors,
                 &d.config.identity.machine,
             );
-            for coverage in &mut store.capture_coverage {
+            for coverage in &mut store.file_walks {
                 if coverage.machine == d.config.identity.machine {
                     coverage.machine.clone_from(&d.config.identity.host);
                 }
@@ -431,7 +434,7 @@ fn fill_from_snapshot(
     status.running = Some(match &snapshot.running {
         Ok(candidates) => {
             let sessions = candidates.at(now);
-            crate::protocol::status::Running::Measured {
+            crate::protocol::status::RunningSessions::Measured {
                 waiting: sessions
                     .iter()
                     .filter(|s| s.state == polylogue_model::live::LiveState::Waiting)
@@ -441,7 +444,7 @@ fn fill_from_snapshot(
         }
         Err(error) => {
             problems.push(format!("running sessions: {error}"));
-            crate::protocol::status::Running::Unavailable {
+            crate::protocol::status::RunningSessions::Unavailable {
                 error: error.clone(),
             }
         }

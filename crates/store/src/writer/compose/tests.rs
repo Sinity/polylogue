@@ -26,27 +26,27 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
     );
     let empty = source_message("shared", "session", Role::Assistant, 20, vec![]);
     let readings = [
-        MessageReading {
+        ComposeMessageParse {
             input: "capture",
             route: Route::Capture,
             main: true,
-            completion: Completion::Finished,
+            completion: FinishState::Finished,
             hash: &[0; 32],
             message: &capture,
         },
-        MessageReading {
+        ComposeMessageParse {
             input: "live",
             route: Route::Live,
             main: true,
-            completion: Completion::Finished,
+            completion: FinishState::Finished,
             hash: &[1; 32],
             message: &live,
         },
-        MessageReading {
+        ComposeMessageParse {
             input: "sparse",
             route: Route::Live,
             main: false,
-            completion: Completion::InProgress,
+            completion: FinishState::InProgress,
             hash: &[2; 32],
             message: &empty,
         },
@@ -89,19 +89,19 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
         }],
     );
     let readings = [
-        MessageReading {
+        ComposeMessageParse {
             input: "first",
             route: Route::Live,
             main: true,
-            completion: Completion::Finished,
+            completion: FinishState::Finished,
             hash: &[0; 32],
             message: &body,
         },
-        MessageReading {
+        ComposeMessageParse {
             input: "second",
             route: Route::Live,
             main: true,
-            completion: Completion::Finished,
+            completion: FinishState::Finished,
             hash: &[0; 32],
             message: &body,
         },

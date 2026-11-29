@@ -472,7 +472,9 @@ fn listing_identity(
 fn every_client_answers_the_same_request_identically() {
     let offered: Vec<&str> = COMMANDS
         .iter()
-        .filter(|c| c.tool.is_some() && c.http && !c.writes && matches!(c.run, Run::Daemon(_)))
+        .filter(|c| {
+            c.tool.is_some() && c.http && !c.writes && matches!(c.run, CommandRunner::Daemon(_))
+        })
         .map(|c| c.name)
         .collect();
     for name in &offered {

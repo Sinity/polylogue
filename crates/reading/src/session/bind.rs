@@ -1,7 +1,7 @@
 //! Binding a composed reading to its accepted start: the seen marks of
 //! each physical owner, a historical context's message, the cut at the
 //! accepted mark, and the marks a displayed page leaves.
-use super::compose::{Composed, spawned};
+use super::compose::{ComposedSession, spawned};
 use super::entries::PageEntry;
 use crate::{Error, ReadRequest};
 use polylogue_model::Reason;
@@ -15,7 +15,7 @@ use std::collections::HashSet;
 pub(super) fn bind_context(
     reader: &Reader<'_>,
     request: &ReadRequest,
-    composed: &mut Composed,
+    composed: &mut ComposedSession,
 ) -> Result<Option<ReadRequest>, Error> {
     let anchor = match Reference::parse(&request.target).ok() {
         Some(Reference::Message(message)) => Some(message),
@@ -79,7 +79,7 @@ pub(super) fn bind_seen(
     reader: &Reader<'_>,
     mut request: ReadRequest,
     operation: &crate::operation::Context,
-    composed: &Composed,
+    composed: &ComposedSession,
 ) -> Result<ReadRequest, Error> {
     if request.cursor.is_none()
         && let crate::ReadStart::Bound(bound) = &mut request.start
@@ -130,7 +130,7 @@ pub(super) fn bind_seen(
 pub(super) fn trim_start(
     reader: &Reader<'_>,
     request: &ReadRequest,
-    composed: &mut Composed,
+    composed: &mut ComposedSession,
 ) -> Result<(), Error> {
     let Some(bound) = session_read(request) else {
         return Ok(());
@@ -160,7 +160,7 @@ pub(super) fn trim_start(
 
 fn trim_owner(
     reader: &Reader<'_>,
-    composed: &mut Composed,
+    composed: &mut ComposedSession,
     root: &SessionId,
     owner: &SessionId,
     after: Option<&str>,
@@ -246,7 +246,7 @@ fn trim_owner(
 /// last complete entry of `kept`, never the entry the page stops inside.
 pub(super) fn seen_marks(
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     request: &ReadRequest,
     kept: &[PageEntry],
     unfinished: Option<&EntryKey>,

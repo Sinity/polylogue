@@ -308,13 +308,13 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(len(answer.data["rows"]), 1)
 
     def test_resent_write_is_idempotent(self):
-        arguments = ("set", "signal.interrupts_per_hour", "9", "--request-id", "python-write")
+        arguments = ("set", "notice.interrupts_per_hour", "9", "--request-id", "python-write")
         first = self.checked(lambda: self.client.call(*arguments))["value"]
         again = self.checked(lambda: self.client.call(*arguments))["value"]
         self.assertEqual(first["id"], again["id"])
         self.assertFalse(first["repeat"])
         self.assertTrue(again["repeat"])
-        current = self.checked(lambda: self.client.call("set", "signal.interrupts_per_hour"))["value"]
+        current = self.checked(lambda: self.client.call("set", "notice.interrupts_per_hour"))["value"]
         self.assertEqual(current["value"], {"type": "interrupt_budget", "value": 9})
         self.assertEqual(first["id"], "python-write")
         self.assertEqual(current["authored"]["reference"], "annotation:python-write@python-write")

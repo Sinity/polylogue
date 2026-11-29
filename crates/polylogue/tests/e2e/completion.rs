@@ -74,7 +74,7 @@ fn environment(base: &Path, root: &Path) -> process::Fixture {
 }
 
 /// Keeps the rows of a query through the daemon, as `QUERY save` does,
-/// and returns the kept result's ID.
+/// and returns the saved result's ID.
 fn keep(environment: &process::Fixture) -> String {
     let output = environment
         .command()

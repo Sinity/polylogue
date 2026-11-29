@@ -73,7 +73,7 @@ fn normalized_span_round_trips_without_copying_source() {
     assert_eq!(decoded, value);
     assert_eq!(
         decoded.coverage(),
-        TextCoverage {
+        TextFragmentRange {
             start: 4,
             end: 9,
             total_bytes: None

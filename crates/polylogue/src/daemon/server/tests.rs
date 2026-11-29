@@ -130,7 +130,7 @@ fn application_shutdown_joins_socket_clients_while_all_reader_slots_remain_held(
     writeln!(
         stream,
         "{}",
-        serde_json::to_string(&crate::protocol::wire::Outgoing {
+        serde_json::to_string(&crate::protocol::wire::OutgoingRequest {
             request: &crate::client::request("status", serde_json::json!({}), "status".into()),
             caller: Default::default(),
             parent_deadline_ms: None,
@@ -164,7 +164,7 @@ fn listener_stop_is_visible_before_clients_join() {
     writeln!(
         stream,
         "{}",
-        serde_json::to_string(&crate::protocol::wire::Outgoing {
+        serde_json::to_string(&crate::protocol::wire::OutgoingRequest {
             request: &crate::client::request("status", serde_json::json!({}), "status".into()),
             caller: Default::default(),
             parent_deadline_ms: None,
@@ -231,8 +231,8 @@ fn shutdown_cancels_a_started_socket_read_before_joining_its_transport() {
 
 #[test]
 fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
-    use polylogue_store::writer::DispatchPhase;
-    for phase in [DispatchPhase::BeforeParentCheck, DispatchPhase::Owned] {
+    use polylogue_store::writer::DispatchStage;
+    for phase in [DispatchStage::BeforeParentCheck, DispatchStage::Owned] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::test_daemon::engine_config(dir.path().to_owned());
         config.tool_dirs.clear();
@@ -273,7 +273,7 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
             fresh: false,
             format: Default::default(),
         };
-        let outgoing = crate::protocol::wire::Outgoing {
+        let outgoing = crate::protocol::wire::OutgoingRequest {
             request: &request,
             caller: Default::default(),
             parent_deadline_ms: Some(
@@ -471,7 +471,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
     };
     let sourceless = serve(
         &startup,
-        Run {
+        DaemonRun {
             reads_sources: false,
             lifetime: polylogue_engine::Lifetime::UntilIdle,
         },
@@ -488,7 +488,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
     // The archive lock was released: a second run opens the same archive.
     let read = serve(
         &startup,
-        Run {
+        DaemonRun {
             reads_sources: true,
             lifetime: polylogue_engine::Lifetime::UntilIdle,
         },
@@ -785,7 +785,7 @@ fn idle_listener_makes_no_wakeups() {
         started
             .send(current.file_name().unwrap().to_owned())
             .unwrap();
-        Accept { listener, stopped }.next().unwrap().map(|_| ())
+        AcceptLoop { listener, stopped }.next().unwrap().map(|_| ())
     });
     let syscall = std::path::Path::new("/proc/self/task")
         .join(thread_id.recv().unwrap())
@@ -877,7 +877,7 @@ fn a_follow_shows_what_a_session_appends_and_ends_with_its_marks() {
 fn a_follow_whose_client_hangs_up_ends_at_once_and_waits_without_a_reader() {
     let mut daemon = crate::test_daemon::start("follow hang-up");
     // Nothing commits while the follow waits: only its client can end it.
-    daemon.pause_signals();
+    daemon.pause_notices();
     let d = &daemon.daemon;
     let mut stream = crate::socket::connect(&d.address().socket).unwrap();
     stream

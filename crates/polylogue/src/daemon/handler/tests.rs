@@ -267,7 +267,8 @@ fn local_schema_output_path_stays_out_of_the_typed_request() {
     .unwrap();
     assert!(arguments.get("to").is_none());
     assert!(
-        serde_json::from_value::<crate::protocol::schema::Infer>(Value::Object(arguments)).is_ok()
+        serde_json::from_value::<crate::protocol::schema::InferArguments>(Value::Object(arguments))
+            .is_ok()
     );
 }
 
@@ -281,7 +282,7 @@ fn typed_setting_catalog_is_a_real_table_answer() {
     let _: crate::protocol::setting::Answer =
         serde_json::from_value(data).expect("catalog producer emits its declared answer");
     let answer = crate::test_daemon::Call::new("set", json!({})).answer(&daemon.daemon);
-    let catalog: Vec<polylogue_model::settings::Current> = serde_json::from_value(
+    let catalog: Vec<polylogue_model::settings::SettingValue> = serde_json::from_value(
         answer
             .value()
             .unwrap_or_else(|| panic!("catalog failed: {answer:?}"))
@@ -357,8 +358,8 @@ fn mixed_setting_reads_use_scope_fences_from_the_decoded_request() {
     .unwrap();
     // A read takes a read scope and keeps the caller's read deadline; a
     // write keeps its result instead of inheriting one.
-    assert!(!read.changes_archive && read.bound == Bound::Whole && read.takes_get());
-    assert!(write.changes_archive && write.bound == Bound::None && !write.takes_get());
+    assert!(!read.changes_archive && read.bound == ReadTimeLimit::Whole && read.takes_get());
+    assert!(write.changes_archive && write.bound == ReadTimeLimit::None && !write.takes_get());
 }
 
 #[test]
@@ -492,7 +493,7 @@ fn named_context_budget_and_identity_survive_the_socket() {
     // A hook's brief writes nothing: its delivery is recorded from the
     // hook's receipt (agent-context.md#deliveries). It has a deadline.
     let hook = policy("rows", envelope.arguments.clone(), Channel::Hook).unwrap();
-    assert!(!hook.changes_archive && hook.bound == Bound::Whole);
+    assert!(!hook.changes_archive && hook.bound == ReadTimeLimit::Whole);
     let person = policy("rows", envelope.arguments.clone(), Channel::Cli).unwrap();
     assert!(!person.changes_archive);
     for (budget, option) in [

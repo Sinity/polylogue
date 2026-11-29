@@ -1,10 +1,10 @@
 //! `archive/vectors.db`, attached as `vectors`: purchased vectors keyed by
 //! embedding key and NFC text hash, never destroyed by a reindex.
 //! The texts come from `index.db`'s `text` table; a vector outlives every
-//! index generation because the hash, not the row, names its text.
+//! index instance because the hash, not the row, names its text.
 //!
 //! Search holds every vector of one key in memory as int8 copies
-//! ([`Loaded`]) and scores only the texts a query selects, each by its best
+//! ([`LoadedVectors`]) and scores only the texts a query selects, each by its best
 //! chunk's dot product with a unit query vector, then re-scores the best
 //! [`RESCORED`] of them from their stored f32 values ([`Similarity`]). The
 //! daemon keeps loaded vectors by key revision (`key_revision`, raised by
@@ -57,7 +57,7 @@ pub struct StoredVector {
 
 /// What became of one vector given to [`Vectors::restore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Restored {
+pub enum VectorRestoreOutcome {
     /// Its row was written.
     Stored,
     /// No write is needed: the same values are present, or the address
@@ -531,7 +531,7 @@ impl Vectors {
     /// place. Conflicting dimensions are refused; equal-time conflicting
     /// values cannot be ordered and are also refused.
     /// Original source stores keep the earlier paid values.
-    pub fn restore(&mut self, vectors: &[StoredVector]) -> Result<Vec<Restored>> {
+    pub fn restore(&mut self, vectors: &[StoredVector]) -> Result<Vec<VectorRestoreOutcome>> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -549,7 +549,7 @@ impl Vectors {
                 if v.dims.checked_mul(4).filter(|_| v.dims > 0)
                     != i64::try_from(v.vector.len()).ok()
                 {
-                    out.push(Restored::Refused(format!(
+                    out.push(VectorRestoreOutcome::Refused(format!(
                         "it holds {} bytes, not {} four-byte values",
                         v.vector.len(),
                         v.dims
@@ -561,21 +561,21 @@ impl Vectors {
                     params![v.text_hash, v.model, v.chunk, CHUNK_CHARS as i64],
                 )?;
                 out.push(match known {
-                    Some(row) if row.dims != v.dims => Restored::Refused(
+                    Some(row) if row.dims != v.dims => VectorRestoreOutcome::Refused(
                         "this address has another vector dimension under the same embedding key".into(),
                     ),
-                    Some(row) if row.embedded_at > v.embedded_at => Restored::Present,
+                    Some(row) if row.embedded_at > v.embedded_at => VectorRestoreOutcome::Present,
                     Some(row) if row.embedded_at == v.embedded_at => {
                         if row.vector == v.vector {
-                            Restored::Present
+                            VectorRestoreOutcome::Present
                         } else {
-                            Restored::Refused("this address holds different vector values with the same purchase time".into())
+                            VectorRestoreOutcome::Refused("this address holds different vector values with the same purchase time".into())
                         }
                     }
                     Some(row) => {
                         update.execute(params![row.id,v.vector,v.embedded_at])?;
                         *changed.entry(v.model.as_str()).or_default() += 1;
-                        Restored::Stored
+                        VectorRestoreOutcome::Stored
                     },
                     None => {
                         insert.execute(params![
@@ -588,7 +588,7 @@ impl Vectors {
                             CHUNK_CHARS as i64
                         ])?;
                         *changed.entry(v.model.as_str()).or_default() += 1;
-                        Restored::Stored
+                        VectorRestoreOutcome::Stored
                     }
                 });
             }
@@ -652,8 +652,8 @@ impl Vectors {
     /// one signed byte scaled by its vector's largest value: a quarter of
     /// the size, and similarities within about 1% of the stored ones,
     /// which keeps their order for ranking.
-    pub fn load(&self, key: &str) -> Result<Loaded> {
-        self.append(&Loaded::empty(key))
+    pub fn load(&self, key: &str) -> Result<LoadedVectors> {
+        self.append(&LoadedVectors::empty(key))
     }
 
     /// Refreshes `base` from this handle's snapshot. The writer raises a
@@ -661,24 +661,24 @@ impl Vectors {
     /// exactly the number of appended rows, sharing the earlier runs is
     /// valid. Any other change, including replacement or paid-time update,
     /// reloads the snapshot instead of keeping stale values below `through`.
-    pub fn append(&self, base: &Loaded) -> Result<Loaded> {
+    pub fn append(&self, base: &LoadedVectors) -> Result<LoadedVectors> {
         let _read = self.read_transaction()?;
         let revision = self.revision(&base.key)?;
         let loaded = self.read_after(base, revision)?;
         if base.through > 0
             && revision.checked_sub(base.revision) != i64::try_from(loaded.rows_read).ok()
         {
-            let mut full = self.read_after(&Loaded::empty(&base.key), revision)?;
+            let mut full = self.read_after(&LoadedVectors::empty(&base.key), revision)?;
             full.rows_read += loaded.rows_read;
             return Ok(full);
         }
         Ok(loaded)
     }
 
-    fn read_after(&self, base: &Loaded, revision: i64) -> Result<Loaded> {
+    fn read_after(&self, base: &LoadedVectors, revision: i64) -> Result<LoadedVectors> {
         let key = base.key.as_str();
         crate::fault::check("vectors.read", key)?;
-        let mut loaded = Loaded {
+        let mut loaded = LoadedVectors {
             key: key.to_owned(),
             revision,
             dims: base.dims,
@@ -686,7 +686,7 @@ impl Vectors {
             rows_read: 0,
             runs: base.runs.clone(),
         };
-        let mut run = Run::default();
+        let mut run = VectorRun::default();
         let _ = self
             .conn
             .each(&ModelVector::AFTER_ID, params![key, base.through], |row| {
@@ -885,7 +885,7 @@ fn query_text_hash(text: &str) -> Vec<u8> {
 /// are no more than twice its size, so the set stays a few runs and each
 /// vector is copied a logarithmic number of times over the set's life.
 #[derive(Clone)]
-pub struct Loaded {
+pub struct LoadedVectors {
     pub key: String,
     /// Model revision in the embeddings snapshot that supplied these rows.
     pub revision: i64,
@@ -894,12 +894,12 @@ pub struct Loaded {
     through: i64,
     /// Rows the load or extension that made this set read from the store.
     pub rows_read: usize,
-    runs: Vec<Arc<Run>>,
+    runs: Vec<Arc<VectorRun>>,
 }
 
 /// Consecutive stored vectors with their texts.
 #[derive(Default)]
-struct Run {
+struct VectorRun {
     /// Text hash to text number in this run, and back.
     texts: HashMap<Box<[u8]>, u32>,
     hashes: Vec<Box<[u8]>>,
@@ -913,7 +913,7 @@ struct Run {
     by_text: Vec<u32>,
 }
 
-impl Run {
+impl VectorRun {
     /// Groups the vectors by text, for scoring one text at a time.
     fn indexed(mut self) -> Self {
         let mut starts = vec![0u32; self.hashes.len() + 1];
@@ -951,8 +951,8 @@ impl Run {
     }
 
     /// `self` followed by `later`.
-    fn joined(&self, later: &Run) -> Run {
-        let mut out = Run {
+    fn joined(&self, later: &VectorRun) -> VectorRun {
+        let mut out = VectorRun {
             texts: self.texts.clone(),
             hashes: self.hashes.clone(),
             text: self.text.clone(),
@@ -975,7 +975,7 @@ impl Run {
     }
 }
 
-impl Loaded {
+impl LoadedVectors {
     fn empty(key: &str) -> Self {
         Self {
             key: key.to_owned(),
@@ -987,7 +987,7 @@ impl Loaded {
         }
     }
 
-    fn push(&mut self, run: Run) {
+    fn push(&mut self, run: VectorRun) {
         let mut run = Arc::new(run.indexed());
         while let Some(last) = self.runs.last()
             && last.text.len() <= run.text.len() * 2
@@ -1056,7 +1056,7 @@ pub const RESCORED: usize = 200;
 /// then re-scores the best [`RESCORED`] of them from their stored f32
 /// vectors, which fixes the order where quantization tied or misordered.
 pub struct Similarity {
-    loaded: Arc<Loaded>,
+    loaded: Arc<LoadedVectors>,
     query: Vec<f32>,
     /// Each text asked for and its best chunk's score; `None`: no vector.
     scores: Mutex<HashMap<Box<[u8]>, Option<f32>>>,
@@ -1083,7 +1083,7 @@ impl Similarity {
     /// vector could not be had keeps every row, unranked.
     pub fn unknown() -> Self {
         Self {
-            loaded: Arc::new(Loaded::empty("")),
+            loaded: Arc::new(LoadedVectors::empty("")),
             query: Vec::new(),
             scores: Mutex::default(),
             vectors_scored: AtomicUsize::new(0),

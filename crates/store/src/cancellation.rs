@@ -28,7 +28,7 @@ thread_local! {
 #[derive(Clone, Debug, Default)]
 pub struct Cancellation(Arc<State>);
 
-type Wake = dyn Fn() + Send + Sync;
+type WakeFn = dyn Fn() + Send + Sync;
 
 #[derive(Default)]
 struct State {
@@ -37,7 +37,7 @@ struct State {
     stops_process: bool,
     parent: Option<Cancellation>,
     /// Waiters to wake when this cancellation or an ancestor is cancelled.
-    wakers: Mutex<Vec<(u64, Arc<Wake>)>>,
+    wakers: Mutex<Vec<(u64, Arc<WakeFn>)>>,
 }
 
 impl std::fmt::Debug for State {
@@ -167,7 +167,7 @@ impl Cancellation {
     pub fn on_cancel(&self, wake: impl Fn() + Send + Sync + 'static) -> CancellationWake {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let wake: Arc<Wake> = Arc::new(wake);
+        let wake: Arc<WakeFn> = Arc::new(wake);
         let mut registered = Vec::new();
         let mut current = Some(self.clone());
         while let Some(cancellation) = current {

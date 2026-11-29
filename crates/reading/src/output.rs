@@ -81,7 +81,7 @@ fn view_error(
             {
                 coverage.omitted += 1;
             } else {
-                footer.coverage.push(Coverage {
+                footer.coverage.push(OmissionCount {
                     target: target_kind,
                     view,
                     omitted: 1,
@@ -119,7 +119,7 @@ pub(super) fn emit_record(
     record: &ReadRecord,
     at: SelectionLocator,
     layout: &super::layout_facts::Layout<'_>,
-    emit: &mut super::Emit<'_>,
+    emit: &mut super::EmitRecord<'_>,
 ) -> Result<bool, Error> {
     if record.record().is_some() && !emit(record, at, None)? {
         return Ok(false);

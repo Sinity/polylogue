@@ -430,7 +430,7 @@ fn chunks(text: &str) -> Vec<String> {
 #[serde(untagged)]
 pub enum Answer {
     Preview(Preview),
-    Built(Built),
+    Built(EmbedBuild),
 }
 
 /// A money amount as `money::Amount` writes it; read back to its nano-USD.
@@ -466,7 +466,7 @@ pub struct Preview {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Built {
+pub struct EmbedBuild {
     pub key: Option<String>,
     pub texts: u64,
     pub vectors: u64,
@@ -605,16 +605,16 @@ pub fn build(
     reader: &Reader<'_>,
     provider: &Provider,
     sessions: Option<&[String]>,
-) -> Result<Built, EmbedError> {
+) -> Result<EmbedBuild, EmbedError> {
     let started = Instant::now();
     let mut vectors = reader.vectors_writer()?;
     let mut key = vectors.key_with_prefix(&provider.key_prefix())?;
     let rejected = rejected_for(&vectors, provider, key.as_deref())?;
-    let mut out = Built::default();
+    let mut out = EmbedBuild::default();
     // (text hash, chunk number, chunk text)
     let mut batch: Vec<(Vec<u8>, u32, String)> = Vec::new();
     let flush = |batch: &mut Vec<(Vec<u8>, u32, String)>,
-                 out: &mut Built,
+                 out: &mut EmbedBuild,
                  vectors: &mut Vectors,
                  selected_key: &mut Option<String>|
      -> Result<(), EmbedError> {
@@ -747,10 +747,10 @@ fn query_sessions(
     let mut roots = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let ask = crate::daemon::query::Ask {
+        let ask = crate::daemon::query::QueryRequest {
             cursor: cursor.as_deref(),
             page_size: Some(1_000),
-            ..crate::daemon::query::Ask::new(query, std::sync::Arc::clone(context))
+            ..crate::daemon::query::QueryRequest::new(query, std::sync::Arc::clone(context))
         };
         let answer = crate::daemon::query::run(reader, ask)?;
         let crate::protocol::query::Answer::Rows(page) = &answer.value else {

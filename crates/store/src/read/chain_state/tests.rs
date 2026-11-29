@@ -153,8 +153,8 @@ fn a_part_that_does_not_start_where_the_parse_ends_is_refused_and_leaves_the_cha
         finished: false,
     };
     assert_eq!(
-        polylogue_model::chain::due(&before, &facts),
-        polylogue_model::chain::Due::Extend { from: 4 }
+        polylogue_model::chain::parse_need(&before, &facts),
+        polylogue_model::chain::ParseNeed::Extend { from: 4 }
     );
     assert_eq!(
         failure.message,

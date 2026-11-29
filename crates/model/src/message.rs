@@ -198,7 +198,7 @@ pub struct Production {
     /// The subscription's quota state the tool reported with this
     /// response: which windows, how used, when they reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota: Option<crate::QuotaReading>,
+    pub quota: Option<crate::QuotaSample>,
 }
 
 impl Production {

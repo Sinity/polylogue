@@ -178,7 +178,7 @@ impl ChainRows {
 
 /// The content name of a settled content ID (`<name>-<number>`), which the
 /// chain's rows keep to number the next message with that name.
-pub(crate) fn content_name(row: &MessageRow) -> Option<&str> {
+pub(crate) fn unnumbered_message_id(row: &MessageRow) -> Option<&str> {
     (row.id_kind == IdKind::Content)
         .then(|| row.message.id.native().as_str().rsplit_once('-'))
         .flatten()

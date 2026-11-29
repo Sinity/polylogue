@@ -9,8 +9,8 @@
 //!   tests of what the writer and the derive step make of parsed records.
 
 pub mod authored;
+pub mod notices;
 pub mod options;
-pub mod signals;
 pub mod writer;
 
 use crate::ConnExt as _;
@@ -27,7 +27,7 @@ pub struct Fixture {
     archive_conn: Connection,
     input_pk: i64,
     seq: i64,
-    commit_seq: i64,
+    commit_number: i64,
     /// Each session's `commit_number` when its transcript lines were last written.
     lines_written: std::cell::RefCell<std::collections::HashMap<i64, i64>>,
 }
@@ -145,10 +145,10 @@ impl Fixture {
                 None => std::fs::create_dir_all(path)?,
             }
         }
-        // Each fixture has its own index generation and cursor key, as a
+        // Each fixture has its own index instance and cursor key, as a
         // fresh index gives, so a cursor from one fixture is foreign to
         // another.
-        crate::archive::generation::rotate(&open_write(
+        crate::archive::index_instance::rotate(&open_write(
             &crate::paths::HomePaths::of(root).index_db(),
             crate::archive::cache::SETUP,
         )?)?;
@@ -194,7 +194,7 @@ impl Fixture {
             archive_conn,
             input_pk,
             seq: 0,
-            commit_seq: 0,
+            commit_number: 0,
             lines_written: Default::default(),
         })
     }
@@ -275,7 +275,7 @@ impl Fixture {
         )?;
         let pk = self.index.last_insert_rowid();
         // As the writer does: a new session's lineage is due.
-        crate::lineage::mark_due(&self.index, s.id)?;
+        crate::lineage::mark_pending(&self.index, s.id)?;
         Ok(pk)
     }
 
@@ -325,7 +325,7 @@ impl Fixture {
         let session: i64 = self
             .index
             .scalar("SELECT session_pk FROM message WHERE pk=?1", [message_pk])?;
-        let mut latest = crate::summary::session::Latest::default();
+        let mut latest = crate::summary::session::LatestPeriod::default();
         let mut times = self.index.prepare(
             "SELECT at, at_until, at_precision FROM message WHERE session_pk=?1 AND at IS NOT NULL",
         )?;
@@ -458,7 +458,7 @@ impl Fixture {
                 m.id,
                 session_pk,
                 self.input_pk,
-                crate::encoding::session_order(None, "fixture", self.seq, 0),
+                crate::encoding::message_order_key(None, "fixture", self.seq, 0),
                 // Facts that leave the role or the author unstated store
                 // what the writer stores for them.
                 crate::row::known_name::<polylogue_model::Role>(if m.role.is_empty() {
@@ -653,7 +653,7 @@ impl Fixture {
                     fixture_time(Some(started))?,
                 ])?;
                 let pk = tx.last_insert_rowid();
-                crate::lineage::mark_due(&tx, &format!("test:{native}"))?;
+                crate::lineage::mark_pending(&tx, &format!("test:{native}"))?;
                 let answered = n + spec.answered >= spec.sessions;
                 for m in 0..spec.messages {
                     // The last message is always a model answer.
@@ -664,7 +664,7 @@ impl Fixture {
                         id,
                         pk,
                         self.input_pk,
-                        crate::encoding::session_order(None, "fixture", self.seq, 0),
+                        crate::encoding::message_order_key(None, "fixture", self.seq, 0),
                         if model { "assistant" } else { "user" },
                         if model { "model" } else { "human" },
                         (!model).then_some("prose"),
@@ -720,7 +720,7 @@ impl Fixture {
         )?;
         // As the writer does: a lineage link marks its child and below.
         if crate::lineage::is_lineage(kind) {
-            crate::lineage::mark_due(&self.index, child)?;
+            crate::lineage::mark_pending(&self.index, child)?;
         }
         crate::summary::lines::write_fixture_lines(
             &self.index,
@@ -743,7 +743,7 @@ impl Fixture {
             params![parent, child, kind, None::<&str>, self.input_pk],
         )?;
         if crate::lineage::is_lineage(kind) {
-            crate::lineage::mark_due(&self.index, child)?;
+            crate::lineage::mark_pending(&self.index, child)?;
         }
         crate::summary::lines::write_fixture_lines(
             &self.index,
@@ -787,7 +787,7 @@ impl Fixture {
                  VALUES (?1,?2,?3,?4,?5,?6,1,?7,?8,?9,?10,?11,iif(?5 IS NULL, NULL, 'instant'))",
             params![id, session_pk, self.seq, kind, at, self.input_pk, piece.group, piece.start,
                 piece.length, piece.data_length,
-                crate::encoding::session_order(at, "fixture", self.seq, 0)],
+                crate::encoding::message_order_key(at, "fixture", self.seq, 0)],
         )?;
         let hash = *blake3::hash(b"{}").as_bytes();
         self.index.execute(
@@ -879,11 +879,11 @@ impl Fixture {
         Ok(())
     }
 
-    /// A kept result, as the writer stores one.
-    pub fn kept_result(&mut self, id: &str, query: &str, rows_json: &str) -> Result<()> {
-        crate::authored_records::insert_kept(
+    /// A saved result, as the writer stores one.
+    pub fn saved_result(&mut self, id: &str, query: &str, rows_json: &str) -> Result<()> {
+        crate::authored_records::insert_saved_result(
             &self.archive_conn,
-            &polylogue_model::authored::KeptResult {
+            &polylogue_model::authored::SavedResult {
                 id: id.into(),
                 name: None,
                 query: query.into(),
@@ -898,7 +898,7 @@ impl Fixture {
 
     /// A catalog setting, as the operator would set it.
     pub fn setting(&mut self, key: &str, value: &str) -> Result<()> {
-        let at = polylogue_model::Timestamp::from_unix_ms(self.commit_seq + 1)
+        let at = polylogue_model::Timestamp::from_unix_ms(self.commit_number + 1)
             .expect("synthetic fixture counter is a timestamp");
         self.setting_at(key, value, at).map(|_| ())
     }
@@ -924,7 +924,7 @@ impl Fixture {
     /// An operator's write through the same write path a command takes:
     /// uniqueness slots, stale bases and revisions are checked.
     pub fn user(&mut self, write: polylogue_model::user::UserWrite) -> Result<String> {
-        let at = polylogue_model::Timestamp::from_unix_ms(self.commit_seq + 1)
+        let at = polylogue_model::Timestamp::from_unix_ms(self.commit_number + 1)
             .expect("synthetic fixture counter is a timestamp");
         self.user_at(write, at)
     }
@@ -935,8 +935,8 @@ impl Fixture {
         write: polylogue_model::user::UserWrite,
         at: polylogue_model::Timestamp,
     ) -> Result<String> {
-        self.commit_seq += 1;
-        let id = format!("s{}", self.commit_seq);
+        self.commit_number += 1;
+        let id = format!("s{}", self.commit_number);
         let request = polylogue_model::user::UserRequest {
             id: id.clone(),
             machine: "fixture-machine".into(),
@@ -953,7 +953,7 @@ impl Fixture {
             &tx,
             &original,
             &request,
-            self.commit_seq,
+            self.commit_number,
             crate::user_writes::Preparation::plain(None),
         )?;
         tx.commit()?;
@@ -974,8 +974,8 @@ impl Fixture {
             annotation::{AnnotationFact, AnnotationKind, AnnotationLink, LinkRole},
             authorship::Channel,
         };
-        self.commit_seq += 1;
-        let id = format!("n{}", self.commit_seq);
+        self.commit_number += 1;
+        let id = format!("n{}", self.commit_number);
         let kind =
             AnnotationKind::from_name(kind).or_internal("unknown fixture annotation kind")?;
         let target = Reference::parse(target).or_internal("invalid fixture annotation target")?;
@@ -989,7 +989,7 @@ impl Fixture {
             via: Channel::Cli,
             machine: "test".into(),
             created_at: Some(
-                Timestamp::from_unix_ms(self.commit_seq)
+                Timestamp::from_unix_ms(self.commit_number)
                     .expect("synthetic fixture counter is a timestamp"),
             ),
             valid_until: None,
@@ -1001,7 +1001,7 @@ impl Fixture {
             }],
         };
         let tx = self.archive_conn.transaction()?;
-        crate::annotations::apply(&tx, std::slice::from_ref(&fact), self.commit_seq)?;
+        crate::annotations::apply(&tx, std::slice::from_ref(&fact), self.commit_number)?;
         tx.commit()?;
         Ok(id)
     }
@@ -1030,8 +1030,8 @@ impl Fixture {
             authorship::Channel,
         };
         let object = plan.query_object().map_err(crate::StoreError::Query)?;
-        self.commit_seq += 1;
-        let id = format!("n{}", self.commit_seq);
+        self.commit_number += 1;
+        let id = format!("n{}", self.commit_number);
         let links = match revises {
             Some((root, revision)) => vec![AnnotationLink {
                 role: LinkRole::Revises,
@@ -1055,13 +1055,13 @@ impl Fixture {
             author: Author::Operator,
             via: Channel::Cli,
             machine: "test".into(),
-            created_at: Some(Timestamp::from_unix_ms(self.commit_seq).unwrap()),
+            created_at: Some(Timestamp::from_unix_ms(self.commit_number).unwrap()),
             valid_until: None,
             links,
         };
         let tx = self.archive_conn.transaction()?;
-        crate::query_objects::apply_object(&tx, &object, self.commit_seq)?;
-        crate::annotations::apply(&tx, &[fact], self.commit_seq)?;
+        crate::query_objects::apply_object(&tx, &object, self.commit_number)?;
+        crate::annotations::apply(&tx, &[fact], self.commit_number)?;
         tx.commit()?;
         Ok(id)
     }
@@ -1069,8 +1069,8 @@ impl Fixture {
 
 /// The parser version the writer fixtures parse `claude-code` chains under,
 /// as the reading contract status and completeness judge them by.
-pub fn synthetic_contracts() -> Vec<crate::ReadingContract> {
-    vec![crate::ReadingContract::Expected {
+pub fn synthetic_contracts() -> Vec<crate::ParserContract> {
+    vec![crate::ParserContract::Expected {
         origin: "claude-code".into(),
         version: "synthetic=1".into(),
     }]
@@ -1078,7 +1078,7 @@ pub fn synthetic_contracts() -> Vec<crate::ReadingContract> {
 
 /// Marks one origin's readings as older, in an isolated test or benchmark archive.
 /// The caller serializes writes and keeps the archive lock.
-pub fn older_reading(archive: &Archive, origin: &str) -> Result<(u64, u64)> {
+pub fn older_parse(archive: &Archive, origin: &str) -> Result<(u64, u64)> {
     let conn = open_write(&archive.paths.index_db(), crate::archive::cache::SETUP)?;
     crate::source::attach(
         &conn,

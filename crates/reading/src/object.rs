@@ -214,7 +214,7 @@ fn execute<T>(
             )?;
             reader.check()?;
             scope.check()?;
-            Ok(crate::execution::Completed {
+            Ok(crate::execution::InvocationResult {
                 value,
                 count: Some(if hidden { 0 } else { 1 }),
                 exact: true,

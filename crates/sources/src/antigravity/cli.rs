@@ -96,12 +96,12 @@ struct Transcript {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct State {
-    last: Option<Last>,
+    last: Option<LastMessage>,
     pending: VecDeque<String>,
     assigned: BTreeMap<u64, Assignment>,
 }
 #[derive(Clone, Serialize, Deserialize)]
-struct Last {
+struct LastMessage {
     index: u64,
     id: MessageId,
     parent: Option<MessageId>,
@@ -270,7 +270,7 @@ impl Parser for Transcript {
             }
         };
         if state.last.as_ref().is_none_or(|last| last.index < index) {
-            state.last = Some(Last {
+            state.last = Some(LastMessage {
                 index,
                 id: id.clone(),
                 parent: parent.clone(),

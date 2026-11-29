@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct ChangeSummary {
-    changed: RefCell<Changed>,
+    changed: RefCell<ChangedMessages>,
     /// The activity time of the newest chain the transaction parsed
     /// (`catch_up_order.observed_at`): the sessions it marks are summarized
     /// in that order.
@@ -19,7 +19,7 @@ pub(crate) struct ChangeSummary {
 }
 
 /// A message as it was before the transaction changed it.
-struct Before {
+struct MessageBefore {
     session: i64,
     parent: Option<String>,
     key: Key,
@@ -48,11 +48,11 @@ fn event_position(conn: &Connection, pk: i64) -> Result<Option<EventPosition>> {
 }
 
 #[derive(Default)]
-struct Changed {
+struct ChangedMessages {
     /// Messages whose row, blocks, place, readings or visibility changed,
     /// with the session, parent and place each had before the change (none
     /// for a new one).
-    messages: BTreeMap<i64, Option<Before>>,
+    messages: BTreeMap<i64, Option<MessageBefore>>,
     /// Events whose row changed, with the session and row key each had
     /// before.
     events: BTreeMap<i64, Option<EventPosition>>,
@@ -88,7 +88,7 @@ impl ChangeSummary {
                  FROM message WHERE pk = ?1",
             )?
             .query_row([pk], |row| {
-                Ok(Before {
+                Ok(MessageBefore {
                     session: row.get(0)?,
                     parent: row.get(1)?,
                     key: Key::message(&row.get::<_, Vec<u8>>(2)?, &row.get::<_, String>(3)?),
@@ -228,7 +228,7 @@ impl ChangeSummary {
     /// that arrives, goes or moves can change whether its parent is a
     /// branch point, so the parent's key is reached too when the parent
     /// has more than one reply or the reply existed before.
-    pub(crate) fn mark_due(&self, conn: &Connection, counter: i64) -> Result<()> {
+    pub(crate) fn mark_pending(&self, conn: &Connection, counter: i64) -> Result<()> {
         let changed = self.changed.borrow();
         if changed.linked_sessions_changed {
             crate::meta_set(

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod fragments;
 pub use fragments::{
-    TextCoverage, TextFragment, TextFragmentError, TextFragmentRecord, TextFragmentSource,
+    TextFragment, TextFragmentError, TextFragmentRange, TextFragmentRecord, TextFragmentSource,
     TextSourceVersion, TextSpanOrigin,
 };
 
@@ -58,7 +58,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<FileDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub coverage: Vec<crate::read::Coverage>,
+    pub coverage: Vec<crate::read::OmissionCount>,
 }
 
 #[derive(

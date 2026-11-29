@@ -1,6 +1,6 @@
 //! Opening the archive and owning application workers.
 use super::{Daemon, acts};
-use crate::daemon::lifecycle::{Phase, Progress};
+use crate::daemon::lifecycle::{LifecycleStage, Progress};
 use polylogue_engine::{Config, Engine, Lifetime, LoopStatus, RunSummary, SharedLoopStatus};
 use polylogue_store::{Archive, ReadPool};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +35,7 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub(super) fn start_signals(&mut self) -> std::io::Result<()> {
+    pub(super) fn start_notices(&mut self) -> std::io::Result<()> {
         let stop = self.daemon.archive.stop().child();
         let stopped = stop.clone();
         let daemon = Arc::clone(&self.daemon);
@@ -46,7 +46,7 @@ impl Runtime {
                 "signal worker terminated",
                 None,
             );
-            let result = crate::signals::run(daemon, stopped);
+            let result = crate::notices::run(daemon, stopped);
             if let Err(error) = &result {
                 polylogue_store::log!(error, "signal worker: {error}");
             }
@@ -66,7 +66,7 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    pub(crate) fn pause_signals(&mut self) -> std::io::Result<()> {
+    pub(crate) fn pause_notices(&mut self) -> std::io::Result<()> {
         if let Some(stop) = self.signals_stop.take() {
             stop.cancel();
         }
@@ -111,7 +111,7 @@ impl Runtime {
 
     pub fn shutdown(&mut self) -> std::io::Result<()> {
         self.stop_accepting();
-        let mut steps = self.progress.steps(Phase::Stopping);
+        let mut steps = self.progress.steps(LifecycleStage::Stopping);
         // Transports have stopped; queued requests are refused and running
         // ones end (the closed reader pool ends any still waiting for a read).
         // Work that ignores its cancellation is left behind after the bound,
@@ -230,7 +230,7 @@ pub fn start(
     lifetime: Lifetime,
     progress: &Progress,
 ) -> std::io::Result<Runtime> {
-    let mut steps = progress.steps(Phase::Opening);
+    let mut steps = progress.steps(LifecycleStage::Opening);
     steps.next("checking archive startup settings");
     let root = deployment.archive.as_path();
     if let Some(stopped) = crate::daemon::storage_stop::this_boot(&deployment.paths, root) {
@@ -268,7 +268,7 @@ pub fn start(
     }));
     let mail = crate::mailbox::dir(&deployment.paths, &archive.root);
     let hosts = crate::hosting::dir(&deployment.paths, &archive.root);
-    let warm = crate::daemon::warm::Warm::new(&archive, settings.clock.clone());
+    let warm = crate::daemon::daemon_cache::DaemonCache::new(&archive, settings.clock.clone());
     let daemon = Arc::new(Daemon {
         clock: settings.clock.clone(),
         config: deployment,
@@ -279,11 +279,11 @@ pub fn start(
             settings.spool_dir(polylogue_sources::hook_spool::ORIGIN),
         ),
         warm,
-        scope: crate::daemon::scope::SharedScopeIndex::default(),
+        scope: crate::daemon::scope::SharedSessionsByDirectory::default(),
         status_snapshot: Default::default(),
         live_spool: Default::default(),
         advisories: crate::advisory::Cooldowns::default(),
-        acts: crate::live_acts::Acts::new(
+        acts: crate::live_acts::LiveActs::new(
             mail,
             hosts,
             settings.spool_dir(polylogue_sources::hook_spool::ORIGIN),
@@ -396,7 +396,7 @@ pub fn start(
         .map_err(|_| std::io::Error::other("loop thread exited during startup"))?
         .map_err(std::io::Error::other)?;
     steps.next("starting the signal and live event workers");
-    runtime.start_signals()?;
+    runtime.start_notices()?;
     let (stop, stopped) = channel();
     runtime.live_events_stop = Some(stop);
     let daemon = Arc::clone(&runtime.daemon);

@@ -1,6 +1,6 @@
 //! Field expressions and product-specific predicate rules.
 use super::ast::Unit;
-use super::compile::custom_fields::{self as custom, Custom};
+use super::compile::custom_fields::{self as custom, CustomFieldRule};
 use Unit::*;
 
 /// Link kinds that join a logical session; `reference` never does.
@@ -15,7 +15,7 @@ pub use polylogue_query::fields::{
 #[derive(Clone, Copy)]
 pub struct Rule {
     pub sql: Option<Expr>,
-    pub(crate) compile: Option<Custom>,
+    pub(crate) compile: Option<CustomFieldRule>,
 }
 /// SQL over a unit's aliases: a template whose `{s}`, `{m}`, `{b}`, `{t}`,
 /// `{cb}` and `{r}` name them, or a function for what a template cannot
@@ -65,7 +65,7 @@ impl Rule {
         self.sql = Some(Expr::Clock(f));
         self
     }
-    const fn custom(mut self, f: Custom) -> Self {
+    const fn custom(mut self, f: CustomFieldRule) -> Self {
         self.compile = Some(f);
         self
     }
@@ -223,13 +223,13 @@ pub(crate) fn time_window(unit: Unit, since: bool, a: &Aliases) -> Option<Stored
 
 /// One value of a `has:` field and the condition it stands for, over the
 /// row's alias (`s` for sessions, `m` for messages).
-pub struct Has {
+pub struct HasValue {
     pub name: &'static str,
     pub sql: fn(&str) -> String,
 }
 
-pub const SESSION_HAS: [Has; 8] = [
-    Has {
+pub const SESSION_HAS: [HasValue; 8] = [
+    HasValue {
         name: "thinking",
         sql: |s| {
             format!(
@@ -238,7 +238,7 @@ pub const SESSION_HAS: [Has; 8] = [
             )
         },
     },
-    Has {
+    HasValue {
         name: "tool_calls",
         sql: |s| {
             format!(
@@ -247,7 +247,7 @@ pub const SESSION_HAS: [Has; 8] = [
             )
         },
     },
-    Has {
+    HasValue {
         name: "errors",
         sql: |s| {
             format!(
@@ -256,7 +256,7 @@ pub const SESSION_HAS: [Has; 8] = [
             )
         },
     },
-    Has {
+    HasValue {
         name: "attachments",
         sql: |s| {
             format!(
@@ -264,7 +264,7 @@ pub const SESSION_HAS: [Has; 8] = [
             )
         },
     },
-    Has {
+    HasValue {
         name: "compaction",
         sql: |s| {
             format!(
@@ -272,7 +272,7 @@ pub const SESSION_HAS: [Has; 8] = [
             )
         },
     },
-    Has {
+    HasValue {
         name: "branches",
         sql: |s| {
             format!(
@@ -280,7 +280,7 @@ pub const SESSION_HAS: [Has; 8] = [
             )
         },
     },
-    Has {
+    HasValue {
         name: "note",
         sql: |s| {
             format!(
@@ -291,7 +291,7 @@ pub const SESSION_HAS: [Has; 8] = [
             )
         },
     },
-    Has {
+    HasValue {
         name: "conflict",
         sql: |s| {
             format!(
@@ -304,8 +304,8 @@ pub const SESSION_HAS: [Has; 8] = [
     },
 ];
 
-pub const MESSAGE_HAS: [Has; 4] = [
-    Has {
+pub const MESSAGE_HAS: [HasValue; 4] = [
+    HasValue {
         name: "thinking",
         sql: |m| {
             format!(
@@ -313,7 +313,7 @@ pub const MESSAGE_HAS: [Has; 4] = [
             )
         },
     },
-    Has {
+    HasValue {
         name: "tool_calls",
         sql: |m| {
             format!(
@@ -321,7 +321,7 @@ pub const MESSAGE_HAS: [Has; 4] = [
             )
         },
     },
-    Has {
+    HasValue {
         name: "attachments",
         sql: |m| {
             format!(
@@ -329,7 +329,7 @@ pub const MESSAGE_HAS: [Has; 4] = [
             )
         },
     },
-    Has {
+    HasValue {
         name: "code",
         sql: |m| {
             format!(
@@ -400,7 +400,7 @@ pub fn rule(id: FieldId) -> Rule {
         QueriesText => Rule::NONE.sql("{r}.text"),
         QueriesSavedAt => Rule::NONE.sql("{r}.saved_at"),
         QueriesKept => Rule::NONE.sql("(SELECT 'result:'||k.id FROM authored.saved_result k WHERE k.name={r}.name ORDER BY k.id DESC LIMIT 1)"),
-        QueriesWatched => Rule::NONE.sql("EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.state='current' WHERE w.kind='signal' AND w.key={r}.name)"),
+        QueriesWatched => Rule::NONE.sql("EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.state='current' WHERE w.kind='notice_rule' AND w.key={r}.name)"),
         QueriesSince => Rule::NONE.custom(custom::since),
         QueriesUntil => Rule::NONE.custom(custom::until),
         RunsId => Rule::NONE.sql("'run:'||{r}.id"),

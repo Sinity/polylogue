@@ -50,14 +50,14 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
 
 /// Normalized stages extracted from the submitted text of recorded shell calls.
 #[derive(Debug, Default, Serialize)]
-pub struct ShellStages {
+pub struct PipelineCommands {
     pub shell_calls: u64,
     pub calls_without_recognized_stages: u64,
-    pub stages: BTreeMap<String, StageCount>,
+    pub stages: BTreeMap<String, PipelineCommandCount>,
 }
 
 #[derive(Debug, Default, Serialize)]
-pub struct StageCount {
+pub struct PipelineCommandCount {
     pub occurrences: u64,
     pub calls: u64,
     pub sessions: u64,
@@ -65,7 +65,7 @@ pub struct StageCount {
     last_seen: Option<(i64, i64)>,
 }
 
-pub fn shell_stages(reader: &Reader<'_>, selection: &Selection) -> Result<ShellStages> {
+pub fn pipeline_commands(reader: &Reader<'_>, selection: &Selection) -> Result<PipelineCommands> {
     let (condition, params) = selection.condition();
     // Visit the selected sessions in index order without sorting their command text.
     let mut statement = reader.conn()?.prepare(&format!(
@@ -77,7 +77,7 @@ pub fn shell_stages(reader: &Reader<'_>, selection: &Selection) -> Result<ShellS
          ORDER BY t.session_pk"
     ))?;
     let mut rows = statement.query(rusqlite::params_from_iter(params))?;
-    let mut report = ShellStages::default();
+    let mut report = PipelineCommands::default();
     while let Some(row) = rows.next()? {
         reader.check()?;
         let session: i64 = row.get(0)?;
@@ -85,7 +85,7 @@ pub fn shell_stages(reader: &Reader<'_>, selection: &Selection) -> Result<ShellS
         let command: Option<String> = row.get(2)?;
         let stages = command
             .as_deref()
-            .map(polylogue_model::command::effective_stages)
+            .map(polylogue_model::command::effective_commands)
             .unwrap_or_default();
         report.shell_calls += 1;
         if stages.is_empty() {

@@ -189,7 +189,7 @@ fn imported(archive: &Archive, bytes: &[u8]) -> crate::staging::PreparedBatch {
 /// tests below show what the writer answers and refuses after a failed sync;
 /// they cannot show what a real disk error left on the disk.
 fn fail_next_sync() {
-    crate::fault::arm("write.register_sync", "", crate::fault::Action::Fail, 0, 1);
+    crate::fault::arm("write.archive_sync", "", crate::fault::Action::Fail, 0, 1);
 }
 
 /// What a refused writer start names: the log of the archive file whose

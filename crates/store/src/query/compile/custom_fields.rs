@@ -5,10 +5,11 @@
 
 use super::*;
 use polylogue_model::{CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, query_objects::RunOutcome};
-use polylogue_query::filter::{Special, Test, TimeTest, closed_set_message};
+use polylogue_query::filter::{SpecialCondition, Test, TimeTest, closed_set_message};
 
 /// A special field's compile rule.
-pub(crate) type Custom = fn(&mut Compiler<'_>, &Call<'_, '_, '_>) -> Result<String, QueryError>;
+pub(crate) type CustomFieldRule =
+    fn(&mut Compiler<'_>, &Call<'_, '_, '_>) -> Result<String, QueryError>;
 
 /// One condition on a special field, as its rule receives it.
 pub(crate) struct Call<'q, 's, 'l> {
@@ -20,12 +21,12 @@ pub(crate) struct Call<'q, 's, 'l> {
     pub scope: &'s RowContext,
     pub span: Span,
     /// Where the condition stands.
-    pub cx: Cx<'l>,
+    pub cx: LoweringContext<'l>,
 }
 
 impl Call<'_, '_, '_> {
     /// The special field's bound value.
-    fn special(&self) -> Option<&Special> {
+    fn special(&self) -> Option<&SpecialCondition> {
         match self.test {
             Test::Special(special) => Some(special),
             _ => None,
@@ -34,7 +35,7 @@ impl Call<'_, '_, '_> {
 
     fn one(&self) -> Option<String> {
         match self.special() {
-            Some(Special::One { text, .. }) => Some(text.clone()),
+            Some(SpecialCondition::One { text, .. }) => Some(text.clone()),
             _ => None,
         }
     }
@@ -60,11 +61,13 @@ impl Call<'_, '_, '_> {
     }
 
     fn values(&self) -> Vec<String> {
-        self.special().map(Special::listed).unwrap_or_default()
+        self.special()
+            .map(SpecialCondition::listed)
+            .unwrap_or_default()
     }
 
     fn unknown(&self) -> bool {
-        matches!(self.special(), Some(Special::Unknown))
+        matches!(self.special(), Some(SpecialCondition::Unknown))
     }
 
     fn bad(&self, value: String, message: String) -> QueryError {
@@ -127,7 +130,7 @@ impl Compiler<'_> {
     /// (docs/search.md: Forms and meaning).
     pub(super) fn similarity(
         &mut self,
-        near: &Near,
+        near: &SemanticMatch,
         scope: &RowContext,
         rows: &RowContext,
         where_sql: &[String],
@@ -214,12 +217,15 @@ fn words_in(
     index: Index,
 ) -> Result<String, QueryError> {
     let text = x.value()?;
-    let quoted = matches!(x.special(), Some(Special::One { quoted: true, .. }));
+    let quoted = matches!(
+        x.special(),
+        Some(SpecialCondition::One { quoted: true, .. })
+    );
     c.text(&[(text, quoted, x.span)], x.scope, index, x.cx)
 }
 
 pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    if matches!(x.special(), Some(Special::SinceSeen)) {
+    if matches!(x.special(), Some(SpecialCondition::SinceSeen)) {
         return since_seen(c, x);
     }
     let t = x.time(c)?;
@@ -333,7 +339,7 @@ pub(crate) fn changes_after(
             position: x.span.start,
         });
     };
-    c.change_generations.push(position.index_instance);
+    c.index_instance_changes.push(position.index_instance);
     Ok(format!(
         "(({r}.kind = 'annotation' AND {r}.seq > {authored}) OR ({r}.kind = 'removed' AND {r}.seq > {index}) \
          OR ({r}.kind = 'session' AND ({r}.changed > {index} OR {r}.live_changed > {index} OR {r}.summary_changed > {index})))",
@@ -643,7 +649,7 @@ pub(crate) fn root(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String,
     if x.unknown() {
         return Ok(format!("{root} IS NULL"));
     }
-    if matches!(x.special(), Some(Special::Known)) {
+    if matches!(x.special(), Some(SpecialCondition::Known)) {
         return Ok(format!("{root} IS NOT NULL"));
     }
     Ok(c.session_reference(&root, "id", &x.value()?, false))
@@ -742,7 +748,7 @@ pub(crate) fn session_tool_call(
             ..x.scope.a.clone()
         },
     };
-    let Some(Special::ToolCalls(filter)) = x.special() else {
+    let Some(SpecialCondition::ToolCalls(filter)) = x.special() else {
         return Err(x.need_value());
     };
     let cond = c.lower(filter, &inner, x.cx.inner())?;

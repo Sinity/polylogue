@@ -24,7 +24,7 @@ pub enum TextSourceVersion {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct TextCoverage {
+pub struct TextFragmentRange {
     pub start: u64,
     pub end: u64,
     /// A retained length claim; knowing it does not make outside bytes present.
@@ -62,7 +62,7 @@ pub struct TextFragment {
     /// One existing reference-text recipe, including its declared separators.
     pub container: Reference,
     pub source_version: TextSourceVersion,
-    pub coverage: TextCoverage,
+    pub coverage: TextFragmentRange,
     pub text: String,
     pub text_hash: BlobHash,
     pub provenance: TextFragmentSource,
@@ -346,7 +346,7 @@ impl TextFragment {
         let merged = Self {
             container: self.container.clone(),
             source_version: self.source_version.clone(),
-            coverage: TextCoverage {
+            coverage: TextFragmentRange {
                 start: left.coverage.start,
                 end: left.coverage.end.max(right.coverage.end),
                 total_bytes: self.coverage.total_bytes.or(other.coverage.total_bytes),

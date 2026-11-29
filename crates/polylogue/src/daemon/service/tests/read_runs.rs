@@ -65,7 +65,7 @@ fn waiting_on_run_history_records_once_and_wakes_for_an_independent_run() {
     use std::time::{Duration, Instant};
 
     let mut d = test_daemon::start("waiting on query history");
-    d.pause_signals();
+    d.pause_notices();
     let daemon = &d.daemon;
     let limits = std::array::from_fn::<_, 2, _>(|_| {
         ReadLimit::new(Duration::from_secs(20), Default::default())
@@ -161,7 +161,7 @@ fn waiting_on_run_history_records_once_and_wakes_for_an_independent_run() {
 #[test]
 fn run_card_reads_the_selected_record_and_offers_an_executable_question() {
     let mut d = test_daemon::start("run reader fixture");
-    d.pause_signals();
+    d.pause_notices();
     let (run, outcome) = captured(&d.daemon, "sessions");
     let request = call(&run, "transcript", 100_000).id("selected-run-read");
     let page = crate::test_answers::read(request.clone().answer(&d.daemon));
@@ -235,7 +235,7 @@ fn run_card_reads_the_selected_record_and_offers_an_executable_question() {
     assert_eq!(data["outcome"]["run"], data["run"]["id"]);
     assert!(raw.document.footer.next.is_none());
     d.restart();
-    d.pause_signals();
+    d.pause_notices();
     let repeated = crate::test_answers::read(request.answer(&d.daemon));
     assert_eq!(repeated.document.items, page.document.items);
 }
@@ -243,7 +243,7 @@ fn run_card_reads_the_selected_record_and_offers_an_executable_question() {
 #[test]
 fn run_cards_keep_pending_missing_and_incomplete_states_distinct() {
     let mut d = test_daemon::start("run states");
-    d.pause_signals();
+    d.pause_notices();
     let (mut run, mut outcome) = captured(&d.daemon, "sessions");
     run.id = RunId::parse("018f0000-0000-7000-8000-000000000021").unwrap();
     let missing = crate::test_answers::refusal(call(&run, "transcript", 100_000).answer(&d.daemon));
@@ -283,7 +283,7 @@ fn run_cards_keep_pending_missing_and_incomplete_states_distinct() {
 #[test]
 fn run_card_suppresses_an_unresolved_question_until_its_object_arrives() {
     let mut d = test_daemon::start("missing question object");
-    d.pause_signals();
+    d.pause_notices();
     let (mut run, _) = captured(&d.daemon, "sessions");
     let object = polylogue_query::plan::prepare("messages", &Default::default(), |_| Ok(()))
         .unwrap()
@@ -328,7 +328,7 @@ fn run_card_suppresses_an_unresolved_question_until_its_object_arrives() {
 #[test]
 fn raw_run_pages_replay_after_restart_and_reject_changed_completion() {
     let mut d = test_daemon::start("raw run paging");
-    d.pause_signals();
+    d.pause_notices();
     let selection = format!(
         "sessions where title:{} OR kind:*",
         serde_json::to_string(&"neutral ".repeat(256)).unwrap()
@@ -351,7 +351,7 @@ fn raw_run_pages_replay_after_restart_and_reject_changed_completion() {
         .clone();
     let before = crate::test_answers::read(Call::from_request(&next).answer(&d.daemon));
     d.restart();
-    d.pause_signals();
+    d.pause_notices();
     let after = crate::test_answers::read(Call::from_request(&next).answer(&d.daemon));
     let normalize = |page: ReadPage| {
         page.document
@@ -397,7 +397,7 @@ fn object_read_runs_have_no_invented_question_or_followup() {
         user::UserWrite,
     };
     let mut d = test_daemon::start("object read run");
-    d.pause_signals();
+    d.pause_notices();
     let actor = Authorship {
         author: Author::Operator,
         via: Channel::Cli,
@@ -448,7 +448,7 @@ fn object_read_runs_have_no_invented_question_or_followup() {
 #[test]
 fn a_listing_continuation_reuses_its_durable_original_run() {
     let mut daemon = test_daemon::start_over_morrow(&|_| {});
-    daemon.pause_signals();
+    daemon.pause_notices();
     let save = |d: &Daemon, question: &str, request: &str| {
         crate::test_answers::step(
             Call::new(
@@ -528,7 +528,7 @@ fn a_listing_continuation_reuses_its_durable_original_run() {
 #[test]
 fn saving_an_executed_query_records_one_run_and_copying_its_result_does_not() {
     let mut daemon = test_daemon::start("Save this session");
-    daemon.pause_signals();
+    daemon.pause_notices();
     let step = crate::test_answers::step(
         Call::new(
             "rows",

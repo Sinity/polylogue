@@ -35,7 +35,7 @@ const BANDS: [(u64, &str); 5] = [
 pub struct Census {
     pub origins: BTreeMap<String, OriginCensus>,
     /// Inputs no origin reads, or whose container could not be read, with why.
-    pub refused: Vec<Refused>,
+    pub refused: Vec<RefusedPath>,
     pub wall_seconds: f64,
     /// What the figures do not cover, and the cost and error rate of the
     /// copy count.
@@ -43,7 +43,7 @@ pub struct Census {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct Refused {
+pub struct RefusedPath {
     pub path: String,
     pub reason: String,
 }
@@ -384,7 +384,7 @@ impl Totals {
         }
     }
 
-    fn finish(mut self, refused: Vec<Refused>, started: Instant) -> Census {
+    fn finish(mut self, refused: Vec<RefusedPath>, started: Instant) -> Census {
         let mut lengths: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for ((origin, _), messages) in std::mem::take(&mut self.sessions) {
             lengths.entry(origin).or_default().push(messages);
@@ -490,21 +490,26 @@ pub fn census(
         let staged = match package::stage(item, &staging, None) {
             Ok(staged) => staged,
             Err(error) => {
-                refused.push(Refused {
+                refused.push(RefusedPath {
                     path: item.display().to_string(),
                     reason: error.to_string(),
                 });
                 continue;
             }
         };
-        refused.extend(staged.refused.into_iter().map(|(path, reason)| Refused {
-            path: path.display().to_string(),
-            reason,
-        }));
+        refused.extend(
+            staged
+                .refused
+                .into_iter()
+                .map(|(path, reason)| RefusedPath {
+                    path: path.display().to_string(),
+                    reason,
+                }),
+        );
         let mut inputs = Vec::new();
         for member in staged.members {
             let Some(origin) = member.origin else {
-                refused.push(Refused {
+                refused.push(RefusedPath {
                     path: member.path.display().to_string(),
                     reason: member
                         .refusal

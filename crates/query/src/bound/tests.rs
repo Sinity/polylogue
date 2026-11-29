@@ -6,7 +6,7 @@ use crate::{
     plan::prepare,
 };
 
-fn bound(text: &str) -> Bound {
+fn bound(text: &str) -> QueryBinding {
     let origins = vec!["claude-code".to_owned(), "codex".to_owned()];
     let bindings = Bindings {
         origins: origins.clone(),
@@ -86,7 +86,7 @@ fn a_query_in_a_condition_is_bound_whole() {
 #[test]
 fn relation_stages_are_bound() {
     let query = bound("sessions | sort by cost | where kind:main OR cost > 1");
-    let StageBinding::Where(condition) = &query.stages[1] else {
+    let TransformBinding::Where(condition) = &query.stages[1] else {
         panic!("not a where binding: {:?}", query.stages[1]);
     };
     let RelationTest::Any(parts) = &condition.kind else {
@@ -108,7 +108,7 @@ fn relation_stages_are_bound() {
     );
 
     let query = bound("sessions where exists tool_calls(action:shell) | matches");
-    let StageBinding::UnitRows(Ok(selection)) = &query.stages[0] else {
+    let TransformBinding::UnitRows(Ok(selection)) = &query.stages[0] else {
         panic!("not unit rows: {:?}", query.stages[0]);
     };
     assert!(matches!(

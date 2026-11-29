@@ -22,7 +22,7 @@ fn queued_read_action_rejects_an_obsolete_generation_without_committing() {
         archive
             .writer
             .archive()
-            .user(crate::writer::UserSubmission {
+            .user(crate::writer::CheckedRequest {
                 request: setting("stale"),
                 scope: Some(token),
                 preparation: None,
@@ -40,7 +40,7 @@ fn queued_read_action_rejects_an_obsolete_generation_without_committing() {
     archive
         .writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: setting("current"),
             scope: Some(archive.archive.scope_token().unwrap()),
             preparation: None,
@@ -62,7 +62,7 @@ fn a_current_token_from_another_archive_cannot_authorize_an_action() {
     let target = test_archive();
     let other = test_archive();
     assert!(matches!(
-        target.writer.archive().user(crate::writer::UserSubmission {
+        target.writer.archive().user(crate::writer::CheckedRequest {
             request: setting("foreign"),
             scope: Some(other.archive.scope_token().unwrap()),
             preparation: None,
@@ -81,7 +81,7 @@ fn a_current_token_from_another_archive_cannot_authorize_an_action() {
 fn a_full_user_queue_returns_the_entire_submission() {
     let archive = test_archive();
     let sender = archive.writer.sender();
-    let pause = sender.pause_user_dispatch_for_test("hold-full-queue", DispatchPhase::Owned);
+    let pause = sender.pause_user_dispatch_for_test("hold-full-queue", DispatchStage::Owned);
     let held = sender.clone();
     let holding = std::thread::spawn(move || held.archive().user(setting("hold-full-queue")));
     pause.wait().unwrap();
@@ -92,14 +92,14 @@ fn a_full_user_queue_returns_the_entire_submission() {
             .try_submit(setting(&format!("queued-{index}")))
             .unwrap()
         {
-            Queued::Committing(result) => queued.push(result),
-            Queued::Full(_) => panic!("queue filled before its capacity"),
+            SubmitOutcome::Committing(result) => queued.push(result),
+            SubmitOutcome::Full(_) => panic!("queue filled before its capacity"),
         }
     }
     let scope = archive.archive.scope_token().unwrap();
     let parent = ParentLifetime::capture(None, crate::cancellation::Cancellation::default());
     let request = setting("returned-submission");
-    let submission = UserSubmission {
+    let submission = CheckedRequest {
         request: request.clone(),
         scope: Some(scope.clone()),
         preparation: Some(crate::user_writes::PreparationContext::new(vec![
@@ -107,7 +107,7 @@ fn a_full_user_queue_returns_the_entire_submission() {
         ])),
         parent: Some(Arc::clone(&parent)),
     };
-    let Queued::Full(returned) = sender.archive().try_submit(submission).unwrap() else {
+    let SubmitOutcome::Full(returned) = sender.archive().try_submit(submission).unwrap() else {
         panic!("a full queue accepted another submission");
     };
     assert_eq!(returned.request, request);

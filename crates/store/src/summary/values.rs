@@ -1,12 +1,12 @@
 //! What each session contributes to completion (`session_value`,
 //! `session_first_prompt`): the models its messages name and the tools its
 //! calls use, with counts, and its first typed prompt, folded over its rows.
-//! A row whose count changes takes the summary transaction's write counter,
+//! A row whose count changes takes the summary transaction's commit number,
 //! and the completion catalog copies the rows changed since it was
 //! published; a value the session no longer has keeps its row with count 0
 //! so the catalog sees the removal.
 use super::Output;
-use super::fold::{Context, Flow, Fold, SessionRow};
+use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -23,14 +23,19 @@ pub(crate) struct Value {
     first_prompt: Option<i64>,
 }
 
-impl Fold for Values {
+impl OrderedSummary for Values {
     type State = Value;
     const NAME: &'static str = "values";
     const VERSION: i64 = 1;
 
-    fn step(state: &mut Value, row: &SessionRow, _: &Context<'_>, _: &mut Output) -> Result<Flow> {
+    fn step(
+        state: &mut Value,
+        row: &SessionRow,
+        _: &Context<'_>,
+        _: &mut Output,
+    ) -> Result<ResumeCheck> {
         let SessionRow::Message(m) = row else {
-            return Ok(Flow::Continue);
+            return Ok(ResumeCheck::Continue);
         };
         if let Some(model) = m.model.as_deref().filter(|m| !m.is_empty()) {
             *state
@@ -56,7 +61,7 @@ impl Fold for Values {
         {
             state.first_prompt = Some(m.pk);
         }
-        Ok(Flow::Continue)
+        Ok(ResumeCheck::Continue)
     }
 
     fn end(state: &Value, _: &Context<'_>, out: &mut Output) -> Result<()> {

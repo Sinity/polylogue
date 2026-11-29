@@ -19,30 +19,38 @@ fn the_channel_is_a_function_of_act_state_and_probe() {
     let observed = probe(false, true, true, true);
     let hosted = probe(true, true, true, true);
     let bare = probe(false, false, false, false);
-    let send = Act::Send { live: false };
-    let live_message = Act::Send { live: true };
+    let send = SessionAct::Send { live: false };
+    let live_message = SessionAct::Send { live: true };
     for state in [Working, Waiting, Idle, Unknown] {
         assert_eq!(channel(send, state, &observed), Ok(Channel::Hook));
         assert_eq!(channel(send, state, &hosted), Ok(Channel::Protocol));
-        assert_eq!(channel(Act::Answer, state, &observed), Ok(Channel::Hook));
         assert_eq!(
-            channel(Act::Interrupt, state, &observed)
+            channel(SessionAct::Answer, state, &observed),
+            Ok(Channel::Hook)
+        );
+        assert_eq!(
+            channel(SessionAct::Interrupt, state, &observed)
                 .unwrap_err()
                 .reason,
             "unsupported"
         );
         assert_eq!(
-            channel(Act::Interrupt, state, &hosted),
+            channel(SessionAct::Interrupt, state, &hosted),
             Ok(Channel::Protocol)
         );
         assert_eq!(
-            channel(Act::Resume, state, &observed).unwrap_err().reason,
+            channel(SessionAct::Resume, state, &observed)
+                .unwrap_err()
+                .reason,
             "session_running"
         );
     }
     for state in [Ended, Stale] {
         assert_eq!(channel(send, state, &observed), Ok(Channel::Resume));
-        assert_eq!(channel(Act::Resume, state, &observed), Ok(Channel::Resume));
+        assert_eq!(
+            channel(SessionAct::Resume, state, &observed),
+            Ok(Channel::Resume)
+        );
         assert_eq!(
             channel(live_message, state, &observed).unwrap_err().reason,
             "session_not_live"
@@ -52,7 +60,9 @@ fn the_channel_is_a_function_of_act_state_and_probe() {
         assert!(refused.detail.contains("claude-code"));
     }
     assert_eq!(
-        channel(Act::Answer, Working, &bare).unwrap_err().reason,
+        channel(SessionAct::Answer, Working, &bare)
+            .unwrap_err()
+            .reason,
         "unsupported"
     );
 }
@@ -66,14 +76,17 @@ fn a_notice_never_starts_or_resumes_a_session() {
     let observed = probe(false, true, true, true);
     for state in [Ended, Stale] {
         for probe in [&everything, &observed] {
-            let refused = channel(Act::Notice, state, probe).unwrap_err();
+            let refused = channel(SessionAct::Notice, state, probe).unwrap_err();
             assert_eq!(refused.reason, "session_not_live");
         }
     }
     for state in [Working, Waiting, Idle, Unknown] {
-        assert_eq!(channel(Act::Notice, state, &observed), Ok(Channel::Hook));
         assert_eq!(
-            channel(Act::Notice, state, &everything),
+            channel(SessionAct::Notice, state, &observed),
+            Ok(Channel::Hook)
+        );
+        assert_eq!(
+            channel(SessionAct::Notice, state, &everything),
             Ok(Channel::Protocol)
         );
     }
@@ -140,15 +153,19 @@ fn channel_table() -> String {
                 harness.name,
                 mode,
                 cell(channel(
-                    Act::Send { live: false },
+                    SessionAct::Send { live: false },
                     LiveState::Working,
                     &probe
                 )),
-                cell(channel(Act::Send { live: false }, LiveState::Ended, &probe)),
-                cell(channel(Act::Notice, LiveState::Working, &probe)),
-                cell(channel(Act::Answer, LiveState::Waiting, &probe)),
-                cell(channel(Act::Interrupt, LiveState::Working, &probe)),
-                cell(channel(Act::Resume, LiveState::Ended, &probe)),
+                cell(channel(
+                    SessionAct::Send { live: false },
+                    LiveState::Ended,
+                    &probe
+                )),
+                cell(channel(SessionAct::Notice, LiveState::Working, &probe)),
+                cell(channel(SessionAct::Answer, LiveState::Waiting, &probe)),
+                cell(channel(SessionAct::Interrupt, LiveState::Working, &probe)),
+                cell(channel(SessionAct::Resume, LiveState::Ended, &probe)),
                 events,
             ));
         }

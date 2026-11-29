@@ -36,8 +36,8 @@ struct SavedName {
 }
 
 /// The grammar's candidates at `position` with the archive's values: field
-/// values with their counts, sessions, saved query names and kept results,
-/// and the fields of the saved queries and kept results the query reads.
+/// values with their counts, sessions, saved query names and saved results,
+/// and the fields of the saved queries and saved results the query reads.
 pub(crate) fn complete(
     reader: &Reader<'_>,
     text: &str,
@@ -61,7 +61,7 @@ pub(crate) fn complete(
                     saved(reader, &origins, name)?.and_then(|saved| saved.relation_scope)
                 }
                 OutputSource::Result { reference, part } => {
-                    kept_schema(reader, &origins, reference, *part)?
+                    saved_result_schema(reader, &origins, reference, *part)?
                 }
             };
             if let Some(schema) = schema {
@@ -94,10 +94,10 @@ pub(crate) fn complete(
                 .collect()
         } else if bare_field == "result" {
             reader
-                .completion_kept(&value.prefix)?
+                .completion_saved_results(&value.prefix)?
                 .into_iter()
                 .map(|item| {
-                    descriptions.insert(item.id.clone(), kept_help(&item));
+                    descriptions.insert(item.id.clone(), saved_result_help(&item));
                     values::ValueCount {
                         value: item.id,
                         count: 1,
@@ -203,7 +203,7 @@ pub(crate) fn complete(
                 });
             }
         }
-        for kept in reader.completion_kept(prefix)? {
+        for kept in reader.completion_saved_results(prefix)? {
             let source = query_language::ast::Source::Result {
                 reference: polylogue_model::Reference::Result {
                     id: kept.id.clone(),
@@ -320,8 +320,8 @@ fn saved_names(reader: &Reader<'_>, origins: &[String], prefix: &str) -> Result<
     Ok(described)
 }
 
-/// The fields of a kept result's rows or match rows, read by ID or name.
-fn kept_schema(
+/// The fields of a saved result's rows or match rows, read by ID or name.
+fn saved_result_schema(
     reader: &Reader<'_>,
     origins: &[String],
     reference: &str,
@@ -332,7 +332,7 @@ fn kept_schema(
     } else {
         format!("result:{reference}")
     };
-    // A kept result's columns are read the same way a query that reads
+    // A saved result's columns are read the same way a query that reads
     // it binds them; an unavailable or invalid body names no fields.
     let Ok(bindings) = reader.selection_definitions(&reference, origins) else {
         return Ok(None);
@@ -346,7 +346,7 @@ fn kept_schema(
         .map(|kept| kept.output_schema(part)))
 }
 
-fn kept_help(item: &values::KeptName) -> String {
+fn saved_result_help(item: &values::SavedResultName) -> String {
     format!(
         "{} · {} · {} rows",
         item.name.as_deref().unwrap_or(&item.id),
@@ -393,7 +393,7 @@ pub(crate) fn settings(
     key: Option<&str>,
     prefix: &str,
     authored_keys: &[String],
-    current: impl Fn(&str) -> Option<polylogue_model::settings::Current>,
+    current: impl Fn(&str) -> Option<polylogue_model::settings::SettingValue>,
 ) -> Vec<Completion> {
     let replace = query_language::ast::Span {
         start: 0,

@@ -2,7 +2,7 @@
 //! conditions, stages and the columns shown, ranked and ordered.
 
 use super::*;
-use polylogue_query::filter::{Filter, Special, Test};
+use polylogue_query::filter::{Filter, SpecialCondition, Test};
 
 /// One selection's SQL while it is lowered: its rows, conditions and stages.
 struct SelectionSql<'s> {
@@ -16,13 +16,13 @@ struct SelectionSql<'s> {
     matched: Option<MatchRel>,
     measure: Option<Measure>,
     explicit_order: Option<Vec<String>>,
-    reading: Reading,
+    reading: RowPurpose,
     /// A `| measure` stage reads this selection: its population keeps the
     /// sessions a default would hide.
     measured: bool,
     /// The `similar:` text to rank by and the rows whose texts it scores,
     /// built once the rows are complete.
-    similar: Option<(Near, RowContext)>,
+    similar: Option<(SemanticMatch, RowContext)>,
     ranking: Option<Ranking>,
     /// The scope that can drive the ranked text search.
     search_scope: Option<super::search::SearchScope>,
@@ -65,13 +65,13 @@ impl<'a> Compiler<'a> {
         selection: &Selection,
         stages: &[Transform],
         preset: Option<MatchRel>,
-        reading: Reading,
+        reading: RowPurpose,
     ) -> Result<Program, QueryError> {
         let mut parts = self.selection_sql(selection, preset, reading)?;
         let defaults: Vec<_> = parts.applied.iter().map(|(id, _)| *id).collect();
         if defaults.contains(&units::DefaultId::LogicalSessions) {
             let filtered = parts.where_sql.len() > parts.defaults_only.len();
-            self.fold_into_logical_sessions(
+            self.merge_into_logical_sessions(
                 &parts.scope,
                 parts.ranking.as_ref(),
                 &defaults,
@@ -79,7 +79,7 @@ impl<'a> Compiler<'a> {
                 filtered,
             );
         }
-        self.apply_stages(selection, stages, &mut parts)?;
+        self.apply_transform_spans(selection, stages, &mut parts)?;
         let count_relation = self.finish_conditions(selection, &mut parts)?;
         let recursive = parts.matched.as_ref().is_some_and(|m| m.recursive);
         let ctes = match super::search::with(&self.ctes) {
@@ -109,7 +109,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         selection: &'s Selection,
         preset: Option<MatchRel>,
-        reading: Reading,
+        reading: RowPurpose,
     ) -> Result<SelectionSql<'s>, QueryError> {
         let measured = selection.measured;
         let alternates = (selection.unit == Unit::Messages)
@@ -123,11 +123,11 @@ impl<'a> Compiler<'a> {
                             (
                                 "lang",
                                 Test::Special(
-                                    value @ (Special::One { .. }
-                                    | Special::Set(_)
-                                    | Special::Parameter(_)
-                                    | Special::Unknown
-                                    | Special::Known),
+                                    value @ (SpecialCondition::One { .. }
+                                    | SpecialCondition::Set(_)
+                                    | SpecialCondition::Parameter(_)
+                                    | SpecialCondition::Unknown
+                                    | SpecialCondition::Known),
                                 ),
                             ) => {
                                 admitted = true;
@@ -146,7 +146,7 @@ impl<'a> Compiler<'a> {
                 return Err(custom_fields::similar_misplaced(semantic.span));
             }
             Some(semantic) => Some((
-                Near {
+                SemanticMatch {
                     text: semantic.text.clone(),
                     text_ranked: false,
                 },
@@ -179,7 +179,7 @@ impl<'a> Compiler<'a> {
             plans: reading.answer && !measured && similar.is_none(),
             ranking: Default::default(),
         };
-        let cx = Cx {
+        let cx = LoweringContext {
             measured,
             top: Some(&top_level),
             similar: similar.as_ref().map(|(near, _)| near.text.as_str()),
@@ -216,7 +216,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    fn apply_stages(
+    fn apply_transform_spans(
         &mut self,
         selection: &Selection,
         stages: &[Transform],
@@ -248,10 +248,10 @@ impl<'a> Compiler<'a> {
                 TransformKind::Extension { name, arguments }
                     if name == polylogue_query::catalog::MEASURE =>
                 {
-                    self.measure_stage(selection, arguments, stage.span, parts)?;
+                    self.measure_transform_span(selection, arguments, stage.span, parts)?;
                 }
                 TransformKind::Matches => {
-                    self.matches_stage(stage.span, parts)?;
+                    self.matches_transform_span(stage.span, parts)?;
                 }
                 TransformKind::AsOf { .. } => return Err(relations::as_of_unavailable()),
                 _ => return Err(not_built("this shared query transform")),
@@ -260,7 +260,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn measure_stage(
+    fn measure_transform_span(
         &mut self,
         selection: &Selection,
         arguments: &[ExtensionArgument],
@@ -291,7 +291,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn matches_stage(
+    fn matches_transform_span(
         &mut self,
         span: Span,
         parts: &mut SelectionSql<'_>,
@@ -305,7 +305,7 @@ impl<'a> Compiler<'a> {
             ranking,
             ..
         } = parts;
-        let cx = Cx::plain(*measured);
+        let cx = LoweringContext::plain(*measured);
         let [pattern] = patterns.as_slice() else {
             return Err(QueryError::Invalid {
                 message: format!(
@@ -681,7 +681,7 @@ impl<'a> Compiler<'a> {
                     matches_sql: (*describe == units::DefaultId::LogicalSessions).then(|| {
                         let ids: Vec<_> = applied.iter().map(|(id, _)| *id).collect();
                         let folded =
-                            folded_sessions(&parts.scope, from, defaults_only, &ids, false);
+                            merged_sessions(&parts.scope, from, defaults_only, &ids, false);
                         format!(
                             "{ctes}SELECT count(*) FROM {from} WHERE {}",
                             and_all(&folded)
@@ -702,7 +702,7 @@ impl<'a> Compiler<'a> {
         mut self,
         mut parts: SelectionSql<'_>,
         rows: RowStatements,
-        attach: Vec<Attach>,
+        attach: Vec<AttachedRowsPlan>,
         why: (Vec<WhyClause>, String, Vec<WhyClause>),
     ) -> Program {
         self.measure_statements(&mut parts, &rows);
@@ -777,7 +777,7 @@ impl<'a> Compiler<'a> {
             ranked,
             snippet_terms: self.snippet_terms,
             id_checks: self.id_checks,
-            change_generations: self.change_generations,
+            index_instance_changes: self.index_instance_changes,
             annotation_cutoffs: self.annotation_cutoffs,
             attach,
             notes: self.notes,
@@ -802,7 +802,7 @@ impl<'a> Compiler<'a> {
             measure.selection_sql = rows.sql.clone();
             let defaults: Vec<_> = parts.applied.iter().map(|(id, _)| *id).collect();
             let population = if defaults.contains(&units::DefaultId::LogicalSessions) {
-                folded_sessions(
+                merged_sessions(
                     &parts.scope,
                     &base_from(parts.scope.unit, &parts.scope.a),
                     &parts.defaults_only,
@@ -880,7 +880,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Match physical sessions first, then select each known logical root once.
-    fn fold_into_logical_sessions(
+    fn merge_into_logical_sessions(
         &self,
         scope: &RowContext,
         ranking: Option<&Ranking>,
@@ -888,7 +888,7 @@ impl<'a> Compiler<'a> {
         conditions: &mut Vec<String>,
         filtered: bool,
     ) {
-        *conditions = folded_sessions(
+        *conditions = merged_sessions(
             scope,
             &self.from(scope, ranking),
             conditions,
@@ -907,7 +907,7 @@ impl<'a> Compiler<'a> {
         filtered: bool,
     ) {
         if defaults.contains(&units::DefaultId::LogicalSessions) {
-            self.fold_into_logical_sessions(scope, None, defaults, conditions, filtered);
+            self.merge_into_logical_sessions(scope, None, defaults, conditions, filtered);
         }
     }
 
@@ -971,7 +971,7 @@ impl<'a> Compiler<'a> {
 }
 
 /// The inner row is a physical match; outer visibility also applies to its root.
-fn folded_sessions(
+fn merged_sessions(
     scope: &RowContext,
     from: &str,
     conditions: &[String],

@@ -250,7 +250,7 @@ fn request_id(at: jiff::Timestamp) -> std::io::Result<String> {
 /// Why a hook has no usable answer from the daemon. Each cause prints
 /// differently, so a hook that cannot reach the daemon says why.
 #[derive(Debug)]
-pub(crate) enum Unanswered {
+pub(crate) enum HookNoAnswer {
     /// Nothing listens on the socket: the daemon is not running.
     NotRunning(std::io::Error),
     ArchiveUnavailable(PathBuf),
@@ -264,7 +264,7 @@ pub(crate) enum Unanswered {
     Exchange(std::io::Error),
 }
 
-impl std::fmt::Display for Unanswered {
+impl std::fmt::Display for HookNoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotRunning(error) => write!(f, "the daemon is not running ({error})"),
@@ -290,7 +290,7 @@ impl std::fmt::Display for Unanswered {
     }
 }
 
-impl Unanswered {
+impl HookNoAnswer {
     fn of(error: std::io::Error, budget: Duration) -> Self {
         use std::io::ErrorKind;
         match error.kind() {
@@ -321,10 +321,10 @@ pub(crate) fn exchange(
     socket: &Path,
     request: &command_surface::RunnableRequest,
     budget: Duration,
-) -> Result<Value, Unanswered> {
+) -> Result<Value, HookNoAnswer> {
     let answer = crate::client::call_with_budget(socket, request, budget)
-        .map_err(|error| Unanswered::of(error, budget))?;
-    crate::protocol::into_value(answer).map_err(Unanswered::Failed)
+        .map_err(|error| HookNoAnswer::of(error, budget))?;
+    crate::protocol::into_value(answer).map_err(HookNoAnswer::Failed)
 }
 
 /// Sends one request with a time budget for the whole exchange.
@@ -334,7 +334,7 @@ fn ask_daemon(
     arguments: Value,
     request_id: String,
     budget: Duration,
-) -> Result<Value, Unanswered> {
+) -> Result<Value, HookNoAnswer> {
     let mut request = crate::client::request(operation, arguments, request_id);
     request.deadline = command_surface::Deadline::Milliseconds(
         u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
@@ -616,7 +616,7 @@ fn ask_for_context(
     request_id: String,
     budget_tokens: Option<u32>,
     allowance: Duration,
-) -> Result<Value, Unanswered> {
+) -> Result<Value, HookNoAnswer> {
     let request = command_surface::Request {
         operation: operation.into(),
         arguments,
@@ -635,8 +635,8 @@ fn ask_for_context(
     let archive = Archive::at(&startup.config.archive);
     let socket = startup.config.paths.socket(&startup.config.archive);
     exchange(&socket, &request, allowance).map_err(|cause| {
-        if matches!(cause, Unanswered::NotRunning(_)) && !archive.paths.archive_json().is_file() {
-            Unanswered::ArchiveUnavailable(archive.root.clone())
+        if matches!(cause, HookNoAnswer::NotRunning(_)) && !archive.paths.archive_json().is_file() {
+            HookNoAnswer::ArchiveUnavailable(archive.root.clone())
         } else {
             cause
         }
@@ -673,7 +673,7 @@ fn advisory(
     )
     .and_then(|data| {
         serde_json::from_value::<crate::brief::BriefReply>(data)
-            .map_err(|error| Unanswered::Undecodable(error.to_string()))
+            .map_err(|error| HookNoAnswer::Undecodable(error.to_string()))
     });
     match answer {
         Ok(answer) => (!answer.prepared.empty).then(|| Context::prepared(answer)),
@@ -772,10 +772,10 @@ fn context(
         }
         Err(cause) => {
             let reason = match &cause {
-                Unanswered::NotRunning(_) => "daemon_unreachable",
-                Unanswered::ArchiveUnavailable(_) => "archive_path",
-                Unanswered::Failed(_) => "refusal",
-                Unanswered::Undecodable(_) => "answer",
+                HookNoAnswer::NotRunning(_) => "daemon_unreachable",
+                HookNoAnswer::ArchiveUnavailable(_) => "archive_path",
+                HookNoAnswer::Failed(_) => "refusal",
+                HookNoAnswer::Undecodable(_) => "answer",
                 _ => "exchange",
             };
             unavailable(reason, cause.to_string());
@@ -791,12 +791,12 @@ fn context(
 }
 
 /// The brief a one-step `rows` line answered, or why there is none.
-fn brief_of(data: Value) -> Result<crate::brief::BriefReply, Unanswered> {
+fn brief_of(data: Value) -> Result<crate::brief::BriefReply, HookNoAnswer> {
     use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
     let line = serde_json::from_value::<LineAnswer>(data)
-        .map_err(|error| Unanswered::Undecodable(error.to_string()))?;
+        .map_err(|error| HookNoAnswer::Undecodable(error.to_string()))?;
     let LineAnswer::Steps(mut answer) = line else {
-        return Err(Unanswered::Undecodable(
+        return Err(HookNoAnswer::Undecodable(
             "the line answered rows, not its brief step".into(),
         ));
     };
@@ -805,8 +805,8 @@ fn brief_of(data: Value) -> Result<crate::brief::BriefReply, Unanswered> {
             reply: StepAnswer::Brief(prepared),
             ..
         }) => Ok(*prepared),
-        Some(StepOutcome::Failed { error }) => Err(Unanswered::Failed(error)),
-        _ => Err(Unanswered::Undecodable(
+        Some(StepOutcome::Failed { error }) => Err(HookNoAnswer::Failed(error)),
+        _ => Err(HookNoAnswer::Undecodable(
             "the line has no brief step answer".into(),
         )),
     }
@@ -817,7 +817,7 @@ fn brief_of(data: Value) -> Result<crate::brief::BriefReply, Unanswered> {
 /// now.
 fn delivered(startup: &Startup, receipt: &Receipt, budget: Duration) {
     let accepted = request_id(startup.client.clock.now())
-        .map_err(Unanswered::Exchange)
+        .map_err(HookNoAnswer::Exchange)
         .and_then(|request_id| {
             let mut arguments = json!({
                 "delivery": receipt.id,
@@ -826,7 +826,7 @@ fn delivered(startup: &Startup, receipt: &Receipt, budget: Duration) {
             });
             if let Some(record) = &receipt.record {
                 arguments["record"] = serde_json::to_value(record)
-                    .map_err(|error| Unanswered::Exchange(std::io::Error::other(error)))?;
+                    .map_err(|error| HookNoAnswer::Exchange(std::io::Error::other(error)))?;
             }
             ask_daemon(
                 startup,

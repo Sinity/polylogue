@@ -362,8 +362,8 @@ impl Compiler<'_> {
                 reason: "source time accuracy was not kept for this relation".into(),
             });
         }
-        let (left, left_storage) = self.order_time(outer, "r")?;
-        let (right, right_storage) = self.order_time(inner, "i")?;
+        let (left, left_storage) = self.message_order_time(outer, "r")?;
+        let (right, right_storage) = self.message_order_time(inner, "i")?;
         let within = match within {
             Some(Distance::Time { duration }) => {
                 let text = duration
@@ -417,7 +417,7 @@ impl Compiler<'_> {
         })
     }
 
-    fn order_time(
+    fn message_order_time(
         &mut self,
         relation: &Relation,
         alias: &str,

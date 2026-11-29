@@ -10,7 +10,7 @@
 //! from disk on each use.
 
 use crate::ConnExt as _;
-use crate::index::file::{self, IndexFiles, IndexStart, Installed};
+use crate::index::file::{self, IndexStart, IndexState, InstalledIndex};
 use crate::{Result, StoreError, archive::Archive};
 use polylogue_model::LockExt;
 use rusqlite::{Connection, OpenFlags};
@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 /// [`Archive`] value for the same root.
 pub(crate) struct State {
     root: PathBuf,
-    inner: Mutex<Inner>,
+    inner: Mutex<IndexFilesState>,
 }
 
 impl std::fmt::Debug for State {
@@ -32,11 +32,11 @@ impl std::fmt::Debug for State {
 }
 
 #[derive(Default)]
-struct Inner {
+struct IndexFilesState {
     /// The index as the archive's holder in this process found or made it;
     /// `None` in a process that does not hold the archive, which derives it
     /// from disk on each use.
-    files: Option<IndexFiles>,
+    files: Option<IndexState>,
     /// The checked installed index, handed to the writer at startup so
     /// SQLite need not reconstruct the write-ahead log again.
     prepared_index: Option<Connection>,
@@ -60,16 +60,16 @@ pub(crate) fn state(root: &Path) -> Arc<State> {
 }
 
 impl State {
-    fn files(&self) -> Result<IndexFiles> {
+    fn files(&self) -> Result<IndexState> {
         let known = self.inner.locked().files.clone();
         match known {
             Some(files) => Ok(files),
-            None => IndexFiles::read_paths(&crate::paths::HomePaths::of(&self.root)),
+            None => IndexState::read_paths(&crate::paths::HomePaths::of(&self.root)),
         }
     }
 
-    fn opened(&self, files: IndexFiles, prepared_index: Option<Connection>) {
-        *self.inner.locked() = Inner {
+    fn opened(&self, files: IndexState, prepared_index: Option<Connection>) {
+        *self.inner.locked() = IndexFilesState {
             files: Some(files),
             prepared_index,
         };
@@ -134,14 +134,14 @@ impl Archive {
     }
 
     /// The installed index and what it means.
-    pub fn index_files(&self) -> Result<IndexFiles> {
+    pub fn index_state(&self) -> Result<IndexState> {
         self.index_build.files()
     }
 
     /// What `status` shows of the index.
     pub fn index_status(&self) -> Result<IndexStatus> {
         Ok(IndexStatus {
-            files: self.index_files()?,
+            files: self.index_state()?,
         })
     }
 }
@@ -152,7 +152,7 @@ impl Archive {
 )]
 pub struct IndexStatus {
     #[serde(flatten)]
-    pub files: IndexFiles,
+    pub files: IndexState,
 }
 
 /// Opens the index at archive open. The caller holds the archive lock, and
@@ -172,9 +172,9 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
         files,
         connection: inspected,
         search_files_invalid,
-    } = IndexFiles::inspect(paths, &id, position, &mut step)?;
+    } = IndexState::inspect(paths, &id, position, &mut step)?;
     let start = match &files.installed {
-        Installed::Current { .. } => {
+        InstalledIndex::Current { .. } => {
             if search_files_invalid {
                 // The writer's connection attaches the full-text files, so
                 // the new set is named first, on a connection without them.
@@ -192,7 +192,7 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
                 Ok(()) => {
                     crate::fault::check("index.after_creation", "")?;
                     step("checking the index read generation");
-                    crate::archive::generation::open(archive, &index)?;
+                    crate::archive::index_instance::open(archive, &index)?;
                     archive.index_build.opened(files, Some(index));
                     return Ok(());
                 }
@@ -202,20 +202,20 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
                 },
             }
         }
-        Installed::None => {
+        InstalledIndex::None => {
             drop(inspected);
             IndexStart::NoIndex
         }
-        Installed::Unusable { why } => {
+        InstalledIndex::Unusable { why } => {
             drop(inspected);
             why.clone()
         }
     };
     let index = install_empty(archive, &start, &id, &mut step)?;
     crate::fault::check("index.after_creation", "")?;
-    crate::archive::generation::open(archive, &index)?;
-    let files = IndexFiles {
-        installed: Installed::Current {
+    crate::archive::index_instance::open(archive, &index)?;
+    let files = IndexState {
+        installed: InstalledIndex::Current {
             archive: id,
             position: Default::default(),
         },

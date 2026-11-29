@@ -1,4 +1,4 @@
-use super::super::derive_thread::Unreported;
+use super::super::derive_thread::BackgroundFailures;
 use polylogue_model::Failure;
 
 fn derive(message: &str) -> Failure {
@@ -7,7 +7,7 @@ fn derive(message: &str) -> Failure {
 
 #[test]
 fn repeated_background_failures_are_kept_as_the_latest_and_a_count() {
-    let mut unreported = Unreported::default();
+    let mut unreported = BackgroundFailures::default();
     let mut errors = vec![derive("earlier")];
     unreported.drain_into(&mut errors);
     assert_eq!(errors, [derive("earlier")]);

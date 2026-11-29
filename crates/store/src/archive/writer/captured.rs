@@ -6,7 +6,9 @@ use super::*;
 use crate::ConnExt as _;
 use crate::OptionExt as _;
 use crate::blobs::Change;
-use crate::input_rows::{Extent, InputRows, ObservationRow, Produced, Revision, Seen};
+use crate::input_rows::{
+    Extent, InputRows, ObservationEffect, ObservationRow, Revision, RevisionKind,
+};
 use crate::row::{Rows as _, row};
 use crate::{ImportMember, NewBlob};
 use polylogue_model::BlobHash;
@@ -75,7 +77,7 @@ row! {
     }
 }
 
-impl Inner {
+impl WriterThread {
     /// Commits the rows of `batches`, whose blobs are put, in one
     /// transaction, and answers where each batch's bytes are. A batch that
     /// only parses stored bytes, and an import already recorded the same
@@ -107,7 +109,7 @@ impl Inner {
                 .map(|b| {
                     Ok(StoredInput {
                         input: b.input.id.clone(),
-                        chain: stored_reading_chain(&self.conn, b)?,
+                        chain: stored_parse_chain(&self.conn, b)?,
                         length: b.length,
                         already_stored: true,
                         bytes_written: 0,
@@ -191,7 +193,7 @@ impl Inner {
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [seq.to_string()],
         )?;
-        let position = self.commit(tx, seq, crate::completion::Committed::CONTENT)?;
+        let position = self.commit(tx, seq, crate::completion::CommittedParts::CONTENT)?;
         let seconds = committing.elapsed().as_secs_f64();
         let mut report = self.shared.report.locked();
         report.batches += batches.iter().filter(|b| b.parse.is_empty()).count() as u64;
@@ -298,7 +300,7 @@ pub(crate) fn write_bytes(
         check_blob_size(tx, part)?;
     }
     if matches!(b.change, Change::Reparse { .. }) {
-        return Ok((Some(stored_reading_chain(tx, b)?), None));
+        return Ok((Some(stored_parse_chain(tx, b)?), None));
     }
     let (chain, mut rows) = input_rows(tx, b, seq, agreement)?;
     if rows
@@ -318,7 +320,7 @@ pub(crate) fn write_bytes(
 // A chain only grows. Seek the latest revision first so replay of
 // a long append history does not revisit that history for every parsed chunk.
 // Older chains keep their original existence check, including sparse inputs.
-pub(crate) fn stored_reading_chain(conn: &Connection, batch: &Batch) -> Result<i64> {
+pub(crate) fn stored_parse_chain(conn: &Connection, batch: &Batch) -> Result<i64> {
     let Change::Reparse { chain } = batch.change else {
         return Err(StoreError::Invalid(
             "a stored reading must name its chain".into(),
@@ -363,7 +365,7 @@ fn input_rows(
                  length,
                  produced,
              }| {
-                Produced::from_name(&produced)
+                RevisionKind::from_name(&produced)
                     .map(|produced| (number, chain, length, produced))
                     .ok_or_else(|| StoreError::stored(3, format!("revision produced {produced:?}")))
             },
@@ -376,7 +378,7 @@ fn input_rows_at(
     tx: &Connection,
     b: &Batch,
     seq: i64,
-    latest: Option<(i64, i64, i64, Produced)>,
+    latest: Option<(i64, i64, i64, RevisionKind)>,
     agreement: Option<super::agreement::Agreement>,
 ) -> Result<(Option<i64>, InputRows)> {
     let next = latest.as_ref().map_or(1, |l| l.0 + 1);
@@ -417,7 +419,7 @@ fn input_rows_at(
                 "observed revision point is not stored".into(),
             ));
         }
-        let seen = Seen::Back {
+        let seen = ObservationEffect::Back {
             revision: number,
             length,
         };
@@ -444,7 +446,7 @@ fn input_rows_at(
                 "a file seen holding a prefix names a chain no longer than it".into(),
             ));
         }
-        rows.observation = observation(tx, b, Seen::Prefix { chain, length }, seq)?;
+        rows.observation = observation(tx, b, ObservationEffect::Prefix { chain, length }, seq)?;
         return Ok((Some(chain), rows));
     }
     let revision = |number, produced, chain| Revision {
@@ -468,7 +470,7 @@ fn input_rows_at(
     // never land on a stored extent. `None` when they are stored already.
     let (number, chain, offset) = match (&b.change, b.continues, latest) {
         (Change::Disappeared, _, latest) => {
-            rows.observation = observation(tx, b, Seen::Deleted, seq)?;
+            rows.observation = observation(tx, b, ObservationEffect::Deleted, seq)?;
             return Ok((latest.map(|l| l.1), rows));
         }
         (_, true, Some((number, chain, length, produced))) => {
@@ -512,7 +514,7 @@ fn input_rows_at(
                 }
                 offset = None;
             }
-            rows.revision = Some(revision(next, Produced::Appended, chain));
+            rows.revision = Some(revision(next, RevisionKind::Appended, chain));
             (next, chain, offset)
         }
         // A rewrite whose bytes are exactly an earlier chain's continues that
@@ -522,14 +524,14 @@ fn input_rows_at(
             if !b.input.route.is_imported()
                 && let Some(earlier) = same_as_earlier_chain(tx, b, agreement)? =>
         {
-            rows.revision = Some(revision(next, Produced::Rewritten, earlier));
+            rows.revision = Some(revision(next, RevisionKind::Rewritten, earlier));
             (next, earlier, None)
         }
         (change, _, _) => {
             let produced = match (change, b.input.route.is_imported()) {
-                (_, true) => Produced::Imported,
-                (Change::First, _) => Produced::First,
-                _ => Produced::Rewritten,
+                (_, true) => RevisionKind::Imported,
+                (Change::First, _) => RevisionKind::First,
+                _ => RevisionKind::Rewritten,
             };
             rows.revision = Some(revision(next, produced, next));
             (next, next, Some(0))
@@ -540,19 +542,19 @@ fn input_rows_at(
     }
     if b.observation.is_some() && !b.continues {
         let length = b.length as i64;
-        let stored = |produced| Seen::Stored {
+        let stored = |produced| ObservationEffect::Stored {
             produced,
             revision: number,
             length,
         };
         let seen = match &b.change {
             Change::First | Change::Unchanged if b.input.route.is_imported() => {
-                stored(Produced::Imported)
+                stored(RevisionKind::Imported)
             }
-            Change::First => stored(Produced::First),
-            Change::Appended { .. } => stored(Produced::Appended),
-            Change::Rewritten => stored(Produced::Rewritten),
-            Change::Unchanged => Seen::Back {
+            Change::First => stored(RevisionKind::First),
+            Change::Appended { .. } => stored(RevisionKind::Appended),
+            Change::Rewritten => stored(RevisionKind::Rewritten),
+            Change::Unchanged => ObservationEffect::Back {
                 revision: number,
                 length,
             },
@@ -666,7 +668,7 @@ fn check_blob_size(tx: &Transaction<'_>, new_blob: crate::Chunk) -> Result<()> {
     Ok(())
 }
 
-/// New IDs sort by insertion: the write counter, then the observation's
+/// New IDs sort by insertion: the commit number, then the observation's
 /// place among those of its commit, both in fixed-width hex. A UUID
 /// distinguishes independent archives with equal local counters.
 pub(crate) fn observation_id(tx: &Connection, seq: i64, input: &str) -> Result<String> {
@@ -726,7 +728,7 @@ fn last_location(tx: &Connection, input: &str) -> Result<Option<LastLocation>> {
 pub(crate) fn observation(
     tx: &Connection,
     b: &Batch,
-    seen: Seen,
+    seen: ObservationEffect,
     seq: i64,
 ) -> Result<Option<ObservationRow>> {
     let Some(o) = &b.observation else {

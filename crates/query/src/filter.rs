@@ -6,14 +6,14 @@
 //! value's spelling again (docs/query.md: Units and fields, Times). A saved
 //! query where a condition stands binds to the relation its frozen body
 //! selects. A condition over other rows holds those rows bound to their own
-//! unit, and a query inside a condition is bound whole ([`Bound`]), so the
+//! unit, and a query inside a condition is bound whole ([`QueryBinding`]), so the
 //! store lowers one bound tree and binds nothing itself. A computed
 //! comparison keeps its expressions, whose operand types the shared binder
 //! already fixed.
 use crate::{
     QueryError,
     ast::*,
-    bound::Bound,
+    bound::QueryBinding,
     defaults::Defaults,
     fields::{self, Field, FieldId, Kind},
     selection::top_level_refs,
@@ -23,7 +23,7 @@ use crate::{
 /// What binding needs from the query: its text (for diagnostics), the
 /// origin names a reference may start with, the clock times resolve
 /// against, the saved queries it may name, the columns every selection
-/// shows, and the kept results a source may read.
+/// shows, and the saved results a source may read.
 #[derive(Clone, Copy)]
 pub struct Binder<'a> {
     pub text: &'a str,
@@ -40,10 +40,10 @@ pub struct Binder<'a> {
     /// query shows.
     pub fields: &'a [String],
     /// Kept results by ID: the unit a kept source's rows are.
-    pub kept: &'a std::collections::BTreeMap<String, crate::Kept>,
+    pub kept: &'a std::collections::BTreeMap<String, crate::SavedResultSource>,
     /// The shared binder's typing of the question whose text this binds,
     /// which types the queries nested in it.
-    pub typing: Option<&'a crate::bound::QuestionTyping<'a>>,
+    pub typing: Option<&'a crate::bound::QueryTyping<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,7 +107,7 @@ pub enum Filter {
     /// the query.
     In {
         field: String,
-        query: std::sync::Arc<Bound>,
+        query: std::sync::Arc<QueryBinding>,
         span: Span,
     },
     /// A comparison of computed values.
@@ -191,7 +191,7 @@ pub enum Test {
     NumberBetween(String, String),
     Time(TimeTest),
     /// A field with its own rule, which reads this value.
-    Special(Special),
+    Special(SpecialCondition),
 }
 
 impl Test {
@@ -204,7 +204,7 @@ impl Test {
                 | Test::NumberCompare(..)
                 | Test::NumberBetween(..)
                 | Test::Time(TimeTest::Compare(..) | TimeTest::Between(..))
-                | Test::Special(Special::Compare(..) | Special::Between(..))
+                | Test::Special(SpecialCondition::Compare(..) | SpecialCondition::Between(..))
         )
     }
 }
@@ -213,7 +213,7 @@ impl Test {
 /// values flattened from sets, a comparison's operator and operand, or the
 /// condition a session's tool-call field puts on its tool calls.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Special {
+pub enum SpecialCondition {
     /// `F:VALUE`, and whether the value was quoted.
     One {
         text: String,
@@ -235,29 +235,29 @@ pub enum Special {
     ToolCalls(Box<Filter>),
 }
 
-impl Special {
+impl SpecialCondition {
     /// The values a match lists, as [`alternatives`] gives them; none for
     /// a comparison.
     pub fn listed(&self) -> Vec<String> {
         match self {
-            Special::One { text, .. } => vec![text.clone()],
-            Special::Set(values) => values.clone(),
-            Special::Parameter(name) => vec![format!("${name}")],
-            Special::Unknown => vec!["unknown".into()],
-            Special::Known => vec!["known".into()],
-            Special::Compare(..)
-            | Special::Between(..)
-            | Special::SinceSeen
-            | Special::ToolCalls(_) => vec![],
+            SpecialCondition::One { text, .. } => vec![text.clone()],
+            SpecialCondition::Set(values) => values.clone(),
+            SpecialCondition::Parameter(name) => vec![format!("${name}")],
+            SpecialCondition::Unknown => vec!["unknown".into()],
+            SpecialCondition::Known => vec!["known".into()],
+            SpecialCondition::Compare(..)
+            | SpecialCondition::Between(..)
+            | SpecialCondition::SinceSeen
+            | SpecialCondition::ToolCalls(_) => vec![],
         }
     }
 
     /// The one value a match names, as [`value_text`] reads it.
     pub fn text(&self) -> Option<&str> {
         match self {
-            Special::One { text, .. } => Some(text),
-            Special::Unknown => Some("unknown"),
-            Special::Parameter(name) => Some(name),
+            SpecialCondition::One { text, .. } => Some(text),
+            SpecialCondition::Unknown => Some("unknown"),
+            SpecialCondition::Parameter(name) => Some(name),
             _ => None,
         }
     }
@@ -456,7 +456,7 @@ impl Binder<'_> {
         Ok(Filter::In {
             field: field.clone(),
             query: std::sync::Arc::new(
-                self.nested_query(query, crate::bound::Nested::condition(span))?,
+                self.nested_query(query, crate::bound::NestedQueryPlace::condition(span))?,
             ),
             span,
         })
@@ -469,14 +469,14 @@ impl Binder<'_> {
     pub fn nested_query(
         &self,
         query: &Query,
-        at: crate::bound::Nested,
-    ) -> Result<Bound, QueryError> {
+        at: crate::bound::NestedQueryPlace,
+    ) -> Result<QueryBinding, QueryError> {
         let mut query = query.clone();
         if let Source::Unit { implicit, .. } = &mut query.source {
             *implicit = false;
         }
         if let Some(typing) = self.typing.and_then(|typing| typing.at(at)) {
-            return Bound::of(query, Some(typing), self);
+            return QueryBinding::of(query, Some(typing), self);
         }
         let bound = query_language::bind::bind(&query, self.catalog)
             .map_err(|error| QueryError::language(error, self.text))?;
@@ -484,7 +484,7 @@ impl Binder<'_> {
             typing: bound.typing(),
             base: Default::default(),
         };
-        Bound::of(
+        QueryBinding::of(
             bound.query().clone(),
             Some(typing),
             &Binder {
@@ -633,7 +633,7 @@ impl Binder<'_> {
     /// A reference where a condition stands. A `kind:value` reference goes
     /// through [`Self::field`], which holds every reference form.
     fn reference(&self, reference: &str, unit: Unit, span: Span) -> Result<Filter, QueryError> {
-        // Membership in a kept result is designed and has no producer yet.
+        // Membership in a saved result is designed and has no producer yet.
         if reference.starts_with("in:result:") {
             return Err(not_built("in:result: conditions"));
         }
@@ -786,7 +786,7 @@ impl Binder<'_> {
                         message: "since:seen applies to sessions, annotations and the feed".into(),
                     });
                 }
-                Test::Special(Special::SinceSeen)
+                Test::Special(SpecialCondition::SinceSeen)
             }
             _ if id == FieldId::FeedSince => {
                 return Err(QueryError::Invalid {
@@ -809,7 +809,7 @@ impl Binder<'_> {
                     FieldId::SessionsPath | FieldId::SessionsTool | FieldId::SessionsAction
                 ) =>
             {
-                Test::Special(Special::ToolCalls(Box::new(self.field(
+                Test::Special(SpecialCondition::ToolCalls(Box::new(self.field(
                     Unit::ToolCalls,
                     def.name,
                     comparison,
@@ -817,14 +817,14 @@ impl Binder<'_> {
                 )?)))
             }
             Comparison::Match(value) => Test::Special(match value {
-                Value::Scalar { text, quoted } => Special::One { text, quoted },
-                Value::Unknown => Special::Unknown,
-                Value::Known => Special::Known,
-                Value::Parameter { name } => Special::Parameter(name),
-                set => Special::Set(alternatives(&set)),
+                Value::Scalar { text, quoted } => SpecialCondition::One { text, quoted },
+                Value::Unknown => SpecialCondition::Unknown,
+                Value::Known => SpecialCondition::Known,
+                Value::Parameter { name } => SpecialCondition::Parameter(name),
+                set => SpecialCondition::Set(alternatives(&set)),
             }),
-            Comparison::Compare(op, value) => Test::Special(Special::Compare(op, value)),
-            Comparison::Between(from, to) => Test::Special(Special::Between(from, to)),
+            Comparison::Compare(op, value) => Test::Special(SpecialCondition::Compare(op, value)),
+            Comparison::Between(from, to) => Test::Special(SpecialCondition::Between(from, to)),
         };
         Ok(Filter::Field(FieldTest {
             field: id,

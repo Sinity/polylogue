@@ -236,7 +236,7 @@ fn check_alternate_targets(conn: &Connection, statement: &NewAnnotation) -> Resu
 }
 
 /// A statement ready to place: its validated content and its slots.
-struct Prepared {
+struct PreparedStatement {
     statement: NewAnnotation,
     unique: Option<authored::Unique>,
 }
@@ -388,7 +388,7 @@ fn accept(
     // IDs inside a savepoint that is rolled back before the plan below places
     // them all against the archive as it was.
     conn.execute_batch("SAVEPOINT preview")?;
-    let previewed = (|| -> Result<Vec<Prepared>> {
+    let previewed = (|| -> Result<Vec<PreparedStatement>> {
         let mut prepared = Vec::with_capacity(statements.len());
         for (index, original) in statements.iter().enumerate() {
             let mut statement = original.clone();
@@ -466,7 +466,7 @@ fn accept(
                 let id = authored::write_id(&request.id, index + 1, statements.len());
                 preview(conn, request, &id, &statement, counter)?;
             }
-            prepared.push(Prepared { statement, unique });
+            prepared.push(PreparedStatement { statement, unique });
         }
         Ok(prepared)
     })();
@@ -488,7 +488,7 @@ fn accept(
     let mut first = None;
     let mut written = false;
     let mut parts = Vec::with_capacity(statements.len());
-    for Prepared { statement, unique } in prepared {
+    for PreparedStatement { statement, unique } in prepared {
         let mut revises = Vec::new();
         let mut withdraws = Vec::new();
         for link in &statement.links {

@@ -163,7 +163,7 @@ fn a_resent_context_request_is_one_delivery() {
 }
 
 /// A daemon whose archive also holds `claude-code:s9`, which worked in
-/// `/home/op/proj`, with the scope index current.
+/// `/home/op/proj`, with the map of sessions by directory current.
 fn daemon_with_a_project() -> test_daemon::TestDaemon {
     let d = test_daemon::start("the walrus migration");
     std::fs::write(
@@ -216,7 +216,7 @@ fn hold_writer(
 ) {
     let writer = &d.daemon.writes;
     let pause =
-        writer.pause_user_dispatch_for_test(id, polylogue_store::writer::DispatchPhase::Owned);
+        writer.pause_user_dispatch_for_test(id, polylogue_store::writer::DispatchStage::Owned);
     let daemon = std::sync::Arc::clone(&d.daemon);
     let held = std::thread::spawn(move || {
         crate::test_answers::ok(
@@ -301,7 +301,7 @@ fn a_compaction_brief_right_after_a_startup_brief_reports_only_what_changed_sinc
 #[test]
 fn a_receipt_sent_while_the_writer_queue_is_full_commits_once_later() {
     use polylogue_model::user::UserWrite;
-    use polylogue_store::writer::Queued;
+    use polylogue_store::writer::SubmitOutcome;
     use std::time::{Duration, Instant};
     let d = daemon_with_a_project();
     let (pause, held) = hold_writer(&d, "held-with-a-full-queue");
@@ -328,7 +328,7 @@ fn a_receipt_sent_while_the_writer_queue_is_full_commits_once_later() {
         );
         match writes
             .archive()
-            .try_submit(polylogue_store::writer::UserSubmission {
+            .try_submit(polylogue_store::writer::CheckedRequest {
                 request: keep,
                 scope: None,
                 preparation: None,
@@ -336,8 +336,8 @@ fn a_receipt_sent_while_the_writer_queue_is_full_commits_once_later() {
             })
             .unwrap()
         {
-            Queued::Committing(committed) => filling.push(committed),
-            Queued::Full(..) => break,
+            SubmitOutcome::Committing(committed) => filling.push(committed),
+            SubmitOutcome::Full(..) => break,
         }
         assert!(filling.len() < 10_000, "the writer's queue never filled");
     }
@@ -478,7 +478,7 @@ fn undelivered_brief_does_not_move_the_changes_since_point() {
 #[test]
 fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
     use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
-    use polylogue_store::writer::{DispatchPhase, Queued};
+    use polylogue_store::writer::{DispatchStage, SubmitOutcome};
     let d = daemon_with_a_project();
     let at = polylogue_model::Timestamp::from_unix_ms(1_800_000_000_000).unwrap();
     let brief = |request_id: &str, source: StartSource| {
@@ -514,12 +514,12 @@ fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
             }],
         },
     );
-    let Queued::Committing(note) = writer.archive().try_submit(note).unwrap() else {
+    let SubmitOutcome::Committing(note) = writer.archive().try_submit(note).unwrap() else {
         panic!("the note fits in the writer queue");
     };
     // The receipt is written under the delivery's own ID.
     let delivery_pause =
-        writer.pause_user_dispatch_for_test("brief-before-note-commit-1", DispatchPhase::Owned);
+        writer.pause_user_dispatch_for_test("brief-before-note-commit-1", DispatchStage::Owned);
     let startup = brief("brief-before-note-commit", StartSource::Startup);
     assert!(
         !startup["prepared"]["text"]
@@ -556,7 +556,7 @@ fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
 #[test]
 fn a_committed_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
     use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
-    use polylogue_store::writer::{DispatchPhase, Queued};
+    use polylogue_store::writer::{DispatchStage, SubmitOutcome};
     let d = daemon_with_a_project();
     let at = polylogue_model::Timestamp::from_unix_ms(1_800_000_000_000).unwrap();
     let brief = |request_id: &str, source: StartSource| {
@@ -592,11 +592,11 @@ fn a_committed_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
             }],
         },
     );
-    let Queued::Committing(note) = writer.archive().try_submit(note).unwrap() else {
+    let SubmitOutcome::Committing(note) = writer.archive().try_submit(note).unwrap() else {
         panic!("the note fits in the writer queue");
     };
     let delivery_pause =
-        writer.pause_user_dispatch_for_test("brief-before-committed-note-1", DispatchPhase::Owned);
+        writer.pause_user_dispatch_for_test("brief-before-committed-note-1", DispatchStage::Owned);
     let startup = brief("brief-before-committed-note", StartSource::Startup);
     let delivery = startup["delivery"].as_str().unwrap().to_owned();
     assert!(
@@ -667,7 +667,7 @@ fn a_queued_receipt_makes_its_brief_the_start_of_the_next_delta() {
 
 #[test]
 fn a_receipt_sent_while_the_writer_is_busy_is_committed_by_the_stop_and_read_by_the_next_brief() {
-    use polylogue_store::writer::Queued;
+    use polylogue_store::writer::SubmitOutcome;
     let mut d = daemon_with_a_project();
     lesson(&d, "the otter release needs a signed tag");
     let (pause, held) = hold_writer(&d, "busy-delivery-writer");
@@ -687,7 +687,7 @@ fn a_receipt_sent_while_the_writer_is_busy_is_committed_by_the_stop_and_read_by_
     );
     while matches!(
         writes.archive().try_submit(repeated.clone()).unwrap(),
-        Queued::Committing(_)
+        SubmitOutcome::Committing(_)
     ) {}
     let startup = brief(&d, "busy-delivery-start", StartSource::Startup);
     assert!(

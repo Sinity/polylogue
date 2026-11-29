@@ -269,9 +269,9 @@ fn alternate_restoration_is_idempotent_and_refuses_changed_facts() {
     assert_eq!(stored.method.as_deref(), Some("translation"));
     assert_eq!(stored.machine, "machine");
     assert_eq!(stored.created_at, effect.alternates[0].created_at);
-    assert_eq!(stored.commit_seq, 10);
+    assert_eq!(stored.commit_number, 10);
     let mut expected = effect.alternates[0].clone();
-    expected.commit_seq = 10;
+    expected.commit_number = 10;
     assert_eq!(rows::get(&restored, "first").unwrap(), Some(expected));
     let mut changed = effect.clone();
     changed.alternate_parts[0].body = "Changed".into();

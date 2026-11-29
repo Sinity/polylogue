@@ -90,11 +90,11 @@ fn contents(root: &std::path::Path) -> std::collections::BTreeMap<std::path::Pat
 /// naming `sinex.toml` and `problem` (docs/operations.md, Exits: 78).
 fn refused(home: &ClaudeHome, startup: &crate::config::Startup, problem: &str) {
     let before = contents(&home.root);
-    let run = crate::daemon::server::Run {
+    let run = crate::daemon::server::DaemonRun {
         reads_sources: false,
         lifetime: polylogue_engine::Lifetime::UntilIdle,
     };
-    let Err(crate::daemon::server::Failed::Start(error)) =
+    let Err(crate::daemon::server::ServeFailure::Start(error)) =
         crate::daemon::server::serve(startup, run)
     else {
         panic!("the daemon started with a refused sinex.toml");

@@ -574,10 +574,13 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
 mod tests;
 
 /// Where a block's piece is stored.
-fn block_piece(conn: &rusqlite::Connection, block: BlockPk) -> Result<crate::content::Piece> {
+fn block_piece(
+    conn: &rusqlite::Connection,
+    block: BlockPk,
+) -> Result<crate::content::ContentPiece> {
     Ok(conn.query_row(
         "SELECT content_group,content_start,content_length,data_length FROM block WHERE pk=?1",
         [block],
-        |row| crate::content::Piece::of(row, 0),
+        |row| crate::content::ContentPiece::of(row, 0),
     )?)
 }

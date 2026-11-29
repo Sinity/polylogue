@@ -222,7 +222,7 @@ pub(crate) fn answer_action(
     }
     let now = call.invocation.at.unix_ms();
     let Some(action) = call.reader()?.chat_action(id)? else {
-        return Ok(super::super::browser_refusal(actions::Refused(
+        return Ok(super::super::browser_refusal(actions::ChatActionRefusal(
             polylogue_model::Code::UnknownChatAction,
         )));
     };

@@ -2,7 +2,7 @@
 //! the unit, the defaults its own conditions leave in place, the conditions
 //! that filter its rows, the text that ranks them, the stages that follow,
 //! the attached rows and the columns shown (docs/query.md: Defaults,
-//! Stages, Attached rows; docs/search.md). `A B`, `A | where B` and
+//! Stages, AttachClause rows; docs/search.md). `A B`, `A | where B` and
 //! `(A) AND (B)` select alike. Field selection and attachment sit beside the
 //! selection and never decide which rows it holds.
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
     defaults::Defaults,
     filter::{Binder, Filter, bind_unit},
     search::Search,
-    stages::Stage,
+    transform_spans::TransformSpan,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,20 +39,20 @@ pub struct Selection {
     /// holds the `| where` stages before it.
     pub stages_from: usize,
     /// The stages from `stages_from` on.
-    pub stages: Vec<Stage>,
+    pub stages: Vec<TransformSpan>,
     /// The index of the first stage that reads the selection's rows as a
     /// relation, or `None` when every stage reads the selection itself.
     pub relations_from: Option<usize>,
     /// A `| measure` stage measures the selection, whose population then
     /// includes hidden sessions.
     pub measured: bool,
-    pub attach: Vec<Attached>,
+    pub attach: Vec<AttachClause>,
     pub field_selection: FieldSelection,
 }
 
 /// Rows attached to each result row (`with messages(id)[last:1]`).
 #[derive(Debug, Clone, PartialEq)]
-pub struct Attached {
+pub struct AttachClause {
     pub span: Span,
     /// What binding made of the attachment, refused where it is read.
     pub rows: Result<AttachedRows, QueryError>,
@@ -118,7 +118,7 @@ pub enum FieldSelection {
 
 impl Selection {
     /// The selection of a query whose source is a unit, or `None` for a
-    /// saved query or kept result as the source; its columns are the ones
+    /// saved query or saved result as the source; its columns are the ones
     /// the binder was asked for.
     pub fn of(query: &Query, binder: &Binder<'_>) -> Result<Option<Selection>, QueryError> {
         Self::bind(query, binder, true)
@@ -162,7 +162,7 @@ impl Selection {
         let measured = query.transforms
             [stage_start..relations_from.unwrap_or(query.transforms.len())]
             .iter()
-            .any(crate::stages::measures);
+            .any(crate::transform_spans::measures);
         let defaults = Defaults::bind(unit, &top, origins);
         let mut written: Vec<Condition> = condition.into_iter().collect();
         written.extend(query.transforms[..stage_start].iter().filter_map(
@@ -237,13 +237,13 @@ impl Selection {
             semantic,
             order,
             stages_from: stage_start,
-            stages: crate::stages::stages(&query.transforms, stage_start)?,
+            stages: crate::transform_spans::stages(&query.transforms, stage_start)?,
             relations_from,
             measured,
             attach: query
                 .attach
                 .iter()
-                .map(|attachment| Attached {
+                .map(|attachment| AttachClause {
                     span: attachment.span,
                     rows: attached_rows(attachment, binder),
                 })

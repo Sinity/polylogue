@@ -257,7 +257,7 @@ reasons! {
         "`{text}` is not a time: {problem}";
     HistoricalContextTakesNoAround "historical_context_takes_no_around" => BadRequest {}
         "historical context does not accept around; select its context message";
-    PositionFromAnotherGeneration "position_from_another_generation" => BadRequest {}
+    PositionFromAnotherIndexInstance "position_from_another_index_instance" => BadRequest {}
         "read --at position belongs to another index generation";
     PositionAhead "position_ahead" => BadRequest {}
         "read --at position is ahead of this reader";
@@ -294,7 +294,7 @@ reasons! {
         "a figure needs a saved query name";
     WatchDuration "watch_duration" => BadValue { text: String }
         "a watch needs a duration such as 20m, not `{text}`";
-    KeptRowsMissing "kept_rows_missing" => BadRequest {}
+    SavedRowsMissing "saved_rows_missing" => BadRequest {}
         "a kept result needs its rows";
     BadSavedName "bad_saved_name" => BadValue { name: String }
         "`{name}` is not a saved query name";
@@ -407,17 +407,17 @@ reasons! {
         "a query hash takes 8 to 64 hexadecimal characters, not `{prefix}`";
     SeenMarkNeedsItem "seen_mark_needs_item" => BadRequest {}
         "a seen mark on a session names a message or block";
-    SeenFromAnotherGeneration "seen_from_another_generation" => Conflict {}
+    SeenFromAnotherIndexInstance "seen_from_another_index_instance" => Conflict {}
         "the seen mark belongs to another index generation; read the session again";
-    BadCoverage "bad_coverage" => BadRequest { problem: String }
+    BadFileWalk "bad_file_walk" => BadRequest { problem: String }
         "the capture coverage is refused: {problem}";
     /// A context budget too small for a required part of the brief.
     BudgetTooSmall "budget_too_small" => BadRequest { part: String }
         "the context budget cannot fit {part}; increase budget_tokens";
     WithdrawalCycle "withdrawal_cycle" => BadRequest { revision: String }
         "withdrawals of {revision} form a cycle";
-    /// A kept result whose stored body does not have the kept shape.
-    BadKeptResult "bad_kept_result" => BadRequest { id: String, field: String, problem: String }
+    /// A saved result whose stored body does not have the kept shape.
+    BadSavedResult "bad_saved_result" => BadRequest { id: String, field: String, problem: String }
         "kept result `{id}` field {field}: {problem}";
     /// The daemon did not answer a request a surface forwarded to it.
     DaemonDidNotAnswer "daemon_did_not_answer" => DaemonRequired {}

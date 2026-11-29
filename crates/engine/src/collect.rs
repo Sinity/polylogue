@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
-pub struct Found {
+pub struct FoundFile {
     pub path: PathBuf,
     pub origin: &'static OriginSpec,
 }
@@ -60,14 +60,14 @@ fn collected() -> impl Iterator<Item = &'static OriginSpec> {
 }
 
 pub use polylogue_model::capture::Classification as Class;
-use polylogue_model::capture::{Accessibility, Entry, RootCoverage};
+use polylogue_model::capture::{Accessibility, PatternFileCount, RootFileCounts};
 
 pub struct Scan {
-    pub found: Vec<Found>,
+    pub found: Vec<FoundFile>,
     pub unreadable: Vec<PathBuf>,
     /// Each root's coverage, its entries aggregated during the walk
     /// without reopening source trees.
-    pub roots: Vec<RootCoverage>,
+    pub roots: Vec<RootFileCounts>,
     pub errors: Vec<polylogue_model::Failure>,
 }
 
@@ -100,7 +100,7 @@ pub struct DiscoveredFile {
 /// Every file the loop's discovery walk finds under `config`'s locations,
 /// newest first, without opening an archive.
 pub fn discover(config: &Config) -> Vec<DiscoveredFile> {
-    let mut files: Vec<_> = scan_with_coverage(config)
+    let mut files: Vec<_> = scan_with_file_counts(config)
         .found
         .into_iter()
         .filter_map(|found| {
@@ -146,7 +146,7 @@ pub fn discover(config: &Config) -> Vec<DiscoveredFile> {
 pub fn scan_paths(
     config: &Config,
     paths: &std::collections::BTreeSet<PathBuf>,
-) -> (Vec<Found>, Vec<PathBuf>) {
+) -> (Vec<FoundFile>, Vec<PathBuf>) {
     if paths.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -196,7 +196,7 @@ pub fn scan_paths(
     }
     let found = found
         .into_iter()
-        .map(|(path, origin)| Found { path, origin })
+        .map(|(path, origin)| FoundFile { path, origin })
         .collect();
     (found, unreadable)
 }
@@ -341,7 +341,7 @@ fn tool_roots(
     roots
 }
 
-pub fn scan_with_coverage(config: &Config) -> Scan {
+pub fn scan_with_file_counts(config: &Config) -> Scan {
     use std::collections::{BTreeMap, BTreeSet};
     let mut areas = BTreeMap::new();
     for tool in polylogue_sources::locations::TOOLS {
@@ -450,7 +450,7 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
                 // walk counts as collected.
                 match origin.claims(&path) {
                     Ok(true) => {
-                        scan.found.push(Found {
+                        scan.found.push(FoundFile {
                             path: path.clone(),
                             origin,
                         });
@@ -487,7 +487,7 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
             {
                 let row = rows
                     .entry((root.clone(), class, pattern.clone(), reason.clone()))
-                    .or_insert(Entry {
+                    .or_insert(PatternFileCount {
                         class,
                         pattern,
                         reason,
@@ -509,7 +509,7 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
         if status == Accessibility::Accessible && scan.unreadable.len() > before {
             status = Accessibility::Incomplete;
         }
-        scan.roots.push(RootCoverage {
+        scan.roots.push(RootFileCounts {
             path_bytes: root.as_os_str().as_encoded_bytes().to_vec(),
             status,
             entries: Vec::new(),
@@ -688,7 +688,7 @@ fn match_path(path: &Path, pattern: &str, explicit_hidden: bool) -> bool {
 }
 
 /// Whether `found.origin` claims the file, from its path and first bytes.
-pub fn recognize(found: &Found) -> bool {
+pub fn recognize(found: &FoundFile) -> bool {
     found.origin.claims(&found.path).unwrap_or(false)
 }
 

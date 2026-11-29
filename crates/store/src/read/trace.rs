@@ -4,7 +4,7 @@ use crate::archive::writer::agreement;
 use polylogue_model::{
     Reference, Route,
     bundle::fragments::seek::SourceTextPiece,
-    read::{ChainStep, Source, TraceCard},
+    read::{Source, TraceCard, TraceStep},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -133,7 +133,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut card = TraceCard {
             item: reference.clone(),
-            chain: vec![ChainStep::Record {
+            chain: vec![TraceStep::Record {
                 reference: reference.clone(),
             }],
             missing: vec![
@@ -144,14 +144,14 @@ impl Reader<'_> {
         };
         let message_ref = Reference::Message(message.clone());
         if &message_ref != reference {
-            card.chain.push(ChainStep::Record {
+            card.chain.push(TraceStep::Record {
                 reference: message_ref,
             });
         }
         let message = crate::chain_names::resolved_message(conn, &message)?;
         let sources = conn.all(&TraceSource::OF_MESSAGE, [message.to_string()])?;
         if sources.is_empty() {
-            card.chain.push(ChainStep::Unavailable {
+            card.chain.push(TraceStep::Unavailable {
                 reason: "record source is unavailable".into(),
             });
         }
@@ -172,7 +172,7 @@ impl Reader<'_> {
                     "record source byte end precedes its start",
                 ));
             }
-            card.chain.push(ChainStep::InputRecord {
+            card.chain.push(TraceStep::InputRecord {
                 input: input.clone(),
                 chain,
                 start,
@@ -181,13 +181,13 @@ impl Reader<'_> {
                 shown,
             });
             if end == start {
-                card.chain.push(ChainStep::Unavailable {
+                card.chain.push(TraceStep::Unavailable {
                     reason: format!("record byte end is not recorded for {input} chain {chain}"),
                 });
             } else {
                 self.check_bytes_present(&input, chain, start..end)?;
                 for extent in conn.all(&TraceExtent::COVERING, params![input, chain, end, start])? {
-                    card.chain.push(ChainStep::StoredBytes {
+                    card.chain.push(TraceStep::StoredBytes {
                         blob: polylogue_model::BlobHash(extent.blob),
                         size: extent.size,
                         offset: extent.offset,
@@ -214,15 +214,15 @@ impl Reader<'_> {
                 .as_str()
                 .to_owned();
                 if end > start && parsed_upto < end {
-                    card.chain.push(ChainStep::Unavailable{reason:"the current reader checkpoint does not cover this record; its original reader version is unavailable".into()});
+                    card.chain.push(TraceStep::Unavailable{reason:"the current reader checkpoint does not cover this record; its original reader version is unavailable".into()});
                 }
-                card.chain.push(ChainStep::ReaderVersion {
+                card.chain.push(TraceStep::ReaderVersion {
                     parse_version,
                     status,
                     parsed_upto,
                 });
             } else {
-                card.chain.push(ChainStep::Unavailable {
+                card.chain.push(TraceStep::Unavailable {
                     reason: format!("reader version is unavailable for {input} chain {chain}"),
                 });
             }
@@ -232,7 +232,7 @@ impl Reader<'_> {
     }
 }
 
-fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Vec<ChainStep>> {
+fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Vec<TraceStep>> {
     let mut readings = BTreeMap::<(&str, u64, u64), BTreeSet<i64>>::new();
     for source in sources {
         if source.source_end > source.source_start {
@@ -259,7 +259,7 @@ fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Ve
         }
         chains.retain(|chain| !read_chains.contains(chain));
         if !chains.is_empty() {
-            steps.push(ChainStep::MatchingInputBytes {
+            steps.push(TraceStep::MatchingInputBytes {
                 input: input.to_owned(),
                 chains: chains.into_iter().collect(),
                 start,

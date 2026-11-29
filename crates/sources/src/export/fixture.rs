@@ -1,7 +1,7 @@
 //! Small parser fixtures use in-memory ordering; engine tests exercise disk spill.
-use polylogue_sources::{Parse, Step};
+use polylogue_sources::{Parse, ParseStep};
 
-pub fn parse(parser: &mut Parse, bytes: &[u8]) -> Result<Step, String> {
+pub fn parse(parser: &mut Parse, bytes: &[u8]) -> Result<ParseStep, String> {
     parse_input(
         parser,
         &polylogue_model::BlobHash::of(bytes).to_string(),
@@ -9,7 +9,7 @@ pub fn parse(parser: &mut Parse, bytes: &[u8]) -> Result<Step, String> {
     )
 }
 
-pub fn parse_input(parser: &mut Parse, input: &str, bytes: &[u8]) -> Result<Step, String> {
+pub fn parse_input(parser: &mut Parse, input: &str, bytes: &[u8]) -> Result<ParseStep, String> {
     let Parse::Export(export) = parser else {
         let (mut step, _) = parser.step(None, bytes, 0).map_err(|e| e.to_string())?;
         polylogue_sources::chain_names::settle(
@@ -54,8 +54,9 @@ pub fn parse_input(parser: &mut Parse, input: &str, bytes: &[u8]) -> Result<Step
     let repeats = steps
         .first()
         .is_some_and(|step| step.repeats_whole_conversations);
-    let mut names =
-        polylogue_sources::chain_names::Formed::new(polylogue_sources::chain_names::NoEarlierRows);
+    let mut names = polylogue_sources::chain_names::ChainNames::new(
+        polylogue_sources::chain_names::NoEarlierRows,
+    );
     for mut step in steps {
         if repeats {
             polylogue_sources::chain_names::settle(
@@ -71,7 +72,7 @@ pub fn parse_input(parser: &mut Parse, input: &str, bytes: &[u8]) -> Result<Step
         counts.merge(&step.counts);
         append_output(&mut output, step.output);
     }
-    Ok(Step {
+    Ok(ParseStep {
         output,
         counts,
         consumed: bytes.len() as u64,

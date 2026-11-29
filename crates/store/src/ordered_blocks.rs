@@ -3,7 +3,7 @@
 //! block's body and structured value are a piece of its message's stored
 //! content ([`crate::content`]); its text is in `text`.
 use crate::Result;
-use crate::content::{Piece, Reader};
+use crate::content::{ContentPiece, Reader};
 use crate::encoding::restore_text;
 use polylogue_model::Block;
 use rusqlite::Connection;
@@ -82,7 +82,7 @@ pub(crate) fn decode(
     at: usize,
     data: bool,
 ) -> Result<Block> {
-    let piece = Piece::of(row, at)?;
+    let piece = ContentPiece::of(row, at)?;
     let mut block = body(connection, reader, piece, data)?;
     if let Some(text) = crate::text_rows::column(row, at + 4)? {
         restore_text(&mut block, text);
@@ -95,7 +95,7 @@ pub(crate) fn decode(
 pub(crate) fn body(
     connection: &Connection,
     reader: &mut Reader,
-    piece: Piece,
+    piece: ContentPiece,
     data: bool,
 ) -> Result<Block> {
     let mut block: Block = reader.json(connection, piece.body())?;

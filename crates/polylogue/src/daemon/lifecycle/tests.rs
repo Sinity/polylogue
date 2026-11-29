@@ -355,22 +355,22 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
 
 #[test]
 fn a_long_step_names_what_each_busy_thread_is_doing() {
-    use polylogue_store::activity::{Statement, Thread, Work};
+    use polylogue_store::activity::{Statement, Thread, ThreadActivity};
     let start = Instant::now();
-    let step = Step {
-        phase: Phase::Stopping,
+    let step = StageInProgress {
+        phase: LifecycleStage::Stopping,
         what: "engine drain",
         since: start,
     };
     let loop_thread = Thread {
         name: "polylogue-loop".into(),
         doing: vec![
-            Work {
+            ThreadActivity {
                 what: "running a pass".into(),
                 subject: None,
                 seconds: 212.5,
             },
-            Work {
+            ThreadActivity {
                 what: "building the index".into(),
                 subject: Some("derived rows".into()),
                 seconds: 40.25,
@@ -384,16 +384,16 @@ fn a_long_step_names_what_each_busy_thread_is_doing() {
         }],
         worker: None,
     };
-    assert_eq!(slow_step(&step, start + Duration::from_secs(9), &[]), None);
+    assert_eq!(slow_stage(&step, start + Duration::from_secs(9), &[]), None);
     assert_eq!(
-        slow_step(&step, start + Duration::from_secs(25), &[loop_thread]).unwrap(),
+        slow_stage(&step, start + Duration::from_secs(25), &[loop_thread]).unwrap(),
         "stopping: still engine drain after 25.000 s; waiting on polylogue-loop: \
          running a pass > building the index (derived rows) for 212.500 s, \
          last progress 1.500 s ago, running `CREATE INDEX messages_by_time ON \
          messages(time)` on the writer for 30.000 s"
     );
     assert_eq!(
-        slow_step(&step, start + Duration::from_secs(10), &[]).unwrap(),
+        slow_stage(&step, start + Duration::from_secs(10), &[]).unwrap(),
         "stopping: still engine drain after 10.000 s; no thread reports what it is doing"
     );
 }
@@ -569,7 +569,7 @@ fn isolated_signal_child() {
         .unwrap();
         let stop_worker = runtime.signal_stop_for_test();
         let socket = Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
-        let mut app = Started {
+        let mut app = StartedServers {
             socket,
             web: None,
             runtime,
@@ -620,7 +620,7 @@ fn isolated_signal_child() {
     }
     super::super::server::serve(
         &startup,
-        super::super::server::Run {
+        super::super::server::DaemonRun {
             reads_sources: true,
             lifetime: polylogue_engine::Lifetime::UntilStopped,
         },

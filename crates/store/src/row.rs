@@ -75,14 +75,14 @@ macro_rules! row {
             const STATEMENTS: &'static [$crate::row::Statement<Self>] = &[$($(Self::$statement),*)?];
 
             fn from_row(row: &::rusqlite::Row<'_>) -> ::rusqlite::Result<Self> {
-                let mut at = $crate::row::Place::default();
+                let mut at = $crate::row::ColumnIndex::default();
                 Ok(Self {
                     $($field: $crate::row::read::<$type>(row, at.next(), stringify!($field))?,)+
                 })
             }
 
             fn bind(&self, statement: &mut ::rusqlite::Statement<'_>) -> ::rusqlite::Result<()> {
-                let mut at = $crate::row::Place::default();
+                let mut at = $crate::row::ColumnIndex::default();
                 $($crate::row::bind(statement, at.next() + 1, &self.$field)?;)+
                 Ok(())
             }
@@ -370,9 +370,9 @@ fn inserted_columns(sql: &str) -> Option<Vec<&str>> {
 /// The next column of a row being read or bound.
 #[doc(hidden)]
 #[derive(Default)]
-pub struct Place(usize);
+pub struct ColumnIndex(usize);
 
-impl Place {
+impl ColumnIndex {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> usize {
         self.0 += 1;
@@ -547,9 +547,9 @@ pub(crate) fn decode_time(column: usize, ms: i64) -> rusqlite::Result<Timestamp>
     decode(ValueRef::Integer(ms), column, None, stored_time)
 }
 
-struct Bound<'a, T>(&'a T);
+struct BoundColumn<'a, T>(&'a T);
 
-impl<T: Column> ToSql for Bound<'_, T> {
+impl<T: Column> ToSql for BoundColumn<'_, T> {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         self.0.to_sql()
     }
@@ -561,7 +561,7 @@ pub fn bind<T: Column>(
     index: usize,
     value: &T,
 ) -> rusqlite::Result<()> {
-    statement.raw_bind_parameter(index, Bound(value))
+    statement.raw_bind_parameter(index, BoundColumn(value))
 }
 
 #[doc(hidden)]
@@ -866,13 +866,13 @@ name_columns!(
     polylogue_model::Route,
     polylogue_model::ChainFailureKind,
     crate::parse_state::StateWord,
-    crate::input_rows::Produced,
+    crate::input_rows::RevisionKind,
     crate::input_rows::ObservationClass,
     polylogue_model::DeliveryOutcome,
     polylogue_model::authored::RunsHere,
     polylogue_model::query_objects::QueryEdgeKind,
     polylogue_model::batch::IdKind,
-    polylogue_model::Completion,
+    polylogue_model::FinishState,
     polylogue_model::FieldGroup,
     crate::measure::time::Party,
     polylogue_model::SessionKind,

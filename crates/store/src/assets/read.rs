@@ -50,10 +50,10 @@ impl Reader<'_> {
         attachment_index: usize,
     ) -> Result<AttachmentResolution> {
         let conn = self.conn()?;
-        let (version,piece,source_input,source_chain,origin):(Vec<u8>,crate::content::Piece,String,i64,String)=conn.query_row(
+        let (version,piece,source_input,source_chain,origin):(Vec<u8>,crate::content::ContentPiece,String,i64,String)=conn.query_row(
             "SELECT m.version_hash,b.content_group,b.content_start,b.content_length,b.data_length,i.id,m.source_chain,i.origin FROM message m JOIN input_key i ON i.pk=m.input_pk JOIN block b ON b.message_pk=m.pk WHERE m.id=?1 AND m.version_hash IS NOT NULL AND coalesce(b.source_position,CAST(b.position AS TEXT))=?2",
             params![message.to_string(),block.to_string()],
-            |r| Ok((r.get(0)?, crate::content::Piece::of(r, 1)?, r.get(5)?, r.get(6)?, r.get(7)?))).optional()?
+            |r| Ok((r.get(0)?, crate::content::ContentPiece::of(r, 1)?, r.get(5)?, r.get(6)?, r.get(7)?))).optional()?
             .ok_or_else(||StoreError::NotFound(format!("attachment block {message}:{block}")))?;
         let source = match crate::ordered_blocks::body(
             conn,

@@ -88,7 +88,7 @@ fn data_items(page: &ReadPage) -> Vec<ReadItem> {
 #[test]
 fn saved_query_read_lists_dependents_with_executable_resave_lines() {
     let mut d = test_daemon::start("saved question reader");
-    d.pause_signals();
+    d.pause_notices();
     save(&d.daemon, "focus-first", "focus", "sessions", true);
     assert!(matches!(
         crate::test_answers::step(
@@ -196,7 +196,7 @@ fn saved_query_read_lists_dependents_with_executable_resave_lines() {
         read(&d.daemon, "messages").document.items
     );
     d.restart();
-    d.pause_signals();
+    d.pause_notices();
     let repeated = read(&d.daemon, "query:focus");
     let repeated_history = history(&repeated);
     assert_eq!(repeated_history.revisions, saved_history.revisions);
@@ -238,7 +238,7 @@ fn saved_query_read_lists_dependents_with_executable_resave_lines() {
 #[test]
 fn saved_query_reads_keep_missing_withdrawn_and_historical_names_distinct() {
     let mut d = test_daemon::start("saved query states");
-    d.pause_signals();
+    d.pause_notices();
     save(&d.daemon, "saved-state", "focus", "sessions", false);
     crate::test_answers::step(Call::new("rows", json!({"selection":"annotations where kind:saved_query key:focus","steps":[{"verb":"withdraw"}]})).answer(&d.daemon));
     for (target, name) in [("query:focus", "focus"), ("query:absent", "absent")] {

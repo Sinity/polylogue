@@ -12,7 +12,7 @@ fn observe(tx: &Transaction<'_>, b: &Batch, seq: i64) {
         observation: crate::archive::writer::captured::observation(
             tx,
             b,
-            crate::input_rows::Seen::Deleted,
+            crate::input_rows::ObservationEffect::Deleted,
             seq,
         )
         .unwrap(),

@@ -28,12 +28,12 @@ pub mod completion;
 mod container_members;
 mod content;
 pub mod context;
-pub(crate) mod coverage;
 pub(crate) mod documents;
 mod encoding;
 mod events;
 pub mod export_items;
 pub mod fault;
+pub(crate) mod file_walk;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
 pub(crate) mod import_jobs;
@@ -51,8 +51,8 @@ pub use live::{
 pub mod activity;
 pub(crate) mod alternates;
 pub mod authored_records;
-pub mod capture_read;
 pub mod measure;
+pub mod notices;
 mod ordered_blocks;
 pub mod parse;
 mod parse_state;
@@ -66,14 +66,14 @@ mod repo_lookup;
 pub(crate) mod row;
 pub mod schema;
 pub mod schema_inputs;
-pub mod scope_index;
 pub mod search;
 pub mod selection;
 pub(crate) mod session_bundle;
 mod session_row;
 pub(crate) mod session_sql;
-pub mod signals;
+pub mod sessions_by_directory;
 pub mod source;
+pub mod source_read;
 pub(crate) mod sql_functions;
 pub(crate) mod sql_views;
 pub mod staging;
@@ -93,12 +93,12 @@ pub use archive::{Archive, ArchiveLock};
 pub use blobs::{Change, Chunk, FileFacts, NewBlob};
 pub use context::{DeliveryRow, OpenItems, Prompt, SessionSummary};
 pub use read::{
-    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCensus, KnownInput, Lane,
-    LatestChain, OrderKey, Page, PendingChain, ReadPool, Reader, ReadingContract, SqlValue, Status,
+    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCensus, ConnectionClass, KnownInput,
+    LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool, Reader, SqlValue, Status,
     StoredSource, scope::ReadScopeToken,
 };
-pub use scope_index::{
-    NearbySession, OpenBead, ScopeChanges, ScopeIndex, ScopeSession, ScopedLiveSession,
+pub use sessions_by_directory::{
+    NearbySession, OpenBead, ScopeChanges, ScopeSession, ScopedLiveSession, SessionsByDirectory,
 };
 pub use writer::{
     ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
@@ -174,7 +174,7 @@ pub enum StoreError {
     /// again by the next start.
     #[error("the daemon is stopping")]
     Stopped,
-    /// The disk failed a sync of the register: writing stopped for the rest
+    /// The disk failed a sync of the archive: writing stopped for the rest
     /// of this boot ([`storage_failure`]).
     #[error("{0}")]
     StorageFailed(storage_failure::StorageFailure),
@@ -378,7 +378,7 @@ impl StoreError {
     }
 }
 
-impl polylogue_model::Caused for StoreError {
+impl polylogue_model::HasCause for StoreError {
     fn cause(&self) -> Cause {
         match self {
             Self::Sqlite(error) => sqlite_cause(error),
@@ -523,7 +523,7 @@ impl StoreError {
         if let Some(inner) = error.get_ref()
             && let Some(store) = inner.downcast_ref::<StoreError>()
         {
-            return polylogue_model::Caused::cause(store);
+            return polylogue_model::HasCause::cause(store);
         }
         Cause::of_io(error)
     }

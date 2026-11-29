@@ -20,7 +20,7 @@
 //! named. That file lagging behind after a power loss only ever lets the open
 //! cut what it would have cut anyway. Older segments are complete: a file
 //! shorter than its committed length is refused as damaged.
-use super::{Home, Stored};
+use super::{ByteStore, StoredGroup};
 use crate::paths::{HomePaths, SEGMENT_TARGET, segment_name, segment_number};
 use crate::{Archive, Result, StoreError};
 use rusqlite::Connection;
@@ -57,7 +57,7 @@ impl Segments {
 }
 
 impl super::Bytes for Segments {
-    fn put_all(&self, blobs: Vec<super::PreparedBlob>) -> Result<super::Put> {
+    fn put_all(&self, blobs: Vec<super::PreparedBlob>) -> Result<super::PutResult> {
         self.thread.put_all(blobs)
     }
 
@@ -82,8 +82,8 @@ struct SegmentHome {
     writer: Option<hashed_blobs::SegmentWriter>,
 }
 
-impl Home for SegmentHome {
-    fn store(&mut self, conn: &Connection, blobs: Vec<super::PreparedBlob>) -> Result<Stored> {
+impl ByteStore for SegmentHome {
+    fn store(&mut self, conn: &Connection, blobs: Vec<super::PreparedBlob>) -> Result<StoredGroup> {
         let append = Instant::now();
         if self.writer.is_none() {
             let (number, writer) = open(conn, &self.paths)?;
@@ -101,7 +101,7 @@ impl Home for SegmentHome {
         let synced = pending.wait()?;
         let sync_wait_seconds = wait.elapsed().as_secs_f64();
         crate::fault::check("segment.after_sync", "")?;
-        Ok(Stored {
+        Ok(StoredGroup {
             extents: synced.extents.clone(),
             end: Some((segment_name(self.number), synced.end)),
             syncs: synced.metrics.syncs,
@@ -112,7 +112,7 @@ impl Home for SegmentHome {
         })
     }
 
-    fn recorded(&mut self, stored: Stored) -> Result<()> {
+    fn recorded(&mut self, stored: StoredGroup) -> Result<()> {
         let synced = stored
             .acknowledge
             .ok_or_else(|| StoreError::internal("a segment group without its sync"))?;

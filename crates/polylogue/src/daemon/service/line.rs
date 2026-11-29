@@ -6,13 +6,13 @@
 //! read streams.
 use super::{Failure, answers, query_targets};
 use crate::commands::ToolAccess;
-use crate::daemon::handler::{Bound, Call, Operation, Policy};
+use crate::daemon::handler::{Call, Operation, Policy, ReadTimeLimit};
 use crate::daemon::verbs::{
-    self, Given, RowRule, Selection, StepDone, read::LineReads, refused_pick,
+    self, LineSubject, RowRule, Selection, StepDone, read::LineReads, refused_pick,
 };
 use crate::protocol::line::{
-    LineAnswer, LineExplanation, Resolved, Rows, SelectionForm, Step, StepAnswer, StepExplanation,
-    StepOutcome, StepReport, StepsAnswer,
+    LineAnswer, LineExplanation, ResolvedRows, Rows, SelectionForm, Step, StepAnswer,
+    StepExplanation, StepOutcome, StepReport, StepsAnswer,
 };
 use command_surface::{Answer, Envelope, Outcome, TextStyle};
 use polylogue_model::authorship::Channel;
@@ -60,9 +60,9 @@ impl Operation for Line {
             // A waiting listing is bounded by its wait, like a stream by
             // its caller: the default read deadline would end it early.
             bound: if streams(rows) || rows.wait.is_some() {
-                Bound::CallerOnly
+                ReadTimeLimit::CallerOnly
             } else {
-                Bound::Whole
+                ReadTimeLimit::Whole
             },
             pages: true,
             budgeted: true,
@@ -179,7 +179,7 @@ fn parse_selection_reference(text: &str) -> Result<Reference, polylogue_model::R
 }
 
 /// A reference that names rows one by one: a session, message, block,
-/// annotation, alternate, attachment, page, role, tool call or kept result,
+/// annotation, alternate, attachment, page, role, tool call or saved result,
 /// or a provider conversation URL, which names its web-chat session whether
 /// or not the archive holds it yet. Any other text, a saved query's name
 /// included, is a query.
@@ -206,7 +206,7 @@ fn named(text: &str) -> Option<Reference> {
 }
 
 /// What the line names.
-fn given(rows: &Rows) -> Result<Given, Failure> {
+fn given(rows: &Rows) -> Result<LineSubject, Failure> {
     for text in rows.selection.iter().chain(&rows.references) {
         let text = text.trim();
         if text.is_empty() {
@@ -227,15 +227,15 @@ fn given(rows: &Rows) -> Result<Given, Failure> {
         (Some(_), [_, ..]) => Err(Failure::bad_request(
             "a line takes a selection or references, not both",
         )),
-        (None, []) => Ok(Given::None),
+        (None, []) => Ok(LineSubject::None),
         (None, references) => references
             .iter()
             .map(|text| parse_selection_reference(text).map_err(Failure::bad_value))
             .collect::<Result<_, _>>()
-            .map(Given::References),
+            .map(LineSubject::References),
         (Some(text), []) => Ok(match named(text) {
-            Some(reference) => Given::Reference(reference),
-            None => Given::Query(text.clone()),
+            Some(reference) => LineSubject::Reference(reference),
+            None => LineSubject::Query(text.clone()),
         }),
     }
 }
@@ -354,7 +354,7 @@ fn refused_surface(rows: &Rows, call: &Call<'_>) -> Result<Option<Failure>, Fail
 }
 
 /// The refusals of a line's shape, before anything resolves.
-fn check(rows: &Rows, given: &Given) -> Result<(), Failure> {
+fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
     if !rows.dry_run && rows.steps.iter().any(|step| matches!(step, Step::Pick(_))) {
         return Err(refused_pick());
     }
@@ -369,7 +369,7 @@ fn check(rows: &Rows, given: &Given) -> Result<(), Failure> {
     if rows.wait.is_some() && !rows.steps.is_empty() {
         return Err(Failure::bad_request("--wait needs a listing without verbs"));
     }
-    if *given == Given::None {
+    if *given == LineSubject::None {
         match rows.steps.as_slice() {
             [] => return Err(Failure::bad_request("a listing needs a selection")),
             [Step::Brief(_) | Step::Resume(_)] => {}
@@ -391,7 +391,7 @@ fn check(rows: &Rows, given: &Given) -> Result<(), Failure> {
 
 /// The selection resolved once, refused when a write or act would reach
 /// several rows of a query without `all`.
-fn prepare(rows: &Rows, given: Given, call: &Call<'_>) -> Result<Selection, Failure> {
+fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection, Failure> {
     let durable = !rows.dry_run && rows.access() > ToolAccess::Read;
     let intended = UserWrite::ResolveLine {
         request: serde_json::to_value(repeated(rows, call)?).map_err(Failure::internal)?,
@@ -408,7 +408,7 @@ fn prepare(rows: &Rows, given: Given, call: &Call<'_>) -> Result<Selection, Fail
             resolved, retained, ..
         }) => Selection {
             query: match &given {
-                Given::Query(text) => Some(text.clone()),
+                LineSubject::Query(text) => Some(text.clone()),
                 _ => None,
             },
             given,
@@ -418,7 +418,7 @@ fn prepare(rows: &Rows, given: Given, call: &Call<'_>) -> Result<Selection, Fail
         Some(_) => return Err(Failure::internal("accepted line has another request kind")),
         None => resolve(given, &rows.steps, rows.return_selection, call)?,
     };
-    if let (Given::Query(query), Some(resolved)) = (&selection.given, &selection.resolved)
+    if let (LineSubject::Query(query), Some(resolved)) = (&selection.given, &selection.resolved)
         && resolved.len() > 1
         && !rows.all
         && rows.access() > ToolAccess::Read
@@ -484,7 +484,7 @@ fn prepare(rows: &Rows, given: Given, call: &Call<'_>) -> Result<Selection, Fail
 /// writes or acts, or a one-row step. A single read-only step is not
 /// resolved: it reads the selection as it streams.
 fn resolve(
-    given: Given,
+    given: LineSubject,
     steps: &[Step],
     return_selection: bool,
     call: &Call<'_>,
@@ -492,7 +492,7 @@ fn resolve(
     // An exact saved name with withdrawal denotes its authored record. Query
     // expressions (including parameters, revisions and pipelines) denote results.
     if steps.iter().any(|step| matches!(step, Step::Withdraw(_)))
-        && let Given::Query(text) = &given
+        && let LineSubject::Query(text) = &given
         && let Ok(query) = polylogue_query::parse::parse(text)
         && query.attach.is_empty()
         && query.transforms.is_empty()
@@ -515,36 +515,41 @@ fn resolve(
         let target = call.reader()?.saved_query_target(name)?.ok_or_else(|| {
             Failure::not_found(format!("no current authored saved query query:{name}"))
         })?;
-        let mut selection = resolve(Given::Reference(target), steps, return_selection, call)?;
+        let mut selection = resolve(
+            LineSubject::Reference(target),
+            steps,
+            return_selection,
+            call,
+        )?;
         selection.query = Some(text.clone());
         selection.given = given;
         return Ok(selection);
     }
     let question = match &given {
-        Given::Query(text) => Some(text.clone()),
+        LineSubject::Query(text) => Some(text.clone()),
         _ => None,
     };
-    let result_rows = matches!(&given, Given::Reference(Reference::Result { .. }))
+    let result_rows = matches!(&given, LineSubject::Reference(Reference::Result { .. }))
         && (steps.len() > 1 || steps.iter().any(|step| step.access() > ToolAccess::Read));
     if return_selection || result_rows || steps.iter().any(|step| matches!(step, Step::Save(_))) {
         let text = match &given {
-            Given::Query(text) => Some(text.clone()),
-            Given::Reference(reference) => Some(reference.to_string()),
-            Given::References(references) => Some(
+            LineSubject::Query(text) => Some(text.clone()),
+            LineSubject::Reference(reference) => Some(reference.to_string()),
+            LineSubject::References(references) => Some(
                 references
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(" OR "),
             ),
-            Given::None => None,
+            LineSubject::None => None,
         };
         if let Some(text) = text {
             let (retained, query_rows) = retain_selection(
                 &text,
                 matches!(
                     given,
-                    Given::Query(_) | Given::Reference(Reference::Query { .. })
+                    LineSubject::Query(_) | LineSubject::Reference(Reference::Query { .. })
                 ),
                 call,
             )?;
@@ -562,9 +567,9 @@ fn resolve(
                 )));
             }
             let resolved = match &given {
-                Given::Reference(Reference::Result { .. }) => query_rows,
-                Given::Reference(reference) => Some(vec![reference.clone()]),
-                Given::References(references) => Some(references.clone()),
+                LineSubject::Reference(Reference::Result { .. }) => query_rows,
+                LineSubject::Reference(reference) => Some(vec![reference.clone()]),
+                LineSubject::References(references) => Some(references.clone()),
                 _ => query_rows,
             };
             return Ok(Selection {
@@ -580,11 +585,11 @@ fn resolve(
             .iter()
             .any(|step| step.access() > ToolAccess::Read || step.rows() == RowRule::One);
     let resolved = match &given {
-        Given::None => None,
-        Given::Reference(reference) => Some(vec![reference.clone()]),
-        Given::References(references) => Some(references.clone()),
-        Given::Query(_) if !needed => None,
-        Given::Query(text) => {
+        LineSubject::None => None,
+        LineSubject::Reference(reference) => Some(vec![reference.clone()]),
+        LineSubject::References(references) => Some(references.clone()),
+        LineSubject::Query(_) if !needed => None,
+        LineSubject::Query(text) => {
             let reader = call.reader()?;
             if selects_rows(call, &reader, text)? {
                 Some(query_targets(call.daemon, &reader, text, call.invocation)?)
@@ -622,7 +627,7 @@ fn retain_selection(
         |ranking_identity, near| {
             crate::daemon::query::capture_selection(
                 &reader,
-                &crate::daemon::query::Ask::new(text, call.context()?)
+                &crate::daemon::query::QueryRequest::new(text, call.context()?)
                     .ranked(ranking_identity, near),
                 record_history.then_some(call),
             )
@@ -637,17 +642,17 @@ fn selects_rows(
     reader: &polylogue_store::Reader<'_>,
     text: &str,
 ) -> Result<bool, Failure> {
-    let ask = crate::daemon::query::Ask::new(text, call.context()?);
+    let ask = crate::daemon::query::QueryRequest::new(text, call.context()?);
     crate::daemon::query::selects_rows(reader, &ask)
 }
 
 /// The resolved rows as the answer states them.
-fn summary(selection: &Selection) -> Option<Resolved> {
+fn summary(selection: &Selection) -> Option<ResolvedRows> {
     let resolved = selection.resolved.as_ref()?;
-    Some(Resolved {
+    Some(ResolvedRows {
         query: selection.query.clone(),
         count: resolved.len() as u64,
-        named: !matches!(selection.given, Given::Query(_)),
+        named: !matches!(selection.given, LineSubject::Query(_)),
         first: resolved.iter().take(20).map(ToString::to_string).collect(),
         population: None,
     })
@@ -671,7 +676,7 @@ fn attach_population(answer: &mut Answer<StepsAnswer>, selection: &Selection, ca
             |ranking_identity, near| {
                 crate::daemon::query::accepted_population(
                     &reader,
-                    crate::daemon::query::Ask::new(&text, call.context()?)
+                    crate::daemon::query::QueryRequest::new(&text, call.context()?)
                         .ranked(ranking_identity, near),
                     selection,
                 )
@@ -856,7 +861,7 @@ fn execute_steps(
 /// How long a `--wait` waits: over MCP at most 50 seconds, which a model
 /// can hold a call open for.
 pub(super) fn listing_wait(wait: &str, channel: Channel) -> Result<Duration, Failure> {
-    let millis = crate::signals::duration(wait)
+    let millis = crate::notices::duration(wait)
         .ok_or_else(|| Failure::bad_value("--wait needs a duration such as 30s or 30m"))?;
     let duration = Duration::from_millis(millis as u64);
     Ok(if channel == Channel::Mcp {
@@ -874,7 +879,7 @@ fn rows_page<'daemon>(
     rows: &Rows,
     query: &str,
     waiting: Option<&mut Option<crate::daemon::query::history::StartedQuery<'daemon>>>,
-) -> Result<polylogue_reading::execution::Completed<(Answer<LineAnswer>, bool)>, Failure> {
+) -> Result<polylogue_reading::execution::InvocationResult<(Answer<LineAnswer>, bool)>, Failure> {
     let reader = call.reader()?;
     let context = call.context()?;
     let d = call.daemon;
@@ -882,12 +887,12 @@ fn rows_page<'daemon>(
     let missing = d.missing(&reader)?;
     let current = !polylogue_model::missing::degrades(&missing);
     crate::daemon::query::with_ranking(&reader, &d.warm, &d.config, |ranking_identity, near| {
-        let ask = crate::daemon::query::Ask {
+        let ask = crate::daemon::query::QueryRequest {
             cursor: call.cursor,
             page_size: rows.page_size.map(std::num::NonZeroU64::get),
             why: rows.why,
             fields: &rows.fields,
-            ..crate::daemon::query::Ask::new(query, std::sync::Arc::clone(&context))
+            ..crate::daemon::query::QueryRequest::new(query, std::sync::Arc::clone(&context))
                 .ranked(ranking_identity, near)
         };
         let may_wait = waiting.is_some();
@@ -913,7 +918,7 @@ fn rows_page<'daemon>(
             let exact = count.is_some()
                 && current
                 && answer.outcome != crate::daemon::query::Outcome::Incomplete;
-            Ok(polylogue_reading::execution::Completed {
+            Ok(polylogue_reading::execution::InvocationResult {
                 value: (
                     super::query_outcome(answer, &missing)
                         .map(|found| LineAnswer::Listing(Box::new(found))),
@@ -928,7 +933,7 @@ fn rows_page<'daemon>(
 }
 
 /// The selection alone: its rows, a page at a time.
-fn listing(rows: Rows, given: Given, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
+fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
     let query = Selection {
         given,
         resolved: None,
@@ -971,17 +976,21 @@ fn listing(rows: Rows, given: Given, call: &Call<'_>) -> Result<Answer<LineAnswe
 }
 
 /// How the line is read and what each step would do; nothing resolves.
-fn explain(rows: &Rows, given: Given, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
+fn explain(
+    rows: &Rows,
+    given: LineSubject,
+    call: &Call<'_>,
+) -> Result<Answer<LineAnswer>, Failure> {
     let form = match &given {
-        Given::None => SelectionForm::None,
-        Given::Query(_) => SelectionForm::Query,
-        Given::Reference(Reference::Result { .. }) => SelectionForm::KeptResult,
-        Given::Reference(_) => SelectionForm::Reference,
-        Given::References(_) => SelectionForm::References,
+        LineSubject::None => SelectionForm::None,
+        LineSubject::Query(_) => SelectionForm::Query,
+        LineSubject::Reference(Reference::Result { .. }) => SelectionForm::SavedResult,
+        LineSubject::Reference(_) => SelectionForm::Reference,
+        LineSubject::References(_) => SelectionForm::References,
     };
     let plan = match &given {
-        Given::Query(text) => Some(plan(call, text)?),
-        Given::Reference(reference)
+        LineSubject::Query(text) => Some(plan(call, text)?),
+        LineSubject::Reference(reference)
             if polylogue_query::catalog::reference_unit(reference).is_some()
                 || matches!(reference, Reference::Result { .. }) =>
         {
@@ -991,7 +1000,7 @@ fn explain(rows: &Rows, given: Given, call: &Call<'_>) -> Result<Answer<LineAnsw
     };
     let selection = Selection {
         query: match &given {
-            Given::Query(text) => Some(text.clone()),
+            LineSubject::Query(text) => Some(text.clone()),
             _ => None,
         },
         given,
@@ -1036,10 +1045,10 @@ fn plan(call: &Call<'_>, text: &str) -> Result<serde_json::Value, Failure> {
     crate::daemon::query::with_ranking(&reader, &d.warm, &d.config, |ranking_identity, _| {
         crate::daemon::query::explain(
             &reader,
-            crate::daemon::query::Ask {
+            crate::daemon::query::QueryRequest {
                 embeddings: true,
                 ranking_identity,
-                ..crate::daemon::query::Ask::new(text, context)
+                ..crate::daemon::query::QueryRequest::new(text, context)
             },
         )
     })

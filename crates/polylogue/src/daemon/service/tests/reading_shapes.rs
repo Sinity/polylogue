@@ -706,7 +706,7 @@ fn the_context_meter_estimates_from_stored_sums_what_context_at_computes() {
     let reader = d.daemon.reads.reader().unwrap();
     let session = polylogue_model::SessionId::parse("claude-code:meter").unwrap();
     let index = reader.item_index(&session).unwrap().unwrap();
-    let parts = [polylogue_model::read::Part {
+    let parts = [polylogue_model::read::CompositionPart {
         session,
         start: 0,
         end: index.entries.len(),
@@ -733,7 +733,7 @@ fn the_context_meter_estimates_from_stored_sums_what_context_at_computes() {
         let members = polylogue_model::read::context_at(
             &parts,
             |_| &index.entries,
-            polylogue_model::read::Place { part: 0, entry: at },
+            polylogue_model::read::CompositionPlace { part: 0, entry: at },
         )
         .members;
         let expected: u64 = members

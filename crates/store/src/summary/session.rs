@@ -21,7 +21,7 @@
 //! Remaining ties between inputs with equal times go to the greater
 //! content, so the result is the same in every arrival order.
 
-use super::fold::{Context, Flow, Fold, SessionRow};
+use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use super::{Kind, Output, Summary, Version};
 use crate::Result;
 use polylogue_model::Session;
@@ -46,14 +46,14 @@ pub(crate) struct Inputs;
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Spans {
     inputs: BTreeMap<i64, (i64, i64)>,
-    latest: Latest,
+    latest: LatestPeriod,
 }
 
 /// The latest of the messages' times (docs/query.md, times): its start is
 /// the latest start, and its period reaches the latest end of any period,
 /// so a period `[0,10)` and an instant at 5 give `[5,10)`.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Latest {
+pub(crate) struct LatestPeriod {
     /// The latest start.
     start: Option<i64>,
     /// The latest last millisecond of a period with a known end.
@@ -67,7 +67,7 @@ pub(crate) struct Latest {
     first_latest: Option<(i64, i64, String)>,
 }
 
-impl Latest {
+impl LatestPeriod {
     pub(crate) fn add(&mut self, at: i64, until: Option<i64>, precision: &str) {
         self.start = Some(self.start.map_or(at, |s| s.max(at)));
         let last = match (until, precision) {
@@ -111,12 +111,17 @@ impl Latest {
     }
 }
 
-impl Fold for Inputs {
+impl OrderedSummary for Inputs {
     type State = Spans;
     const NAME: &'static str = "inputs";
     const VERSION: i64 = 1;
 
-    fn step(state: &mut Spans, row: &SessionRow, _: &Context<'_>, _: &mut Output) -> Result<Flow> {
+    fn step(
+        state: &mut Spans,
+        row: &SessionRow,
+        _: &Context<'_>,
+        _: &mut Output,
+    ) -> Result<ResumeCheck> {
         if let SessionRow::Message(m) = row
             && let Some(at) = m.at
         {
@@ -131,7 +136,7 @@ impl Fold for Inputs {
                 span.1 = span.1.max(at);
             }
         }
-        Ok(Flow::Continue)
+        Ok(ResumeCheck::Continue)
     }
 
     fn end(state: &Spans, _: &Context<'_>, out: &mut Output) -> Result<()> {
@@ -164,7 +169,7 @@ fn later(a: Option<i64>, b: Option<i64>) -> Ordering {
 
 /// What the session summary stores for a session.
 #[derive(Debug)]
-pub(crate) struct Facts {
+pub(crate) struct SessionSummaryFacts {
     /// The latest message time's start, exclusive end and precision.
     last_active: (Option<i64>, Option<i64>, Option<String>),
     /// Its columns from its inputs' facts; `None` when no input states any
@@ -217,7 +222,7 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
             .prepare_cached("SELECT id, has_transcript FROM session WHERE pk=?1")?
             .query_row([session_pk], |r| <(_, _)>::try_from(r))?;
         if has_transcript {
-            out.session = Some(Box::new(Facts {
+            out.session = Some(Box::new(SessionSummaryFacts {
                 last_active: spans.latest.columns(),
                 session: None,
             }));
@@ -235,7 +240,7 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
         });
         merge(&inputs)
     };
-    out.session = Some(Box::new(Facts {
+    out.session = Some(Box::new(SessionSummaryFacts {
         last_active: spans.latest.columns(),
         session: Some(session),
     }));
@@ -248,7 +253,7 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
 pub(super) fn place(
     conn: &Connection,
     session_pk: i64,
-    facts: &Facts,
+    facts: &SessionSummaryFacts,
 ) -> Result<(Option<String>, Option<String>)> {
     Ok(match &facts.session {
         Some(session) => (session.cwd.last().cloned(), session.repo.clone()),
@@ -258,7 +263,11 @@ pub(super) fn place(
     })
 }
 
-pub(super) fn apply(tx: &Transaction<'_>, session_pk: i64, facts: &Facts) -> Result<()> {
+pub(super) fn apply(
+    tx: &Transaction<'_>,
+    session_pk: i64,
+    facts: &SessionSummaryFacts,
+) -> Result<()> {
     let (at, until, precision) = &facts.last_active;
     tx.prepare_cached(
         "UPDATE session SET last_active_at=?2, last_active_until=?3, last_active_precision=?4

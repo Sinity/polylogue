@@ -12,7 +12,7 @@ fn prompt(chunks: Vec<Json>) -> Vec<u8> {
 }
 
 /// A prompt the Drive collector fetched, named by its Drive file ID.
-fn parse(drive_id: &str, bytes: &[u8]) -> crate::parse::Step {
+fn parse(drive_id: &str, bytes: &[u8]) -> crate::parse::ParseStep {
     let parser = AiStudio {
         drive_id: Some(drive_id.into()),
         native: String::new(),
@@ -24,7 +24,7 @@ fn parse(drive_id: &str, bytes: &[u8]) -> crate::parse::Step {
 }
 
 /// A prompt read from a download or Takeout, which names the file by title.
-fn parse_at(path: &str, bytes: &[u8]) -> crate::parse::Step {
+fn parse_at(path: &str, bytes: &[u8]) -> crate::parse::ParseStep {
     crate::export::fixture::parse(&mut open(Path::new(path)).unwrap(), bytes).unwrap()
 }
 
@@ -517,7 +517,7 @@ fn unchanged_chunk_reference_survives_rewrite() {
             json!({"role": "user", "text": "more"}),
         ]),
     );
-    let id = |step: &crate::parse::Step, i: usize| step.output.messages[i].message.id.clone();
+    let id = |step: &crate::parse::ParseStep, i: usize| step.output.messages[i].message.id.clone();
     assert_eq!(id(&before, 1), id(&after, 1));
     assert_ne!(id(&before, 2), id(&after, 2));
 }
@@ -536,7 +536,7 @@ fn two_untitled_prompts_give_two_sessions() {
             json!({"role": "user", "text": "about mountains", "createTime": "2026-02-01T00:00:00Z"}),
         ]),
     );
-    let session = |step: &crate::parse::Step| step.output.sessions[0].id.clone();
+    let session = |step: &crate::parse::ParseStep| step.output.sessions[0].id.clone();
     assert_ne!(session(&first), session(&second));
     assert!(session(&first).native().as_str().starts_with("content-"));
     // The title is still the file name; it is not the identity.

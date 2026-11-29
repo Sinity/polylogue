@@ -63,7 +63,7 @@ row! {
 }
 
 /// What one pass over the extents covering a range found.
-struct Checked {
+struct ExtentCheck {
     rows: blake3::Hash,
     single: Option<BlobHash>,
 }
@@ -84,7 +84,7 @@ impl ExtentList {
         chain: i64,
         range: Range<u64>,
     ) -> Result<(Self, Option<BlobHash>)> {
-        let _timing = crate::timing::start_stage(crate::timing::Stage::BlobCatalog);
+        let _timing = crate::timing::start_stage(crate::timing::PassStage::BlobCatalog);
         let Range { start, end: length } = range;
         let checked = check(conn, input, chain, start, length)?;
         Ok((
@@ -117,7 +117,7 @@ impl ExtentList {
 
     /// The extent holding byte `at`.
     pub fn select(&self, at: u64) -> Result<Extent> {
-        let _timing = crate::timing::start_stage(crate::timing::Stage::BlobCatalog);
+        let _timing = crate::timing::start_stage(crate::timing::PassStage::BlobCatalog);
         let mut conn = self
             .conn
             .lock()
@@ -186,7 +186,13 @@ pub(super) fn open(source: &ChainSource) -> Result<Connection> {
 }
 
 /// Checks the extents covering `start..length` and hashes their rows.
-fn check(conn: &Connection, input: &str, chain: i64, start: u64, length: u64) -> Result<Checked> {
+fn check(
+    conn: &Connection,
+    input: &str,
+    chain: i64,
+    start: u64,
+    length: u64,
+) -> Result<ExtentCheck> {
     let statement = &ExtentRow::RANGE;
     let mut digest = blake3::Hasher::new();
     let mut single = None;
@@ -224,7 +230,7 @@ fn check(conn: &Connection, input: &str, chain: i64, start: u64, length: u64) ->
             Ok(ControlFlow::Continue(()))
         },
     )?;
-    Ok(Checked {
+    Ok(ExtentCheck {
         rows: digest.finalize(),
         single,
     })

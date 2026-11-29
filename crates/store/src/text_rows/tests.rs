@@ -104,7 +104,7 @@ fn matching(conn: &Connection, table: &str, expression: Option<&str>) -> Vec<i64
         .unwrap()
 }
 
-/// A connection to an installed index, whose files upkeep writes.
+/// A connection to an installed index, whose files catch-up writes.
 fn index(dir: &std::path::Path) -> Connection {
     let fixture = Fixture::new(&dir.join("archive")).unwrap();
     open_write(&fixture.archive.index_db(), cache::SETUP).unwrap()

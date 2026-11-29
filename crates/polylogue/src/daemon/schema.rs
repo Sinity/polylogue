@@ -21,7 +21,7 @@ use std::{
 const INPUTS_PER_PAGE: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Infer {
+pub struct InferArguments {
     pub origin: Option<String>,
     #[serde(default)]
     pub inputs: BTreeSet<String>,
@@ -30,7 +30,7 @@ pub struct Infer {
     #[serde(default)]
     pub fields: BTreeSet<String>,
 }
-impl Infer {
+impl InferArguments {
     pub fn validate(&self) -> Result<(), String> {
         if self
             .origin
@@ -96,7 +96,7 @@ impl Read for IdleRead<'_> {
     }
 }
 
-pub(super) fn infer(d: &Daemon, selection: Infer) -> Answer<Inference> {
+pub(super) fn infer(d: &Daemon, selection: InferArguments) -> Answer<Inference> {
     if let Err(message) = selection.validate() {
         return error(polylogue_model::Code::BadRequest, message);
     }
@@ -110,7 +110,11 @@ pub(super) fn infer(d: &Daemon, selection: Infer) -> Answer<Inference> {
     }
 }
 
-fn observe(pool: &ReadPool, gate: &IdleGate, selection: Infer) -> Result<Inference, StoreError> {
+fn observe(
+    pool: &ReadPool,
+    gate: &IdleGate,
+    selection: InferArguments,
+) -> Result<Inference, StoreError> {
     let mut summary = SelectionSummary {
         origin: selection.origin.clone(),
         explicit_inputs: !selection.inputs.is_empty(),
@@ -189,7 +193,7 @@ fn observe(pool: &ReadPool, gate: &IdleGate, selection: Infer) -> Result<Inferen
 fn observe_input(
     pool: &ReadPool,
     gate: &IdleGate,
-    selection: &Infer,
+    selection: &InferArguments,
     stored: InputRevision,
     observers: &mut BTreeMap<String, (Observer, Vec<Selection>)>,
     summary: &mut SelectionSummary,

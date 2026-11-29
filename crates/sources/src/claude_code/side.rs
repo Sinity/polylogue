@@ -37,7 +37,7 @@ pub const HISTORY_LOCATIONS: &[&str] = &["history.jsonl"];
 
 /// Which side file a path is, from its place in the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Side {
+pub(crate) enum SideFileKind {
     /// `todos/<session>.json` or `todos/<session>-agent-<agent>.json`.
     Todos {
         session: String,
@@ -67,7 +67,7 @@ pub(crate) enum Side {
     Memory,
 }
 
-impl Side {
+impl SideFileKind {
     pub fn from_path(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?;
         let dirs: Vec<&str> = path
@@ -82,7 +82,7 @@ impl Side {
             .position(|d| *d == "subagents")
             .filter(|_| name.starts_with("agent-"))
         {
-            return Some(Side::Meta {
+            return Some(SideFileKind::Meta {
                 stem: name.strip_suffix(".meta.json")?.to_owned(),
                 session: dir(at + 1).map(str::to_owned),
             });
@@ -91,46 +91,46 @@ impl Side {
             (Some("todos"), _) => {
                 let stem = name.strip_suffix(".json")?;
                 Some(match stem.split_once("-agent-") {
-                    Some((session, agent)) if agent != session => Side::Todos {
+                    Some((session, agent)) if agent != session => SideFileKind::Todos {
                         session: session.to_owned(),
                         agent: Some(agent.to_owned()),
                     },
-                    Some((session, _)) => Side::Todos {
+                    Some((session, _)) => SideFileKind::Todos {
                         session: session.to_owned(),
                         agent: None,
                     },
-                    None => Side::Todos {
+                    None => SideFileKind::Todos {
                         session: stem.to_owned(),
                         agent: None,
                     },
                 })
             }
-            (Some(session), Some("tasks")) if name.ends_with(".json") => Some(Side::Task {
+            (Some(session), Some("tasks")) if name.ends_with(".json") => Some(SideFileKind::Task {
                 session: session.to_owned(),
             }),
-            (Some(_), Some("jobs")) if name == "state.json" => Some(Side::JobState),
-            (Some(_), Some("jobs")) if name == "timeline.jsonl" => Some(Side::JobTimeline),
-            (Some(session), Some("file-history")) => Some(Side::FileSnapshot {
-                session: session.to_owned(),
-                name: name.to_owned(),
-            }),
-            (Some("tool-results"), Some(session)) => Some(Side::ToolResult {
+            (Some(_), Some("jobs")) if name == "state.json" => Some(SideFileKind::JobState),
+            (Some(_), Some("jobs")) if name == "timeline.jsonl" => Some(SideFileKind::JobTimeline),
+            (Some(session), Some("file-history")) => Some(SideFileKind::FileSnapshot {
                 session: session.to_owned(),
                 name: name.to_owned(),
             }),
-            (Some("plans"), _) if name.ends_with(".md") => Some(Side::Plan),
-            (Some("memory"), Some(_)) if dir(2) == Some("projects") => Some(Side::Memory),
+            (Some("tool-results"), Some(session)) => Some(SideFileKind::ToolResult {
+                session: session.to_owned(),
+                name: name.to_owned(),
+            }),
+            (Some("plans"), _) if name.ends_with(".md") => Some(SideFileKind::Plan),
+            (Some("memory"), Some(_)) if dir(2) == Some("projects") => Some(SideFileKind::Memory),
             _ => None,
         }
     }
 }
 
 pub fn recognize_side(path: &Path, _head: &crate::document::Head<'_>) -> bool {
-    Side::from_path(path).is_some()
+    SideFileKind::from_path(path).is_some()
 }
 
 pub fn open_side(path: &Path) -> Option<Parse> {
-    Side::from_path(path).map(|side| Parse::Document(Box::new(SideFile { side })))
+    SideFileKind::from_path(path).map(|side| Parse::Document(Box::new(SideFile { side })))
 }
 
 fn is_history_file(path: &Path) -> bool {
@@ -147,7 +147,7 @@ pub fn open_history(path: &Path) -> Option<Parse> {
 }
 
 struct SideFile {
-    side: Side,
+    side: SideFileKind,
 }
 
 /// One event on `session` citing the whole file.
@@ -187,7 +187,7 @@ impl DocumentParser for SideFile {
     fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
         let len = bytes.len();
         let (kind, outcome) = match &self.side {
-            Side::Todos { session, agent } => (
+            SideFileKind::Todos { session, agent } => (
                 "todos",
                 match json(bytes) {
                     // The list belongs to the agent that kept it: the
@@ -202,7 +202,7 @@ impl DocumentParser for SideFile {
                     Err(d) => d,
                 },
             ),
-            Side::Task { session } => (
+            SideFileKind::Task { session } => (
                 "task",
                 match json(bytes) {
                     Ok(v) => file_event(session, "task", v, len, out),
@@ -212,7 +212,7 @@ impl DocumentParser for SideFile {
             // Type and description only, as an event: the transcript owns
             // the session's kind and title, so a meta file read before or
             // after it never changes them.
-            Side::Meta { stem, session } => (
+            SideFileKind::Meta { stem, session } => (
                 "subagent_meta",
                 match json(bytes) {
                     Ok(v) => {
@@ -222,14 +222,14 @@ impl DocumentParser for SideFile {
                     Err(d) => d,
                 },
             ),
-            Side::JobState => ("job_state", job_state(bytes, len, out)),
-            Side::JobTimeline => (
+            SideFileKind::JobState => ("job_state", job_state(bytes, len, out)),
+            SideFileKind::JobTimeline => (
                 "job_timeline",
                 RecordOutcome::skipped(
                     "a job's state changes; its state.json names the session, the bytes stay stored",
                 ),
             ),
-            Side::FileSnapshot { session, name } => {
+            SideFileKind::FileSnapshot { session, name } => {
                 let (hash, version) = name.split_once("@v").unwrap_or((name, ""));
                 let data = serde_json::json!({
                     "backup": name, "path_hash": hash, "version": version, "size": len,
@@ -239,7 +239,7 @@ impl DocumentParser for SideFile {
                     file_event(session, "file_snapshot", data, len, out),
                 )
             }
-            Side::ToolResult { session, name } => {
+            SideFileKind::ToolResult { session, name } => {
                 // The file is named by the tool call (`toolu_…`, `call_…`)
                 // or the background task (`b…`) whose output it holds.
                 let reference = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
@@ -249,13 +249,13 @@ impl DocumentParser for SideFile {
                     file_event(session, "tool_result_file", data, len, out),
                 )
             }
-            Side::Plan => (
+            SideFileKind::Plan => (
                 "plan",
                 RecordOutcome::skipped(
                     "a plan names no session; sessions name their plan by slug (plan event)",
                 ),
             ),
-            Side::Memory => (
+            SideFileKind::Memory => (
                 "memory",
                 RecordOutcome::skipped(
                     "project memory belongs to the project directory, not a session",

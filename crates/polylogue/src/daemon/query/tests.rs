@@ -9,7 +9,7 @@ use polylogue_store::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
 use query_language::time::Clock;
 
 /// Exercise the same resolution and Keep producer used by a Save step.
-fn save_rows(reader: &Reader<'_>, ask: Ask<'_>) -> Result<Value, Failure> {
+fn save_rows(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<Value, Failure> {
     let (retained, references) = capture_selection(reader, &ask, None)?;
     save_selected(reader, ask, &retained, references.as_deref())
 }
@@ -441,8 +441,8 @@ fn morrow() -> TestArchive {
     TestArchive { _dir: dir, fx }
 }
 
-fn ask(text: &str) -> Ask<'_> {
-    Ask {
+fn ask(text: &str) -> QueryRequest<'_> {
+    QueryRequest {
         text,
         cursor: None,
         page_size: None,
@@ -465,7 +465,7 @@ fn save_definition(w: &mut TestArchive, name: &str, text: &str) {
     w.fx.saved_query(name, &plan).unwrap();
 }
 
-fn run_q(w: &TestArchive, a: Ask<'_>) -> Result<Value, Failure> {
+fn run_q(w: &TestArchive, a: QueryRequest<'_>) -> Result<Value, Failure> {
     let pool = w.fx.reads().unwrap();
     let r = pool.reader().unwrap();
     run(&r, a)
@@ -474,7 +474,7 @@ fn run_q(w: &TestArchive, a: Ask<'_>) -> Result<Value, Failure> {
 /// The answer document of a query, with the answer's typed outcome beside
 /// it under `outcome` so one value carries both for comparison. The product
 /// never puts the outcome in the document; [`document`] is the document alone.
-fn run(r: &Reader<'_>, a: Ask<'_>) -> Result<Value, Failure> {
+fn run(r: &Reader<'_>, a: QueryRequest<'_>) -> Result<Value, Failure> {
     super::run(r, a).map(|answer| {
         let mut value = serde_json::to_value(&answer.value).unwrap();
         value["outcome"] = json!(match answer.outcome {
@@ -663,8 +663,8 @@ fn turns_list_their_prompts_and_whether_their_answer_was_corrected() {
     }
 }
 
-/// A query that names no kept result reads none of their bodies: its SQLite
-/// work is the same with 500 kept results stored as with none.
+/// A query that names no saved result reads none of their bodies: its SQLite
+/// work is the same with 500 saved results stored as with none.
 #[test]
 fn unrelated_query_steps_flat_with_500_kept() {
     let mut w = morrow();
@@ -682,14 +682,14 @@ fn unrelated_query_steps_flat_with_500_kept() {
         let r = pool.reader().unwrap();
         save_rows(&r, ask("messages")).unwrap()
     };
-    w.fx.kept_result("0199-named", "messages", &kept.to_string())
+    w.fx.saved_result("0199-named", "messages", &kept.to_string())
         .unwrap();
     let unrelated = "sessions where repo:morrow | count";
     let named = "result:0199-named | count";
     let (unrelated_before, named_before) = (steps(&w, unrelated), steps(&w, named));
     assert!(unrelated_before > 0);
     for index in 0..500 {
-        w.fx.kept_result(
+        w.fx.saved_result(
             &format!("0199-other-{index:03}"),
             "messages",
             &kept.to_string(),
@@ -697,7 +697,7 @@ fn unrelated_query_steps_flat_with_500_kept() {
         .unwrap();
     }
     assert_eq!(steps(&w, unrelated), unrelated_before);
-    // A query naming one kept result reads that one alone.
+    // A query naming one saved result reads that one alone.
     assert_eq!(steps(&w, named), named_before);
 }
 
@@ -715,7 +715,7 @@ fn kept_results_read_back_as_they_were_kept() {
     );
     assert_eq!(ids(&kept), ["#2"]);
     assert!(kept["match_columns"].is_array(), "match rows kept too");
-    w.fx.kept_result(
+    w.fx.saved_result(
         "0199-kept",
         "sessions where exists tool_calls(action:shell AND outcome:error)",
         &kept.to_string(),
@@ -731,7 +731,7 @@ fn kept_results_read_back_as_they_were_kept() {
         v["rows"][0]["count"].as_u64(),
         Some(kept["matches"].as_array().unwrap().len() as u64)
     );
-    // Conditions do not narrow a kept result; stages do.
+    // Conditions do not narrow a saved result; stages do.
     let err = run_q(&w, ask("result:0199-kept repo:morrow")).unwrap_err();
     assert_eq!(err.code(), "invalid_query");
     let err = run_q(&w, ask("result:nope")).unwrap_err();
@@ -791,7 +791,7 @@ fn query_failure_detail(
 }
 
 #[track_caller]
-fn assert_same_question(actual: &str, expected: &str) {
+fn assert_same_query(actual: &str, expected: &str) {
     let catalog = polylogue_query::catalog::catalog(
         &polylogue_sources::origin::ORIGINS
             .iter()
@@ -820,7 +820,7 @@ fn errors_point_at_the_problem_and_offer_a_fix() {
     // The known names nearest the unknown one travel as typed candidates.
     assert!(f.candidates().contains(&"repo".to_owned()), "{f:?}");
     let suggestion = detail["suggestion"].as_str().unwrap();
-    assert_same_question(suggestion, "repo:morrow");
+    assert_same_query(suggestion, "repo:morrow");
     assert_eq!(ids(&q(&w, suggestion)), ids(&q(&w, "repo:morrow")));
     // A closed set names the complete declaration and every qualifying field.
     let f = run_q(&w, ask("sessions where outcome:error")).unwrap_err();
@@ -850,7 +850,7 @@ fn errors_point_at_the_problem_and_offer_a_fix() {
         let f = run_q(&w, ask(text)).unwrap_err();
         let detail = query_failure_detail(&f, query_language::ErrorKind::NotAQuery, 0);
         let correction = detail["suggestion"].as_str().unwrap();
-        assert_same_question(correction, "messages where cargo");
+        assert_same_query(correction, "messages where cargo");
         assert_eq!(q(&w, correction)["unit"], "messages");
     }
     // A quoted word is searched as written, never corrected to "messages".
@@ -907,7 +907,7 @@ fn an_empty_result_explains_itself() {
     let (defaults, clauses): (Vec<_>, Vec<_>) = why
         .iter()
         .partition(|w| w["clause"].as_str().unwrap().starts_with("default"));
-    assert_same_question(clauses[0]["clause"].as_str().unwrap(), "repo:other");
+    assert_same_query(clauses[0]["clause"].as_str().unwrap(), "repo:other");
     assert_eq!(clauses[0]["matches"], 0);
     assert_eq!(clauses[0]["of"], 8);
     // The defaults name the five logical roots of eight physical sessions:
@@ -1325,7 +1325,7 @@ fn kept_results_without_match_rows_do_not_need_match_columns() {
     };
     assert!(body.get("match_columns").is_none());
     fixture
-        .kept_result("empty", "sessions", &body.to_string())
+        .saved_result("empty", "sessions", &body.to_string())
         .unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -1423,7 +1423,7 @@ fn a_query_document_carries_its_kind_in_its_fields() {
 
 #[test]
 fn keep_holds_bound_declarations_of_same_name_text_casts() {
-    use polylogue_model::kept::OutputMetadata;
+    use polylogue_model::saved_result::OutputMetadata;
     use query_language::catalog::FieldKind;
     let archive = morrow();
     let pool = archive.fx.reads().unwrap();

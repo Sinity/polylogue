@@ -9,7 +9,7 @@ use polylogue_model::{
     authorship::{Author, Authorship, Channel},
     query_objects::{
         ExecutionBinding, ExecutionPresentation, QueryExecutionOptions, QueryRunOutcome,
-        ReadSpanBinding, ReplayBinding, RunBinding, RunOutcome,
+        ReadSpanBinding, RerunBinding, RunBinding, RunOutcome,
     },
 };
 use query_language::{
@@ -75,7 +75,7 @@ pub(super) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPositio
                 accepted_request: Some(
                     serde_json::json!({"id":"accepted-request-id","operation":"rows","arguments":{"selection":"sessions"}}),
                 ),
-                replay: ReplayBinding {
+                replay: RerunBinding {
                     bound_ast: object.query.clone(),
                     source_outputs: object.source_outputs.clone(),
                     definitions: vec![],
@@ -369,7 +369,7 @@ fn result_output_schemas_require_the_kept_columns() {
     let mut bindings = polylogue_query::Bindings::default();
     bindings.kept.insert(
         "kept".into(),
-        polylogue_query::Kept {
+        polylogue_query::SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -473,18 +473,18 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
         );
         assert_eq!(binding.replay.access_fingerprint, None);
         assert_eq!(binding.replay.original_text, text);
-        let restored = polylogue_query::plan::replay_binding(&binding.replay).unwrap();
+        let restored = polylogue_query::plan::rerun_binding(&binding.replay).unwrap();
         assert_eq!(restored.question_id(), object.id);
         assert_eq!(restored.query_object().unwrap(), object);
-        let replay_options = crate::query::execute::options_from_snapshot(
+        let rerun_options = crate::query::execute::options_from_snapshot(
             &binding.query_options,
             options.clock.clone(),
             binding.replay.context.random_seed,
             None,
         );
-        let replay_program = reader.lower_plan(&restored, &replay_options).unwrap();
+        let rerun_program = reader.lower_plan(&restored, &rerun_options).unwrap();
         assert_eq!(
-            replay_program.resolved_times,
+            rerun_program.resolved_times,
             selection.program().resolved_times
         );
 

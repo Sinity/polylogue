@@ -711,7 +711,7 @@ fn fragments(original: ReadItem) -> Vec<ReadItem> {
         assert!(!doc.items.is_empty());
         assert!(serde_json::to_vec(&doc).unwrap().len() <= budget().bytes.get());
         fragments.extend(doc.items);
-        if status == pager::Push::Accepted {
+        if status == pager::PagerPush::Accepted {
             return fragments;
         }
         let next = next.unwrap();
@@ -762,11 +762,11 @@ fn page_break_uses_source_record_position() {
     let mut builder = pager::PageBuilder::new(header(), budget(), None, framing()).unwrap();
     assert_eq!(
         builder.push_at(selection(), 0, text("first")).unwrap(),
-        pager::Push::Accepted
+        pager::PagerPush::Accepted
     );
     assert_eq!(
         builder.push_at(selection(), 1, text("second")).unwrap(),
-        pager::Push::Full
+        pager::PagerPush::Full
     );
     assert_eq!(
         builder.position(),
@@ -1485,7 +1485,7 @@ fn encoded_control_expansion_is_included_in_the_page_byte_budget() {
                 _ => panic!(),
             }
         }
-        if state == pager::Push::Accepted {
+        if state == pager::PagerPush::Accepted {
             break;
         }
         position = next;
@@ -1608,7 +1608,7 @@ fn one_token_pages_and_accessible_empty_text_always_make_progress() {
     let mut builder = pager::PageBuilder::new(header(), limits, None, framing()).unwrap();
     assert_eq!(
         builder.push_at(selection(), 0, text("λ🙂more")).unwrap(),
-        pager::Push::Full
+        pager::PagerPush::Full
     );
     let position = builder.position().unwrap();
     assert!(position.character > 0);
@@ -1617,7 +1617,7 @@ fn one_token_pages_and_accessible_empty_text_always_make_progress() {
     let mut builder = pager::PageBuilder::new(header(), limits, None, framing()).unwrap();
     assert_eq!(
         builder.push_at(selection(), 0, text("")).unwrap(),
-        pager::Push::Accepted
+        pager::PagerPush::Accepted
     );
     assert_eq!(
         builder
@@ -1649,12 +1649,12 @@ fn final_footer_size_can_trim_items_and_regenerate_the_boundary() {
             builder
                 .push_at(selection(), n, text(&"a".repeat(100)))
                 .unwrap(),
-            pager::Push::Accepted
+            pager::PagerPush::Accepted
         );
     }
     assert_eq!(
         builder.push_at(selection(), 3, text("next")).unwrap(),
-        pager::Push::Full
+        pager::PagerPush::Full
     );
     let mut attempts = 0;
     let mut last = None;
@@ -1686,13 +1686,13 @@ fn final_footer_size_can_shorten_a_single_item_without_skipping_its_middle() {
         builder
             .push_at(selection(), 0, text(&"λ".repeat(300)))
             .unwrap(),
-        pager::Push::Accepted
+        pager::PagerPush::Accepted
     );
     assert_eq!(
         builder
             .push_at(selection(), 1, text(&"n".repeat(600)))
             .unwrap(),
-        pager::Push::Full
+        pager::PagerPush::Full
     );
     let mut last = None;
     let doc = builder
@@ -2428,7 +2428,7 @@ fn resumed_item_digest_rejects_late_layout_changes() {
     let mut first = pager::PageBuilder::new(header(), budget(), None, framing()).unwrap();
     assert_eq!(
         first.push_at(selection(), 0, original.clone()).unwrap(),
-        pager::Push::Full
+        pager::PagerPush::Full
     );
     let position = *first.position().unwrap();
     let mut changed =
@@ -2625,8 +2625,8 @@ fn selected_fragment_in(container: polylogue_model::Reference, text: &str, start
     use polylogue_model::{
         BlobHash, Reference, SpanUnit,
         bundle::{
-            TextCoverage, TextFragment, TextFragmentRecord, TextFragmentSource, TextSourceVersion,
-            TextSpanOrigin,
+            TextFragment, TextFragmentRange, TextFragmentRecord, TextFragmentSource,
+            TextSourceVersion, TextSpanOrigin,
         },
     };
     let end = start + text.len() as u64;
@@ -2645,7 +2645,7 @@ fn selected_fragment_in(container: polylogue_model::Reference, text: &str, start
                 record: container,
                 hash: BlobHash::of(b"kept whole-stated source"),
             },
-            coverage: TextCoverage {
+            coverage: TextFragmentRange {
                 start,
                 end,
                 total_bytes: None,
@@ -3007,7 +3007,7 @@ fn before_unicode_fragments_reconstruct_complete_json_without_overlap_or_gaps() 
         assert_eq!(text.chars().count() as u64, until - position.character);
         assert!(position.character < *until);
         chunks.push(text.clone());
-        if status == pager::Push::Accepted {
+        if status == pager::PagerPush::Accepted {
             assert_eq!(lower.character, 0);
             break;
         }
@@ -3031,20 +3031,20 @@ fn before_zero_excludes_the_page_start_and_outputs_forward() {
     let mut page = pager::PageBuilder::new_before(header(), limits, upper, framing()).unwrap();
     assert_eq!(
         page.push_at(selection(), 5, upper_item.clone()).unwrap(),
-        pager::Push::Accepted
+        pager::PagerPush::Accepted
     );
     assert_eq!(page.first_position(), None);
     assert_eq!(
         page.push_at(selection(), 4, text("four")).unwrap(),
-        pager::Push::Accepted
+        pager::PagerPush::Accepted
     );
     assert_eq!(
         page.push_at(selection(), 3, text("three")).unwrap(),
-        pager::Push::Accepted
+        pager::PagerPush::Accepted
     );
     assert_eq!(
         page.push_at(selection(), 2, text("two")).unwrap(),
-        pager::Push::Full
+        pager::PagerPush::Full
     );
     assert_eq!(page.first_position().unwrap().item, 3);
     assert_eq!(page.position(), page.first_position());
@@ -3081,7 +3081,7 @@ fn before_footer_trim_evicts_earliest_output_and_moves_lower_bound() {
         assert_eq!(
             page.push_at(selection(), n, text(&format!("{n}{}", "a".repeat(350))))
                 .unwrap(),
-            pager::Push::Accepted
+            pager::PagerPush::Accepted
         );
     }
     assert_eq!(page.first_position().unwrap().item, 0);
@@ -3093,7 +3093,7 @@ fn before_footer_trim_evicts_earliest_output_and_moves_lower_bound() {
     };
     assert_eq!(
         page.push_at(earlier_row, 0, text("earlier row")).unwrap(),
-        pager::Push::Full
+        pager::PagerPush::Full
     );
     let initial_lower = *page.first_position().unwrap();
     assert_eq!(page.position(), Some(&initial_lower));
@@ -3149,12 +3149,12 @@ fn before_footer_trim_advances_only_the_left_fragment_edge() {
     let mut page = pager::PageBuilder::new_before(header(), limits, upper, framing()).unwrap();
     assert_eq!(
         page.push_at(selection(), 1, original.clone()).unwrap(),
-        pager::Push::Accepted
+        pager::PagerPush::Accepted
     );
     assert_eq!(
         page.push_at(selection(), 0, text(&"n".repeat(1000)))
             .unwrap(),
-        pager::Push::Full
+        pager::PagerPush::Full
     );
     assert_eq!(page.upper_position(), Some(&upper));
     let mut final_lower = None;
@@ -3275,7 +3275,7 @@ fn before_input_must_go_back_across_rows_families_and_record_ordinals() {
     ] {
         assert_eq!(
             page.push_at(selection, 9, text("earlier")).unwrap(),
-            pager::Push::Accepted
+            pager::PagerPush::Accepted
         );
     }
     assert_eq!(page.first_position().unwrap().selection.row, 3);
@@ -3784,7 +3784,7 @@ fn every_kind_document() -> ReadDocument {
         role: "cites".into(),
         open: None,
     }];
-    doc.footer.coverage = vec![Coverage {
+    doc.footer.coverage = vec![OmissionCount {
         target: TargetKind::TextFragment,
         view: View::Transcript,
         omitted: 2,
@@ -4092,7 +4092,7 @@ fn shell_quote_quotes_what_the_shell_would_split_or_expand() {
 fn saved_query_times_print_in_the_reading_zone() {
     let zone = jiff::tz::TimeZone::get("Europe/Warsaw").unwrap();
     let at = polylogue_model::Timestamp::parse_rfc3339("2026-11-23T10:00:00Z").unwrap();
-    let kept = SavedQueryItem::Kept(polylogue_model::saved_queries::KeptSummary {
+    let kept = SavedQueryItem::Kept(polylogue_model::saved_queries::SavedResultSummary {
         result: "result:one".into(),
         rows: 3,
         at,

@@ -19,7 +19,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 pub(crate) fn resolve(
     conn: &Connection,
     hash: &[u8; 32],
-    prepared: Option<groups::Prepared<'_>>,
+    prepared: Option<groups::PreparedTextInGroup<'_>>,
 ) -> Result<i64> {
     let stored: Option<i64> = conn.value("SELECT id FROM text WHERE hash=?1", [hash.as_slice()])?;
     if let Some(id) = stored {
