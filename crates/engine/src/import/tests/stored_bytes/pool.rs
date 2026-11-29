@@ -21,7 +21,7 @@ fn refused_watched_bytes_commit_no_source_rows() {
         let raw = hashed_blobs::Hash::of(bytes.as_bytes());
         let (mut engine, _lock) = engine(&home, 1 << 20);
         let input = engine.location_id(&path);
-        let conn = rusqlite::Connection::open(home.root.join("archive.db")).unwrap();
+        let conn = rusqlite::Connection::open(home.root.join("archive/inputs.db")).unwrap();
         conn.execute_batch(&format!("CREATE TRIGGER reject_pool BEFORE INSERT ON input WHEN NEW.id='{input}' BEGIN SELECT RAISE(ABORT,'synthetic pool first write rejection'); END;")).unwrap();
         let pass = engine.run_pass().unwrap();
         assert!(!pass.errors.is_empty());

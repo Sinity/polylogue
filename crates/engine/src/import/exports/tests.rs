@@ -87,7 +87,7 @@ fn array_order_and_parent_sessions_survive_rebuild() {
         let sources = r
             .query(
                 "SELECT s.id AS session, m.source_start, m.source_start + m.source_length AS source_end \
-                 FROM message_parse m JOIN session_stated x ON x.stated_id=m.session_id JOIN session s ON s.pk=x.session_pk",
+                 FROM message_parse m JOIN session_name x ON x.stated_id=m.session_id JOIN session s ON s.pk=x.session_pk",
                 &[],
             )
             .unwrap();
@@ -177,7 +177,7 @@ fn claude_array_keeps_message_order_separate_from_one_conversation_span() {
         let r = reads.reader().unwrap();
         let locations = r
             .query(
-                "SELECT m.source_start,m.source_end,s.position AS source_order FROM message m JOIN message_parse s ON s.message_id=m.id AND s.input_pk=m.input_pk AND s.chain=m.source_chain ORDER BY s.position",
+                "SELECT m.source_start,m.source_start+m.source_length AS source_end,s.position AS source_order FROM message m JOIN message_parse s ON s.message_id=m.id AND s.input_pk=m.input_pk AND s.chain=m.source_chain ORDER BY s.position",
                 &[],
             )
             .unwrap();
@@ -228,7 +228,7 @@ fn stopped_array_delivery_replays_stored_bytes_when_the_parser_version_changes()
         let report = e.import(std::slice::from_ref(&path)).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
         assert_eq!(report.pass.errors.len(), 1, "{report:?}");
-        assert_eq!(w.count("SELECT parsed_to AS n FROM parse_state"), 0);
+        assert_eq!(w.count("SELECT parsed_length AS n FROM parse_state"), 0);
         assert_eq!(w.count("SELECT COUNT(*) AS n FROM message"), 1);
         assert_eq!(
             w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
@@ -421,7 +421,7 @@ fn pending_live_input_commits_before_bulk_array_delivery() {
     db.execute_batch(
         "CREATE TABLE delivery_order(seq INTEGER PRIMARY KEY,id TEXT);
         CREATE TRIGGER record_delivery AFTER INSERT ON parse_state BEGIN
-          INSERT INTO delivery_order(id) SELECT id FROM input_ref WHERE pk=NEW.input_pk;
+          INSERT INTO delivery_order(id) SELECT id FROM input_key WHERE pk=NEW.input_pk;
         END;",
     )
     .unwrap();

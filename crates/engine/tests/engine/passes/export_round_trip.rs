@@ -180,7 +180,7 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
         }
     }
     let commits: std::collections::BTreeMap<_, _> = reader
-        .query("SELECT id,commit_seq FROM source_client_request", &[])
+        .query("SELECT id,commit_seq FROM authored.request", &[])
         .unwrap()
         .into_iter()
         .map(|row| {

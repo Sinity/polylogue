@@ -32,7 +32,7 @@ fn a_refused_import_commits_no_source_rows_and_keeps_its_put_blob() {
         let hash = hashed_blobs::Hash::of(original.as_bytes());
         {
             let (mut engine, _lock) = engine(&home, 64);
-            let conn = rusqlite::Connection::open(home.root.join("archive.db")).unwrap();
+            let conn = rusqlite::Connection::open(home.root.join("archive/inputs.db")).unwrap();
             conn.execute_batch("CREATE TRIGGER reject_first_import BEFORE INSERT ON input BEGIN SELECT RAISE(ABORT,'synthetic first write refusal'); END;").unwrap();
             let rejected = engine
                 .import_with_options(
@@ -54,7 +54,7 @@ fn a_refused_import_commits_no_source_rows_and_keeps_its_put_blob() {
                 );
             }
         }
-        rusqlite::Connection::open(home.root.join("archive.db"))
+        rusqlite::Connection::open(home.root.join("archive/inputs.db"))
             .unwrap()
             .execute_batch("DROP TRIGGER reject_first_import")
             .unwrap();

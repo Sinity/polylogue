@@ -62,7 +62,7 @@ fn import(engine: &mut Engine, path: &Path) {
 
 fn observed(reader: &polylogue_store::Reader<'_>, member: &str) -> ObservedMember {
     let rows = reader.query(
-        "SELECT id,input,details_json FROM source_observation WHERE json_extract(details_json,'$.import.member')=?1",
+        "SELECT id,input,details_json FROM inputs.observation WHERE json_extract(details_json,'$.import.member')=?1",
         &[polylogue_store::SqlValue::Text(member.into())],
     ).unwrap();
     assert_eq!(rows.len(), 1);

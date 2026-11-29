@@ -226,17 +226,17 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             1
         );
         assert_eq!(home.count("SELECT count(*) AS n FROM message"), 0);
-        assert_eq!(home.count("SELECT parsed_to AS n FROM parse_state"), 0);
+        assert_eq!(home.count("SELECT parsed_length AS n FROM parse_state"), 0);
         assert_eq!(
             home.count("SELECT sum(unreadable) AS n FROM parse_state"),
             1
         );
         assert_eq!(
-            home.count("SELECT count(*) AS n FROM parse_state WHERE resume IS NOT NULL"),
+            home.count("SELECT count(*) AS n FROM parse_state WHERE parser_state IS NOT NULL"),
             0
         );
         assert_eq!(
-            home.count("SELECT count(*) AS n FROM wire_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
+            home.count("SELECT count(*) AS n FROM field_shape_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
             1
         );
         let wire = engine
@@ -302,7 +302,7 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             ],
             archived_counts
         );
-        assert_eq!(home.count("SELECT parsed_to AS n FROM parse_state"), 0);
+        assert_eq!(home.count("SELECT parsed_length AS n FROM parse_state"), 0);
         assert_eq!(
             home.count("SELECT sum(unreadable) AS n FROM parse_state"),
             1
@@ -312,11 +312,11 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             1
         );
         assert_eq!(
-            home.count("SELECT count(*) AS n FROM parse_state WHERE resume IS NOT NULL"),
+            home.count("SELECT count(*) AS n FROM parse_state WHERE parser_state IS NOT NULL"),
             0
         );
         assert_eq!(
-            home.count("SELECT count(*) AS n FROM wire_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
+            home.count("SELECT count(*) AS n FROM field_shape_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
             1
         );
     }
@@ -422,7 +422,7 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
             home.count("SELECT sum(used+skipped+unreadable) AS n FROM parse_state"),
             2
         );
-        assert_eq!(home.count("SELECT parsed_to AS n FROM parse_state"), 0);
+        assert_eq!(home.count("SELECT parsed_length AS n FROM parse_state"), 0);
         engine
             .reads
             .reader()
@@ -453,7 +453,7 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
         4
     );
     assert_eq!(
-        home.count("SELECT parsed_to AS n FROM parse_state"),
+        home.count("SELECT parsed_length AS n FROM parse_state"),
         raw.len() as i64
     );
     assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 1);

@@ -34,13 +34,13 @@ fn bundle_keeps_authorship_apart_from_import_observation() {
     assert!(report.pass.errors.is_empty(), "{report:?}");
     assert_eq!(report.packages[0].sessions, 1);
     assert_eq!(report.user_state.applied, 1);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM a.annotation WHERE id='setting-request' AND kind='setting' AND key='browser.actions' AND json_extract(value,'$.value.value')=1 AND author='operator' AND via='cli' AND machine='exported-machine' AND created_at=1767225600000"),1);
     assert_eq!(import_actors(&engine), ["script:polylogue-import"]);
     let again = engine.import(std::slice::from_ref(&path)).unwrap();
     assert!(again.pass.errors.is_empty(), "{again:?}");
     assert_eq!((again.user_state.applied, again.user_state.present), (0, 1));
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
 }
 
 /// Imports `bytes` as a fresh input and checks that exactly that file is
@@ -54,7 +54,7 @@ fn assert_refused_before_writes(bytes: Vec<u8>) {
     assert_eq!(report.refused.len(), 1, "{report:?}");
     assert_eq!(report.refused[0].path, path);
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 0);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 0);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 0);
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn open_replays_stored_authored_state_after_real_interruption() {
         let (mut engine, _lock) = engine(&w, 64);
         let pass = engine.run_pass().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
-        assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 1);
+        assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
         assert_eq!(
             w.count(
                 "SELECT count(*) AS n FROM a.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"
@@ -183,14 +183,14 @@ fn explicit_receiver_after_interruption_does_not_rewrite_historical_authorship()
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.pass.errors.is_empty(), "{report:?}");
     assert_eq!(report.user_state.present, 1);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM a.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"), 1);
     assert_eq!(
         import_actors(&engine),
         ["script:polylogue-import", "script:receiver-b"]
     );
     assert!(engine.run_pass().unwrap().errors.is_empty());
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
     assert_eq!(
         w.count("SELECT count(*) AS n FROM a.annotation WHERE kind='setting'"),
         1

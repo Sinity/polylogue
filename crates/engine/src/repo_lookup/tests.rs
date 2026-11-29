@@ -587,5 +587,5 @@ fn a_pass_does_not_wait_for_repository_lookups() {
     engine.collectors_at = None;
     let collected = engine.run_pass().unwrap();
     assert!(collected.errors.is_empty(), "{collected:?}");
-    assert_eq!(home.count("SELECT count(*) AS n FROM repo_lookup"), 1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM repository"), 1);
 }

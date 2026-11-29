@@ -21,7 +21,7 @@ fn a_refused_watched_export_commits_no_extent() {
     std::fs::write(&path, &original).unwrap();
     {
         let (mut engine, _lock) = engine(&home, 64);
-        let conn = rusqlite::Connection::open(home.root.join("archive.db")).unwrap();
+        let conn = rusqlite::Connection::open(home.root.join("archive/inputs.db")).unwrap();
         conn.execute_batch("CREATE TRIGGER reject_capture BEFORE INSERT ON input BEGIN SELECT RAISE(ABORT,'synthetic watched capture refusal'); END;").unwrap();
         assert!(!engine.run_pass().unwrap().errors.is_empty());
         assert_catalogued(&engine, &hash, true);

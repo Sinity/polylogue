@@ -440,7 +440,7 @@ fn newer_paid_vectors_win_in_both_orders_and_repeat_changes_nothing() {
         let target = read_only(&engine.archive.paths().vectors_db());
         let before = strings(
             &target,
-            "SELECT id,text_hash,model,chunk,dims,vector,embedded_at FROM embedded ORDER BY id",
+            "SELECT id,text_hash,embedding_key,chunk,dims,vector,embedded_at FROM vector ORDER BY id",
         );
         let revision = strings(
             &target,
@@ -462,7 +462,7 @@ fn newer_paid_vectors_win_in_both_orders_and_repeat_changes_nothing() {
         assert_eq!(
             strings(
                 &target,
-                "SELECT id,text_hash,model,chunk,dims,vector,embedded_at FROM embedded ORDER BY id"
+                "SELECT id,text_hash,embedding_key,chunk,dims,vector,embedded_at FROM vector ORDER BY id"
             ),
             before
         );

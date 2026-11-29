@@ -3,7 +3,7 @@ use polylogue_testkit::{ClaudeHome, claude_user, delete_index};
 
 fn message_parses(w: &ClaudeHome) -> Vec<polylogue_model::Json> {
     let pool = ReadPool::open(&Archive::at(&w.root)).unwrap();
-    pool.reader().unwrap().query("SELECT m.id,r.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_ref r ON r.pk=s.input_pk ORDER BY m.id,r.id,s.chain,s.source_start",&[]).unwrap()
+    pool.reader().unwrap().query("SELECT m.id,r.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_key r ON r.pk=s.input_pk ORDER BY m.id,r.id,s.chain,s.source_start",&[]).unwrap()
 }
 
 #[test]
@@ -357,7 +357,7 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
 
 /// Every revision, extent and observation row, in write order.
 fn register(root: &std::path::Path) -> Vec<String> {
-    let conn = rusqlite::Connection::open(root.join("archive.db")).unwrap();
+    let conn = rusqlite::Connection::open(root.join("archive/inputs.db")).unwrap();
     let mut rows = Vec::new();
     for sql in [
         "SELECT input, number, produced, chain, length FROM revision ORDER BY commit_seq, input, number",

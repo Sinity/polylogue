@@ -35,7 +35,7 @@ fn import(bytes: &[u8], chunk: u64) -> (ClaudeHome, i64) {
     let report = e.import(std::slice::from_ref(&path)).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.pass.errors.is_empty(), "{report:?}");
-    let committed = w.count("SELECT count(DISTINCT changed) AS n FROM session");
+    let committed = w.count("SELECT count(DISTINCT commit_number) AS n FROM session");
     drop(e);
     (w, committed)
 }
@@ -67,7 +67,7 @@ fn an_export_commits_one_transaction_per_chunk_of_items() {
     let records = "SELECT sum(used+skipped+unreadable) AS n FROM parse_state";
     assert_eq!(batched.count(records), whole.count(records));
     assert_eq!(
-        batched.count("SELECT parsed_to AS n FROM parse_state"),
+        batched.count("SELECT parsed_length AS n FROM parse_state"),
         bytes.len() as i64
     );
 }
@@ -111,7 +111,7 @@ fn a_stopped_export_resumes_after_its_last_committed_batch() {
             true, true, true, true, true, true, false, false, false, false
         ]
     );
-    assert_eq!(w.count("SELECT parsed_to AS n FROM parse_state"), 0);
+    assert_eq!(w.count("SELECT parsed_length AS n FROM parse_state"), 0);
     let (mut e, _lock) = engine(&w, chunk);
     polylogue_store::fixture::older_reading(&e.archive, "chatgpt").unwrap();
     let pass = e.run_pass().unwrap();
@@ -120,7 +120,7 @@ fn a_stopped_export_resumes_after_its_last_committed_batch() {
     let records = "SELECT sum(used+skipped+unreadable) AS n FROM parse_state";
     assert_eq!(w.count(records), whole.count(records));
     assert_eq!(
-        w.count("SELECT parsed_to AS n FROM parse_state"),
+        w.count("SELECT parsed_length AS n FROM parse_state"),
         bytes.len() as i64
     );
 }

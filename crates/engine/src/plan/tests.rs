@@ -205,7 +205,7 @@ fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_replayi
         assert_eq!(progress.stored, bytes.len() as u64);
         assert_eq!(progress.state.parsed_to(), 0);
         assert!((progress.state == polylogue_model::chain::ChainState::Unparsed));
-        let rows = reader.query("SELECT count(*) AS n FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk WHERE i.id=?1", &[polylogue_store::read::SqlValue::Text(input)]).unwrap();
+        let rows = reader.query("SELECT count(*) AS n FROM parse_state p JOIN input_key i ON i.pk=p.input_pk WHERE i.id=?1", &[polylogue_store::read::SqlValue::Text(input)]).unwrap();
         assert_eq!(rows[0]["n"], 0);
         let contracts = crate::reading_contracts();
         let missing = reader.missing(&contracts).unwrap();

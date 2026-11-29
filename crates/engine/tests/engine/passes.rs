@@ -628,7 +628,7 @@ fn a_rollout_with_an_unread_record_and_an_unknown_item_is_read_to_its_end() {
     let state = reads
         .reader()
         .unwrap()
-        .query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status, parsed_to AS parsed_upto FROM parse_state", &[])
+        .query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status, parsed_length AS parsed_upto FROM parse_state", &[])
         .unwrap();
     assert_eq!(
         state,
@@ -782,7 +782,7 @@ fn equal_timestamps_order_by_input_and_position_through_a_rebuild() {
         let rows = r
             .query(
                 &format!(
-                    "SELECT i.id FROM message m JOIN input_ref i ON i.pk = m.input_pk
+                    "SELECT i.id FROM message m JOIN input_key i ON i.pk = m.input_pk
                      WHERE m.id LIKE '%:{native}'"
                 ),
                 &[],
@@ -942,7 +942,7 @@ fn copied_tool_history_keeps_items_after_restart() {
     let reader = reads.reader().unwrap();
     let states = reader
         .query(
-            "SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,parsed_to AS parsed_upto FROM parse_state ORDER BY parsed_to",
+            "SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,parsed_length AS parsed_upto FROM parse_state ORDER BY parsed_length",
             &[],
         )
         .unwrap();

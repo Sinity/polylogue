@@ -29,7 +29,7 @@ fn tar(path: &Path, members: &[(String, Vec<u8>)]) {
 }
 
 fn membership(home: &polylogue_testkit::ClaudeHome) -> Vec<(String, i64, Vec<u8>, String)> {
-    let db = rusqlite::Connection::open(home.root.join("archive.db")).unwrap();
+    let db = rusqlite::Connection::open(home.root.join("archive/inputs.db")).unwrap();
     db.prepare("SELECT c.container_input,c.member_position,c.path_bytes,o.input FROM observation_container c JOIN observation o ON o.id=c.observation_id ORDER BY c.member_position,o.input")
         .unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))
         .unwrap().collect::<rusqlite::Result<_>>().unwrap()
