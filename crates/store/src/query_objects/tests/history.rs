@@ -18,16 +18,19 @@ fn completed_history_acknowledges_one_committed_record() {
         crate::writer::DispatchPhase::BeforeParentCheck,
     );
     let slot = sender.archive().reserve_history().unwrap();
+    let limit = crate::read::limit::ReadLimit::without_deadline(Default::default());
     let recorded = std::thread::scope(|scope| {
         let (reply, result) = std::sync::mpsc::channel();
         let (write_object, write_run, write_outcome) =
             (object.clone(), expected.clone(), completed.clone());
+        let writer_limit = limit.clone();
         scope.spawn(move || {
             reply
-                .send(slot.record(write_object, write_run, write_outcome))
+                .send(writer_limit.scope(|| slot.record(write_object, write_run, write_outcome)))
                 .unwrap();
         });
         pause.wait().unwrap();
+        let phase_while_blocked = limit.stage();
         assert!(matches!(
             result.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
@@ -43,6 +46,7 @@ fn completed_history_acknowledges_one_committed_record() {
         assert!(reader.query_run_outcome(&expected.id).unwrap().is_none());
         drop(reader);
         pause.release();
+        assert_eq!(phase_while_blocked, Some("query history acknowledgement"));
         result.recv().unwrap()
     });
     recorded.unwrap();

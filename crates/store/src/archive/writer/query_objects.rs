@@ -51,18 +51,19 @@ impl HistorySlot {
         run: QueryRun,
         outcome: QueryRunOutcome,
     ) -> Result<()> {
-        crate::read::limit::ReadLimit::set_stage("query history commit");
-        let (reply, wait) = sync_channel(1);
-        self.slot.push(UserMsg::History(
-            Box::new(History {
-                object,
-                run,
-                outcome,
-            }),
-            reply,
-        ))?;
-        self.writer.wake();
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+        crate::read::limit::ReadLimit::during_stage("query history acknowledgement", || {
+            let (reply, wait) = sync_channel(1);
+            self.slot.push(UserMsg::History(
+                Box::new(History {
+                    object,
+                    run,
+                    outcome,
+                }),
+                reply,
+            ))?;
+            self.writer.wake();
+            wait.recv().map_err(|_| StoreError::WriterGone)?
+        })
     }
 }
 
@@ -70,12 +71,13 @@ impl ArchiveSender {
     /// Reserve bounded writer capacity before preparing a read. The request's
     /// existing deadline and cancellation cover this reservation.
     pub fn reserve_history(&self) -> Result<HistorySlot> {
-        crate::read::limit::ReadLimit::set_stage("query history reservation");
-        let limit = crate::read::limit::ReadLimit::current();
-        let slot = self.0.users.reserve(limit.as_ref())?;
-        Ok(HistorySlot {
-            slot,
-            writer: self.clone(),
+        crate::read::limit::ReadLimit::during_stage("query history reservation", || {
+            let limit = crate::read::limit::ReadLimit::current();
+            let slot = self.0.users.reserve(limit.as_ref())?;
+            Ok(HistorySlot {
+                slot,
+                writer: self.clone(),
+            })
         })
     }
 
@@ -85,9 +87,11 @@ impl ArchiveSender {
         object: QueryObject,
         parent: Option<Arc<ParentLifetime>>,
     ) -> Result<()> {
-        let (reply, wait) = sync_channel(1);
-        self.send_user(UserMsg::QueryObject(Box::new(object), parent, reply))?;
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+        crate::read::limit::ReadLimit::during_stage("query question acknowledgement", || {
+            let (reply, wait) = sync_channel(1);
+            self.send_user(UserMsg::QueryObject(Box::new(object), parent, reply))?;
+            wait.recv().map_err(|_| StoreError::WriterGone)?
+        })
     }
 
     /// Acknowledges immutable inputs before a continuation exposes its run reference.
@@ -96,9 +100,11 @@ impl ArchiveSender {
         run: QueryRun,
         parent: Option<Arc<ParentLifetime>>,
     ) -> Result<()> {
-        let (reply, wait) = sync_channel(1);
-        self.send_user(UserMsg::QueryRun(Box::new(run), parent, reply))?;
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+        crate::read::limit::ReadLimit::during_stage("query start acknowledgement", || {
+            let (reply, wait) = sync_channel(1);
+            self.send_user(UserMsg::QueryRun(Box::new(run), parent, reply))?;
+            wait.recv().map_err(|_| StoreError::WriterGone)?
+        })
     }
 
     /// Dropping the completion answer never cancels accepted history work.

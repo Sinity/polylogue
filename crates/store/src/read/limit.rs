@@ -91,14 +91,40 @@ impl ReadLimit {
     /// to that stage's total. Re-entering the current stage changes nothing.
     pub fn set_stage(stage: &'static str) {
         if let Some(limit) = Self::current() {
-            let mut stages = limit.stages.locked();
-            if stages.current.is_some_and(|(name, _)| name == stage) {
-                return;
-            }
+            limit.change_stage(Some(stage));
+        }
+    }
+
+    /// Measure a phase and resume its enclosing phase after success. On a
+    /// stopped read, keep the active phase available to the refusal.
+    pub fn during_stage<T, E>(
+        stage: &'static str,
+        work: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let Some(limit) = Self::current().filter(Self::still_reading) else {
+            return work();
+        };
+        let previous = limit.change_stage(Some(stage));
+        let result = work();
+        if result.is_ok() && limit.still_reading() {
+            limit.change_stage(previous);
+        }
+        result
+    }
+
+    fn still_reading(&self) -> bool {
+        !self.cancellation.is_cancelled() && self.remaining() != Some(Duration::ZERO)
+    }
+
+    fn change_stage(&self, stage: Option<&'static str>) -> Option<&'static str> {
+        let mut stages = self.stages.locked();
+        let previous = stages.current.map(|(name, _)| name);
+        if previous != stage {
             let now = Instant::now();
             stages.close(now);
-            stages.current = Some((stage, now));
+            stages.current = stage.map(|name| (name, now));
         }
+        previous
     }
 
     /// Elapsed time per stage in first-entered order, the current stage

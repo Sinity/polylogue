@@ -5,6 +5,7 @@ use polylogue_store::read::limit::ReadLimit;
 use std::time::Duration;
 
 pub const DEFAULT_READ_DEADLINE_MS: u64 = 30_000;
+const SLOW_READ: Duration = Duration::from_secs(1);
 
 pub fn default_read_deadline() -> Duration {
     Duration::from_millis(DEFAULT_READ_DEADLINE_MS)
@@ -67,6 +68,43 @@ pub fn stopped_read<T>(
             ..Default::default()
         },
     }
+}
+
+/// One record for a slow completed finite read, using only daemon labels,
+/// clock measurements and a safe correlation key.
+pub(crate) fn slow_read(
+    elapsed: Duration,
+    operation: &str,
+    request_id: &str,
+    degraded: bool,
+    limit: &ReadLimit,
+) -> Option<String> {
+    if elapsed < SLOW_READ {
+        return None;
+    }
+    let request = uuid::Uuid::parse_str(request_id).map_or_else(
+        |_| blake3::hash(request_id.as_bytes()).to_hex()[..16].to_owned(),
+        |uuid| uuid.to_string(),
+    );
+    let mut stages = limit.stage_timings();
+    stages.sort_by_key(|(_, elapsed)| std::cmp::Reverse(*elapsed));
+    let stages = stages
+        .into_iter()
+        .take(8)
+        .map(|(name, elapsed)| format!("{name} {:.1} ms", elapsed.as_secs_f64() * 1000.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let outcome = if degraded { "degraded" } else { "answered" };
+    let milliseconds = elapsed.as_secs_f64() * 1000.0;
+    let steps = limit.sqlite_steps();
+    let mut message = format!(
+        "slow read {operation} ({request}) {outcome} in {milliseconds:.1} ms, {steps} SQLite steps"
+    );
+    if !stages.is_empty() {
+        message.push_str(" | ");
+        message.push_str(&stages);
+    }
+    Some(message)
 }
 
 pub(crate) fn narrower(query: &str) -> Option<String> {

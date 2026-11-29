@@ -741,7 +741,9 @@ impl ReadPool {
     /// capacity remains; waiting while this thread already holds a slot
     /// refuses to avoid deadlock.
     pub fn checkout(&self, lane: Lane, limit: &limit::ReadLimit) -> Result<Reader<'_>> {
-        self.acquire(lane, Some(limit.clone()))
+        limit::ReadLimit::during_stage("read connection checkout", || {
+            self.acquire(lane, Some(limit.clone()))
+        })
     }
 
     /// Waits before taking a connection, then checks that the snapshot
@@ -1190,6 +1192,12 @@ impl Reader<'_> {
     /// Starts the read on `conn`; with `identity`, false when the pool's
     /// index is no longer that file.
     fn start_on(&self, conn: &Connection, identity: Option<&IndexIdentity>) -> Result<bool> {
+        limit::ReadLimit::during_stage("opening read snapshot", || {
+            self.open_snapshot(conn, identity)
+        })
+    }
+
+    fn open_snapshot(&self, conn: &Connection, identity: Option<&IndexIdentity>) -> Result<bool> {
         // An unused slot holds no read and no lock. Start the read on
         // both databases and check them at the first database access.
         if self.pool.state.lock().map_err(|_| pool_poisoned())?.closed {

@@ -216,7 +216,6 @@ pub(crate) fn page(
     } else {
         None
     };
-    polylogue_store::read::limit::ReadLimit::set_stage("read connection checkout");
     let reader = call.reader()?;
     polylogue_store::read::limit::ReadLimit::set_stage("read context");
     let context = call.context()?;
@@ -276,7 +275,6 @@ pub(crate) fn stream(
     services: &impl ReadServices,
 ) -> Result<Answer<ReadFooter>, Failure> {
     crate::daemon::service::accepting(call.daemon)?;
-    polylogue_store::read::limit::ReadLimit::set_stage("read connection checkout");
     let reader = call.reader()?;
     polylogue_store::read::limit::ReadLimit::set_stage("read selection");
     polylogue_reading::resolve_start(&reader, context, &mut request)

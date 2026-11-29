@@ -3,6 +3,48 @@ use crate::daemon::handler::{Bound, Policy, within_limit};
 use crate::test_daemon;
 use std::time::{Duration, Instant};
 
+#[test]
+fn completed_read_diagnostics_keep_stages_and_hide_caller_text() {
+    let limit = ReadLimit::without_deadline(Default::default());
+    limit.scope(|| {
+        ReadLimit::set_stage("query preparation");
+        ReadLimit::during_stage("query start acknowledgement", || Ok::<_, ()>(())).unwrap();
+        assert_eq!(limit.stage(), Some("query preparation"));
+        ReadLimit::set_stage("page");
+    });
+    let identifier = "caller text that must stay private";
+    assert!(
+        slow_read(
+            Duration::from_millis(999),
+            "rows",
+            identifier,
+            false,
+            &limit
+        )
+        .is_none()
+    );
+    let line = slow_read(Duration::from_secs(2), "rows", identifier, true, &limit).unwrap();
+    assert!(line.starts_with("slow read rows ("));
+    assert!(line.contains("degraded in 2000.0 ms, 0 SQLite steps"));
+    assert!(line.contains("query preparation"));
+    assert!(line.contains("query start acknowledgement"));
+    assert!(line.contains("page"));
+    assert!(!line.contains(identifier));
+}
+
+#[test]
+fn history_acknowledgement_after_a_deadline_keeps_the_phase_that_stopped() {
+    let limit = ReadLimit::new(Duration::ZERO, Default::default());
+    limit.scope(|| {
+        ReadLimit::set_stage("vector wait");
+        assert_eq!(
+            ReadLimit::during_stage("query outcome acknowledgement", || Ok::<_, ()>("committed")),
+            Ok("committed")
+        );
+        assert_eq!(limit.stage(), Some("vector wait"));
+    });
+}
+
 /// How the daemon treats this call before it runs.
 fn policy(call: &test_daemon::Call) -> Policy {
     crate::daemon::handler::policy(
@@ -43,9 +85,11 @@ fn slow_read_returns_a_typed_deadline_with_unknown_count() {
     };
     assert_eq!(error.code.as_deref(), Some("deadline_exceeded"));
     assert!(error.retryable);
-    let [note] = notes.as_slice() else {
-        panic!("one note names the stage: {notes:?}")
+    let [note, checkout, snapshot] = notes.as_slice() else {
+        panic!("the refusal and two reader timings are expected: {notes:?}")
     };
+    assert!(checkout.starts_with("read connection checkout took ") && checkout.ends_with(" ms"));
+    assert!(snapshot.starts_with("opening read snapshot took ") && snapshot.ends_with(" ms"));
     let steps: u64 = note
         .strip_prefix("stopped during dev sql after ")
         .and_then(|rest| rest.split_once(' '))
