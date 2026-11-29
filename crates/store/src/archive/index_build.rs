@@ -646,12 +646,15 @@ pub(crate) fn prepare(
         if !resume && !matches!(files.rebuilding, Rebuilding::Ready) {
             files.step(root, Transition::Discard)?;
         }
+        step("creating the initial index schema");
         {
             let index = open_setup(&paths.catch_up)?;
             archive.ensure_index(&index, false)?;
             file::record_start(&index, &record, &id)?;
         }
+        step("enabling the initial index write-ahead log");
         to_wal(&paths.catch_up)?;
+        step("installing the initial index");
         let _publication = crate::write_lock::hold(&register)?;
         let ready = ReadyIndex::read(&paths.catch_up, &id, position)?;
         files.publish(&paths, &paths.catch_up, &ready)?;
