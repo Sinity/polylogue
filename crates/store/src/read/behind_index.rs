@@ -68,6 +68,53 @@ impl ChainCensus {
     }
 }
 
+/// A chain's contribution to the archive's parsed and pending counts.
+#[derive(Clone, Copy)]
+pub(super) struct ChainCount {
+    name: ChainStatusName,
+    behind: Option<CompletenessReason>,
+}
+
+impl ChainCount {
+    pub(super) fn add(self, census: &mut ChainCensus, origin: &str) {
+        *census
+            .chains
+            .entry((origin.to_owned(), self.name))
+            .or_default() += 1;
+        if let Some(why) = self.behind {
+            *census
+                .behind
+                .entry(origin.to_owned())
+                .or_default()
+                .entry(why)
+                .or_default() += 1;
+        }
+    }
+
+    pub(super) fn remove(self, census: &mut ChainCensus, origin: &str) {
+        fn remove<K: Ord>(counts: &mut BTreeMap<K, u64>, key: &K) {
+            let count = counts
+                .get_mut(key)
+                .expect("each input contributed to the census");
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(key);
+            }
+        }
+        remove(&mut census.chains, &(origin.to_owned(), self.name));
+        if let Some(why) = self.behind {
+            let reasons = census
+                .behind
+                .get_mut(origin)
+                .expect("pending chains have a reason");
+            remove(reasons, &why);
+            if reasons.is_empty() {
+                census.behind.remove(origin);
+            }
+        }
+    }
+}
+
 /// The facts of a chain of `stored` bytes whose origin's parser version is
 /// `parser` (`None`: it has no parser).
 fn facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts {
@@ -472,37 +519,97 @@ impl Reader<'_> {
     /// Every chain of the archive counted by origin and status, judged
     /// against the origins' parser versions in `contracts`.
     pub fn chain_census(&self, contracts: &[ReadingContract]) -> Result<ChainCensus> {
+        let mut census = ChainCensus::default();
+        self.visit_census(contracts, None, |_, origin, count| {
+            count.add(&mut census, &origin)
+        })?;
+        Ok(census)
+    }
+
+    /// Captures change chain lengths and can replace the parser declaration
+    /// chosen for an input. A SQLite export's row stream changes the original
+    /// container's declaration as well as its own. Both links and observations
+    /// are committed together with the child's newly assigned observation ID.
+    pub(super) fn captured_inputs(&self, after: i64, through: i64) -> Result<Vec<String>> {
+        if after == through {
+            return Ok(Vec::new());
+        }
+        self.conn()?.values(
+            "SELECT r.input FROM source_revision r WHERE r.commit_seq > ?1 AND r.commit_seq <= ?2
+             UNION SELECT o.input FROM source_observation o WHERE o.commit_seq > ?1 AND o.commit_seq <= ?2
+             UNION SELECT member.container_input FROM source_observation o
+                 CROSS JOIN source_observation_container member ON member.observation_id=o.id
+                 WHERE o.commit_seq > ?1 AND o.commit_seq <= ?2
+                   AND member.kind='sqlite' AND member.member_position=0
+                   AND member.path_bytes=CAST('rows.jsonl' AS BLOB)",
+            params![after, through],
+        )
+    }
+
+    pub(super) fn visit_census(
+        &self,
+        contracts: &[ReadingContract],
+        inputs: Option<&[String]>,
+        mut found: impl FnMut(String, String, ChainCount),
+    ) -> Result<()> {
         let token = self.scope_token();
-        // Census visits the entire archive. Resolve formats and SQLite member
-        // links once rather than reopening each input's observation history
-        // for every chain.
-        let formats = import_formats("source_observation");
-        let database_inputs = crate::source::database_links_from("source_observation");
         let state = crate::parse_state::PLANNED_COLUMNS;
+        let (sources, lengths) = if inputs.is_some() {
+            // Use point lookups before aggregation. A one-input change does
+            // not materialize the archive's other revisions or observations.
+            let database = crate::source::database_original("i.id");
+            let format = crate::source::parse_format("i.id", "i.origin");
+            (
+                format!(
+                    "chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
+                         formats AS MATERIALIZED (
+                             SELECT i.id AS input, CASE WHEN {database} THEN 'export-file'
+                                                      ELSE {format} END AS format
+                             FROM chosen CROSS JOIN source_input i ON i.id=chosen.input
+                         )"
+                ),
+                "SELECT r.input, r.chain, max(r.length) AS length
+                 FROM chosen CROSS JOIN source_revision r ON r.input=chosen.input
+                 GROUP BY r.input,r.chain",
+            )
+        } else {
+            // A cold read resolves format precedence once for the whole
+            // archive, avoiding repeated searches of each observation history.
+            let formats = import_formats("source_observation");
+            let database = crate::source::database_links_from("source_observation");
+            (
+                format!("database_inputs(input) AS MATERIALIZED (SELECT DISTINCT container_input FROM ({database})),
+                         imported AS MATERIALIZED ({formats}),
+                         formats AS (
+                             SELECT i.id AS input, CASE WHEN db.input IS NOT NULL THEN 'export-file'
+                                                       ELSE coalesce(f.format,i.origin) END AS format
+                             FROM source_input i
+                             LEFT JOIN database_inputs db ON db.input=i.id
+                             LEFT JOIN imported f ON f.input=i.id AND f.choice=1
+                         )"),
+                "SELECT input,chain,max(length) AS length FROM source_revision GROUP BY input,chain",
+            )
+        };
         let sql = format!(
-            "WITH database_inputs(input) AS MATERIALIZED (
-                SELECT DISTINCT container_input FROM ({database_inputs})
-             ), formats AS MATERIALIZED ({formats})
-             SELECT c.length,
-                CASE WHEN db.input IS NOT NULL THEN 'export-file'
-                     ELSE coalesce(f.format, i.origin) END, {state}
-             FROM (SELECT input, chain, max(length) AS length FROM source_revision
-                   GROUP BY input, chain) c
-             JOIN source_input i ON i.id = c.input
-             LEFT JOIN database_inputs db ON db.input = c.input
-             LEFT JOIN formats f ON f.input = c.input AND f.choice = 1
-             LEFT JOIN input_ref ir ON ir.id = c.input
-             LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain"
+            "WITH {sources}
+             SELECT c.input, c.length, f.format, {state}
+             FROM ({lengths}) c JOIN formats f ON f.input=c.input
+             LEFT JOIN input_ref ir ON ir.id=c.input
+             LEFT JOIN parse_state p ON p.input_pk=ir.pk AND p.chain=c.chain"
         );
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(&sql)?;
-        let mut rows = statement.query([])?;
-        let mut census = ChainCensus::default();
+        let selected = inputs.map(serde_json::to_string).transpose()?;
+        let mut rows = match &selected {
+            Some(ids) => statement.query([ids])?,
+            None => statement.query([])?,
+        };
         while let Some(row) = rows.next()? {
             token.check()?;
-            let stored: u64 = row.get(0)?;
-            let origin: String = row.get(1)?;
-            let state = crate::parse_state::ParseStateRow::planned(row, 2)?;
+            let input = row.get(0)?;
+            let stored: u64 = row.get(1)?;
+            let origin: String = row.get(2)?;
+            let state = crate::parse_state::ParseStateRow::planned(row, 3)?;
             let parser = contracts
                 .iter()
                 .find(|c| c.origin() == origin)
@@ -510,27 +617,15 @@ impl Reader<'_> {
                     ReadingContract::Expected { version, .. } => Some(version.as_str()),
                     _ => None,
                 });
-            let facts = facts(stored, parser, false);
-            let shown = status(&state, &facts);
-            if shown.name() == ChainStatusName::Parsing {
-                let why = match state.version() {
-                    None => CompletenessReason::MissingCheckpoint,
-                    Some(version) if parser != Some(version) => {
-                        CompletenessReason::ParseVersionChanged
-                    }
-                    Some(_) => CompletenessReason::ParserBehind,
-                };
-                *census
-                    .behind
-                    .entry(origin.clone())
-                    .or_default()
-                    .entry(why)
-                    .or_default() += 1;
-            }
-            *census.chains.entry((origin, shown.name())).or_default() += 1;
+            let name = status(&state, &facts(stored, parser, false)).name();
+            let behind = (name == ChainStatusName::Parsing).then(|| match state.version() {
+                None => CompletenessReason::MissingCheckpoint,
+                Some(version) if parser != Some(version) => CompletenessReason::ParseVersionChanged,
+                Some(_) => CompletenessReason::ParserBehind,
+            });
+            found(input, origin, ChainCount { name, behind });
         }
-        token.check()?;
-        Ok(census)
+        token.check()
     }
 
     /// Hands each chain of the selected inputs, with its parse state, to

@@ -4,7 +4,17 @@
 //! here).
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::{OnceLock, RwLock, TryLockError, Weak};
+
+use super::behind_index::ChainCount;
+
+pub(crate) fn parsing_commit(conn: &Connection) -> Result<i64> {
+    conn.scalar(
+        "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key='parsing_position'), 0)",
+        [],
+    )
+}
 
 #[derive(PartialEq, Eq)]
 pub(super) struct ParsingPosition {
@@ -42,21 +52,133 @@ impl CensusKey {
             && (self.position.capture > other.position.capture
                 || self.position.parsing.commit > other.position.parsing.commit)
     }
+
+    fn can_advance_to(&self, next: &Self) -> bool {
+        self.scope.same(&next.scope)
+            && self.position.parsing.index_instance == next.position.parsing.index_instance
+            && self.position.capture <= next.position.capture
+            && self.position.parsing.commit <= next.position.parsing.commit
+            && self.contracts == next.contracts
+    }
 }
 
 #[derive(Default)]
-pub(super) struct CensusCache {
+pub(crate) struct CensusCache {
     state: RwLock<CensusCacheState>,
+    parse_changes: Mutex<ParseChanges>,
 }
 
 #[derive(Default)]
 struct CensusCacheState {
-    latest: Option<(Arc<CensusKey>, Arc<ChainCensus>)>,
+    latest: Option<MeasuredCoverage>,
     measuring: Vec<Arc<CensusMeasurement>>,
 }
 
+#[derive(Default)]
+struct ParseChanges {
+    scope: Option<scope::ReadScopeToken>,
+    from: i64,
+    through: i64,
+    /// Each affected input's most recent parse commit since `from`.
+    inputs: HashMap<String, i64>,
+}
+
+impl ParseChanges {
+    fn append<'a>(
+        &mut self,
+        scope: scope::ReadScopeToken,
+        measured: i64,
+        measured_inputs: usize,
+        before: i64,
+        through: i64,
+        inputs: impl IntoIterator<Item = &'a str>,
+    ) {
+        if self.through != before || !self.in_scope(&scope) {
+            self.from = before;
+            self.inputs.clear();
+            self.scope = Some(scope);
+        }
+        self.through = through;
+        if through > measured {
+            for input in inputs {
+                self.inputs.insert(input.to_owned(), through);
+                if self.inputs.len() >= measured_inputs {
+                    // Once as many inputs are affected as in the measured
+                    // archive, one full walk costs no more than the delta.
+                    self.inputs.clear();
+                    self.from = through;
+                    break;
+                }
+            }
+        }
+        self.discard_measured(measured);
+    }
+
+    fn in_scope(&self, scope: &scope::ReadScopeToken) -> bool {
+        self.scope.as_ref().is_some_and(|held| held.same(scope))
+    }
+
+    fn discard_measured(&mut self, measured: i64) {
+        if measured > self.from {
+            self.inputs.retain(|_, changed| *changed > measured);
+            self.from = measured.min(self.through);
+        }
+    }
+
+    fn affected(
+        &self,
+        scope: &scope::ReadScopeToken,
+        from: i64,
+        through: i64,
+    ) -> Option<Vec<String>> {
+        if from == through {
+            return Some(Vec::new());
+        }
+        if !self.in_scope(scope) || from < self.from || through > self.through {
+            return None;
+        }
+        // A writer can already be ahead of the reader. Including later
+        // changes is safe because the reader rechecks its own pinned rows.
+        Some(
+            self.inputs
+                .iter()
+                .filter(|(_, changed)| **changed > from)
+                .map(|(input, _)| input.clone())
+                .collect(),
+        )
+    }
+}
+
+struct MeasuredCoverage {
+    key: Arc<CensusKey>,
+    counts: Arc<ChainCensus>,
+    inputs: HashMap<String, InputCoverage>,
+}
+
+#[derive(Clone)]
+struct InputCoverage {
+    origin: Arc<str>,
+    first: ChainCount,
+    rest: Vec<ChainCount>,
+}
+
+impl InputCoverage {
+    fn for_each(&self, mut visit: impl FnMut(ChainCount, &str)) {
+        for count in std::iter::once(self.first).chain(self.rest.iter().copied()) {
+            visit(count, &self.origin);
+        }
+    }
+}
+
+struct Measured {
+    counts: Arc<ChainCensus>,
+    inputs: HashMap<String, InputCoverage>,
+    /// A scoped update replaces only the named inputs of this exact cache entry.
+    base: Option<(Arc<CensusKey>, Vec<String>)>,
+}
+
 impl CensusCache {
-    pub(super) fn for_archive(root: &Path) -> Arc<Self> {
+    pub(crate) fn for_archive(root: &Path) -> Arc<Self> {
         static ARCHIVES: OnceLock<Mutex<HashMap<PathBuf, Weak<CensusCache>>>> = OnceLock::new();
         let root = scope::root_key(root);
         let mut archives = ARCHIVES.get_or_init(Default::default).locked();
@@ -67,6 +189,101 @@ impl CensusCache {
         let cache = Arc::new(Self::default());
         archives.insert(root, Arc::downgrade(&cache));
         cache
+    }
+
+    /// The writer publishes this only after the named parse transaction commits.
+    /// Readers measure cold if the commit is visible before this notification.
+    pub(crate) fn parsing_committed<'a>(
+        &self,
+        scope: scope::ReadScopeToken,
+        before: i64,
+        through: i64,
+        inputs: impl IntoIterator<Item = &'a str>,
+    ) {
+        let state = self.state.locked();
+        let Some(latest) = state
+            .latest
+            .as_ref()
+            .filter(|latest| latest.key.scope.same(&scope))
+        else {
+            return;
+        };
+        self.parse_changes.locked().append(
+            scope,
+            latest.key.position.parsing.commit,
+            latest.inputs.len(),
+            before,
+            through,
+            inputs,
+        );
+    }
+
+    fn measure(&self, reader: &Reader<'_>, next: &CensusKey) -> Result<Measured> {
+        let base = self
+            .state
+            .locked()
+            .latest
+            .as_ref()
+            .filter(|latest| latest.key.can_advance_to(next))
+            .map(|latest| Arc::clone(&latest.key));
+        if let Some(base) = base
+            && let Some(measured) = self.advance(reader, base, next)?
+        {
+            return Ok(measured);
+        }
+        let mut counts = ChainCensus::default();
+        let inputs = reader.input_coverage(&next.contracts, None, |chain, origin| {
+            chain.add(&mut counts, origin);
+        })?;
+        Ok(Measured {
+            counts: Arc::new(counts),
+            inputs,
+            base: None,
+        })
+    }
+
+    fn advance(
+        &self,
+        reader: &Reader<'_>,
+        base: Arc<CensusKey>,
+        next: &CensusKey,
+    ) -> Result<Option<Measured>> {
+        let affected = self.parse_changes.locked().affected(
+            &next.scope,
+            base.position.parsing.commit,
+            next.position.parsing.commit,
+        );
+        let Some(affected) = affected else {
+            return Ok(None);
+        };
+        let mut affected = affected.into_iter().collect::<BTreeSet<_>>();
+        affected.extend(reader.captured_inputs(base.position.capture, next.position.capture)?);
+        let mut counts = {
+            let state = self.state.locked();
+            let Some(latest) = state
+                .latest
+                .as_ref()
+                .filter(|latest| Arc::ptr_eq(&latest.key, &base))
+            else {
+                return Ok(None);
+            };
+            let mut counts = (*latest.counts).clone();
+            for input in &affected {
+                if let Some(old) = latest.inputs.get(input) {
+                    old.for_each(|chain, origin| chain.remove(&mut counts, origin));
+                }
+            }
+            counts
+        };
+        let affected = affected.into_iter().collect::<Vec<_>>();
+        let inputs = reader.input_coverage(&next.contracts, Some(&affected), |chain, origin| {
+            chain.add(&mut counts, origin);
+        })?;
+        Ok(Some(Measured {
+            counts: Arc::new(counts),
+            inputs,
+            base: Some((base, affected)),
+        }))
     }
 
     fn cached(
@@ -91,9 +308,11 @@ impl CensusCacheState {
         position: &CensusPosition,
         contracts: &[ReadingContract],
     ) -> Option<Arc<ChainCensus>> {
-        self.latest.as_ref().and_then(|(key, census)| {
-            key.matches(scope, position, contracts)
-                .then(|| Arc::clone(census))
+        self.latest.as_ref().and_then(|latest| {
+            latest
+                .key
+                .matches(scope, position, contracts)
+                .then(|| Arc::clone(&latest.counts))
         })
     }
 }
@@ -154,7 +373,7 @@ impl CensusMeasurement {
 struct MeasuringCensus<'a> {
     cache: &'a CensusCache,
     measurement: Arc<CensusMeasurement>,
-    census: Option<Arc<ChainCensus>>,
+    result: Option<Measured>,
 }
 
 impl Drop for MeasuringCensus<'_> {
@@ -164,21 +383,54 @@ impl Drop for MeasuringCensus<'_> {
         state
             .measuring
             .retain(|active| !Arc::ptr_eq(active, measurement));
-        let result = if let Some(census) = self.census.take() {
-            if measurement.key.scope.check().is_ok()
-                && !state
-                    .latest
-                    .as_ref()
-                    .is_some_and(|(at, _)| at.supersedes(&measurement.key))
-            {
-                state.latest = Some((Arc::clone(&measurement.key), Arc::clone(&census)));
+        let result = if let Some(measured) = self.result.take() {
+            let counts = Arc::clone(&measured.counts);
+            if measurement.key.scope.check().is_ok() {
+                self.publish(&mut state, measured);
             }
-            MeasurementResult::Measured(census)
+            MeasurementResult::Measured(counts)
         } else {
             MeasurementResult::Abandoned
         };
         *measurement.result.locked() = result;
         measurement.ready.notify_all();
+    }
+}
+
+impl MeasuringCensus<'_> {
+    fn publish(&self, state: &mut CensusCacheState, measured: Measured) {
+        let key = &self.measurement.key;
+        if let Some((base, affected)) = measured.base {
+            let Some(latest) = state
+                .latest
+                .as_mut()
+                .filter(|latest| Arc::ptr_eq(&latest.key, &base))
+            else {
+                return;
+            };
+            for input in affected {
+                latest.inputs.remove(&input);
+            }
+            latest.inputs.extend(measured.inputs);
+            latest.key = Arc::clone(key);
+            latest.counts = measured.counts;
+        } else if state
+            .latest
+            .as_ref()
+            .is_none_or(|latest| !latest.key.supersedes(key))
+        {
+            state.latest = Some(MeasuredCoverage {
+                key: Arc::clone(key),
+                counts: measured.counts,
+                inputs: measured.inputs,
+            });
+        } else {
+            return;
+        }
+        let mut changes = self.cache.parse_changes.locked();
+        if changes.in_scope(&key.scope) {
+            changes.discard_measured(key.position.parsing.commit);
+        }
     }
 }
 
@@ -213,6 +465,37 @@ use polylogue_model::freshness::{
 };
 
 impl Reader<'_> {
+    fn input_coverage(
+        &self,
+        contracts: &[ReadingContract],
+        selected: Option<&[String]>,
+        mut count: impl FnMut(ChainCount, &str),
+    ) -> Result<HashMap<String, InputCoverage>> {
+        let mut inputs = HashMap::<String, InputCoverage>::new();
+        let mut origins = HashMap::<String, Arc<str>>::new();
+        if selected.is_none_or(|inputs| !inputs.is_empty()) {
+            self.visit_census(contracts, selected, |input, origin, chain| {
+                count(chain, &origin);
+                match inputs.entry(input) {
+                    std::collections::hash_map::Entry::Occupied(mut input) => {
+                        input.get_mut().rest.push(chain);
+                    }
+                    std::collections::hash_map::Entry::Vacant(input) => {
+                        let origin = origins
+                            .entry(origin)
+                            .or_insert_with_key(|origin| Arc::from(origin.as_str()));
+                        input.insert(InputCoverage {
+                            origin: Arc::clone(origin),
+                            first: chain,
+                            rest: Vec::new(),
+                        });
+                    }
+                }
+            })?;
+        }
+        Ok(inputs)
+    }
+
     pub(super) fn parsing_position(&self) -> Result<ParsingPosition> {
         let conn = self.conn()?;
         let position = conn.query_row(
@@ -295,10 +578,11 @@ impl Reader<'_> {
             let mut measuring = MeasuringCensus {
                 cache,
                 measurement,
-                census: None,
+                result: None,
             };
-            let census = Arc::new(self.chain_census(contracts)?);
-            measuring.census = Some(Arc::clone(&census));
+            let measured = cache.measure(self, &measuring.measurement.key)?;
+            let census = Arc::clone(&measured.counts);
+            measuring.result = Some(measured);
             self.check()?;
             return Ok(census);
         }
