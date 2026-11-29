@@ -1210,7 +1210,7 @@ fn session_start(
         _ => None,
     };
     let mut deadline = Deadline::default();
-    let found = scope.try_read(|index| {
+    let found = scope.read(Some(std::time::Instant::now()), |index| {
         let position = index.position();
         if let Some(coverage) = brief.coverage
             && position.is_none_or(|scope| {
