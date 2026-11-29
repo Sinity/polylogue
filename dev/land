@@ -347,17 +347,28 @@ dispatch_commit() {
         -p "$(git rev-parse "$proposal^")" -m "$(git show -s --format=%B "$proposal")" -m "Dispatch: $nonce"
 }
 
+# A new run may have an incomplete identity. While it is queued, GitHub
+# can report the check workflow's name in place of its dispatch title.
+# A conflicting value in any other identity field still identifies another run.
 run_identity_filter() {
-    printf '.path == ".github/workflows/%s" and .event == "workflow_dispatch"
-        and (.head_repository.full_name // "" | ascii_downcase) == "%s/%s"
-        and .head_branch == "%s" and .head_sha == "%s" and .display_title == "Staging %s"' \
-        "$workflow" "${owner,,}" "${name,,}" "$1" "$2" "$2"
+    printf '[
+        [.path, ".github/workflows/%s"],
+        [.event, "workflow_dispatch"],
+        [(.head_repository.full_name // "" | ascii_downcase), "%s/%s"],
+        [.head_branch, "%s"], [.head_sha, "%s"],
+        [(if .status == "queued" and .display_title == "%s" then null
+          else .display_title end), "Staging %s"]
+    ] |
+    if any(.[]; .[0] != null and .[0] != "" and .[0] != .[1]) then "wrong run"
+    elif all(.[]; .[0] == .[1]) then "match"
+    else "missing" end' \
+        "$workflow" "${owner,,}" "${name,,}" "$1" "$2" "${workflow%.yml}" "$2"
 }
 
 listed_run() {
     gh api --method GET "repos/$owner/$name/actions/workflows/$workflow/runs" \
         -f branch="$1" -f event=workflow_dispatch -f head_sha="$2" -F per_page=10 \
-        --jq "[.workflow_runs[] | select($(run_identity_filter "$1" "$2"))][0] |
+        --jq "[.workflow_runs[] | select(($(run_identity_filter "$1" "$2")) == \"match\")][0] |
             if . == null or .conclusion == \"cancelled\" or (.run_attempt != 1 and .run_attempt != 2)
             then empty else [.id, .run_attempt] | @tsv end"
 }
@@ -418,12 +429,13 @@ await_run() {
     conclusion=missing
     while true; do
         result=$(gh api "repos/$owner/$name/actions/runs/$run/attempts/$attempt" --jq "
-            if ($(run_identity_filter "$staging_branch" "$staging") | not) then \"wrong run\"
+            ($(run_identity_filter "$staging_branch" "$staging")) as \$identity |
+            if \$identity != \"match\" then \$identity
             elif .run_attempt != $attempt or (.status // \"\") == \"\" then \"missing\"
             elif .status != \"completed\" then \"pending\"
             else .conclusion // \"missing\" end" 2>/dev/null) || result=missing
         case $result in
-            "wrong run") return 0 ;;
+            "wrong run") conclusion=$result; return 0 ;;
             ''|missing)
                 missing_polls=$((missing_polls + 1))
                 [ "$missing_polls" -lt 20 ] || return 0
@@ -435,6 +447,17 @@ await_run() {
                 return 0 ;;
         esac
     done
+}
+
+staging_unavailable() {
+    local reason
+    case $conclusion in
+        missing) reason="was not fully available" ;;
+        cancelled) reason="was cancelled" ;;
+        "wrong run") reason="response did not match the dispatch" ;;
+        *) return 1 ;;
+    esac
+    note "the staging $1 $reason; the batch waits for the next cycle"
 }
 
 failed_jobs() {
@@ -559,10 +582,7 @@ land_batch() {
         note "batch $(printf '#%s ' "${included[@]}")as staging proposal ${staging:0:10} on $default_branch ${base:0:10}"
         $dry_run && { note "would push a ${staging_prefix} branch and dispatch $workflow"; return 0; }
         test_staging
-        if [ "$conclusion" = missing ] || [ "$conclusion" = cancelled ]; then
-            note "the staging run was ${conclusion/missing/not found}; the batch waits for the next cycle"
-            return 0
-        fi
+        if staging_unavailable run; then return 0; fi
         refresh_members members "${included[@]}" || return 0
         [ ${#members[@]} -eq ${#included[@]} ] || continue
         if [ "$conclusion" != success ] && [ ${#included[@]} -eq 1 ]; then
@@ -573,10 +593,7 @@ land_batch() {
                 unset "finished_staging_branches[$staging_branch]"
                 gh run rerun "$run" -R "$owner/$name" --failed >/dev/null 2>&1 || return 0
                 await_run 2
-                if [ "$conclusion" = missing ] || [ "$conclusion" = cancelled ]; then
-                    note "the staging rerun was ${conclusion/missing/not found}; the batch waits for the next cycle"
-                    return 0
-                fi
+                if staging_unavailable rerun; then return 0; fi
                 refresh_members members "${included[@]}" || return 0
                 [ ${#members[@]} -eq ${#included[@]} ] || continue
             fi
