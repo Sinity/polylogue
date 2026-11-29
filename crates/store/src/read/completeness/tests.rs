@@ -269,7 +269,7 @@ fn bytes_only_declaration_needs_no_parser_or_parsed_coverage() {
     let empty = pool.reader().unwrap().completeness(&contracts).unwrap();
     assert_eq!(empty.parsing, CompletenessDimension::Complete);
     assert_eq!(empty.raw_only_chains, Some(0));
-    import(&stored, b"raw provider bytes", "unparsed-provider");
+    import(&stored, b"raw provider bytes", "unparsed-provider", None);
     // Bytes kept with no parser are counted and leave the index complete.
     let present = pool.reader().unwrap().completeness(&contracts).unwrap();
     assert_eq!(present.parsing, CompletenessDimension::Complete);
@@ -372,7 +372,12 @@ fn walked(reader: &Reader<'_>, contracts: &[ReadingContract]) -> Walked {
 type Walked = (CompletenessDimension, u64, u64, Vec<CountedReason>);
 
 /// Stores bytes of an export member that the import reads as `format`.
-fn import(stored: &WriterArchive, body: &[u8], format: &str) -> crate::staging::StoredInput {
+fn import(
+    stored: &WriterArchive,
+    body: &[u8],
+    format: &str,
+    container: Option<crate::InContainer>,
+) -> crate::staging::StoredInput {
     let prepared = stored.archive.prepare_bytes(body).unwrap();
     let path = format!("/synthetic/{format}.json");
     let batch = crate::writer::Batch {
@@ -389,7 +394,7 @@ fn import(stored: &WriterArchive, body: &[u8], format: &str) -> crate::staging::
             path_bytes: path.into_bytes(),
             facts: None,
             seen_at_ms: 1,
-            container: None,
+            container,
             database: None,
             import: Some(crate::ImportMember {
                 version: 1,
@@ -483,7 +488,7 @@ fn caught_up_equals_a_full_walk() {
     unparsed.parse.clear();
     let body = stored.archive.prepare_bytes(&b"rrr\n"[..]).unwrap();
     stored.writer.store_bytes(body, unparsed).unwrap();
-    let export = import(&stored, b"synthetic export member", "chatgpt-export");
+    let export = import(&stored, b"synthetic export member", "chatgpt-export", None);
     agree("raw-only store and import");
 
     // The appended chain re-parsed at a new parse version, then the import parsed.
@@ -557,6 +562,122 @@ fn a_second_read_at_one_position_does_not_judge_the_chains_again() {
         counted.load(std::sync::atomic::Ordering::Relaxed)
     };
     assert_eq!(steps(2), steps(40));
+}
+
+#[test]
+fn a_new_sqlite_member_updates_its_original_and_keeps_the_pinned_read() {
+    let stored = WriterArchive::new();
+    let pool = ReadPool::open(&stored.archive).unwrap();
+    let contracts = [
+        expected("synthetic-db", "synthetic=1"),
+        ReadingContract::Kept {
+            origin: "export-file".into(),
+        },
+    ];
+    let original = import(&stored, b"synthetic database bytes", "synthetic-db", None);
+    let pinned = pool.reader().unwrap();
+    let before = pinned.completeness(&contracts).unwrap();
+    assert_eq!(before.kept_chains, Some(0));
+    assert!(!before.caught_up());
+
+    import(
+        &stored,
+        b"synthetic row representation",
+        "synthetic-db",
+        Some(crate::InContainer {
+            input: original.input,
+            member_index: 0,
+            kind: "sqlite".into(),
+            path_bytes: b"rows.jsonl".to_vec(),
+        }),
+    );
+    let fresh = pool.reader().unwrap();
+    assert_eq!(
+        *fresh.chain_census_at_position(&contracts).unwrap(),
+        fresh.chain_census(&contracts).unwrap()
+    );
+    let current = fresh.completeness(&contracts).unwrap();
+    assert_eq!(current.kept_chains, Some(1));
+    assert_eq!(
+        current.parsing,
+        CompletenessDimension::Incomplete(vec![CountedReason::inputs(
+            CompletenessReason::MissingCheckpoint,
+            "synthetic-db",
+            1,
+        )])
+    );
+    drop(fresh);
+    assert_eq!(pinned.completeness(&contracts).unwrap(), before);
+    drop(pinned);
+    let fresh = pool.reader().unwrap();
+    assert_eq!(
+        fresh.completeness_during_catch_up(&contracts).unwrap(),
+        current
+    );
+}
+
+#[test]
+fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
+    let measure = |sessions: usize| {
+        let mut stored = WriterArchive::new();
+        for n in 0..sessions {
+            let session = format!("s{n}");
+            stored.write_underived(&session, prose(&session, 1, 1, "a prompt"));
+        }
+        let pool = ReadPool::open(&stored.archive).unwrap();
+        let contracts = [expected("claude-code", "synthetic=1")];
+        let reader = pool.reader().unwrap();
+        let expected = reader.chain_census_at_position(&contracts).unwrap();
+        assert_eq!(expected.chains.values().sum::<u64>(), sessions as u64);
+        drop(reader);
+
+        let mut capture = step(
+            "captured",
+            "claude-code",
+            "/p/new",
+            Default::default(),
+            0,
+            1,
+        );
+        capture.parse.clear();
+        let bytes = stored.archive.prepare_bytes(&b"a\n"[..]).unwrap();
+        stored.writer.store_bytes(bytes, capture).unwrap();
+        for version in ["synthetic=2", "synthetic=3"] {
+            let mut patch = step("input-s0", "claude-code", "/p/s0", Default::default(), 0, 1);
+            patch.change = crate::Change::Reparse { chain: 1 };
+            patch.observation = None;
+            patch.parse[0].parse_version = version.into();
+            stored.writer.send(patch).unwrap();
+            assert!(stored.writer.flush().unwrap().errors.is_empty());
+        }
+        let reader = pool.reader().unwrap();
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&steps);
+        let conn = reader.conn().unwrap();
+        conn.progress_handler(
+            1,
+            Some(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        let updated = reader.chain_census_at_position(&contracts).unwrap();
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        assert_eq!(*updated, reader.chain_census(&contracts).unwrap());
+        assert_eq!(
+            updated.behind["claude-code"][&CompletenessReason::ParseVersionChanged],
+            1
+        );
+        assert_eq!(
+            updated.behind["claude-code"][&CompletenessReason::MissingCheckpoint],
+            1
+        );
+        steps.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let smaller = measure(12);
+    let larger = measure(180);
+    assert!(larger <= 2 * smaller, "{smaller} steps and {larger} steps");
 }
 
 #[test]

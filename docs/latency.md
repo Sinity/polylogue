@@ -53,7 +53,7 @@ The daemon keeps derived state warm so the classes hold. Each item is keyed by w
 |---|---|---|---|
 | sorted session index with titles, last activity, origin, repository, first prompt, shortest unique prefixes | short IDs, prefixes, `latest`, the picker | write position | batch delta |
 | status snapshot | bare `polylogue`, `status`, `status --line` | index generation and content or authored commits | follows commits affecting the displayed state; a reply reads the latest snapshot and never waits for the next |
-| parsing coverage | read replies and status | index generation, captured inputs, parse checkpoints and parser contracts | computed by the status worker; ordinary replies include matching coverage when available |
+| parsing coverage | read replies and status | index generation, captured inputs, parse checkpoints and parser contracts | first exact read counts all chains. Later reads update the affected inputs from committed captures and parser writes when their continuity is known. Ordinary replies include matching coverage when available |
 | compiled plans, the shipped saved queries' precompiled | every query | normal form, definitions and options | on definition change |
 | first pages, next pages and counts | repeated listings, page turns, footers, the count preview, `--dry-run` counts | question hash and read position | evicted on write; a live page cell's result stays until the change feed touches one of its sources ([pages.md](pages.md#queries-on-pages)) |
 | saved-query names and kept-result shapes | compiling | write position | on user write |

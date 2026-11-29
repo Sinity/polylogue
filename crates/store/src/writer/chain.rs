@@ -263,11 +263,13 @@ impl Inner {
             return Ok(0);
         }
         drop(reader);
+        let scope = self.location.scope_token().ok();
         let tx = self
             .index
             .get_mut()?
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::fault::check("write.replay_rows", "")?;
+        let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
         let changes = crate::change_summary::ChangeSummary::start(&tx)?;
         let mut touched = super::readings::Touched::default();
@@ -287,6 +289,10 @@ impl Inner {
         crate::fault::check("write.index_commit", "")?;
         crate::fault::check("reparse.commit", &input.id)?;
         crate::timing::time(crate::timing::Stage::Commit, || tx.commit())?;
+        if let Some(scope) = scope {
+            self.census
+                .parsing_committed(scope, previous, counter, [input.id.as_str()]);
+        }
         self.commits
             .committed(crate::completion::Committed::CONTENT);
         self.search.wake();

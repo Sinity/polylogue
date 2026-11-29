@@ -332,6 +332,7 @@ impl Writer {
             followed: archive_writer.sender(),
             archive: archive_reads,
             index,
+            census: crate::read::completeness::CensusCache::for_archive(&archive.root),
             report: WriteReport::default(),
             // Both read the installed index, once there is one.
             search: Search::start(
@@ -634,6 +635,7 @@ struct Inner {
     /// `archive.db`, read only.
     archive: Connection,
     index: index_connection::IndexConnection,
+    census: Arc<crate::read::completeness::CensusCache>,
     report: WriteReport,
     /// The search thread ([`search_thread`]): woken after each commit, and
     /// allowed to write once the index is out of a first build.
@@ -1335,11 +1337,13 @@ impl Inner {
             return Ok(());
         }
         let indexed = batches.collect::<Vec<_>>();
+        let scope = self.location.scope_token().ok();
         let itx = self
             .index
             .get_mut()?
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::fault::check("write.replay_rows", "")?;
+        let previous = crate::read::completeness::parsing_commit(&itx)?;
         let counter = bump_counter(&itx)?;
         let changes = crate::change_summary::ChangeSummary::start(&itx)?;
         let mut touched = readings::Touched::default();
@@ -1366,6 +1370,14 @@ impl Inner {
         let messages = rows::finish(&itx, touched, &changes, counter)?;
         crate::fault::check("write.index_commit", "")?;
         itx.commit()?;
+        if let Some(scope) = scope {
+            self.census.parsing_committed(
+                scope,
+                previous,
+                counter,
+                indexed.iter().map(|batch| batch.input.id.as_str()),
+            );
+        }
         self.commits
             .committed(crate::completion::Committed::CONTENT);
         self.search.wake();
