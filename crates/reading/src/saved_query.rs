@@ -7,7 +7,7 @@ pub(super) struct SavedQuery {
     pub header: SavedQueryHeader,
     pub seed: BlobHash,
     query: SavedQueryRecord,
-    selection_query_id: query_language::identity::QuestionId,
+    selection_query_id: query_language::identity::QueryId,
     dependents: Vec<DependentSavedQuery>,
 }
 

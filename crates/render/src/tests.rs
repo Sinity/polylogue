@@ -685,7 +685,7 @@ fn budget() -> PageBudget {
 }
 fn framing() -> ReadFraming {
     ReadFraming::Query {
-        query_id: QuestionId([7; 32]),
+        query_id: QueryId([7; 32]),
     }
 }
 fn selection() -> SelectionLocator {

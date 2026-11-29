@@ -232,6 +232,15 @@ struct RecordSession {
     sidechain_start: bool,
 }
 
+/// One record being read: its bytes and place, its decoded value, and the
+/// session it states.
+#[derive(Clone, Copy)]
+struct Decoded<'a> {
+    record: Record<'a>,
+    value: &'a Json,
+    session: &'a RecordSession,
+}
+
 impl ClaudeCode {
     fn record_session(&self, parser_state: &ParserState, v: &Json) -> RecordSession {
         match &self.file {
@@ -494,12 +503,15 @@ impl ClaudeCode {
     fn event(
         &self,
         parser_state: &mut ParserState,
-        record: Record<'_>,
-        v: &Json,
-        record_session: &RecordSession,
+        decoded: Decoded<'_>,
         kind: &str,
         out: &mut Output,
     ) -> RecordOutcome {
+        let Decoded {
+            record,
+            value: v,
+            session: record_session,
+        } = decoded;
         let session = match v.get("sessionId").or(v.get("agentId")) {
             Some(_) => self.session(parser_state, v, record_session, out),
             None => self.own_session(out),
@@ -531,38 +543,21 @@ impl ClaudeCode {
     fn compaction_summary(
         &self,
         parser_state: &mut ParserState,
-        record: Record<'_>,
-        value: &Json,
-        record_session: &RecordSession,
+        decoded: Decoded<'_>,
         out: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
+        let Decoded { record, .. } = decoded;
         let pending = parser_state.pending_boundary.take();
         let own = if pending.is_none() {
-            if self.event(
-                parser_state,
-                record,
-                value,
-                record_session,
-                "compaction",
-                out,
-            ) != RecordOutcome::Used
-            {
+            if self.event(parser_state, decoded, "compaction", out) != RecordOutcome::Used {
                 return RecordOutcome::unreadable("compaction has no session");
             }
             out.events.pop()
         } else {
             None
         };
-        let outcome = self.message(
-            parser_state,
-            record,
-            value,
-            record_session,
-            Role::User,
-            out,
-            records,
-        );
+        let outcome = self.message(parser_state, decoded, Role::User, out, records);
         if let Some(mut boundary) = pending.or(own) {
             boundary.range = boundary.range.map(|(start, _)| (start, range(record).1));
             let mut data: polylogue_model::CompactionBoundary =
@@ -577,20 +572,16 @@ impl ClaudeCode {
     fn hook_summary(
         &self,
         parser_state: &mut ParserState,
-        record: Record<'_>,
-        v: &Json,
-        record_session: &RecordSession,
+        decoded: Decoded<'_>,
         summary: HookText,
         out: &mut Output,
     ) -> RecordOutcome {
-        let outcome = self.event(
-            parser_state,
+        let Decoded {
             record,
-            v,
-            record_session,
-            "stop_hook_summary",
-            out,
-        );
+            value: v,
+            session: record_session,
+        } = decoded;
+        let outcome = self.event(parser_state, decoded, "stop_hook_summary", out);
         if outcome != RecordOutcome::Used {
             return outcome;
         }
@@ -678,13 +669,16 @@ impl ClaudeCode {
     fn message(
         &self,
         parser_state: &mut ParserState,
-        record: Record<'_>,
-        v: &Json,
-        record_session: &RecordSession,
+        decoded: Decoded<'_>,
         role: Role,
         out: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
+        let Decoded {
+            record,
+            value: v,
+            session: record_session,
+        } = decoded;
         let kind = self.kind(v);
         records.fields(&kind, v, &fields::MESSAGE_FIELDS);
         let child = session_id(&record_session.native);
@@ -846,12 +840,11 @@ impl ClaudeCode {
     fn journal(
         &self,
         parser_state: &mut ParserState,
-        record: Record<'_>,
-        v: &Json,
-        record_session: &RecordSession,
+        decoded: Decoded<'_>,
         ty: &str,
         out: &mut Output,
     ) -> RecordOutcome {
+        let v = decoded.value;
         let kind = match ty {
             "started" => "workflow_agent_started",
             "result" => "workflow_agent_result",
@@ -880,7 +873,7 @@ impl ClaudeCode {
                 state(out, agent);
             }
         }
-        self.event(parser_state, record, v, record_session, kind, out)
+        self.event(parser_state, decoded, kind, out)
     }
 
     fn title(&self, v: &Json, field: &str, source: TitleSource, out: &mut Output) -> RecordOutcome {
@@ -1346,8 +1339,13 @@ impl Parser for ClaudeCode {
         };
         // Worked out once, before the sidechain map below moves on.
         let record_session = self.record_session(parser_state, v);
+        let decoded = Decoded {
+            record,
+            value: v,
+            session: &record_session,
+        };
         if let File::Journal { .. } = self.file {
-            return self.journal(parser_state, record, v, &record_session, ty, out);
+            return self.journal(parser_state, decoded, ty, out);
         }
         if record_session.kind == SessionKind::Sidechain {
             self.sidechain(parser_state, v, ty, &record_session, out);
@@ -1383,40 +1381,19 @@ impl Parser for ClaudeCode {
             out.events.push(boundary);
         }
         match ty {
-            "user" if summary => {
-                self.compaction_summary(parser_state, record, v, &record_session, out, records)
-            }
-            "user" => self.message(
-                parser_state,
-                record,
-                v,
-                &record_session,
-                Role::User,
-                out,
-                records,
-            ),
-            "assistant" => self.message(
-                parser_state,
-                record,
-                v,
-                &record_session,
-                Role::Assistant,
-                out,
-                records,
-            ),
+            "user" if summary => self.compaction_summary(parser_state, decoded, out, records),
+            "user" => self.message(parser_state, decoded, Role::User, out, records),
+            "assistant" => self.message(parser_state, decoded, Role::Assistant, out, records),
             "system" => match v.str("subtype").filter(|s| !s.is_empty()) {
                 Some("stop_hook_summary") => self.hook_summary(
                     parser_state,
-                    record,
-                    v,
-                    &record_session,
+                    decoded,
                     hook.expect("recognized stop-hook summary"),
                     out,
                 ),
                 Some("compact_boundary") => {
                     records.fields("system/compact_boundary", v, &fields::COMPACTION_FIELDS);
-                    let outcome =
-                        self.event(parser_state, record, v, &record_session, "compaction", out);
+                    let outcome = self.event(parser_state, decoded, "compaction", out);
                     if outcome == RecordOutcome::Used {
                         parser_state.pending_boundary = out.events.pop();
                     }
@@ -1428,26 +1405,12 @@ impl Parser for ClaudeCode {
                         v,
                         &fields::COMPACTION_FIELDS,
                     );
-                    self.event(
-                        parser_state,
-                        record,
-                        v,
-                        &record_session,
-                        "microcompaction",
-                        out,
-                    )
+                    self.event(parser_state, decoded, "microcompaction", out)
                 }
-                Some(sub) => self.event(
-                    parser_state,
-                    record,
-                    v,
-                    &record_session,
-                    &sub.replace('-', "_"),
-                    out,
-                ),
+                Some(sub) => self.event(parser_state, decoded, &sub.replace('-', "_"), out),
                 None => RecordOutcome::skipped("system record without a subtype"),
             },
-            "attachment" => self.event(parser_state, record, v, &record_session, "attachment", out),
+            "attachment" => self.event(parser_state, decoded, "attachment", out),
             "pr-link"
             | "permission-mode"
             | "last-prompt"
@@ -1455,61 +1418,21 @@ impl Parser for ClaudeCode {
             | "frame-link"
             | "worktree-state"
             | "artifact-comment-monitor"
-            | "artifact-autoreact-ledger" => self.event(
-                parser_state,
-                record,
-                v,
-                &record_session,
-                &ty.replace('-', "_"),
-                out,
-            ),
-            "file-history-snapshot" | "file-history-delta" => self.event(
-                parser_state,
-                record,
-                v,
-                &record_session,
-                "file_history",
-                out,
-            ),
-            "cost-state" => self.event(parser_state, record, v, &record_session, "tool_cost", out),
+            | "artifact-autoreact-ledger" => {
+                self.event(parser_state, decoded, &ty.replace('-', "_"), out)
+            }
+            "file-history-snapshot" | "file-history-delta" => {
+                self.event(parser_state, decoded, "file_history", out)
+            }
+            "cost-state" => self.event(parser_state, decoded, "tool_cost", out),
             // The request the harness sent the model, rebuilt exactly: the
             // system prompt and tools (`shape`) and each message as sent
             // (`blob`) are keyed by hash, and the request lists them.
-            "api-request" => {
-                self.event(parser_state, record, v, &record_session, "api_request", out)
-            }
-            "api-request-shape" => self.event(
-                parser_state,
-                record,
-                v,
-                &record_session,
-                "api_request_shape",
-                out,
-            ),
-            "api-request-blob" => self.event(
-                parser_state,
-                record,
-                v,
-                &record_session,
-                "api_request_blob",
-                out,
-            ),
-            "started" => self.event(
-                parser_state,
-                record,
-                v,
-                &record_session,
-                "subagent_started",
-                out,
-            ),
-            "result" => self.event(
-                parser_state,
-                record,
-                v,
-                &record_session,
-                "subagent_result",
-                out,
-            ),
+            "api-request" => self.event(parser_state, decoded, "api_request", out),
+            "api-request-shape" => self.event(parser_state, decoded, "api_request_shape", out),
+            "api-request-blob" => self.event(parser_state, decoded, "api_request_blob", out),
+            "started" => self.event(parser_state, decoded, "subagent_started", out),
+            "result" => self.event(parser_state, decoded, "subagent_result", out),
             "queue-operation" => {
                 if let Some((task_id, outcome, call_id, output_file)) = background_update(v)
                     && let Some(session) = match v.get("sessionId") {
@@ -1530,20 +1453,20 @@ impl Parser for ClaudeCode {
                         output_file,
                     });
                 }
-                self.event(parser_state, record, v, &record_session, "queue", out)
+                self.event(parser_state, decoded, "queue", out)
             }
             "relocated" => {
                 if let Some(dir) = v.str("relocatedCwd").filter(|s| !s.is_empty()) {
                     self.own_session_with(out, |s| s.offer_cwd(dir));
                 }
-                self.event(parser_state, record, v, &record_session, "relocated", out)
+                self.event(parser_state, decoded, "relocated", out)
             }
             "agent-name" => {
                 let d = self.title(v, "agentName", TitleSource::AgentName, out);
                 if d != RecordOutcome::Used {
                     return d;
                 }
-                self.event(parser_state, record, v, &record_session, "agent_name", out)
+                self.event(parser_state, decoded, "agent_name", out)
             }
             "custom-title" => self.title(v, "customTitle", TitleSource::Custom, out),
             "ai-title" => self.title(v, "aiTitle", TitleSource::Generated, out),
@@ -1553,7 +1476,11 @@ impl Parser for ClaudeCode {
             "summary" if v.get("message").is_some() => {
                 let mut value = v.clone();
                 value["isCompactSummary"] = Json::Bool(true);
-                self.compaction_summary(parser_state, record, &value, &record_session, out, records)
+                let decoded = Decoded {
+                    value: &value,
+                    ..decoded
+                };
+                self.compaction_summary(parser_state, decoded, out, records)
             }
             "summary" => self.title(v, "summary", TitleSource::Summary, out),
             "continued-in" => {
@@ -1599,30 +1526,15 @@ impl Parser for ClaudeCode {
                     None,
                     "fork-context-ref",
                 );
-                self.event(
-                    parser_state,
-                    record,
-                    v,
-                    &record_session,
-                    "fork_context",
-                    out,
-                )
+                self.event(parser_state, decoded, "fork_context", out)
             }
             "progress" => {
                 let data = v.get("data").unwrap_or(&Json::Null);
                 match data.str("type").filter(|s| !s.is_empty()) {
-                    Some("agent_progress") => self.agent_progress(
-                        parser_state,
-                        record,
-                        v,
-                        &record_session,
-                        data,
-                        out,
-                        records,
-                    ),
-                    Some("hook_progress") => {
-                        self.event(parser_state, record, v, &record_session, "hook_run", out)
+                    Some("agent_progress") => {
+                        self.agent_progress(parser_state, decoded, data, out, records)
                     }
+                    Some("hook_progress") => self.event(parser_state, decoded, "hook_run", out),
                     Some(_) => {
                         RecordOutcome::skipped("progress tick; the tool's own result supersedes it")
                     }
@@ -1729,17 +1641,19 @@ impl ClaudeCode {
     /// An agent's progress as its parent's transcript records it: the spawn
     /// link with its call, and the agent's message it carries, named and
     /// joined as in the agent's own file.
-    #[allow(clippy::too_many_arguments)]
     fn agent_progress(
         &self,
         parser_state: &mut ParserState,
-        record: Record<'_>,
-        v: &Json,
-        record_session: &RecordSession,
+        decoded: Decoded<'_>,
         data: &Json,
         out: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
+        let Decoded {
+            record,
+            value: v,
+            session: record_session,
+        } = decoded;
         records.fields("progress/agent_progress", v, &fields::AGENT_PROGRESS_FIELDS);
         let parent = self.session(parser_state, v, record_session, out);
         let child = data
@@ -1773,14 +1687,7 @@ impl ClaudeCode {
                 Some("assistant") => Role::Assistant,
                 Some("user") => Role::User,
                 _ => {
-                    return self.event(
-                        parser_state,
-                        record,
-                        v,
-                        record_session,
-                        "agent_progress",
-                        out,
-                    );
+                    return self.event(parser_state, decoded, "agent_progress", out);
                 }
             };
             // An embedded message is named and joined like one in the
@@ -1790,27 +1697,17 @@ impl ClaudeCode {
                 ..ParserState::default()
             };
             let embedded_session = agent.record_session(&embedded_state, &embedded);
-            let outcome = agent.message(
-                &mut embedded_state,
+            let embedded_record = Decoded {
                 record,
-                &embedded,
-                &embedded_session,
-                role,
-                out,
-                records,
-            );
+                value: &embedded,
+                session: &embedded_session,
+            };
+            let outcome = agent.message(&mut embedded_state, embedded_record, role, out, records);
             if !matches!(outcome, RecordOutcome::Used) {
                 return outcome;
             }
         }
-        self.event(
-            parser_state,
-            record,
-            v,
-            record_session,
-            "agent_progress",
-            out,
-        )
+        self.event(parser_state, decoded, "agent_progress", out)
     }
 }
 

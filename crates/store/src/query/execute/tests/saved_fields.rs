@@ -1226,7 +1226,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
                     source_outputs: object.source_outputs.clone(),
                     definitions: vec![],
                     context: query_language::cursor::CursorContext {
-                        question: object.id,
+                        query: object.id,
                         clock: opts.clock.wire(),
                         resolved_times: vec![],
                         random_seed: 7,

@@ -124,7 +124,7 @@ fn validate_value(
     }
     if let values::Value::SavedQuery(value) = &value {
         saved(SavedInput::Stored {
-            value: &value,
+            value,
             changed: live_value,
         })?;
     }

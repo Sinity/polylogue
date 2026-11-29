@@ -4,7 +4,7 @@ use polylogue_model::ReadPosition;
 use query_language::cursor::{
     Continuation, CursorContext, CursorSeal, OrderPosition, SealedCursor,
 };
-use query_language::identity::QuestionId;
+use query_language::identity::QueryId;
 use query_language::{Error, ErrorKind};
 use serde::Serialize;
 use serde_json::Value;
@@ -128,7 +128,7 @@ pub(super) struct Paging<'a> {
 pub(super) fn open(
     text: &str,
     seal: &CursorSeal,
-    query_id: QuestionId,
+    query_id: QueryId,
     position: &ReadPosition,
     index_file: (u64, u64),
     options: &Options,
@@ -190,7 +190,7 @@ fn definitions(program: &Program) -> Result<String, Failure> {
 }
 
 pub(super) fn context(
-    query_id: QuestionId,
+    query_id: QueryId,
     position: &ReadPosition,
     index_file: (u64, u64),
     options: &Options,
@@ -210,7 +210,7 @@ pub(super) fn context(
         );
     }
     let mut context = CursorContext {
-        question: query_id,
+        query: query_id,
         clock: options.clock.clone(),
         resolved_times: program.resolved_times.clone(),
         random_seed: seed,

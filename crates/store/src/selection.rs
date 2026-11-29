@@ -12,7 +12,7 @@ use polylogue_query::{
 use query_language::{
     bind::BoundQuery,
     cursor::{CursorContext, OrderPosition},
-    identity::QuestionId,
+    identity::QueryId,
 };
 use serde_json::Value;
 
@@ -103,7 +103,7 @@ impl PreparedSelection<'_> {
     pub fn direct_target(&self) -> Option<&ReadTarget> {
         self.direct.as_ref()
     }
-    pub fn query_id(&self) -> QuestionId {
+    pub fn query_id(&self) -> QueryId {
         self.plan.query_id()
     }
     pub fn bound_query(&self) -> &BoundQuery {
@@ -373,7 +373,7 @@ impl Reader<'_> {
             versions.insert("ranking".into(), crate::vectors::writes().to_string());
         }
         let mut context = CursorContext {
-            question: plan.query_id(),
+            query: plan.query_id(),
             clock: options.clock.clone(),
             resolved_times: program.resolved_times.clone(),
             random_seed: options.random_seed.unwrap_or(0),
@@ -806,9 +806,8 @@ pub(crate) fn saved_results_named<'a>(
             .transpose()
             .map_err(|error| damaged("shape", &error))?;
         let json = |column: usize, field: &str| -> crate::Result<String> {
-            Ok(row
-                .get::<_, String>(column)
-                .map_err(|error| damaged(field, &error))?)
+            row.get::<_, String>(column)
+                .map_err(|error| damaged(field, &error))
         };
         let kept = polylogue_query::SavedResultSource {
             unit: row.get(1)?,

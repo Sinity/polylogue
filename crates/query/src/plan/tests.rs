@@ -142,7 +142,7 @@ fn object_validation_refuses_forged_or_missing_dependencies() {
     let catalog = crate::catalog::catalog(&[]);
     changed.normal_form = identity::normal_form(&changed.query, &catalog).unwrap();
     changed.id =
-        identity::question_id_from_normal_form(&changed.normal_form, &changed.parameters).unwrap();
+        identity::query_id_from_normal_form(&changed.normal_form, &changed.parameters).unwrap();
     assert_eq!(
         validate_object(&changed).unwrap_err().kind(),
         polylogue_model::Code::UnknownField
@@ -508,7 +508,7 @@ fn an_original_authored_binding_keeps_identity_across_catalog_changes() {
 }
 
 #[test]
-fn human_reference_spellings_bind_the_existing_stored_question_identity() {
+fn human_reference_spellings_bind_the_existing_stored_query_identity() {
     let catalog = crate::catalog::catalog(&[]);
     for (surface, stored) in [
         (
@@ -548,7 +548,7 @@ fn human_reference_spellings_bind_the_existing_stored_question_identity() {
         // Explicit canonical input bypasses the surface normalization being tested.
         let old = query_language::parse::parse(stored, &catalog).unwrap();
         let expected =
-            query_language::identity::question_id(&old, &catalog, &BTreeMap::new()).unwrap();
+            query_language::identity::query_id(&old, &catalog, &BTreeMap::new()).unwrap();
         assert_eq!(plan.query_id(), expected, "{surface}");
         let object = plan.query_object().unwrap();
         let restored = rerun(&object).unwrap();

@@ -37,7 +37,7 @@ A reproducible sample is a transform ([query.md](query.md#transforms)): `| sampl
 
 ```console
 $ polylogue 'sessions where repo:sinex | sample 20 seed 7' save
-kept    result:01JD8A2K (20 rows, 16 Nov 15:10)
+rows    result:01JD8A2K (20 rows, 16 Nov 15:10)
 $ polylogue result:01JD8A2K read --view compare --blind
 $ polylogue result:01JD8A2K judge 'C>A>B' --on correctness --seed 3
 ```

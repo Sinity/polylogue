@@ -39,6 +39,18 @@ pub fn sid(n: &str) -> SessionId {
 }
 
 pub fn message(id: &str, session: &str, role: Role, at: i64, blocks: Vec<Block>) -> Message {
+    message_in(
+        &format!("claude-code:{session}"),
+        &format!("claude-code:{session}-{id}"),
+        role,
+        at,
+        blocks,
+    )
+}
+
+/// A message of the session `session` (a full session ID, `codex:s`) under
+/// the full message ID `id`.
+pub fn message_in(session: &str, id: &str, role: Role, at: i64, blocks: Vec<Block>) -> Message {
     let at = Timestamp::from_unix_ms(at);
     let accuracy = at.map_or(polylogue_model::TimeAccuracy::UNKNOWN, |_| {
         polylogue_model::TimeAccuracy::intrinsic(polylogue_model::Precision::Instant)
@@ -47,8 +59,8 @@ pub fn message(id: &str, session: &str, role: Role, at: i64, blocks: Vec<Block>)
         at_quality: accuracy.quality,
         at_precision: accuracy.precision,
         at_until: accuracy.until,
-        id: MessageId::parse(&format!("claude-code:{session}-{id}")).unwrap(),
-        session: sid(session),
+        id: MessageId::parse(id).unwrap(),
+        session: SessionId::parse(session).unwrap(),
         parent: None,
         role,
         at,
@@ -129,6 +141,46 @@ pub fn call(
         }],
     );
     vec![c, r]
+}
+
+/// A shell call's block, as a parser makes it.
+pub fn shell_block(call_id: &str, command: &str) -> Block {
+    Block::ToolCall {
+        written_text: None,
+        run_by_script: false,
+        call_id: Some(call_id.into()),
+        tool: Some("Bash".into()),
+        action: ToolAction::Shell,
+        input: Json::Null,
+        command: Some(command.into()),
+        path: None,
+    }
+}
+
+/// A tool result's block for the call `call_id`.
+pub fn result_block(call_id: &str, outcome: ToolOutcome, output: &str) -> Block {
+    Block::ToolResult {
+        reported_duration_ms: None,
+        call_id: Some(call_id.into()),
+        outcome,
+        output: Some(output.into()),
+        data: None,
+        attachments: vec![],
+    }
+}
+
+/// A link between two sessions (full IDs), as a parser states it.
+pub fn link(kind: polylogue_model::LinkKind, parent: &str, child: &str) -> polylogue_model::Link {
+    polylogue_model::Link {
+        kind,
+        copies_prefix: false,
+        reason: None,
+        parent: SessionId::parse(parent).unwrap(),
+        child: SessionId::parse(child).unwrap(),
+        branch_point: None,
+        call_id: None,
+        evidence: "synthetic".into(),
+    }
 }
 
 pub fn bash(session: &str, n: u32, at: i64, command: &str, ok: bool, output: &str) -> Vec<Message> {
@@ -424,6 +476,42 @@ impl WriterArchive {
                 .unwrap(),
             1,
         );
+    }
+
+    /// An annotation of `kind` about `target`, written as the operator's
+    /// request through the authored writer; its ID.
+    pub fn note(&self, kind: &str, key: Option<&str>, value: Option<&str>, target: &str) -> String {
+        use polylogue_model::annotation::{
+            AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink,
+        };
+        let request = crate::fixture::authored::operator_request(
+            crate::user_writes::new_request_id(),
+            polylogue_model::user::UserWrite::Assert {
+                annotations: vec![NewAnnotation {
+                    kind: AnnotationKind::from_name(kind).expect("an annotation kind"),
+                    key: key.map(str::to_owned),
+                    value: value.map(|value| Json::String(value.into())),
+                    valid_until: None,
+                    links: vec![NewAnnotationLink {
+                        role: LinkRole::About,
+                        reference: polylogue_model::Reference::parse(target)
+                            .expect("an annotation target"),
+                    }],
+                }],
+            },
+        );
+        self.writer
+            .archive()
+            .user(request)
+            .expect("write the annotation")
+            .id
+    }
+
+    /// The stored key of the session `id` (a full session ID).
+    pub fn session_pk(&self, id: &str) -> i64 {
+        self.rows(&format!("SELECT pk FROM session WHERE id = '{id}'"))[0]["pk"]
+            .as_i64()
+            .expect("a stored session")
     }
 
     /// Readers over the archive.

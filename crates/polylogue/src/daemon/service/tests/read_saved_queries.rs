@@ -167,7 +167,7 @@ fn saved_query_read_lists_dependents_with_executable_resave_lines() {
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("Saved query: focus"), "{text}");
         assert!(text.contains("Revision 1:"));
-        assert!(text.contains("Kept:"));
+        assert!(text.contains("Saved result:"));
         assert!(text.contains("Watch:"));
         assert!(text.contains("Dependent:"));
         assert!(text.contains("save summary"));

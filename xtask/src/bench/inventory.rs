@@ -397,26 +397,32 @@ pub fn list(
     if !root.join("home").is_dir() {
         return Err(format!("{} has no home/ directory", root.display()));
     }
+    // Where `home` resolves to, for a home that is a link.
+    let home = fs::canonicalize(root.join("home")).map_err(|e| e.to_string())?;
     let mut rows = Vec::new();
     for line in listed(&root, lister)? {
         let path = PathBuf::from(line["path"].as_str().ok_or("a listed input without path")?);
-        // The path as listed, under the root; a home that is a link to the
-        // live home keeps its tools' paths (`.claude/projects/...`) that way.
-        let path = if path.starts_with(&root) {
-            path
+        // Paths under the root as listed, or under where `home` resolves
+        // to (a home that links to the live home): the file path itself is
+        // not resolved, so a tool folder that is a link keeps its name
+        // (`.claude/projects/...`).
+        let rel = if let Ok(rest) = path.strip_prefix(&root) {
+            rest.to_string_lossy().into_owned()
+        } else if let Ok(rest) = path.strip_prefix(&home) {
+            format!("home/{}", rest.to_string_lossy())
         } else {
-            fs::canonicalize(&path).unwrap_or(path)
+            let resolved = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            resolved
+                .strip_prefix(&root)
+                .map_err(|_| {
+                    format!(
+                        "the lister named {}, outside the population",
+                        path.display()
+                    )
+                })?
+                .to_string_lossy()
+                .into_owned()
         };
-        let rel = path
-            .strip_prefix(&root)
-            .map_err(|_| {
-                format!(
-                    "the lister named {}, outside the population",
-                    path.display()
-                )
-            })?
-            .to_string_lossy()
-            .into_owned();
         let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let database = line["database"] == true;
         let compression = compression_of(&rel);

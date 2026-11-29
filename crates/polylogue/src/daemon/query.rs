@@ -555,7 +555,7 @@ pub(crate) fn accepted_population(
                 .run
                 .as_ref()
                 .map(|_| polylogue_model::Reference::Query {
-                    key: retained.binding.replay.context.question.to_string(),
+                    key: retained.binding.replay.context.query.to_string(),
                     parameters: Vec::new(),
                 }),
         },

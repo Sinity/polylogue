@@ -1,6 +1,9 @@
 use super::{Selection, quota, survival, tool_calls, usage};
-use crate::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
-use polylogue_model::{QuotaLimit, QuotaSample, QuotaWindow, Usage, money::Amount};
+use crate::fixture::writer::{WriterArchive, link, message_in, result_block, shell_block};
+use polylogue_model::{
+    Block, ErrorReason, LinkKind, Message, QuotaLimit, QuotaSample, QuotaWindow, Role, Session,
+    SessionId, SessionKind, ToolOutcome, Usage, money::Amount,
+};
 use serde_json::json;
 use std::borrow::Cow;
 
@@ -62,61 +65,78 @@ fn tokens(input: u64, cached: u64, write: Option<u64>, output: u64) -> Usage {
     }
 }
 
-fn model_message(f: &mut Fixture, s: i64, id: &str, model: &str, at: i64, u: &Usage) -> i64 {
-    let pk = f
-        .message(
-            s,
-            MessageFacts {
-                id,
-                role: "assistant",
-                written_by: "model",
-                at: Some(at),
-                model: Some(model),
-                ..MessageFacts::default()
-            },
-        )
-        .unwrap();
-    f.usage(pk, u, None).unwrap();
-    f.derive().unwrap();
-    pk
+/// A model's response in `session` with its usage, as a parser reads it.
+fn model_message(session: &str, id: &str, model: &str, at: i64, u: &Usage) -> Message {
+    let mut message = message_in(session, id, Role::Assistant, at, vec![]);
+    message.model = Some(model.into());
+    message.usage = u.clone();
+    message
 }
 
-fn session(f: &mut Fixture, id: &str) -> i64 {
-    f.session(SessionFacts {
-        id,
-        kind: "main",
-        ..SessionFacts::default()
-    })
-    .unwrap()
+/// As [`model_message`], with the quota state the tool reported with it.
+fn quota_message(
+    session: &str,
+    id: &str,
+    model: &str,
+    at: i64,
+    u: &Usage,
+    quota: serde_json::Value,
+) -> Message {
+    let mut message = model_message(session, id, model, at, u);
+    message.production.quota = Some(serde_json::from_value(quota).unwrap());
+    message
+}
+
+fn session(id: &str) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+}
+
+fn in_dir(id: &str, cwd: &str) -> Session {
+    Session {
+        cwd: vec![cwd.into()],
+        ..session(id)
+    }
+}
+
+/// The selection of one stored session.
+fn only(w: &WriterArchive, id: &str) -> Selection {
+    Selection {
+        sessions: Some(vec![w.session_pk(id)]),
+        ..Selection::default()
+    }
 }
 
 /// Each response's usage counts once; archive totals equal the sum
 /// over distinct messages, whatever the sessions show.
 #[test]
 fn usage_counts_each_response_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let parent = session(&mut f, "claude-code:p");
-    let child = session(&mut f, "claude-code:c");
-    model_message(
-        &mut f,
-        parent,
-        "claude-code:a",
-        "claude-opus-4-1",
-        T0,
-        &tokens(10, 100, Some(5), 20),
+    let mut w = WriterArchive::new();
+    w.write_session(
+        session("claude-code:p"),
+        vec![model_message(
+            "claude-code:p",
+            "claude-code:a",
+            "claude-opus-4-1",
+            T0,
+            &tokens(10, 100, Some(5), 20),
+        )],
     );
-    model_message(
-        &mut f,
-        child,
-        "claude-code:b",
-        "claude-opus-4-1",
-        T0 + 1,
-        &tokens(1, 2, Some(3), 4),
+    w.links.push(link(
+        LinkKind::Continuation,
+        "claude-code:p",
+        "claude-code:c",
+    ));
+    w.write_session(
+        session("claude-code:c"),
+        vec![model_message(
+            "claude-code:c",
+            "claude-code:b",
+            "claude-opus-4-1",
+            T0 + 1,
+            &tokens(1, 2, Some(3), 4),
+        )],
     );
-    f.link("claude-code:p", "claude-code:c", "continuation", None)
-        .unwrap();
-    let pool = f.reads().unwrap();
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let u = usage(&r, &Selection::default()).unwrap();
     assert_eq!(u.messages, Some(2));
@@ -127,21 +147,9 @@ fn usage_counts_each_response_once() {
     // Reasoning was not reported apart: unknown for both, never zero.
     assert_eq!(u.tokens.reasoning.tokens, 0);
     assert_eq!(u.tokens.reasoning.unknown_messages, 2);
-    let by_session: u64 = [parent, child]
+    let by_session: u64 = ["claude-code:p", "claude-code:c"]
         .into_iter()
-        .map(|pk| {
-            usage(
-                &r,
-                &Selection {
-                    sessions: Some(vec![pk]),
-                    ..Selection::default()
-                },
-            )
-            .unwrap()
-            .tokens
-            .output
-            .tokens
-        })
+        .map(|id| usage(&r, &only(&w, id)).unwrap().tokens.output.tokens)
         .sum();
     assert_eq!(by_session, u.tokens.output.tokens);
 }
@@ -151,61 +159,59 @@ fn usage_counts_each_response_once() {
 /// never added to USD.
 #[test]
 fn unpriced_models_stay_unknown_and_credits_stay_apart() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let priced = session(&mut f, "claude-code:priced");
-    let unpriced = session(&mut f, "codex:unpriced");
-    let mixed = session(&mut f, "claude-code:mixed");
-    model_message(
-        &mut f,
-        priced,
-        "claude-code:p1",
-        "claude-opus-4-1",
-        T0,
-        &tokens(1_000_000, 0, Some(0), 0),
+    let mut w = WriterArchive::new();
+    w.write_session(
+        session("claude-code:priced"),
+        vec![model_message(
+            "claude-code:priced",
+            "claude-code:p1",
+            "claude-opus-4-1",
+            T0,
+            &tokens(1_000_000, 0, Some(0), 0),
+        )],
     );
     let mut credits = sample("codex", 10_080, false, Some(10.0), T0 + DAY, None);
     credits["plan"] = json!("pro");
     credits["credits"] = json!("38816.6156015000");
-    let pk = model_message(
-        &mut f,
-        unpriced,
-        "codex:u1",
-        "gpt-9-imaginary",
-        T0,
-        &tokens(5, 0, None, 5),
+    w.write_session(
+        session("codex:unpriced"),
+        vec![quota_message(
+            "codex:unpriced",
+            "codex:u1",
+            "gpt-9-imaginary",
+            T0,
+            &tokens(5, 0, None, 5),
+            credits,
+        )],
     );
-    f.usage(pk, &tokens(5, 0, None, 5), Some(credits)).unwrap();
-    f.derive().unwrap();
-    model_message(
-        &mut f,
-        mixed,
-        "claude-code:m1",
-        "claude-opus-4-1",
-        T0,
-        &tokens(1_000_000, 0, Some(0), 0),
+    w.write_session(
+        session("claude-code:mixed"),
+        vec![
+            model_message(
+                "claude-code:mixed",
+                "claude-code:m1",
+                "claude-opus-4-1",
+                T0,
+                &tokens(1_000_000, 0, Some(0), 0),
+            ),
+            model_message(
+                "claude-code:mixed",
+                "claude-code:m2",
+                "gpt-9-imaginary",
+                T0,
+                &tokens(1, 0, None, 1),
+            ),
+        ],
     );
-    model_message(
-        &mut f,
-        mixed,
-        "claude-code:m2",
-        "gpt-9-imaginary",
-        T0,
-        &tokens(1, 0, None, 1),
-    );
-    let pool = f.reads().unwrap();
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
 
-    let only = |pk| Selection {
-        sessions: Some(vec![pk]),
-        ..Selection::default()
-    };
-    let u = usage(&r, &only(unpriced)).unwrap();
+    let u = usage(&r, &only(&w, "codex:unpriced")).unwrap();
     assert_eq!(u.api_cost.known, None, "unpriced must be unknown, not 0");
     assert_eq!(u.api_cost.unpriced_messages, 1);
     assert_eq!(u.unpriced_models, vec![("gpt-9-imaginary".to_owned(), 1)]);
 
-    let m = usage(&r, &only(mixed)).unwrap();
+    let m = usage(&r, &only(&w, "claude-code:mixed")).unwrap();
     assert!(m.api_cost.partial());
     assert_eq!(m.api_cost.known, Some(Amount(15_000_000_000)));
     assert_eq!(m.api_cost.unpriced_messages, 1);
@@ -227,40 +233,40 @@ fn unpriced_models_stay_unknown_and_credits_stay_apart() {
 /// a hidden session is included.
 #[test]
 fn hiding_never_changes_a_usage_figure() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let a = session(&mut f, "claude-code:a");
-    let b = session(&mut f, "claude-code:b");
-    model_message(
-        &mut f,
-        a,
-        "claude-code:a1",
-        "claude-opus-4-1",
-        T0,
-        &tokens(100, 0, Some(0), 10),
+    let mut w = WriterArchive::new();
+    w.write_session(
+        session("claude-code:a"),
+        vec![model_message(
+            "claude-code:a",
+            "claude-code:a1",
+            "claude-opus-4-1",
+            T0,
+            &tokens(100, 0, Some(0), 10),
+        )],
     );
-    model_message(
-        &mut f,
-        b,
-        "claude-code:b1",
-        "claude-opus-4-1",
-        T0 + 60_000,
-        &tokens(200, 0, Some(0), 20),
+    w.write_session(
+        session("claude-code:b"),
+        vec![model_message(
+            "claude-code:b",
+            "claude-code:b1",
+            "claude-opus-4-1",
+            T0 + 60_000,
+            &tokens(200, 0, Some(0), 20),
+        )],
     );
     let now = T0 + 120_000;
-    let read = |f: &Fixture| {
-        let pool = f.reads().unwrap();
+    let read = |w: &WriterArchive| {
+        let pool = w.reads().unwrap();
         let r = pool.reader().unwrap();
         (
             usage(&r, &Selection::default()).unwrap(),
             quota::quota(&r, now, KNOWN).unwrap(),
         )
     };
-    let (u0, o0) = read(&f);
+    let (u0, o0) = read(&w);
     assert_eq!(u0.hidden_sessions, 0);
-    f.note("hidden", None, None, "session:claude-code:b")
-        .unwrap();
-    let (u1, o1) = read(&f);
+    w.note("hidden", None, None, "session:claude-code:b");
+    let (u1, o1) = read(&w);
     assert_eq!(u1.hidden_sessions, 1);
     assert_eq!(
         (u0.tokens, u0.api_cost, u0.messages),
@@ -282,25 +288,23 @@ fn hiding_never_changes_a_usage_figure() {
 
 #[test]
 fn quota_reads_reported_windows_and_projects_exhaustion() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let codex = session(&mut f, "codex:s");
+    let mut w = WriterArchive::new();
     let reset = T0 + 3 * 3_600_000;
-    for (i, pct) in [10.0, 30.0].into_iter().enumerate() {
-        let at = T0 + i as i64 * 3_600_000;
-        let pk = model_message(
-            &mut f,
-            codex,
-            &format!("codex:c{i}"),
-            "gpt-5",
-            at,
-            &tokens(10, 0, None, 10),
-        );
-        let q = sample("codex", 300, false, Some(pct), reset, None);
-        f.usage(pk, &tokens(10, 0, None, 10), Some(q)).unwrap();
-        f.derive().unwrap();
-    }
-    let claude = session(&mut f, "claude-code:s");
+    let codex = [10.0, 30.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, pct)| {
+            quota_message(
+                "codex:s",
+                &format!("codex:c{i}"),
+                "gpt-5",
+                T0 + i as i64 * 3_600_000,
+                &tokens(10, 0, None, 10),
+                sample("codex", 300, false, Some(pct), reset, None),
+            )
+        })
+        .collect();
+    w.write_session(session("codex:s"), codex);
     let rejected = sample(
         "seven_day",
         10_080,
@@ -309,18 +313,18 @@ fn quota_reads_reported_windows_and_projects_exhaustion() {
         T0 + 2 * DAY,
         Some("rejected"),
     );
-    let pk = model_message(
-        &mut f,
-        claude,
-        "claude-code:x",
-        "claude-opus-4-1",
-        T0,
-        &tokens(1, 0, Some(0), 1),
+    w.write_session(
+        session("claude-code:s"),
+        vec![quota_message(
+            "claude-code:s",
+            "claude-code:x",
+            "claude-opus-4-1",
+            T0,
+            &tokens(1, 0, Some(0), 1),
+            rejected,
+        )],
     );
-    f.usage(pk, &tokens(1, 0, Some(0), 1), Some(rejected))
-        .unwrap();
-    f.derive().unwrap();
-    let pool = f.reads().unwrap();
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let o = quota::quota(&r, T0 + 3_600_000 + 1, KNOWN).unwrap();
 
@@ -363,21 +367,20 @@ fn quota_reads_reported_windows_and_projects_exhaustion() {
 fn the_five_hour_block_phase_follows_the_chain_start() {
     let hour = 3_600_000;
     let h0 = T0 - T0.rem_euclid(hour);
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let claude = session(&mut f, "claude-code:s");
-    for k in 0..21 {
-        let at = h0 + hour / 2 + 2 * hour * k;
-        model_message(
-            &mut f,
-            claude,
-            &format!("claude-code:r{k}"),
-            "claude-opus-4-1",
-            at,
-            &tokens(1, 0, Some(0), 1),
-        );
-    }
-    let pool = f.reads().unwrap();
+    let mut w = WriterArchive::new();
+    let responses = (0..21)
+        .map(|k| {
+            model_message(
+                "claude-code:s",
+                &format!("claude-code:r{k}"),
+                "claude-opus-4-1",
+                h0 + hour / 2 + 2 * hour * k,
+                &tokens(1, 0, Some(0), 1),
+            )
+        })
+        .collect();
+    w.write_session(session("claude-code:s"), responses);
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let o = quota::quota(&r, h0 + 40 * hour + 3 * hour / 4, KNOWN).unwrap();
     let five = o.tools[0]
@@ -397,29 +400,26 @@ fn the_five_hour_block_phase_follows_the_chain_start() {
 #[test]
 fn a_stale_reading_is_counted_and_never_shown() {
     let hour = 3_600_000;
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let codex = session(&mut f, "codex:s");
-    for (i, (at, pct, reset)) in [
+    let mut w = WriterArchive::new();
+    let codex = [
         (T0 + 2 * hour, 20.0, T0 + 4 * hour),
         (T0 + 3 * hour, 90.0, T0 + hour),
     ]
     .into_iter()
     .enumerate()
-    {
-        let pk = model_message(
-            &mut f,
-            codex,
+    .map(|(i, (at, pct, reset))| {
+        quota_message(
+            "codex:s",
             &format!("codex:c{i}"),
             "gpt-5",
             at,
             &tokens(10, 0, None, 10),
-        );
-        let q = sample("codex", 300, false, Some(pct), reset, None);
-        f.usage(pk, &tokens(10, 0, None, 10), Some(q)).unwrap();
-        f.derive().unwrap();
-    }
-    let pool = f.reads().unwrap();
+            sample("codex", 300, false, Some(pct), reset, None),
+        )
+    })
+    .collect();
+    w.write_session(session("codex:s"), codex);
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let o = quota::quota(&r, T0 + 3 * hour + 1, KNOWN).unwrap();
     let tool = o.tools.iter().find(|t| t.tool == "codex").unwrap();
@@ -429,26 +429,25 @@ fn a_stale_reading_is_counted_and_never_shown() {
 
 #[test]
 fn quota_projects_exhaustion_before_the_reset() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let codex = session(&mut f, "codex:s");
+    let mut w = WriterArchive::new();
     let reset = T0 + 3 * 3_600_000;
     let half_hour = 30 * 60_000;
-    for (i, pct) in [80.0, 90.0].into_iter().enumerate() {
-        let at = T0 + i as i64 * half_hour;
-        let pk = model_message(
-            &mut f,
-            codex,
-            &format!("codex:c{i}"),
-            "gpt-5",
-            at,
-            &tokens(10, 0, None, 10),
-        );
-        let q = sample("codex", 300, false, Some(pct), reset, None);
-        f.usage(pk, &tokens(10, 0, None, 10), Some(q)).unwrap();
-        f.derive().unwrap();
-    }
-    let pool = f.reads().unwrap();
+    let codex = [80.0, 90.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, pct)| {
+            quota_message(
+                "codex:s",
+                &format!("codex:c{i}"),
+                "gpt-5",
+                T0 + i as i64 * half_hour,
+                &tokens(10, 0, None, 10),
+                sample("codex", 300, false, Some(pct), reset, None),
+            )
+        })
+        .collect();
+    w.write_session(session("codex:s"), codex);
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let o = quota::quota(&r, T0 + half_hour + 1, KNOWN).unwrap();
     let cw = &o.tools.iter().find(|t| t.tool == "codex").unwrap().windows[0];
@@ -460,42 +459,17 @@ fn quota_projects_exhaustion_before_the_reset() {
 
 #[test]
 fn process_keeps_transcript_order_and_outcomes_apart() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let s = session(&mut f, "claude-code:p");
-    let m = f
-        .message(
-            s,
-            MessageFacts {
-                id: "claude-code:m",
-                role: "assistant",
-                written_by: "model",
-                at: Some(T0),
-                ..MessageFacts::default()
-            },
-        )
-        .unwrap();
-    for (cmd, outcome) in [
-        ("cargo test", "error"),
-        ("cargo build", "ok"),
-        ("cargo test", "ok"),
-    ] {
-        f.tool_call(
-            s,
-            m,
-            CallFacts {
-                tool: "Bash",
-                action: "shell",
-                command: Some(cmd),
-                outcome,
-                at: Some(T0),
-                ..CallFacts::default()
-            },
-        )
-        .unwrap();
-    }
-    f.derive().unwrap();
-    let pool = f.reads().unwrap();
+    let mut w = WriterArchive::new();
+    let calls = [
+        ("cargo test", false),
+        ("cargo build", true),
+        ("cargo test", true),
+    ];
+    w.write_session(
+        session("claude-code:p"),
+        shell_calls("claude-code:p", "claude-code:m", T0, &calls),
+    );
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let p = tool_calls::process(&r, &Selection::default(), 10).unwrap();
     assert_eq!((p.sessions, p.calls), (1, 3));
@@ -512,44 +486,42 @@ fn process_keeps_transcript_order_and_outcomes_apart() {
 /// own figures over sessions still add up to the archive's.
 #[test]
 fn a_fork_shows_its_parents_usage_at_the_logical_grain_only() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let parent = session(&mut f, "claude-code:p");
-    let child = session(&mut f, "claude-code:c");
-    model_message(
-        &mut f,
-        parent,
-        "claude-code:a",
-        "claude-opus-5-5",
-        T0,
-        &tokens(10, 0, None, 1),
+    let mut w = WriterArchive::new();
+    w.write_session(
+        session("claude-code:p"),
+        vec![
+            model_message(
+                "claude-code:p",
+                "claude-code:a",
+                "claude-opus-5-5",
+                T0,
+                &tokens(10, 0, None, 1),
+            ),
+            model_message(
+                "claude-code:p",
+                "claude-code:b",
+                "claude-opus-5-5",
+                T0 + 1,
+                &tokens(20, 0, None, 2),
+            ),
+        ],
     );
-    model_message(
-        &mut f,
-        parent,
-        "claude-code:b",
-        "claude-opus-5-5",
-        T0 + 1,
-        &tokens(20, 0, None, 2),
+    // The fork names the parent's message it branched from.
+    w.links.push(polylogue_model::Link {
+        branch_point: Some(polylogue_model::MessageId::parse("claude-code:b").unwrap()),
+        ..link(LinkKind::Fork, "claude-code:p", "claude-code:c")
+    });
+    w.write_session(
+        session("claude-code:c"),
+        vec![model_message(
+            "claude-code:c",
+            "claude-code:d",
+            "claude-opus-5-5",
+            T0 + 2,
+            &tokens(40, 0, None, 4),
+        )],
     );
-    model_message(
-        &mut f,
-        child,
-        "claude-code:d",
-        "claude-opus-5-5",
-        T0 + 2,
-        &tokens(40, 0, None, 4),
-    );
-    f.link("claude-code:p", "claude-code:c", "fork", None)
-        .unwrap();
-    crate::archive::open_write(&f.archive.index_db(), crate::archive::cache::SETUP)
-        .unwrap()
-        .execute(
-            "UPDATE session_link SET branch_point='claude-code:b' WHERE parent_id='claude-code:p' AND child_id='claude-code:c'",
-            [],
-        )
-        .unwrap();
-    let pool = f.reads().unwrap();
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let all = super::sessions(&r, &Selection::default()).unwrap();
     let get = |id: &str| all.iter().find(|s| s.session == id).unwrap();
@@ -578,32 +550,56 @@ fn a_fork_shows_its_parents_usage_at_the_logical_grain_only() {
     assert!(c.with_parents.api_cost.known.unwrap() > c.own.api_cost.known.unwrap());
 }
 
-fn shell(f: &mut Fixture, s: i64, m: i64, cmd: &str, outcome: &str, at: i64) {
-    f.tool_call(
-        s,
-        m,
-        CallFacts {
-            tool: "Bash",
-            action: "shell",
-            command: Some(cmd),
-            path: None,
-            outcome,
-            exit_code: (outcome == "error").then_some(1),
-            at: Some(at),
-            output: Some("…"),
-        },
+/// One assistant message `id` making the shell calls `calls` (command, and
+/// whether it succeeded) at `at`, then one result message per call.
+fn shell_calls(session: &str, id: &str, at: i64, calls: &[(&str, bool)]) -> Vec<Message> {
+    shell_runs(
+        session,
+        id,
+        at,
+        &calls
+            .iter()
+            .map(|&(command, ok)| (command, if ok { Some(0) } else { Some(1) }))
+            .collect::<Vec<_>>(),
     )
-    .unwrap();
 }
 
-fn in_dir(f: &mut Fixture, id: &str, cwd: &str) -> i64 {
-    f.session(SessionFacts {
-        id,
-        kind: "main",
-        cwd: Some(cwd),
-        ..SessionFacts::default()
-    })
-    .unwrap()
+/// As [`shell_calls`], each call with its exit code (`None`: its result's
+/// status cannot be read); call `n` is made and answered at `at + n`.
+fn shell_runs(session: &str, id: &str, at: i64, calls: &[(&str, Option<i64>)]) -> Vec<Message> {
+    let mut messages = vec![];
+    for (n, &(command, exit)) in calls.iter().enumerate() {
+        let mut call = message_in(
+            session,
+            &format!("{id}-c{n}"),
+            Role::Assistant,
+            at + n as i64,
+            vec![shell_block(&format!("{id}-t{n}"), command)],
+        );
+        call.model = Some("claude-opus-5-5".into());
+        messages.push(call);
+        let outcome = match exit {
+            Some(0) => ToolOutcome::Ok,
+            Some(code) => ToolOutcome::Error {
+                reason: Some(ErrorReason::ExitCode(code)),
+            },
+            None => ToolOutcome::Unknown {
+                reason: polylogue_model::UnknownReason::StatusFieldUnreadable,
+            },
+        };
+        messages.push(message_in(
+            session,
+            &format!("{id}-r{n}"),
+            Role::User,
+            at + n as i64,
+            vec![result_block(
+                &format!("{id}-t{n}"),
+                outcome,
+                "synthetic output",
+            )],
+        ));
+    }
+    messages
 }
 
 /// Failing commands: per repository, commands whose latest decided run
@@ -611,26 +607,39 @@ fn in_dir(f: &mut Fixture, id: &str, cwd: &str) -> i64 {
 /// nothing, and two repositories never mix.
 #[test]
 fn failing_holds_commands_whose_latest_run_failed() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let a1 = in_dir(&mut f, "claude-code:a1", "/work/a");
-    let a2 = in_dir(&mut f, "claude-code:a2", "/work/a");
-    let b1 = in_dir(&mut f, "claude-code:b1", "/work/b");
-    let m = |f: &mut Fixture, s, id, at| {
-        model_message(f, s, id, "claude-opus-5-5", at, &tokens(1, 0, None, 1))
-    };
-    let (ma1, ma2, mb1) = (
-        m(&mut f, a1, "claude-code:m1", T0),
-        m(&mut f, a2, "claude-code:m2", T0 + DAY),
-        m(&mut f, b1, "claude-code:m3", T0),
+    let mut w = WriterArchive::new();
+    w.write_session(
+        in_dir("claude-code:a1", "/work/a"),
+        shell_runs(
+            "claude-code:a1",
+            "claude-code:m1",
+            T0,
+            &[("cargo test", Some(1)), ("cargo clippy", Some(1))],
+        ),
     );
-    shell(&mut f, a1, ma1, "cargo test", "error", T0);
-    shell(&mut f, a2, ma2, "cargo test", "ok", T0 + DAY);
-    shell(&mut f, a1, ma1, "cargo clippy", "error", T0 + 1);
-    shell(&mut f, a2, ma2, "cargo clippy", "error", T0 + DAY + 1);
-    shell(&mut f, a2, ma2, "cargo clippy", "unknown", T0 + DAY + 2);
-    shell(&mut f, b1, mb1, "cargo test", "error", T0 + 5);
-    let pool = f.reads().unwrap();
+    w.write_session(
+        in_dir("claude-code:a2", "/work/a"),
+        shell_runs(
+            "claude-code:a2",
+            "claude-code:m2",
+            T0 + DAY,
+            &[
+                ("cargo test", Some(0)),
+                ("cargo clippy", Some(1)),
+                ("cargo clippy", None),
+            ],
+        ),
+    );
+    w.write_session(
+        in_dir("claude-code:b1", "/work/b"),
+        shell_runs(
+            "claude-code:b1",
+            "claude-code:m3",
+            T0 + 5,
+            &[("cargo test", Some(1))],
+        ),
+    );
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let got: Vec<_> = tool_calls::failing_commands(&r, &Selection::default())
         .unwrap()
@@ -657,41 +666,16 @@ fn failing_holds_commands_whose_latest_run_failed() {
 }
 
 fn failing_runs(runs: &[(&str, i64)]) -> Vec<tool_calls::FailingCommand> {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = in_dir(&mut fixture, "test:commands", "/work/morrow");
-    let message = fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "test:calls",
-                role: "assistant",
-                written_by: "model",
-                at: Some(T0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    for (index, &(command, exit_code)) in runs.iter().enumerate() {
-        fixture
-            .tool_call(
-                session,
-                message,
-                CallFacts {
-                    tool: "Bash",
-                    action: "shell",
-                    command: Some(command),
-                    path: None,
-                    outcome: if exit_code == 0 { "ok" } else { "error" },
-                    exit_code: Some(exit_code),
-                    at: Some(T0 + index as i64),
-                    output: Some("synthetic output"),
-                },
-            )
-            .unwrap();
-    }
-    fixture.derive().unwrap();
-    let pool = fixture.reads().unwrap();
+    let mut w = WriterArchive::new();
+    let calls: Vec<_> = runs
+        .iter()
+        .map(|&(command, code)| (command, Some(code)))
+        .collect();
+    w.write_session(
+        in_dir("test:commands", "/work/morrow"),
+        shell_runs("test:commands", "test:calls", T0, &calls),
+    );
+    let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     tool_calls::failing_commands(&reader, &Selection::default()).unwrap()
 }
@@ -746,57 +730,46 @@ fn failing_reports_cargo_test_101() {
 /// sessions no human prompted are not in the cohort.
 #[test]
 fn an_unanswered_last_prompt_ends_a_session_only_after_it_goes_quiet() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let human = |f: &mut Fixture, s, id, at| {
-        f.message(
-            s,
-            MessageFacts {
-                id,
-                role: "user",
-                written_by: "human",
-                prompt_kind: Some("prose"),
-                at: Some(at),
-                ..MessageFacts::default()
-            },
+    let mut w = WriterArchive::new();
+    let human = |session: &str, id: &str, at| {
+        message_in(
+            session,
+            id,
+            Role::User,
+            at,
+            vec![Block::Text {
+                text: "a prompt".into(),
+            }],
         )
-        .unwrap();
     };
-    let answered = session(&mut f, "claude-code:answered");
-    human(&mut f, answered, "claude-code:h1", T0);
-    model_message(
-        &mut f,
-        answered,
-        "claude-code:a1",
-        "claude-opus-5-5",
-        T0 + 60_000,
-        &tokens(1, 0, None, 1),
-    );
-    let left = session(&mut f, "claude-code:left");
-    human(&mut f, left, "claude-code:h2", T0);
-    model_message(
-        &mut f,
-        left,
-        "claude-code:a2",
-        "claude-opus-5-5",
-        T0 + 60_000,
-        &tokens(1, 0, None, 1),
-    );
-    human(&mut f, left, "claude-code:h3", T0 + 120_000);
-    let recent = session(&mut f, "claude-code:recent");
+    let answer = |session: &str, id: &str, at| {
+        model_message(session, id, "claude-opus-5-5", at, &tokens(1, 0, None, 1))
+    };
     let now = T0 + 10 * DAY;
-    human(&mut f, recent, "claude-code:h4", now - 60_000);
-    let sub = session(&mut f, "claude-code:sub");
-    model_message(
-        &mut f,
-        sub,
-        "claude-code:a4",
-        "claude-opus-5-5",
-        T0,
-        &tokens(1, 0, None, 1),
+    w.write_session(
+        session("claude-code:answered"),
+        vec![
+            human("claude-code:answered", "claude-code:h1", T0),
+            answer("claude-code:answered", "claude-code:a1", T0 + 60_000),
+        ],
     );
-    f.derive().unwrap();
-    let pool = f.reads().unwrap();
+    w.write_session(
+        session("claude-code:left"),
+        vec![
+            human("claude-code:left", "claude-code:h2", T0),
+            answer("claude-code:left", "claude-code:a2", T0 + 60_000),
+            human("claude-code:left", "claude-code:h3", T0 + 120_000),
+        ],
+    );
+    w.write_session(
+        session("claude-code:recent"),
+        vec![human("claude-code:recent", "claude-code:h4", now - 60_000)],
+    );
+    w.write_session(
+        session("claude-code:sub"),
+        vec![answer("claude-code:sub", "claude-code:a4", T0)],
+    );
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let s = survival::unanswered_end(&r, &Selection::default(), now).unwrap();
     assert_eq!(
@@ -809,9 +782,8 @@ fn an_unanswered_last_prompt_ends_a_session_only_after_it_goes_quiet() {
 /// time-bounded selection is refused rather than silently ignored.
 #[test]
 fn survival_refuses_a_time_bounded_scope() {
-    let dir = tempfile::tempdir().unwrap();
-    let f = Fixture::new(dir.path()).unwrap();
-    let pool = f.reads().unwrap();
+    let w = WriterArchive::new();
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let selection = Selection {
         since: Some(T0),
@@ -829,23 +801,21 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
     let ts = |ms| polylogue_model::Timestamp::from_unix_ms(ms).unwrap();
     let minute = 60_000;
     let hour = 60 * minute;
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let codex = session(&mut f, "codex:s");
-    for (id, at, used) in [("codex:a", T0, 10.0), ("codex:b", T0 + 30 * minute, 25.0)] {
-        let pk = model_message(&mut f, codex, id, "gpt-5", at, &tokens(1, 0, None, 1));
-        let q = sample("codex", 300, false, Some(used), T0 + 2 * hour, None);
-        f.usage(pk, &tokens(1, 0, None, 1), Some(q)).unwrap();
-    }
-    let claude = session(&mut f, "claude-code:s");
-    let pk = model_message(
-        &mut f,
-        claude,
-        "claude-code:x",
-        "claude-opus-4-1",
-        T0 + 10 * minute,
-        &tokens(1, 0, Some(0), 1),
-    );
+    let mut w = WriterArchive::new();
+    let codex = [("codex:a", T0, 10.0), ("codex:b", T0 + 30 * minute, 25.0)]
+        .into_iter()
+        .map(|(id, at, used)| {
+            quota_message(
+                "codex:s",
+                id,
+                "gpt-5",
+                at,
+                &tokens(1, 0, None, 1),
+                sample("codex", 300, false, Some(used), T0 + 2 * hour, None),
+            )
+        })
+        .collect();
+    w.write_session(session("codex:s"), codex);
     let rejected = sample(
         "seven_day",
         10_080,
@@ -854,10 +824,18 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
         T0 + 2 * DAY,
         Some("rejected"),
     );
-    f.usage(pk, &tokens(1, 0, Some(0), 1), Some(rejected))
-        .unwrap();
-    f.derive().unwrap();
-    let pool = f.reads().unwrap();
+    w.write_session(
+        session("claude-code:s"),
+        vec![quota_message(
+            "claude-code:s",
+            "claude-code:x",
+            "claude-opus-4-1",
+            T0 + 10 * minute,
+            &tokens(1, 0, Some(0), 1),
+            rejected,
+        )],
+    );
+    let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let window = |tool: &str, limit: &str, minutes, state| CurrentWindow {
         tool: tool.into(),
