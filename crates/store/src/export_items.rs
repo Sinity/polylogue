@@ -12,6 +12,13 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
+/// Items shorter than this are kept as they are, not compressed.
+const SMALL_ITEM: usize = 4096;
+/// The tag before an item kept as it is.
+const RAW: u8 = 0;
+/// The tag before a compressed item.
+const COMPRESSED: u8 = 1;
+
 pub struct ExportItems {
     db: Connection,
     payload: File,
@@ -139,16 +146,26 @@ impl ExportItems {
         raw: &[u8],
     ) -> Result<()> {
         let start = self.payload.seek(SeekFrom::End(0))?;
-        let mut encoder = zstd::stream::write::Encoder::new(&mut self.payload, 3)?;
-        encoder.write_all(raw)?;
-        encoder.finish()?;
+        // A tag byte, then the item: a small item as it is, a larger one
+        // compressed. A compressor per small item cost more than the item.
+        if raw.len() < SMALL_ITEM {
+            self.payload.write_all(&[RAW])?;
+            self.payload.write_all(raw)?;
+        } else {
+            self.payload.write_all(&[COMPRESSED])?;
+            let mut encoder = zstd::stream::write::Encoder::new(&mut self.payload, 3)?;
+            encoder.write_all(raw)?;
+            encoder.finish()?;
+        }
         let end = self.payload.stream_position()?;
-        self.db.execute(
-            "INSERT INTO item VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+        self.db
+            .prepare_cached(
+                "INSERT INTO item VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(source_key) DO UPDATE SET ordinal=excluded.ordinal,sort=excluded.sort,alternate_sort=excluded.alternate_sort,
                 start=excluded.start,end=excluded.end,compressed_start=excluded.compressed_start,
                 compressed_end=excluded.compressed_end",
-            params![
+            )?
+            .execute(params![
                 self.ordinal,
                 source_key,
                 key,
@@ -193,16 +210,29 @@ impl ExportItems {
             Order::Primary => "sort",
             Order::Alternate => "alternate_sort",
         };
-        let row = self
-            .db
-            .prepare_cached(&format!(
-                "SELECT {column},ordinal,start,end,compressed_start,compressed_end
-            FROM item WHERE ({column},ordinal)>(?1,?2) ORDER BY {column},ordinal LIMIT 1"
-            ))?
-            .query_row(params![sort, ordinal], |r| {
-                <(Vec<u8>, i64, i64, i64, i64, i64)>::try_from(r)
-            })
-            .optional()?;
+        // The next item with the same sort key, else the first with a larger
+        // one: two seeks on the order's index. A row-value comparison seeks
+        // only on the sort key and then walks every item that shares it, so
+        // reading many items with one key (asset rows, items without times)
+        // cost the square of their number.
+        let next = |condition: &str,
+                    values: &[&dyn rusqlite::ToSql]|
+         -> Result<Option<(Vec<u8>, i64, i64, i64, i64, i64)>> {
+            Ok(self
+                .db
+                .prepare_cached(&format!(
+                    "SELECT {column},ordinal,start,end,compressed_start,compressed_end
+                     FROM item WHERE {condition} ORDER BY {column},ordinal LIMIT 1"
+                ))?
+                .query_row(values, |r| {
+                    <(Vec<u8>, i64, i64, i64, i64, i64)>::try_from(r)
+                })
+                .optional()?)
+        };
+        let row = match next(&format!("{column}=?1 AND ordinal>?2"), &[&sort, &ordinal])? {
+            Some(row) => Some(row),
+            None => next(&format!("{column}>?1"), &[&sort])?,
+        };
         let Some((sort, ordinal, start, end, compressed_start, compressed_end)) = row else {
             return Ok(None);
         };
@@ -222,15 +252,22 @@ impl ExportItems {
         compressed_start: i64,
         compressed_end: i64,
     ) -> Result<ExportItem> {
+        let mut tag = [0u8];
+        self.payload
+            .read_exact_at(&mut tag, compressed_start as u64)?;
         let file = RangeReader {
             file: self.payload.try_clone()?,
-            offset: compressed_start as u64,
+            offset: compressed_start as u64 + 1,
             end: compressed_end as u64,
         };
-        let reader = zstd::stream::read::Decoder::new(file)?;
+        let reader: Box<dyn Read> = if tag[0] == RAW {
+            Box::new(file)
+        } else {
+            Box::new(zstd::stream::read::Decoder::new(file)?)
+        };
         Ok(ExportItem {
             range: start as u64..end as u64,
-            reader: Box::new(reader),
+            reader,
         })
     }
 

@@ -673,8 +673,15 @@ impl Engine {
         if origin.support != Support::Parsed {
             return Ok(None);
         }
-        let reader = self.import_reads.reader()?;
-        let state = reader.chain_state(&input.id, stored.chain)?;
+        // Bytes this import stored have no parse yet; only bytes stored
+        // before have a state to read.
+        let state = if stored.already_stored {
+            self.import_reads
+                .reader()?
+                .chain_state(&input.id, stored.chain)?
+        } else {
+            polylogue_model::chain::ChainState::Unparsed
+        };
         let need = polylogue_model::chain::parse_need(&state, &import_chain_facts(origin, stored));
         if need == ParseNeed::No {
             return Ok(None);
@@ -700,7 +707,10 @@ impl Engine {
                 decoded: false,
             }
         } else {
-            let chain = reader.stored_chain(&input.id, stored.chain, size)?;
+            let chain = self
+                .import_reads
+                .reader()?
+                .stored_chain(&input.id, stored.chain, size)?;
             if matches!(parser, Some(polylogue_sources::Parse::Export(_))) {
                 pool::Bytes::Stored(Arc::new(chain))
             } else {

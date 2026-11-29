@@ -431,26 +431,24 @@ pub(crate) fn project_member(
         if !learned {
             return Ok(());
         }
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE import_member SET source_id=?2,sidecar=?3 WHERE observation=?1",
-            params![
-                source.observation,
-                known_id.as_deref().or(source_id),
-                known_sidecar.as_deref().or(sidecar)
-            ],
-        )?;
+        )?
+        .execute(params![
+            source.observation,
+            known_id.as_deref().or(source_id),
+            known_sidecar.as_deref().or(sidecar)
+        ])?;
     } else {
-        conn.execute(
-            "INSERT INTO import_member VALUES (?1,?2,?3,?4,?5,?6)",
-            params![
+        conn.prepare_cached("INSERT INTO import_member VALUES (?1,?2,?3,?4,?5,?6)")?
+            .execute(params![
                 source.observation,
                 source.membership.import_id,
                 source.input,
                 source.membership.member,
                 source_id,
                 sidecar
-            ],
-        )?;
+            ])?;
     }
     count_import_change(conn, &source.membership.import_id)
 }
