@@ -425,12 +425,6 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     use crate::fault::{self, Action};
 
     let w = test_archive();
-    struct ReleaseSearch;
-    impl Drop for ReleaseSearch {
-        fn drop(&mut self) {
-            fault::release();
-        }
-    }
     fault::clear();
     let _release = ReleaseSearch;
     fault::arm("search.before_apply", "background", Action::Hold, 0, 1);
@@ -506,4 +500,73 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     assert_eq!(matches(&reader, "porpoise"), 1);
     assert_eq!(reader.status(&[]).unwrap().search_pending, 0);
     fault::clear();
+}
+
+#[cfg(feature = "faults")]
+struct ReleaseSearch;
+
+#[cfg(feature = "faults")]
+impl Drop for ReleaseSearch {
+    fn drop(&mut self) {
+        crate::fault::release();
+    }
+}
+
+/// If search stops after the FTS commit and before retiring pending work,
+/// the same generation has work to resume when opened again.
+#[cfg(feature = "faults")]
+#[test]
+fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
+    use crate::fault::{self, Action};
+
+    let mut w = test_archive();
+    fault::clear();
+    let _release = ReleaseSearch;
+    fault::arm("search.read_queue", "background", Action::Fail, 0, 30);
+    w.store_reading(
+        doc_batch("resumable", document("resumable", "dolphin", 1), true),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.writer.flush_rows().unwrap();
+    fault::arm("search.before_queue", "", Action::Fail, 0, 1);
+    assert!(w.writer.finish_search().is_err());
+
+    let (reply, finished) = sync_channel(1);
+    fault::arm("search.before_apply", "finish", Action::Hold, 0, 1);
+    w.writer.sender().0.send(Msg::FinishSearch(reply)).unwrap();
+    assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
+    w.archive.stop().cancel();
+    fault::release();
+    assert!(matches!(
+        finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap(),
+        Err(StoreError::Stopped)
+    ));
+
+    let root = w.archive.root.clone();
+    w.writer.stop();
+    let TestArchive {
+        _dir,
+        _lock,
+        archive,
+        ..
+    } = w;
+    drop(archive);
+    drop(_lock);
+    fault::clear();
+    let (archive, _lock) = Archive::open_for_serving(&root).unwrap();
+    let pool = ReadPool::open(&archive).unwrap();
+    assert_eq!(
+        pool.reader().unwrap().status(&[]).unwrap().search_pending,
+        1
+    );
+
+    let writer = Writer::start(&archive).unwrap();
+    writer.finish_search().unwrap();
+    assert_eq!(
+        pool.reader().unwrap().status(&[]).unwrap().search_pending,
+        0
+    );
 }

@@ -3277,34 +3277,48 @@ impl Engine {
                         Err(RecvTimeoutError::Timeout) => {}
                     }
                 }
+                let mut searched = false;
                 loop {
-                    match self.requests.as_mut().expect("running inbox").try_recv() {
-                        Ok(LoopMsg::Stop) | Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                            return Ok(self.stopped(summary));
+                    loop {
+                        match self.requests.as_mut().expect("running inbox").try_recv() {
+                            Ok(LoopMsg::Stop)
+                            | Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                                return Ok(self.stopped(summary));
+                            }
+                            Ok(message) => {
+                                more = true;
+                                self.answer(message, &busy, pending, &mut summary);
+                            }
+                            Err(crossbeam_channel::TryRecvError::Empty) => break,
                         }
-                        Ok(message) => {
-                            more = true;
-                            self.answer(message, &busy, pending, &mut summary);
-                        }
-                        Err(crossbeam_channel::TryRecvError::Empty) => break,
                     }
-                }
-                let watch_requested_discovery = self.take_watched(&mut changed, &mut watch_errors);
-                discover |= watch_requested_discovery;
-                more |= watch_requested_discovery || !changed.is_empty();
-                if !more {
+                    let watch_requested_discovery =
+                        self.take_watched(&mut changed, &mut watch_errors);
+                    discover |= watch_requested_discovery;
+                    more |= watch_requested_discovery || !changed.is_empty();
+                    if more {
+                        break;
+                    }
+                    if searched {
+                        return Ok(self.stopped(summary));
+                    }
+
+                    // Search may finish after another input reached the
+                    // watcher. Check for it before declaring the run idle.
                     let _doing = activity::doing("finishing search");
-                    match self.writer.finish_search() {
-                        Ok(()) => {}
-                        Err(_) if self.archive.stop().is_cancelled() => {
-                            return Ok(self.stopped(summary));
+                    let began = Instant::now();
+                    let search = self.writer.finish_search();
+                    summary.work.seconds += began.elapsed().as_secs_f64();
+                    if let Err(error) = search {
+                        if !self.archive.stop().is_cancelled() {
+                            summary
+                                .work
+                                .errors
+                                .push(polylogue_model::Failure::new("finishing search", &error));
                         }
-                        Err(error) => summary
-                            .work
-                            .errors
-                            .push(polylogue_model::Failure::new("finishing search", &error)),
+                        return Ok(self.stopped(summary));
                     }
-                    return Ok(self.stopped(summary));
+                    searched = true;
                 }
                 continue;
             }
