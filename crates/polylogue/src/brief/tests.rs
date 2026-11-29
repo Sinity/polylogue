@@ -705,8 +705,9 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
     let scope = scope_of(&pool.reader().unwrap());
     // A limit that has already passed: every section that needs a read is late.
     let limit = ReadLimit::new(std::time::Duration::ZERO, Default::default());
+    // Checking a reader out is itself bounded by the limit; take it first.
+    let reader = pool.reader().unwrap();
     let p = limit.scope(|| {
-        let reader = pool.reader().unwrap();
         brief_of(
             &reader,
             &scope,

@@ -281,7 +281,19 @@ fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
         };
         let expected = brief(direct);
         assert_eq!(expected["delivery"], Value::Null);
-        assert_eq!(expected["coverage"]["position"], json!(position));
+        // The index may commit derived rows in between; the archive files
+        // must not move, since neither brief writes a delivery.
+        let at = &expected["coverage"]["position"];
+        assert_eq!(at["index_instance"], json!(position.index_instance));
+        assert_eq!(
+            (&at["inputs"], &at["authored"], &at["queries"]),
+            (
+                &json!(position.inputs),
+                &json!(position.authored),
+                &json!(position.queries)
+            ),
+            "{at}"
+        );
         assert_eq!(expected["prepared"]["empty"], empty);
         assert!(
             expected["prepared"]["text"]
