@@ -616,22 +616,17 @@ fn package_preflight_releases_refused_members() {
         .read_to_end(&mut restored)
         .unwrap();
     assert_eq!(restored, asset);
-    // Every named private file is an encoded preparation. No expanded asset or
-    // tar stream is written as a second plaintext scratch representation.
+    // Small members are encoded in memory: nothing is staged on disk, no
+    // expanded asset or tar stream either.
     let parts = archive.staging_dir();
-    let files: Vec<_> = std::fs::read_dir(&parts).unwrap().collect();
-    assert_eq!(files.len(), 2);
-    for file in files {
-        let file = std::fs::File::open(file.unwrap().path()).unwrap();
-        let prepared = hashed_blobs::Prepared::inspect(file, None, Default::default()).unwrap();
-        assert!(prepared.stored_len() < 64 * 1024);
-    }
+    let staged_files = || std::fs::read_dir(&parts).map_or(0, |entries| entries.count());
+    assert_eq!(staged_files(), 0);
     drop(members);
-    assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 0);
+    assert_eq!(staged_files(), 0);
     let broken = root.path().join("broken.zip");
     std::fs::write(&broken, b"PK\x03\x04broken synthetic archive").unwrap();
     assert!(staged(&broken, &archive, None).is_err());
-    assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 0);
+    assert_eq!(staged_files(), 0);
 }
 
 /// Run only by `package_import_respects_a_bounded_descriptor_window`.
