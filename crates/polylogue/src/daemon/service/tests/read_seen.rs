@@ -183,11 +183,12 @@ fn displayed_progress_is_surface_bound_and_partial_entries_remain_unseen() {
     while let Some(call) = next.take() {
         let page =
             crate::test_answers::read(call.channel(command_surface::Via::Mcp).answer(&d.daemon));
-        saw_fragment |= page
-            .document
-            .items
-            .iter()
-            .any(|item| matches!(item.kind, ItemKind::Fragment { .. }));
+        saw_fragment |= page.document.items.iter().any(|item| {
+            matches!(
+                item.kind,
+                ItemKind::Fragment { .. } | ItemKind::TextPiece { .. }
+            )
+        });
         if saw_fragment {
             assert!(
                 marks(&d).is_empty(),

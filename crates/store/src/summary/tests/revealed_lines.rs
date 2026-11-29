@@ -105,6 +105,7 @@ fn restart_between_waves_keeps_the_earliest_changed_message_due() {
         },
         &|| committed.get(),
         &Vec::new,
+        true,
     );
     assert!(matches!(result, Err(crate::StoreError::WriterGone)));
     assert_eq!(Token::read(&conn, session).unwrap().unwrap().1.from, first);
