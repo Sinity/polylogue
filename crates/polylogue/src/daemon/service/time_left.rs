@@ -150,7 +150,7 @@ impl Samples {
         let kinds: Vec<KindLeft> = self
             .latest
             .values()
-            .filter(|m| !(m.pending <= 0.))
+            .filter(|m| m.pending > 0.)
             .map(|m| {
                 let samples: Vec<Sample> = self
                     .kinds

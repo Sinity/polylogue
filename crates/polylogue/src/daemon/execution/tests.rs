@@ -268,7 +268,7 @@ fn an_authored_write_commits_with_an_expired_read_deadline() {
         serde_json::json!({"key":"browser.actions", "value":"on"}),
     )
     .id(id.clone().as_ref())
-    .as_operator();
+    .by_operator();
     // A pure write has no read deadline (docs/latency.md, writes and deadlines).
     call.deadline = command_surface::Deadline::Milliseconds(0);
     let response = call.answer(&daemon.daemon);

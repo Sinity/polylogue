@@ -200,7 +200,7 @@ pub(crate) fn connection_deadline(
     let budget = deadline.connection_timeout(crate::commands::deadlines().get(class));
     match (
         budget,
-        parent_deadline_ms.map(|deadline| crate::daemon::execution::remaining(deadline)),
+        parent_deadline_ms.map(crate::daemon::execution::remaining),
     ) {
         (Some(request), Some(parent)) => Some(request.min(parent)),
         (request, parent) => request.or(parent),
@@ -371,13 +371,11 @@ pub(crate) fn receive(
         if count == 0 {
             return Ok(Some(gone()));
         }
-        if std::mem::take(&mut first) {
-            if !matches!(bytes[0], b'e' | b'd' | b'i' | b'r' | b':') {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the daemon's reply is not a framed answer",
-                ));
-            }
+        if std::mem::take(&mut first) && !matches!(bytes[0], b'e' | b'd' | b'i' | b'r' | b':') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the daemon's reply is not a framed answer",
+            ));
         }
         let frames = decoder
             .push(&bytes[..count])

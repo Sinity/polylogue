@@ -5,7 +5,7 @@ fn embed_without_yes_previews() {
     let daemon = crate::test_daemon::start("Embedding preview specimen");
     let setting =
         crate::test_daemon::Call::new("set", json!({"key":"embed.provider","value":"local"}))
-            .as_operator()
+            .by_operator()
             .answer(&daemon.daemon);
     assert!(setting.value().is_some(), "{setting:?}");
     let answer = crate::test_daemon::call(&daemon.daemon, "embed", json!({}));
