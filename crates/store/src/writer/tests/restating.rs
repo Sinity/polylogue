@@ -68,10 +68,10 @@ fn event_replacement_recomputes_path_only_when_its_inputs_change() {
     };
     let marker = event("active_leaf", Some("claude-code:b"), 1);
     let replace = |batch: &Batch, chain| {
-        let mut reading = Replacement::new().unwrap();
-        reading.push(&mut batch.parse[0].clone()).unwrap();
+        let mut replacement = Replacement::new().unwrap();
+        replacement.push(&mut batch.parse[0].clone()).unwrap();
         w.writer
-            .replace_chain(batch.input.clone(), chain, batch.length, reading)
+            .replace_chain(batch.input.clone(), chain, batch.length, replacement)
             .unwrap();
         w.writer.derive().unwrap();
     };
@@ -140,9 +140,9 @@ fn event_replacement_recomputes_path_only_when_its_inputs_change() {
 
 // A complete reparse orders its collected observations by their source records.
 fn replace_observations(w: &TestArchive, observations: &std::collections::BTreeMap<u64, Batch>) {
-    let mut reading = Replacement::new().unwrap();
+    let mut replacement = Replacement::new().unwrap();
     for mut b in observations.values().cloned() {
-        reading.push(&mut b.parse[0]).unwrap();
+        replacement.push(&mut b.parse[0]).unwrap();
     }
     w.writer
         .replace_chain(
@@ -153,7 +153,7 @@ fn replace_observations(w: &TestArchive, observations: &std::collections::BTreeM
             },
             1,
             300,
-            reading,
+            replacement,
         )
         .unwrap();
 }
@@ -480,10 +480,10 @@ fn a_replacement_dropped_without_its_end_changes_nothing() {
         format: "claude-code".into(),
         route: polylogue_model::Route::Live,
     };
-    let (mut reading, committed) = Replacement::of(&w.writer.sender(), input, 1, 300).unwrap();
+    let (mut replacement, committed) = Replacement::of(&w.writer.sender(), input, 1, 300).unwrap();
     let mut b = restating("a", 0, &[("a", "A")]);
-    crate::parse::ParseSink::part(&mut reading, b.parse.remove(0)).unwrap();
-    drop(reading);
+    crate::parse::ParseSink::part(&mut replacement, b.parse.remove(0)).unwrap();
+    drop(replacement);
     assert!(committed.recv().is_err());
     w.writer.flush().unwrap();
     assert!(active(&w).is_empty());

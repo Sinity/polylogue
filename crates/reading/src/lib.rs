@@ -358,7 +358,7 @@ fn prepared<T>(
             })
         };
         let snapshot = ReadSnapshot {
-            query: format!("query:{}", selection.question_id()),
+            query: format!("query:{}", selection.query_id()),
             query_text: reading.target.clone(),
             ran_at: operation.ran_at,
             read_position: reader.read_position()?,
@@ -564,7 +564,7 @@ fn compiled_run(
         .extend(operation.cursor_versions());
     let run = QueryRun {
         id: crate::operation::new_run_id(),
-        query_id: Some(selection.question_id()),
+        query_id: Some(selection.query_id()),
         at: operation.ran_at,
         read_position: reader.read_position()?,
         machine: operation.machine.clone(),
@@ -913,7 +913,7 @@ pub fn page(
                             snapshot,
                             header,
                             ReadFraming::Query {
-                                query_id: compiled.selection.question_id(),
+                                query_id: compiled.selection.query_id(),
                             },
                             compiled.history.map_or_else(
                                 || Ok(PageCursor::version(&[])),

@@ -205,7 +205,7 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
 
     let versions = super::current_versions().unwrap();
     let prefix = format!(
-        "summaries: rule changes (title 7 -> {}, transcript_lines 0 -> {}) made 2 sessions due (1 newly queued) in ",
+        "summaries: rule changes (title 7 -> {}, transcript_lines 0 -> {}) made 2 sessions pending (1 newly queued) in ",
         versions["title"], versions["transcript_lines"],
     );
     let records = crate::log::recent(crate::log::KEPT);
@@ -697,7 +697,7 @@ fn user_write_served_between_derive_commits() {
     let mut w = w;
     w.write_output("input-many", "claude-code", "/p/many", output, sessions);
     // The first derive installs the built index; then, as after their rows
-    // changed, every session is due again.
+    // changed, every session is pending again.
     w.writer.derive().unwrap();
     let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     index
@@ -707,7 +707,7 @@ fn user_write_served_between_derive_commits() {
             [],
         )
         .unwrap();
-    let due = || -> i64 {
+    let pending = || -> i64 {
         index
             .query_row("SELECT count(*) FROM summary_pending", [], |r| r.get(0))
             .unwrap()
@@ -729,12 +729,12 @@ fn user_write_served_between_derive_commits() {
         let deriving = scope.spawn(|| sender.derive().unwrap());
         // The user write is queued once the derive has committed its first
         // transaction.
-        while due() == i64::try_from(sessions).unwrap() {
+        while pending() == i64::try_from(sessions).unwrap() {
             std::thread::yield_now();
         }
         let writing = scope.spawn(|| sender.archive().query_object(object.clone(), None).unwrap());
         pause.wait().unwrap();
-        let remaining = due();
+        let remaining = pending();
         assert!(
             remaining > 0 && remaining < i64::try_from(sessions).unwrap(),
             "{remaining}"
@@ -743,7 +743,7 @@ fn user_write_served_between_derive_commits() {
         writing.join().unwrap();
         assert!(deriving.join().unwrap() > 0);
     });
-    assert_eq!(due(), 0);
+    assert_eq!(pending(), 0);
 }
 
 #[test]
@@ -912,7 +912,7 @@ fn a_value_computed_from_rows_that_changed_is_not_stored() {
         pause.release();
         next.wait().unwrap();
         // Nothing the first pass computed was stored, and the session is
-        // still due.
+        // still pending.
         assert_eq!(state(), (None, 0, 1, 0));
         next.release();
         deriving.join().unwrap();
@@ -939,7 +939,7 @@ fn a_stop_reaches_the_derive_worker_before_writer_teardown() {
             Err(crate::StoreError::WriterGone)
         ));
     });
-    // The pass remains due instead of being reported fully derived. Its
+    // The pass remains pending instead of being reported fully derived. Its
     // already committed waves are valid and the next writer finishes it.
     let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
@@ -980,7 +980,7 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
     }
     w.write("s", messages);
     // The summary worker computes the append and is held before applying
-    // it, so the session stays due from the appended row.
+    // it, so the session stays pending from the appended row.
     let pause = w.writer.sender().pause_derive_for_test();
     w.write_underived("s", prose("s", 10_000, 500_000, "one more question"));
     pause.wait().unwrap();
@@ -1033,11 +1033,11 @@ fn a_transcript_read_after_a_commit_shows_the_new_lines() {
     // which runs after every commit, leaves it to the read.
     w.mid_parse = true;
     w.write_underived("s", prose("s", 1, 2_000, "a later question"));
-    let due: i64 = rusqlite::Connection::open(w.archive.index_db())
+    let pending: i64 = rusqlite::Connection::open(w.archive.index_db())
         .unwrap()
         .query_row("SELECT count(*) FROM summary_pending", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(due, 1);
+    assert_eq!(pending, 1);
     let reader = pool.reader().unwrap();
     let after = reader.item_index(&sid("s")).unwrap().unwrap();
     assert_eq!(after.entries.len(), before.entries.len() * 2);

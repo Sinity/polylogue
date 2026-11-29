@@ -386,16 +386,19 @@ impl DaemonCache {
     }
 
     /// What `status` shows, with whether the map of sessions by directory is loaded.
-    pub fn summary(&self, scope_index_loaded: bool) -> crate::protocol::status::Warm {
-        use crate::protocol::status::{Vectors, Warm};
+    pub fn summary(
+        &self,
+        sessions_by_directory_loaded: bool,
+    ) -> crate::protocol::status::CacheSummary {
+        use crate::protocol::status::{CacheSummary, Vectors};
         let vectors = self.vectors.lock().ok().and_then(|vectors| {
             vectors.sets.last().map(|loaded| Vectors {
                 key: loaded.key.clone(),
                 vectors: loaded.vectors(),
             })
         });
-        Warm {
-            scope_index_loaded,
+        CacheSummary {
+            sessions_by_directory_loaded,
             vectors,
             vector_loads: self.counts.vector_loads.load(Ordering::Relaxed),
             query_vectors_reused: self.counts.query_vectors_reused.load(Ordering::Relaxed),

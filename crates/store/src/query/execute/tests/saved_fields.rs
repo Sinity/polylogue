@@ -185,7 +185,7 @@ fn answered_and_open_follow_links() {
     let d = tempfile::tempdir().unwrap();
     let mut f = Fixture::new(d.path()).unwrap();
     session(&mut f, "test:work");
-    let question = f
+    let query_id = f
         .user(UserWrite::Assert {
             annotations: vec![statement(
                 AnnotationKind::Question,
@@ -196,7 +196,7 @@ fn answered_and_open_follow_links() {
         .unwrap();
     assert_eq!(
         rows(&f, "annotations where kind:question open:true", &["id"])[0]["id"],
-        question
+        query_id
     );
     assert_eq!(
         rows(
@@ -204,17 +204,17 @@ fn answered_and_open_follow_links() {
             "annotations where kind:question answered:false",
             &["id"]
         )[0]["id"],
-        question
+        query_id
     );
     f.user(UserWrite::Assert {
         annotations: vec![statement(
             AnnotationKind::Note,
             "because",
             &[
-                (LinkRole::About, format!("annotation:{question}@{question}")),
+                (LinkRole::About, format!("annotation:{query_id}@{query_id}")),
                 (
                     LinkRole::RepliesTo,
-                    format!("annotation:{question}@{question}"),
+                    format!("annotation:{query_id}@{query_id}"),
                 ),
             ],
         )],
@@ -223,7 +223,7 @@ fn answered_and_open_follow_links() {
     assert!(rows(&f, "annotations where kind:question open:true", &["id"]).is_empty());
     assert_eq!(
         rows(&f, "annotations where kind:question answered:true", &["id"])[0]["id"],
-        question
+        query_id
     );
     let blocker = f
         .user(UserWrite::Assert {
@@ -232,10 +232,10 @@ fn answered_and_open_follow_links() {
                 "blocked",
                 &[
                     (LinkRole::About, "session:test:work".into()),
-                    (LinkRole::About, format!("annotation:{question}@{question}")),
+                    (LinkRole::About, format!("annotation:{query_id}@{query_id}")),
                     (
                         LinkRole::Blocks,
-                        format!("annotation:{question}@{question}"),
+                        format!("annotation:{query_id}@{query_id}"),
                     ),
                 ],
             )],
@@ -244,10 +244,10 @@ fn answered_and_open_follow_links() {
     assert_eq!(
         rows(
             &f,
-            &format!("annotations where id:{question} open:true"),
+            &format!("annotations where id:{query_id} open:true"),
             &["id"]
         )[0]["id"],
-        question
+        query_id
     );
     f.user(UserWrite::WithdrawAnnotations {
         targets: vec![Reference::parse(&format!("annotation:{blocker}@{blocker}")).unwrap()],
@@ -257,7 +257,7 @@ fn answered_and_open_follow_links() {
     assert!(
         rows(
             &f,
-            &format!("annotations where id:{question} open:true"),
+            &format!("annotations where id:{query_id} open:true"),
             &["id"]
         )
         .is_empty()
@@ -748,11 +748,14 @@ fn queries_runs_results_units_list_rows() {
     assert_eq!(named.len(), 1);
     assert_eq!(named[0]["name"], "example");
     assert_eq!(named[0]["text"], "sessions");
-    assert_eq!(named[0]["query"], format!("query:{}", plan.question_id()));
-    let kept = rows(&f, "results", &["id", "query", "rows"]);
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0]["id"], "result:018f0000-0000-7000-8000-000000000001");
-    assert_eq!(kept[0]["rows"], 1);
+    assert_eq!(named[0]["query"], format!("query:{}", plan.query_id()));
+    let saved_result = rows(&f, "results", &["id", "query", "rows"]);
+    assert_eq!(saved_result.len(), 1);
+    assert_eq!(
+        saved_result[0]["id"],
+        "result:018f0000-0000-7000-8000-000000000001"
+    );
+    assert_eq!(saved_result[0]["rows"], 1);
     assert!(
         rows(&f, "runs", &["id", "query", "started_at"]).is_empty(),
         "the fixture has no executed run; listing must not invent one"
@@ -838,12 +841,7 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
         let named = reader
             .prepare_query_plan(&format!("query:recorded-{n}"), &all_columns_options())
             .unwrap();
-        assert!(
-            named
-                .definitions()
-                .iter()
-                .any(|d| d.question_id == object.id)
-        );
+        assert!(named.definitions().iter().any(|d| d.query_id == object.id));
         let named_program = reader.lower_plan(&named, &all_columns_options()).unwrap();
         let mut named_rows = reader.query_rows(&named_program).unwrap();
         for row in &mut named_rows {
@@ -855,7 +853,7 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
         );
         assert_eq!(got.len(), 1);
         assert_eq!(got[0]["value"], "retained interpretation");
-        assert_eq!(restored_plan.question_id(), object.id);
+        assert_eq!(restored_plan.query_id(), object.id);
     }
 }
 
@@ -1354,7 +1352,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     let selected = reader
         .prepare_selection(&format!("run:{}", expected.id), &current)
         .unwrap();
-    assert_eq!(selected.question_id(), object.id);
+    assert_eq!(selected.query_id(), object.id);
     let mut rerun = reader.query_rows(selected.program()).unwrap();
     for row in &mut rerun {
         present(selected.program(), row).unwrap();
@@ -1413,7 +1411,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
         .err()
         .expect("an original-object read has no question");
     assert_eq!(no_query.code(), polylogue_model::Code::BadRequest);
-    assert!(no_query.to_string().contains("has no query question"));
+    assert!(no_query.to_string().contains("has no query"));
     assert_eq!(reader.query_run(&object_run.id).unwrap(), Some(object_run));
 }
 
@@ -1425,7 +1423,7 @@ fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
     .unwrap();
     let d = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new(d.path()).unwrap();
-    for record in original["kept"].as_array().unwrap() {
+    for record in original["saved_results"].as_array().unwrap() {
         let id = record["id"].as_str().unwrap();
         let query = record["query"].as_str().unwrap();
         let bytes = record["rows_json"].as_str().unwrap();
@@ -1658,15 +1656,15 @@ fn resolved_result_name_is_disclosed_with_its_immutable_id() {
         .selection_definitions(&format!("result:{id}"), &opts.origins)
         .unwrap();
     // The name resolver owns this mapping; lowering must carry its decision
-    // into the existing reply field without putting the alias in question identity.
+    // into the existing reply field without putting the alias in query identity.
     bindings
-        .kept_names
+        .saved_result_names
         .insert("latest-report".into(), id.into());
     let named =
         polylogue_query::plan::prepare("result:latest-report", &bindings, |_| Ok(())).unwrap();
     let direct =
         polylogue_query::plan::prepare(&format!("result:{id}"), &bindings, |_| Ok(())).unwrap();
-    assert_eq!(named.question_id(), direct.question_id());
+    assert_eq!(named.query_id(), direct.query_id());
     let program = reader.lower_plan(&named, &opts).unwrap();
     assert!(program.definitions.contains(&polylogue_query::Definition {
         name: "result:latest-report".into(),

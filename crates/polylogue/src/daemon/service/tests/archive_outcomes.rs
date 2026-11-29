@@ -99,7 +99,7 @@ fn a_failed_parse_leaves_reads_ok_and_status_names_it_with_its_origin() {
     };
     assert_eq!(
         count,
-        "1 claude-code file could not be read: the claude-code reader failed on it; it is read again when the file or the reader changes"
+        "1 claude-code file could not be parsed: the claude-code reader failed on it; it is parsed again when the file or the reader changes"
     );
     assert!(
         detail.contains("generated-broken.jsonl: panicked: injected panic at parse"),
@@ -146,7 +146,7 @@ fn a_reply_while_the_index_catches_up_is_degraded_with_the_count_and_origin() {
         [
             "watched folders are still being checked for new files since the start; files not reached yet are not in this reply".to_owned(),
             format!(
-                "{older} claude-code files are being read again by the updated claude-code reader; until then they show what the earlier reader found"
+                "{older} claude-code files are being parsed again by the updated claude-code reader; until then they show what the earlier reader found"
             )
         ]
     );
@@ -187,7 +187,7 @@ fn import_status_requires_the_serving_daemons_current_parser() {
     assert_eq!(stored["state"], "parsing");
     assert_eq!(stored["readable"], false);
     assert_eq!(stored["bytes"], text.len());
-    assert_eq!(stored["checkpoint_version"], "older reading");
+    assert_eq!(stored["checkpoint_version"], "older parse");
     assert_eq!(
         stored["parser_version"],
         current["inputs"][0]["stored"]["parser_version"]

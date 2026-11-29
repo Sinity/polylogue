@@ -20,7 +20,7 @@ pub fn home(status: &Value, sessions: &Value) -> String {
     } else {
         let message = if let Some(error) = status["totals_error"].as_str() {
             format!("Totals could not be read: {error}")
-        } else if let Some(words) = serde_json::from_value::<crate::protocol::status::AnswersFrom>(
+        } else if let Some(words) = serde_json::from_value::<crate::protocol::status::FiguresFrom>(
             status["figures_from"].clone(),
         )
         .ok()

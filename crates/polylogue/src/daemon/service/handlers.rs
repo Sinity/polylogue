@@ -71,7 +71,7 @@ impl Operation for ImportStatus {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        let summaries_due = reader.import_inputs_with_pending_summaries(&input_names)?;
+        let summaries_pending = reader.import_inputs_with_pending_summaries(&input_names)?;
         let contracts = polylogue_engine::parser_contracts();
         let mut inputs = Vec::with_capacity(input_names.len());
         for (input, name) in arguments.inputs.into_iter().zip(input_names) {
@@ -103,7 +103,7 @@ impl Operation for ImportStatus {
                     checkpoint_version: chain.state.version().map(str::to_owned),
                     readable: state == ChainStatus::Done
                         && counts.unreadable == 0
-                        && !summaries_due.contains(&name),
+                        && !summaries_pending.contains(&name),
                     state: state.name(),
                     records,
                 })

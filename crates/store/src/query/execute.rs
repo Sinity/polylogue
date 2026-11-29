@@ -27,7 +27,7 @@ pub enum QueryPopulation {
 }
 
 impl Program {
-    /// Resolve semantic ranking once, with the same notes for listings and readings.
+    /// Resolve semantic ranking once, with the same notes for listings and parses.
     pub fn ranking(
         &mut self,
         reader: &Reader<'_>,
@@ -157,7 +157,7 @@ impl Reader<'_> {
             Ok(QueryPage { rows, more })
         })
     }
-    /// Reuse the exact count only for the same bound question and read position.
+    /// Reuse the exact count only for the same bound query and read position.
     /// Called after all page presentation, under the request's original bound.
     pub fn query_count(&self, program: &Program) -> Result<Option<(u64, u64)>, SelectionError> {
         let count = || self.count_at_position(program);
@@ -612,14 +612,14 @@ impl Reader<'_> {
             .ok_or_else(|| {
                 SelectionError::invalid(
                     polylogue_model::Code::BadRequest,
-                    "reference has no identity in the kept unit",
+                    "reference has no identity in the saved result's unit",
                 )
             })?;
             let rows = self.query(&format!("SELECT pk AS _pk FROM ({sql})"), &params)?;
             let [key] = rows.as_slice() else {
                 return Err(SelectionError::invalid(
                     polylogue_model::Code::Conflict,
-                    "a kept reference no longer names one row",
+                    "a saved result's reference no longer names one row",
                 ));
             };
             keys.push(key.clone());
@@ -824,7 +824,7 @@ pub fn present(program: &Program, row: &mut Value) -> Result<(), SelectionError>
     Ok(())
 }
 
-/// Times leave as RFC 3339 in `zone` (the question's logical-day zone), with
+/// Times leave as RFC 3339 in `zone` (the query's logical-day zone), with
 /// its offset, so a person reads local clock times and a program still gets an
 /// exact instant. A zero offset is written `Z`.
 pub fn shape_value(
@@ -1000,7 +1000,7 @@ pub fn options_snapshot(
     })
 }
 
-/// Lowering takes saved definitions and kept schemas from the validated saved
+/// Lowering takes saved definitions and saved result schemas from the validated saved
 /// Plan. It never needs current names, completion values or command vocabulary.
 pub fn options_from_snapshot(
     options: &polylogue_model::query_objects::QueryExecutionOptions,
@@ -1019,7 +1019,7 @@ pub fn options_from_snapshot(
         self_session: options.self_session.as_ref().map(ToString::to_string),
         saved: Default::default(),
         fields: options.fields.clone(),
-        kept: Default::default(),
+        saved_results: Default::default(),
         provider_catalog: None,
     }
 }

@@ -168,7 +168,7 @@ pub(crate) struct RolloutCapture {
     pub(crate) facts: FileFacts,
     context: crate::source_read::SourceReadContext,
     observation: Observation,
-    /// A build's storing turn stores the rollout and leaves its reading to
+    /// A build's storing turn stores the rollout and leaves its parse to
     /// the build's workers, as it does for every other found file
     /// ([`Plan::storing_only`]).
     pub(crate) storing_only: bool,
@@ -200,7 +200,7 @@ struct RolloutCaptureState {
 
 impl CapturedRollout {
     /// Waits for the writer's answer to the stored group: off the thread
-    /// that hands out work, which then plans the reading.
+    /// that hands out work, which then plans the parse.
     pub(crate) fn answered(&mut self) {
         let Some(reply) = self.reply.take() else {
             return;
@@ -602,7 +602,7 @@ impl Engine {
         })))
     }
 
-    /// Records a worker's rollout capture and plans the reading of what it
+    /// Records a worker's rollout capture and plans the parse of what it
     /// stored, unless the capture only stores.
     pub(crate) fn captured_rollout(
         &mut self,

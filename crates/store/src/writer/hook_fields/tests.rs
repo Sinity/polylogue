@@ -146,15 +146,14 @@ fn sparse_hook_fields_keep_original_ordinals() {
             pointer: "/hookAdditionalContext/2".into(),
         }],
     );
-    let mut reading = ParsePart::new(output, RecordCounts::default(), 0..100, true);
-    reading.prepare();
-    reading.prepared.validate(&reading.output).unwrap();
-    assert_eq!(reading.prepared.messages[0].hash, source_version.0);
-    reading.output.hook_fields.get_mut(&0).unwrap()[0].block = 0;
+    let mut part = ParsePart::new(output, RecordCounts::default(), 0..100, true);
+    part.prepare();
+    part.prepared.validate(&part.output).unwrap();
+    assert_eq!(part.prepared.messages[0].hash, source_version.0);
+    part.output.hook_fields.get_mut(&0).unwrap()[0].block = 0;
     assert_eq!(
-        reading
-            .prepared
-            .validate(&reading.output)
+        part.prepared
+            .validate(&part.output)
             .unwrap_err()
             .to_string(),
         "stated hook field names a block its message did not select"

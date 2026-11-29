@@ -94,7 +94,7 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
         )]
     );
 
-    // Replacing the reading writes no source bytes. A new reader must stop
+    // Replacing the parse writes no source bytes. A new reader must stop
     // using the census for the previous parser state once the parse commits.
     let capture = fresh.read_position().unwrap().inputs;
     drop(fresh);
@@ -396,7 +396,7 @@ fn caught_up_equals_a_full_walk() {
     stored.write("a", prose("a", 2, 3, "appended prompt"));
     agree("parsed append");
 
-    // Appended bytes stored without their reading: the chain is behind.
+    // Appended bytes stored without their parse: the chain is behind.
     let mut raw = step(
         "input-a",
         "claude-code",
@@ -548,10 +548,13 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
         conn.progress_handler(0, None::<fn() -> bool>).unwrap();
         assert_eq!(*updated, reader.chain_census(&contracts).unwrap());
         assert_eq!(
-            updated.behind["claude-code"][&MissingKind::FilesReadAgain],
+            updated.pending["claude-code"][&MissingKind::FilesReadAgain],
             1
         );
-        assert_eq!(updated.behind["claude-code"][&MissingKind::FilesNotRead], 1);
+        assert_eq!(
+            updated.pending["claude-code"][&MissingKind::FilesNotRead],
+            1
+        );
         steps.load(std::sync::atomic::Ordering::Relaxed)
     };
     let smaller = measure(12);

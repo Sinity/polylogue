@@ -140,10 +140,10 @@ fn equal_length_context_boundary_changes_refresh_typed_event_items() {
         input.parse[0].output.events[0].data = after;
         input.parse[0].parse_version = "synthetic=2".into();
         let expected = input.parse[0].output.events[0].clone();
-        let mut reading = Replacement::new().unwrap();
-        reading.push(&mut input.parse[0]).unwrap();
+        let mut replacement = Replacement::new().unwrap();
+        replacement.push(&mut input.parse[0]).unwrap();
         w.writer
-            .replace_chain(input.input.clone(), 1, 100, reading)
+            .replace_chain(input.input.clone(), 1, 100, replacement)
             .unwrap();
         w.writer.derive().unwrap();
         let pool = ReadPool::open(&w.archive).unwrap();
@@ -213,10 +213,10 @@ fn selected_event_changes_keep_their_payload_fields_and_placement() {
         }
         input.parse[0].parse_version = "synthetic=2".into();
         let expected = input.parse[0].output.events[0].clone();
-        let mut reading = Replacement::new().unwrap();
-        reading.push(&mut input.parse[0]).unwrap();
+        let mut replacement = Replacement::new().unwrap();
+        replacement.push(&mut input.parse[0]).unwrap();
         w.writer
-            .replace_chain(input.input, 1, 100, reading)
+            .replace_chain(input.input, 1, 100, replacement)
             .unwrap();
         w.writer.derive().unwrap();
         let pool = ReadPool::open(&w.archive).unwrap();
@@ -379,9 +379,11 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
         9
     );
     main.parse[0].order_from = Some(1);
-    let mut reading = Replacement::new().unwrap();
-    reading.push(&mut main.parse[0]).unwrap();
-    w.writer.replace_chain(main.input, 1, 100, reading).unwrap();
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(&mut main.parse[0]).unwrap();
+    w.writer
+        .replace_chain(main.input, 1, 100, replacement)
+        .unwrap();
     w.writer.derive().unwrap();
     assert_eq!(shown(), before);
     assert_eq!(
@@ -397,7 +399,7 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
 #[test]
 fn removing_a_redundant_source_invalidates_derivations() {
     let w = test_archive();
-    let reading = MessageRow {
+    let replacement = MessageRow {
         id_kind: polylogue_model::IdKind::Content,
         ..row(10, message("shared", Role::User, "same prompt"))
     };
@@ -407,7 +409,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
         ("z-copy", Route::Capture, &[][..]),
     ] {
         w.store_reading(
-            batch(input, route, 0, vec![reading.clone()], sessions),
+            batch(input, route, 0, vec![replacement.clone()], sessions),
             Some(&SOURCE_RECORD),
         )
         .unwrap();
@@ -805,7 +807,7 @@ fn transcript_uses_event_time_until_its_anchor_is_shown() {
     );
     w.store_reading(export, Some(&SOURCE_RECORD)).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    // The archive now shows the other reading of the same turn.
+    // The archive now shows the other parse of the same turn.
     assert_eq!(
         units(),
         [
@@ -822,7 +824,7 @@ fn transcript_uses_event_time_until_its_anchor_is_shown() {
 #[test]
 fn long_session_append_visits_only_suffix() {
     let w = test_archive();
-    // 300 timed messages, with hook lines between them, in one reading.
+    // 300 timed messages, with hook lines between them, in one parse.
     let rows = (0..300u64)
         .map(|n| {
             let mut m = message(&format!("m{n}"), Role::Assistant, "earlier work");

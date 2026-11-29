@@ -118,15 +118,15 @@ pub struct JobResult {
     pub cancelled: bool,
     pub write_failed: bool,
     /// The writer refused the batch for its bytes' content under this
-    /// reading version, so the chain fails until either changes; any other
+    /// parser version, so the chain fails until either changes; any other
     /// failed write, a stale or inconsistent step among them, leaves the
-    /// chain due and it is planned again from the record. When the bytes
+    /// chain pending and it is planned again from the record. When the bytes
     /// were stored before the rows were refused, `chain` names where they
     /// are.
     pub content_refused: bool,
     /// The batch carries a step that records the parser's failure.
     pub failure_recorded: bool,
-    /// The chain's committed reading does not stand at this job's start,
+    /// The chain's committed parse does not stand at this job's start,
     /// or its carried parser state is gone: it is read from its first byte.
     pub restart: bool,
 }
@@ -137,7 +137,7 @@ pub(crate) enum Task {
         id: u64,
         plan: Box<Plan>,
     },
-    /// A rollout's bytes to store; its reading is planned once they are.
+    /// A rollout's bytes to store; its parse is planned once they are.
     Capture(Box<crate::compressed::RolloutCapture>, Instant),
     /// An export: its file's new bytes stored, then its items parsed and
     /// delivered batch by batch ([`crate::import::exports::run_export`]).
@@ -359,7 +359,7 @@ impl Pool {
             q = self.shared.room.wait(q).expect("pool lock");
         }
         q.in_flight += bytes;
-        // The reading of a rollout just captured takes the capture's turn:
+        // The parse of a rollout just captured takes the capture's turn:
         // ranges submitted after the capture began would otherwise go first.
         let followup = matches!(&task, Task::Range(job, _) if job.capture_followup);
         let queue = match task.priority() {
@@ -579,7 +579,7 @@ fn work(
                     return;
                 }
                 let mut bytes_read = 0;
-                let reading = polylogue_model::caught(|| {
+                let parsed = polylogue_model::caught(|| {
                     run_chain(
                         &mut plan,
                         archive,
@@ -597,16 +597,16 @@ fn work(
                 }
                 // A replacement that is not ended is dropped: nothing of it
                 // reaches the index.
-                let reply = reading.and_then(|reading| {
+                let reply = parsed.and_then(|parsed| {
                     if chains.yielding.load(std::sync::atomic::Ordering::Acquire) {
                         return Ok(None);
                     }
-                    let Some((reading, committed)) = reading else {
+                    let Some((parsed, committed)) = parsed else {
                         return Ok(None);
                     };
                     polylogue_store::timing::time(
                         polylogue_store::timing::PassStage::Store,
-                        || Box::new(reading).end(),
+                        || Box::new(parsed).end(),
                     )?;
                     Ok(Some(committed))
                 });
@@ -867,8 +867,8 @@ fn flush(
 /// it wrote.
 type ReplacementCommitted = Receiver<polylogue_store::Result<u64>>;
 
-/// Parses a stored chain end to end into a reading staged for one
-/// replacement transaction. Decoded bytes stay with the reading, counted
+/// Parses a stored chain end to end into a parse staged for one
+/// replacement transaction. Decoded bytes stay with the parse, counted
 /// against the pool's bytes in flight.
 fn run_chain(
     plan: &mut Plan,
@@ -882,20 +882,20 @@ fn run_chain(
     let polylogue_store::Change::Reparse { chain } = plan.change else {
         return Err(EngineError::internal("a replacement needs a stored chain"));
     };
-    let (mut reading, committed) = Replacement::of(writer, plan.input.clone(), chain, plan.size)?;
+    let (mut parsed, committed) = Replacement::of(writer, plan.input.clone(), chain, plan.size)?;
     let read = read_chain(
         plan,
         archive,
         blobs,
         settings,
         bytes_read,
-        &mut reading,
-        |reading, batch, _parts| {
-            keep_decoded(reading, shared, batch);
+        &mut parsed,
+        |parsed, batch, _parts| {
+            keep_decoded(parsed, shared, batch);
             Ok(())
         },
     )?;
-    Ok(read.then_some((reading, committed)))
+    Ok(read.then_some((parsed, committed)))
 }
 
 /// Parses a stored chain end to end into `sink`, step by step; decoded
@@ -940,7 +940,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
     polylogue_store::fault::check("reparse.prepare", &plan.input.id)?;
     if let Some(polylogue_sources::Parse::Export(mut parser)) = (plan.origin.open)(&plan.path) {
         let read = crate::import::exports::parse_export(plan, &mut *parser, blobs, |mut item| {
-            // A reading commits whole, so a yield drops what was
+            // A parse commits whole, so a yield drops what was
             // prepared; the export's own loop observes the stop.
             if yielding.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(EngineError::Stopped);
@@ -1007,7 +1007,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
                 return Err(EngineError::Stopped);
             }
             if done.restart {
-                // Nothing was staged yet: the reading starts again at byte 0.
+                // Nothing was staged yet: the parse starts again at byte 0.
                 names = None;
                 plan.apply(done, true);
                 continue;
@@ -1031,7 +1031,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
     Ok(true)
 }
 
-fn keep_decoded(reading: &mut Replacement, shared: &Arc<PoolShared>, mut batch: PreparedBatch) {
+fn keep_decoded(parsed: &mut Replacement, shared: &Arc<PoolShared>, mut batch: PreparedBatch) {
     if !batch.batch.blobs.is_empty() {
         // Decoded payloads are files; only their batch and chunk descriptors stay in memory.
         let bytes = (std::mem::size_of::<PreparedBatch>()
@@ -1050,7 +1050,7 @@ fn keep_decoded(reading: &mut Replacement, shared: &Arc<PoolShared>, mut batch: 
         shared.queue.locked().in_flight += bytes;
         let shared = Arc::clone(shared);
         batch.batch.release = InFlight::new(move || release(&shared, bytes));
-        reading.decoded(batch);
+        parsed.decoded(batch);
     }
 }
 

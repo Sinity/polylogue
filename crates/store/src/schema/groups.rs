@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // group's rows mean; a change of SQL alone is detected without it.
 /// `schema.rs`: a change starts the index empty.
 pub const BASE_VERSION: u32 = 1;
-/// `writer/readings.rs`, `content.rs`: the layout of parse rows and content groups.
+/// `writer/parses.rs`, `content.rs`: the layout of parse rows and content groups.
 /// A parser change for one origin moves that origin's parser version instead.
 pub const PARSE_ROWS_VERSION: u32 = 1;
 /// `writer/compose.rs`, `writer/shown.rs`: how session rows are composed.

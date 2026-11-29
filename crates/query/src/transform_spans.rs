@@ -72,7 +72,7 @@ fn after_measure(position: usize) -> QueryError {
 }
 
 /// Refuses a transform after a measure at its place in the text as written.
-/// `expanded` is the question with saved sources inlined, so its saved body
+/// `expanded` is the query with saved sources inlined, so its saved body
 /// comes first and `written` holds only the caller's own transforms.
 pub(crate) fn check_measure_last(
     expanded: &[Transform],

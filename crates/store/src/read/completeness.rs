@@ -600,14 +600,14 @@ fn judge(census: &ChainCensus, contracts: &[ParserContract]) -> FileCounts {
                 Status::Refused => add(origin, FileState::Refused, n),
                 Status::Failed => add(origin, FileState::Failed, n),
                 Status::Parsing => {
-                    for (kind, n) in census.behind.get(origin).into_iter().flatten() {
+                    for (kind, n) in census.pending.get(origin).into_iter().flatten() {
                         let state = match kind {
                             MissingKind::FilesReadAgain => FileState::ReadAgain,
                             MissingKind::NewLinesNotRead => FileState::NewLines,
                             _ => FileState::NotRead,
                         };
                         let bytes = census
-                            .behind_bytes
+                            .pending_bytes
                             .get(origin)
                             .and_then(|sums| sums.get(kind))
                             .copied()
@@ -859,7 +859,7 @@ fn check_contracts(contracts: &[ParserContract]) -> Result<()> {
     for contract in contracts {
         if contract.origin().is_empty() || !declared.insert(contract.origin()) {
             return Err(StoreError::internal(
-                "reading contracts need unique nonempty origins",
+                "parser contract need unique nonempty origins",
             ));
         }
         if let ParserContract::Expected { version, .. } = contract

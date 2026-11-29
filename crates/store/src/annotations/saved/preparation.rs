@@ -82,14 +82,11 @@ impl<'a> SavedPreparation<'a> {
                 .map_err(SelectionError::into_store_error)?;
             return Ok(());
         }
-        let object = self.object(plan.question_id())?;
+        let object = self.object(plan.query_id())?;
         crate::query_objects::validate_result_bindings(self.authored, &object)?;
         let prepared = plan.query_object()?;
         if !crate::query_objects::equivalent(&object, &prepared) {
-            return Err(StoreError::Conflict(format!(
-                "query:{}",
-                plan.question_id()
-            )));
+            return Err(StoreError::Conflict(format!("query:{}", plan.query_id())));
         }
         Ok(())
     }
@@ -124,12 +121,12 @@ impl<'a> SavedPreparation<'a> {
             SavedInput::Text { text, denominator } => {
                 let plan = self.prepare(text)?;
                 let denominator = denominator
-                    .map(|text| self.prepare(text).map(|plan| plan.question_id()))
+                    .map(|text| self.prepare(text).map(|plan| plan.query_id()))
                     .transpose()?;
                 Self::figure_denominator(&plan, denominator)?;
                 Ok(values::SavedQuery {
                     text: text.into(),
-                    hash: BlobHash(plan.question_id().0),
+                    hash: BlobHash(plan.query_id().0),
                     denominator: denominator.map(|hash| format!("query:{hash}")),
                 })
             }
@@ -140,7 +137,7 @@ impl<'a> SavedPreparation<'a> {
                 } else {
                     self.saved_plan(expected)?
                 };
-                if plan.question_id() != expected {
+                if plan.query_id() != expected {
                     return Err(crate::StoreError::internal(
                         "saved_query hash does not identify its prepared text",
                     ));

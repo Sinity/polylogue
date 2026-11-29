@@ -1,7 +1,7 @@
 //! The earlier rows a parse step's chain-local names are settled against
 //! (`polylogue_sources::chain_names`): the rows settled earlier in the same
 //! run, in front of the chain's committed rows when the run continues the
-//! committed reading.
+//! committed parse.
 use polylogue_model::{MessageId, MessageRow, SessionId};
 use polylogue_sources::chain_names::{ChainNames, EarlierRows};
 use polylogue_store::chain_names::ChainRows;

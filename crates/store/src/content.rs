@@ -1,9 +1,9 @@
 //! Content stored once in the index (docs/archive.md, content). Texts,
-//! message readings and event readings keep their bytes in groups: each
+//! message parses and event parses keep their bytes in groups: each
 //! `content_group` row is one zstd frame of about `GROUP_BYTES` of pieces
 //! laid one after another in the order they were written, and a row names
 //! its piece by group, start and length in the group's decoded bytes. The
-//! session rows name the piece of the reading they show; nothing is copied.
+//! session rows name the piece of the parse they show; nothing is copied.
 //! Groups are made off the writer (the parse workers compress them) and
 //! never change once stored, and a group's key is never given to another
 //! group, so a reference read once stays valid while the group exists.
@@ -265,8 +265,8 @@ pub(crate) fn sql_for(expression: &str, row: &str) -> String {
     expression.replace("{r}", row)
 }
 
-/// Removes a group once no text, message reading or event reading names it.
-/// The session rows name only pieces of the readings present, so a group no
+/// Removes a group once no text, message parse or event parse names it.
+/// The session rows name only pieces of the parses present, so a group no
 /// reading names is named by nothing.
 pub(crate) fn release(conn: &Connection, group: i64) -> Result<()> {
     conn.prepare_cached(
@@ -279,7 +279,7 @@ pub(crate) fn release(conn: &Connection, group: i64) -> Result<()> {
     Ok(())
 }
 
-/// Stores a piece in a group of its own, for rows written without a reading
+/// Stores a piece in a group of its own, for rows written without a parse
 /// (test archives).
 #[cfg(any(test, feature = "fixture"))]
 pub(crate) fn store_piece(
@@ -299,7 +299,7 @@ pub(crate) fn store_piece(
 }
 
 /// Points row `pk` of `table` (`block` or `event`) at a new piece holding
-/// `body` (else the row's own body) and `data`, as a reading holding them
+/// `body` (else the row's own body) and `data`, as a parse holding them
 /// would have (test archives).
 #[cfg(test)]
 pub(crate) fn rewrite_piece(
@@ -473,7 +473,7 @@ fn within(group: &[u8], range: Range<usize>) -> Result<&[u8]> {
 
 /// What a value left in the stored bytes reads as in the index
 /// (docs/archive.md, content): a string naming the record that holds it, as
-/// a byte range of the reading's chain, and the value's JSON pointer in that
+/// a byte range of the parse's chain, and the value's JSON pointer in that
 /// record. Only a reader showing the value reads the record
 /// ([`crate::read::Reader::resolve_stored_value`]).
 pub(crate) fn stored_marker(field: &polylogue_model::StoredField) -> String {

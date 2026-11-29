@@ -327,7 +327,7 @@ pub(crate) fn read_message_content(
 pub(crate) struct PreparedEvent {
     /// The ID a session's event is named by when its source gives none.
     pub(crate) content_id: String,
-    /// The hash of its data, by which composition chooses between readings.
+    /// The hash of its data, by which composition chooses between parses.
     pub(crate) hash: [u8; 32],
     /// Its fields then its data.
     pub(crate) content: crate::content::PieceLocation,
@@ -376,7 +376,7 @@ pub(crate) fn event_fields(event: &mut Event) -> Result<Vec<u8>> {
     Ok(fields?)
 }
 
-/// The hash a value is chosen by between readings: of its canonical JSON.
+/// The hash a value is chosen by between parses: of its canonical JSON.
 pub(crate) fn value_hash(value: &impl serde::Serialize) -> Result<[u8; 32]> {
     let canonical = canonical_json::canonical_json(value).map_err(identity_encoding)?;
     Ok(*blake3::hash(&canonical).as_bytes())
@@ -629,10 +629,10 @@ fn parse_row_id(e: &Event) -> Option<String> {
     if e.kind != USAGE_REPORT && e.kind != QUOTA_REPORT {
         return None;
     }
-    let reading = e.data.get("report_id")?.as_str()?;
+    let report = e.data.get("report_id")?.as_str()?;
     let origin = e.session.as_ref()?.origin();
     let mut h = blake3::Hasher::new_derive_key("polylogue reading v1");
-    for part in [e.kind.as_str(), origin.as_str(), reading] {
+    for part in [e.kind.as_str(), origin.as_str(), report] {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
@@ -750,7 +750,7 @@ pub(crate) const ORDER_LENGTH: usize = 1 + 8 + 16 + 8 + 8;
 #[cfg(test)]
 mod tests;
 
-/// A message reading's block layout: the original block count and the
+/// A message parse's block layout: the original block count and the
 /// ordinals of the blocks it holds.
 pub(crate) fn message_layout(block_selection: &ShownBlocks) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(

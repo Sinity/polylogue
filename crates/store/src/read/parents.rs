@@ -533,11 +533,11 @@ fn copied_order(
     child: &SessionId,
     copies: Vec<CopiedKey>,
 ) -> Result<(Vec<Key>, Option<ParentIssue>)> {
-    let mut readings =
+    let mut parses =
         std::collections::BTreeMap::<(String, i64, String), Vec<(u64, u64, MessagePk)>>::new();
     let mut keys = std::collections::BTreeMap::new();
     for copy in copies {
-        readings
+        parses
             .entry((copy.input, copy.chain, copy.version))
             .or_default()
             .push((copy.sequence, copy.position, copy.key.message_pk));
@@ -550,7 +550,7 @@ fn copied_order(
     let message = |key: MessagePk| -> Result<MessageId> {
         MessageId::parse(&keys[&key].id).map_err(|error| StoreError::stored(0, error.to_string()))
     };
-    for positions in readings.values_mut() {
+    for positions in parses.values_mut() {
         positions.sort_unstable_by_key(|(sequence, position, _)| (*sequence, *position));
         positions.dedup();
         for pair in positions.windows(2) {
@@ -723,7 +723,7 @@ impl MessageSelection<'_, '_> {
                 }
             })?;
         if missing {
-            return Err(StoreError::stored_data("the message has no source reading"));
+            return Err(StoreError::stored_data("the message has no source parse"));
         }
         Ok(last)
     }

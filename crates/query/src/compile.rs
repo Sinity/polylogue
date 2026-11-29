@@ -33,7 +33,7 @@ pub struct Options {
     /// field names, `prefix.field` paths included.
     pub fields: Vec<String>,
     /// SavedResultSource results by ID (`result:<id>`): what their stored rows hold.
-    pub kept: std::collections::BTreeMap<String, SavedResultSource>,
+    pub saved_results: std::collections::BTreeMap<String, SavedResultSource>,
     /// Declared provider conversation URLs, when this caller accepts them.
     pub provider_catalog: Option<std::sync::Arc<references::Catalog>>,
 }
@@ -46,7 +46,7 @@ pub struct SavedQuery {
     pub revision: String,
     /// The annotation family's root identity.
     pub root: String,
-    /// The question identity the current annotation declares.
+    /// The query identity the current annotation declares.
     pub hash: query_language::identity::QuestionId,
     pub denominator: Option<query_language::identity::QuestionId>,
     /// Every current head when the owning family forks, across all names.
@@ -233,9 +233,9 @@ pub fn compile(text: &str, options: &Options) -> Result<crate::plan::Plan, Query
 pub struct Bindings {
     pub origins: Vec<String>,
     pub saved: std::collections::BTreeMap<String, Vec<SavedQuery>>,
-    pub kept: std::collections::BTreeMap<String, SavedResultSource>,
-    /// Names resolved in this snapshot, before the question is identified.
-    pub kept_names: std::collections::BTreeMap<String, String>,
+    pub saved_results: std::collections::BTreeMap<String, SavedResultSource>,
+    /// Names resolved in this snapshot, before the query is identified.
+    pub saved_result_names: std::collections::BTreeMap<String, String>,
 }
 impl Bindings {
     /// Add an accepted query object under a saved annotation's name.
@@ -319,7 +319,7 @@ impl Options {
             seen_marks_of: None,
             saved: Default::default(),
             fields: vec![],
-            kept: Default::default(),
+            saved_results: Default::default(),
             provider_catalog: None,
         }
     }
@@ -327,8 +327,8 @@ impl Options {
         Bindings {
             origins: self.origins.clone(),
             saved: self.saved.clone(),
-            kept: self.kept.clone(),
-            kept_names: Default::default(),
+            saved_results: self.saved_results.clone(),
+            saved_result_names: Default::default(),
         }
     }
 }

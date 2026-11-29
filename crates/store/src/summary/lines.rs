@@ -1,7 +1,7 @@
 //! Transcript lines (`transcript_line`, `transcript_call`): per session,
 //! the ordered lines a transcript can show, with token estimates and
 //! running counts, written by the session summary from the session's
-//! assembled rows. The writer only marks the session due with the earliest
+//! assembled rows. The writer only marks the session pending with the earliest
 //! row key its changes reached; nothing here runs in its transaction.
 //!
 //! The lines are kept from a stored state: the lines themselves, each
@@ -44,7 +44,7 @@ pub(crate) const VERSION: i64 = 1;
 row! {
     /// A session's line counters and totals, stored as the `state` of its
     /// `transcript_lines` row in `summary_state`: what cursors bind and
-    /// readings page with.
+    /// parses page with.
     pub(crate) struct LineState {
         /// Moves when lines are added at the end.
         pub append_seq: i64,
@@ -570,7 +570,7 @@ fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         digest.update(b"\0");
         digest.update(value.as_deref().unwrap_or("").as_bytes());
     }
-    // The blocks shown: readings of one version can each hold some.
+    // The blocks shown: parses of one version can each hold some.
     let shown: Option<String> = row.get(12)?;
     digest.update(b"\0");
     digest.update(shown.as_deref().unwrap_or("").as_bytes());
@@ -730,7 +730,7 @@ fn units_from(
             content: row.content,
             place: MessagePlace {
                 // Unknown and on the path read the same; only off the path
-                // changes what a reading shows.
+                // changes what a parse shows.
                 active_path: (row.active == Some(false)).then_some(false),
                 branch_point: row.branch_point,
             },

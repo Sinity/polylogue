@@ -39,7 +39,7 @@ async fn a_signal_checkpoint_failure_survives_worker_join_and_releases_the_archi
     let held: serde_json::Value = serde_json::from_str(&error.to_string()).unwrap();
     assert_eq!(held["reason"], expected);
     assert_eq!(
-        runtime.daemon.signals.lock().unwrap()["held"][0]["reason"],
+        runtime.daemon.notice_rules.lock().unwrap()["held"][0]["reason"],
         expected
     );
     // Returning the worker failure must not skip engine/writer teardown or the

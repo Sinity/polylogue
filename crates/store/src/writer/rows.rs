@@ -1,7 +1,7 @@
 //! What one parse step writes in `index.db`: its rows into its chain's
-//! reading ([`super::readings`]), the parse position they cover and the
+//! reading ([`super::parses`]), the parse position they cover and the
 //! step's counts and field shapes, all in the transaction that commits them.
-//! The session rows of what the transaction's readings state are computed
+//! The session rows of what the transaction's parses state are computed
 //! when it ends ([`finish`]).
 
 use super::parses::{self, ChangedNames};
@@ -23,7 +23,7 @@ pub(crate) struct AppendWrite<'a> {
     pub changes: &'a ChangeSummary,
 }
 
-/// Writes a parse step's rows into its chain's reading, recording what they
+/// Writes a parse step's rows into its chain's parse, recording what they
 /// state in `touched`; returns the chain's state after the step.
 pub(crate) fn write_append(
     tx: &Transaction<'_>,
@@ -164,8 +164,8 @@ pub(crate) fn write_append(
     Ok(next)
 }
 
-/// Ends a transaction that wrote readings: computes the session rows of what
-/// they state and marks the sessions it touched due for their summaries.
+/// Ends a transaction that wrote parses: computes the session rows of what
+/// they state and marks the sessions it touched pending their summaries.
 /// Returns the messages written.
 pub(crate) fn finish(
     tx: &Transaction<'_>,

@@ -24,7 +24,7 @@ let
         start = "03:00:00";
       };
     };
-    signals = {
+    notices = {
       notifications = {
         away_command = {
           program = "/bin/notify";
@@ -58,7 +58,7 @@ assert lib.assertMsg (
       archive = "/srv/minimal";
       http = { };
     };
-    signals = {
+    notices = {
       notifications = { };
       value_targets = { };
       action_commands = { };
@@ -74,7 +74,7 @@ assert lib.assertMsg (refused {
 }) "Authored settings must not become deployment options.";
 assert lib.assertMsg (refused {
   path = "/archive";
-  signals.notifications.deadline_ms = 0;
+  notices.notifications.deadline_ms = 0;
 }) "Notification deadlines must be positive.";
 assert lib.assertMsg (refused {
   path = "/archive";
@@ -95,7 +95,7 @@ assert lib.assertMsg (
       http = { };
       day.zone = "Europe/Warsaw";
     };
-    signals = {
+    notices = {
       notifications = { };
       value_targets = { };
       action_commands = { };

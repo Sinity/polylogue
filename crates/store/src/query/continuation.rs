@@ -3,7 +3,7 @@ use crate::selection::SelectionError;
 use query_language::{cursor::CursorContext, time::ResolvedTime};
 
 /// The full resolution vector belongs to the execution record. A continuation
-/// commits to it and recomputes it from the saved question and signed clock.
+/// commits to it and recomputes it from the saved query and signed clock.
 pub fn resolved_times_digest(times: &[ResolvedTime]) -> Result<String, SelectionError> {
     let mut digest = blake3::Hasher::new();
     digest.update(b"polylogue.query.resolved-times\0");

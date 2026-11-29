@@ -45,7 +45,7 @@ impl Reader<'_> {
 
     /// The export snapshot ordinal in the whole physical session that
     /// holds this message. It is independent of query order and inherited parent prefixes.
-    /// The count walks the session's reading-order index up to the message.
+    /// The count walks the session's parse-order index up to the message.
     pub fn message_order(&self, id: &MessageId) -> Result<Option<u64>> {
         let id = crate::chain_names::resolved_message(self.conn()?, id)?;
         self.conn()?
