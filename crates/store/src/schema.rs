@@ -88,7 +88,10 @@ pub fn ensure_index(conn: &Connection) -> Result<GroupCheck> {
         tx.commit()?;
         GroupCheck::Current
     } else {
-        if format_id(conn, "main")? != FORMAT_ID {
+        // This layout's index carries Polylogue's format id and leaves
+        // `user_version` at 0: its groups' identities are in meta. Any other
+        // pair is a file this layout did not make.
+        if format_id(conn, "main")? != FORMAT_ID || user_version(conn, "main")? != 0 {
             return Err(StoreError::IndexBaseChanged);
         }
         match check_groups(conn)? {

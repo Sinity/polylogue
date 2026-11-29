@@ -74,6 +74,41 @@ fn an_index_of_another_archive_is_replaced_by_an_empty_one() {
     assert_eq!(recorded_start(&paths), Some(IndexStart::OtherArchive));
 }
 
+/// An index file this layout did not make is replaced, and the new one
+/// says its base changed; a table no group declares keeps the index.
+#[test]
+fn an_index_of_another_layout_is_replaced_and_says_its_base_changed() {
+    for (change, replaced) in [
+        ("PRAGMA user_version=999", true),
+        ("PRAGMA application_id=0", true),
+        ("CREATE TABLE synthetic_schema(value)", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = {
+            let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+            archive.paths.clone()
+        };
+        let index = open_write(&paths.index_db(), cache::SETUP).unwrap();
+        crate::meta_set(&index, "kept-marker", "present").unwrap();
+        index.execute_batch(change).unwrap();
+        drop(index);
+        let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+        assert!(archive.index_files().unwrap().serves(), "{change}");
+        let marker = crate::meta_get(
+            &crate::archive::open_read(&paths.index_db()).unwrap(),
+            "kept-marker",
+        )
+        .unwrap();
+        assert_eq!(marker.is_none(), replaced, "{change}");
+        let expected = if replaced {
+            IndexStart::BaseChanged
+        } else {
+            IndexStart::NoIndex
+        };
+        assert_eq!(recorded_start(&paths), Some(expected), "{change}");
+    }
+}
+
 /// An archive file put back from an older copy is behind the index beside it.
 #[test]
 fn an_index_ahead_of_its_archive_is_replaced_by_an_empty_one() {

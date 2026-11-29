@@ -66,13 +66,13 @@ fn the_daemon_reopens_the_archive_after_sigterm_and_sigkill() {
     }
 }
 
+/// An index file this layout did not make (another format id, or a
+/// `user_version` this layout never sets) is replaced by an empty one. A
+/// table no group declares is not a reason: the groups' identities in meta
+/// decide (layout/OPEN.md step 7), and the next group recompute drops it.
 #[test]
 fn the_daemon_starts_an_empty_index_over_one_from_another_schema_and_serves() {
-    for change in [
-        "PRAGMA user_version=999",
-        "CREATE TABLE synthetic_schema(value)",
-        "PRAGMA application_id=0",
-    ] {
+    for change in ["PRAGMA user_version=999", "PRAGMA application_id=0"] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("archive");
         let home = dir.path().join("home");
