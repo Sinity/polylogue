@@ -871,7 +871,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     OriginSpec {
         import: Import::NOT_IMPORTED,
         name: crate::hermes::snapshot::ORIGIN,
-        modules: modules!(crate::hermes::snapshot, crate::hermes),
+        modules: modules!(crate::hermes::snapshot, crate::hermes, crate::row_dump),
         route: Route::Capture,
         root: crate::locations::HERMES_ROOT,
         locations: crate::hermes::snapshot::LOCATIONS,
@@ -1289,13 +1289,41 @@ pub fn extension_providers_module() -> String {
 /// The session a provider conversation URL names, whether or not the
 /// archive holds it.
 pub fn conversation_session(url: &str) -> Option<polylogue_model::SessionId> {
-    let parsed = conversation_catalog().read_url(url.trim()).ok()?;
+    let parsed = conversation_catalog()
+        .read_url(&plain_host_url(url.trim())?)
+        .ok()?;
     let references::Target::Object(object) = parsed.target() else {
         return None;
     };
     (object.product() == references::Product::Polylogue && object.kind() == "session")
         .then(|| polylogue_model::SessionId::parse(object.id()).ok())
         .flatten()
+}
+
+/// `url` with its host in lower case, when its authority is a bare host
+/// name: no user information before the host (`https://u@chatgpt.com/…`
+/// shows one host and may go to another), no port, no trailing dot, and no
+/// percent-encoded or backslash path separator. A link that is not plainly
+/// a page of the declared host names no conversation.
+fn plain_host_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let path = tail.split(['?', '#']).next().unwrap_or("");
+    let lowered = path.to_ascii_lowercase();
+    if authority.is_empty()
+        || authority.contains(['@', ':', '\\'])
+        || authority.ends_with('.')
+        || path.contains('\\')
+        || lowered.contains("%2f")
+        || lowered.contains("%5c")
+    {
+        return None;
+    }
+    Some(format!(
+        "{scheme}://{}{tail}",
+        authority.to_ascii_lowercase()
+    ))
 }
 
 /// Conversation URL declarations shared by query and read preparation.
