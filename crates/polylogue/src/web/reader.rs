@@ -32,7 +32,10 @@ async fn render(
         Ok(request) => request,
         Err(failure) => return failed_with(&failure),
     };
-    let caller = lifetime.caller(&Default::default());
+    let caller = lifetime.caller(
+        &Default::default(),
+        lifetime.authorship(&web.daemon.callers, false),
+    );
     let (answer, step_status) = match super::api::execute(web, request.clone(), caller).await {
         super::api::HttpReply::Answer(answer, step_status) => (*answer, step_status),
         super::api::HttpReply::Stream(response) => return response,

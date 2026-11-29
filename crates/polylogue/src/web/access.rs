@@ -106,12 +106,45 @@ pub fn same_secret(a: &str, b: &str) -> bool {
 /// local port can carry connections to other destinations owned by other
 /// users.
 pub fn socket_owner(peer: SocketAddr, server: SocketAddr) -> Option<u32> {
+    peer_socket(peer, server).map(|socket| socket.uid)
+}
+
+/// The process holding the peer's end of an accepted loopback connection:
+/// the one with a descriptor on the socket [`socket_owner`] finds. TCP has
+/// no peer credential, so the socket's inode is looked up in every
+/// process's descriptors; `None` when no process of this user holds it (it
+/// exited, or `/proc` hides it). A socket shared by several processes is
+/// held by the first found.
+pub fn peer_process(peer: SocketAddr, server: SocketAddr) -> Option<u32> {
+    let inode = peer_socket(peer, server)?.inode;
+    if inode == 0 {
+        return None;
+    }
+    let target = std::ffi::OsString::from(format!("socket:[{inode}]"));
+    fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
+        let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+        fs::read_dir(entry.path().join("fd"))
+            .ok()?
+            .flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|link| link.as_os_str() == target))
+            .then_some(pid)
+    })
+}
+
+/// The owner and inode of a `/proc/net/tcp{,6}` entry.
+struct PeerSocket {
+    uid: u32,
+    inode: u64,
+}
+
+/// The table entry of the peer's end of an accepted connection.
+fn peer_socket(peer: SocketAddr, server: SocketAddr) -> Option<PeerSocket> {
     let (file, local, remote) = match (peer, server) {
         (SocketAddr::V4(p), SocketAddr::V4(s)) => ("/proc/net/tcp", v4_hex(p), v4_hex(s)),
         (SocketAddr::V6(p), SocketAddr::V6(s)) => ("/proc/net/tcp6", v6_hex(p), v6_hex(s)),
         _ => return None,
     };
-    owner_in(&fs::read_to_string(file).ok()?, &local, &remote).or_else(|| {
+    socket_in(&fs::read_to_string(file).ok()?, &local, &remote).or_else(|| {
         // An IPv4 peer that connected from a dual-stack socket is listed as
         // v4-mapped v6.
         let (SocketAddr::V4(p), SocketAddr::V4(s)) = (peer, server) else {
@@ -120,7 +153,7 @@ pub fn socket_owner(peer: SocketAddr, server: SocketAddr) -> Option<u32> {
         let mapped = |a: std::net::SocketAddrV4| {
             std::net::SocketAddrV6::new(a.ip().to_ipv6_mapped(), a.port(), 0, 0)
         };
-        owner_in(
+        socket_in(
             &fs::read_to_string("/proc/net/tcp6").ok()?,
             &v6_hex(mapped(p)),
             &v6_hex(mapped(s)),
@@ -159,11 +192,15 @@ fn listener_in(table: &str, local: &str) -> Option<u32> {
 
 /// The uid of the live socket with these local and remote addresses in a
 /// `/proc/net/tcp` table. State `06` is `TIME_WAIT`, which has no owner.
-fn owner_in(table: &str, local: &str, remote: &str) -> Option<u32> {
+fn socket_in(table: &str, local: &str, remote: &str) -> Option<PeerSocket> {
     table.lines().skip(1).find_map(|line| {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        (cols.get(1)? == &local && cols.get(2)? == &remote && cols.get(3)? != &"06")
-            .then(|| cols.get(7)?.parse().ok())?
+        (cols.get(1)? == &local && cols.get(2)? == &remote && cols.get(3)? != &"06").then(|| {
+            Some(PeerSocket {
+                uid: cols.get(7)?.parse().ok()?,
+                inode: cols.get(9)?.parse().ok()?,
+            })
+        })?
     })
 }
 

@@ -41,9 +41,10 @@ pub fn routes() -> Router<Arc<Web>> {
                     )
                         .into_response();
                 }
-                match body_request(c, &body) {
-                    Ok((request, evidence)) => {
-                        respond(&web, request, lifetime.caller(&evidence)).await
+                let authorship = lifetime.authorship(&web.daemon.callers, c.writes);
+                match body_request(c, &body, &authorship.author) {
+                    Ok((request, claimed)) => {
+                        respond(&web, request, lifetime.caller(&claimed, authorship)).await
                     }
                     Err(error) => json_answer(
                         &web,
@@ -58,7 +59,11 @@ pub fn routes() -> Router<Arc<Web>> {
                   Query(pairs): Query<Vec<(String, String)>>| async move {
                 match get_request(c, &pairs) {
                     Ok(request) => {
-                        respond(&web, request, lifetime.caller(&Default::default())).await
+                        let caller = lifetime.caller(
+                            &Default::default(),
+                            lifetime.authorship(&web.daemon.callers, false),
+                        );
+                        respond(&web, request, caller).await
                     }
                     Err(failure) => json_answer(&web, Answer::error(failure)),
                 }
@@ -74,6 +79,7 @@ pub fn routes() -> Router<Arc<Web>> {
 fn body_request(
     c: &Command,
     body: &str,
+    author: &command_surface::Author,
 ) -> Result<
     (
         command_surface::RunnableRequest,
@@ -115,9 +121,8 @@ fn body_request(
         object = call;
     }
     object.entry("operation").or_insert_with(|| json!(c.name));
-    let author = super::http_authorship().author;
     let request = crate::commands::declarations()
-        .parse_http_call(Value::Object(object), &author)
+        .parse_http_call(Value::Object(object), author)
         .map_err(|failure| failure.message)?;
     if request.operation != c.name {
         return Err("route does not match operation".into());

@@ -38,6 +38,21 @@ fn a_local_connection_is_owned_by_this_uid() {
     assert_eq!(peer, client.local_addr().unwrap());
     assert_eq!(socket_owner(peer, server.local_addr().unwrap()), my_uid());
     assert!(my_uid().is_some());
+    // The client end is this process's own descriptor.
+    assert_eq!(
+        peer_process(peer, server.local_addr().unwrap()),
+        Some(std::process::id())
+    );
+}
+
+/// A peer whose socket no process holds any more is not identified.
+#[test]
+fn a_closed_peer_is_not_identified() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, peer) = listener.accept().unwrap();
+    drop(client);
+    assert_eq!(peer_process(peer, server.local_addr().unwrap()), None);
 }
 
 /// A closed connection from the same port stays listed in `TIME_WAIT` under
@@ -50,15 +65,10 @@ fn only_the_live_entry_with_both_ends_names_the_owner() {
    1: 0100007F:9C40 0100007F:0050 01 00000000:00000000 00:00000000 00000000  1001        0 4242 1 0000000000000000 20 4 30 10 -1
    2: 0100007F:9C40 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 4343 1 0000000000000000 20 4 30 10 -1
 ";
-    assert_eq!(
-        owner_in(table, "0100007F:9C40", "0100007F:1F90"),
-        Some(1000)
-    );
-    assert_eq!(
-        owner_in(table, "0100007F:9C40", "0100007F:0050"),
-        Some(1001)
-    );
-    assert_eq!(owner_in(table, "0100007F:9C41", "0100007F:1F90"), None);
+    let entry = |local, remote| socket_in(table, local, remote).map(|s| (s.uid, s.inode));
+    assert_eq!(entry("0100007F:9C40", "0100007F:1F90"), Some((1000, 4343)));
+    assert_eq!(entry("0100007F:9C40", "0100007F:0050"), Some((1001, 4242)));
+    assert_eq!(entry("0100007F:9C41", "0100007F:1F90"), None);
 }
 
 #[test]

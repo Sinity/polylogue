@@ -488,7 +488,12 @@ fn every_client_answers_the_same_request_identically() {
     );
     let web = web(&w);
     let socket_author = socket_authorship();
-    let web_author: Authorship = crate::web::http_authorship().into();
+    // These HTTP requests carry no connection, so no peer process is found.
+    let web_author: Authorship = command_surface::Authorship {
+        author: command_surface::Author::Unattributed,
+        via: command_surface::Via::Web,
+    }
+    .into();
     for (index, (name, args)) in ASKED.iter().enumerate() {
         let request_id = format!("client-parity-{index}");
         let command = command(name).unwrap();

@@ -299,43 +299,59 @@ fn http_refusal(
 pub(crate) struct Lifetime {
     stop: polylogue_store::cancellation::Cancellation,
     outer_deadline: Option<std::time::Instant>,
-}
-
-/// Who wrote a request that arrived over HTTP: unknown, `via: web`. Nothing
-/// an HTTP request carries shows the operator typed it: the loopback check,
-/// the access token and a signed-in browser are all within reach of any
-/// process running as the operator's user, agents included, and a `session`
-/// in the body is the caller's claim (docs/annotations.md#how-each-channel-decides).
-pub(crate) fn http_authorship() -> command_surface::Authorship {
-    command_surface::Authorship {
-        author: command_surface::Author::Unattributed,
-        via: command_surface::Via::Web,
-    }
+    /// The connection's ends (the peer's, then this listener's).
+    ends: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
 }
 
 impl Lifetime {
-    /// The caller of one request carried by this connection.
+    /// Who sends a request on this connection, as `author_of` decides it
+    /// from the process at the connection's other end and the open tool
+    /// call of its harness. TCP carries no peer credential, so for a request
+    /// that writes the process holding the peer's socket is found
+    /// ([`access::peer_process`]) and its evidence gathered as the Unix
+    /// socket gathers its peer's. A peer that cannot be found or read, and a
+    /// request that only reads (nothing records its author), carry no
+    /// evidence and are unattributed; nothing the request itself says
+    /// counts (docs/annotations.md#how-each-channel-decides).
+    pub(crate) fn authorship(
+        &self,
+        callers: &crate::hook::open_calls::OpenCalls,
+        writes: bool,
+    ) -> command_surface::Authorship {
+        let evidence = self
+            .ends
+            .filter(|_| writes)
+            .and_then(|(peer, server)| access::peer_process(peer, server))
+            .and_then(|pid| crate::daemon::server::process_evidence(pid).ok())
+            .unwrap_or_default();
+        let hook = callers.identity(&evidence);
+        command_surface::author_of(&evidence, command_surface::Via::Web, hook.as_ref())
+    }
+
+    /// The caller of one request carried by this connection, written by
+    /// `authorship`. `claimed` holds the calling session a request body
+    /// names, which binds `self` and nothing else.
     pub(crate) fn caller(
         &self,
-        evidence: &command_surface::CallerEvidence,
+        claimed: &command_surface::CallerEvidence,
+        authorship: command_surface::Authorship,
     ) -> crate::operation::Caller {
         let mut caller =
             crate::operation::Caller::local(command_surface::Via::Web, self.stop.child());
-        caller.authorship = http_authorship().into();
-        caller.calling_session = evidence.session.as_ref().map(ToString::to_string);
+        caller.authorship = authorship.into();
+        caller.calling_session = claimed.session.as_ref().map(ToString::to_string);
         caller.outer_deadline = self.outer_deadline;
         caller
     }
 }
 
 async fn guard(State(web): State<Arc<Web>>, mut req: HttpRequest, next: Next) -> HttpResponse {
-    let stop = req
+    let peer = req
         .extensions()
         .get::<axum::extract::ConnectInfo<connection::Peer>>()
-        .map_or_else(
-            || web.daemon.archive.stop().child(),
-            |peer| peer.0.0.child(),
-        );
+        .map(|peer| peer.0.clone());
+    let ends = peer.as_ref().and_then(|peer| peer.1);
+    let stop = peer.map_or_else(|| web.daemon.archive.stop().child(), |peer| peer.0.child());
     let deadline_ms = match req.headers().get("x-polylogue-deadline-ms") {
         Some(value) => match value
             .to_str()
@@ -362,6 +378,7 @@ async fn guard(State(web): State<Arc<Web>>, mut req: HttpRequest, next: Next) ->
     req.extensions_mut().insert(Lifetime {
         stop,
         outer_deadline,
+        ends,
     });
     let is_asset = req.uri().path().starts_with("/assets/");
     let mut response = guarded(web, req, next).await;
@@ -387,7 +404,10 @@ where
     O::Reply: Send,
 {
     let daemon = Arc::clone(&web.daemon);
-    let caller = lifetime.caller(&Default::default());
+    let caller = lifetime.caller(
+        &Default::default(),
+        lifetime.authorship(&web.daemon.callers, false),
+    );
     let mut cancel = polylogue_store::cancellation::CancelOnDrop::new(caller.stop.clone());
     let answer = tokio::task::spawn_blocking(move || {
         crate::daemon::handler::ask::<O>(&daemon, arguments, cursor, &caller)

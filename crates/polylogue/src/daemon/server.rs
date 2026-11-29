@@ -195,15 +195,9 @@ pub(crate) fn peer(
         .as_raw_pid()
         .unsigned_abs();
     let root = PathBuf::from(format!("/proc/{pid}"));
-    let mut details = command_surface::gather_peer(pid)?;
+    let mut details = process_evidence(pid)?;
     let environment = std::fs::read(root.join("environ"))?;
-    let variable = |name: &str| {
-        environment.split(|byte| *byte == 0).find_map(|entry| {
-            let value = entry.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
-            Some(std::ffi::OsString::from_vec(value.to_vec()))
-        })
-    };
-    crate::hook::hermes_session(&mut details, variable);
+    let variable = |name: &str| environment_variable(&environment, name);
     let mut arguments = std::fs::read(root.join("cmdline"))?;
     // Each argument ends with a NUL.
     if arguments.last() == Some(&0) {
@@ -221,6 +215,27 @@ pub(crate) fn peer(
         .ok()
         .map(|cwd| verified_directory(cwd, variable("PWD").map(PathBuf::from)));
     Ok((details, via, cwd))
+}
+
+/// What the process `pid` shows of its caller identity: its harness
+/// variables and harness ancestors, terminal and unit, and a Hermes session.
+/// The Unix socket's peer and an HTTP request's peer process are read alike.
+pub(crate) fn process_evidence(pid: u32) -> std::io::Result<command_surface::CallerEvidence> {
+    let mut details = command_surface::gather_peer(pid)?;
+    let environment = std::fs::read(format!("/proc/{pid}/environ"))?;
+    crate::hook::hermes_session(&mut details, |name| {
+        environment_variable(&environment, name)
+    });
+    Ok(details)
+}
+
+/// One variable of a process environment as `/proc/PID/environ` holds it.
+fn environment_variable(environment: &[u8], name: &str) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt as _;
+    environment.split(|byte| *byte == 0).find_map(|entry| {
+        let value = entry.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
+        Some(std::ffi::OsString::from_vec(value.to_vec()))
+    })
 }
 
 /// The shell may spell its working directory through a symlink. Use that

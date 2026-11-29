@@ -7,8 +7,13 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// The connection's disconnect signal, and its two ends (the peer's, then
+/// this listener's) when the socket could name them.
 #[derive(Clone, Debug)]
-pub(super) struct Peer(pub Cancellation);
+pub(super) struct Peer(
+    pub Cancellation,
+    pub Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+);
 
 impl Connected<axum::serve::IncomingStream<'_, super::OwnerListener>> for Peer {
     fn connect_info(stream: axum::serve::IncomingStream<'_, super::OwnerListener>) -> Self {
@@ -34,7 +39,8 @@ impl Connection {
         // until AsyncFd is dropped.
         #[allow(unsafe_code)]
         let fd = unsafe { tokio::io::unix::AsyncFd::register(owned) }.map_err(io::Error::from)?;
-        let peer = Peer(cancellation);
+        let ends = stream.peer_addr().ok().zip(stream.local_addr().ok());
+        let peer = Peer(cancellation, ends);
         let cancellation = peer.0.clone();
         let watch = tokio::spawn(async move {
             loop {

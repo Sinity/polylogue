@@ -1136,6 +1136,7 @@ mod attachments;
 
 mod pages;
 
+mod authorship;
 mod notes;
 mod search_api;
 mod stops;

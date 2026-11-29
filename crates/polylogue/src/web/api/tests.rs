@@ -18,11 +18,13 @@ fn caller(
     stop: polylogue_store::cancellation::Cancellation,
     outer_deadline: Option<std::time::Instant>,
 ) -> crate::operation::Caller {
-    super::super::Lifetime {
+    let lifetime = super::super::Lifetime {
         stop,
         outer_deadline,
-    }
-    .caller(&Default::default())
+        ends: None,
+    };
+    let callers = crate::hook::open_calls::OpenCalls::new(std::env::temp_dir());
+    lifetime.caller(&Default::default(), lifetime.authorship(&callers, false))
 }
 
 fn get(web: &Arc<Web>, uri: &str) -> HttpResponse {
