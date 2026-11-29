@@ -840,7 +840,7 @@ impl IndexWriterThread {
                 let _doing = crate::activity::doing("recomputing an index group");
                 let _ = reply.send(self.recompute_step(budget));
             }
-            if let Some(counts) = censuses.drain(..).last() {
+            if let Some(counts) = censuses.drain(..).next_back() {
                 let written = (|| -> Result<()> {
                     let tx = self.index.transaction()?;
                     capture::write_census(&tx, &counts)?;
