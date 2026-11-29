@@ -111,7 +111,10 @@ fn failed_rewrite_then_growth(edit_tail: bool) {
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.write_at(b" ", 0).unwrap();
     let now = FileFacts::of(&std::fs::metadata(&path).unwrap());
-    let plan = engine.plan(&path, now, &mut 0).unwrap().unwrap();
+    let plan = engine
+        .plan(&path, now, &mut crate::FileCaptureWork::default())
+        .unwrap()
+        .unwrap();
     assert_eq!(plan.change, Change::Rewritten);
     file.write_at(&[first], 0).unwrap();
     drop(file);
@@ -373,7 +376,10 @@ fn first_byte_read_failure_retries_after_restart() {
         origin,
     });
     let now = FileFacts::of(&std::fs::metadata(&path).unwrap());
-    let plan = engine.plan(&path, now, &mut 0).unwrap().unwrap();
+    let plan = engine
+        .plan(&path, now, &mut crate::FileCaptureWork::default())
+        .unwrap()
+        .unwrap();
     let held = home.dir.path().join("held-original");
     std::fs::rename(&path, &held).unwrap();
     let mut failed = Pass::default();

@@ -11,7 +11,7 @@
 //! captures go before bulk work. One input has at most one job in flight, so
 //! its parser state passes from job to job.
 
-use crate::{EngineError, plan::Plan, read};
+use crate::{EngineError, FileCaptureWork, plan::Plan, read};
 use polylogue_model::{Caused as _, Json, LockExt, spawn_named};
 use polylogue_sources::OriginSpec;
 use polylogue_sources::chain_names::SettleError;
@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
@@ -41,6 +42,7 @@ pub struct Job {
     pub change: Change,
     pub observation: Option<Observation>,
     pub(crate) source_read: Option<crate::capture_read::SourceReadContext>,
+    pub(crate) capture_followup: bool,
     pub(crate) frozen_file: Option<read::FrozenFile>,
     pub continues: bool,
     /// Where parsing starts: after the last complete record parsed, or 0
@@ -108,6 +110,8 @@ pub struct Done {
     pub parser_state: Option<Json>,
     pub(crate) frozen_file: Option<read::FrozenFile>,
     pub(crate) extra_source_read: u64,
+    pub(crate) capture: FileCaptureWork,
+    native_file: bool,
     /// Bytes the job added to the archive, as the writer reports them.
     pub stored: u64,
     pub error: Option<EngineError>,
@@ -128,13 +132,13 @@ pub struct Done {
 }
 
 pub(crate) enum Task {
-    Range(Box<Job>),
+    Range(Box<Job>, Instant),
     Chain {
         id: u64,
         plan: Box<Plan>,
     },
     /// A rollout's bytes to store; its reading is planned once they are.
-    Capture(Box<crate::compressed::RolloutCapture>),
+    Capture(Box<crate::compressed::RolloutCapture>, Instant),
 }
 
 pub(crate) enum Finished {
@@ -164,19 +168,19 @@ pub(crate) struct Cancelled {
 impl Task {
     fn bytes(&self) -> u64 {
         match self {
-            Self::Range(job) => job.bytes(),
+            Self::Range(job, _) => job.bytes(),
             Self::Chain { plan, .. } => plan.size - plan.parse_pos,
             // Stored bytes stream to their staging file; no parsed batch
             // waits on the writer.
-            Self::Capture(_) => 0,
+            Self::Capture(..) => 0,
         }
     }
 
     fn priority(&self) -> Priority {
         match self {
-            Self::Range(job) => job.priority,
+            Self::Range(job, _) => job.priority,
             Self::Chain { plan, .. } => plan.priority,
-            Self::Capture(capture) => capture.priority,
+            Self::Capture(capture, _) => capture.priority,
         }
     }
 }
@@ -324,7 +328,7 @@ impl Pool {
     /// would never end.
     #[must_use]
     pub fn submit(&self, job: Job) -> bool {
-        self.submit_task(Task::Range(Box::new(job)))
+        self.submit_task(Task::Range(Box::new(job), Instant::now()))
     }
 
     #[must_use]
@@ -337,7 +341,7 @@ impl Pool {
 
     #[must_use]
     pub(crate) fn submit_capture(&self, capture: crate::compressed::RolloutCapture) -> bool {
-        self.submit_task(Task::Capture(Box::new(capture)))
+        self.submit_task(Task::Capture(Box::new(capture), Instant::now()))
     }
 
     fn submit_task(&self, task: Task) -> bool {
@@ -383,9 +387,9 @@ impl Pool {
         };
         for task in tasks {
             match task {
-                Task::Range(_) => cancelled.ranges += 1,
+                Task::Range(..) => cancelled.ranges += 1,
                 Task::Chain { id, plan } => cancelled.chains.push((id, *plan)),
-                Task::Capture(capture) => cancelled.captures.push(*capture),
+                Task::Capture(capture, _) => cancelled.captures.push(*capture),
             }
         }
         cancelled
@@ -504,23 +508,29 @@ fn work(
             continue;
         };
         let _doing = match &task {
-            Task::Range(job) => polylogue_store::activity::doing_on(
+            Task::Range(job, _) => polylogue_store::activity::doing_on(
                 "parsing a file",
                 job.path.display().to_string(),
             ),
             Task::Chain { plan, .. } => {
                 polylogue_store::activity::doing_on("parsing a chain again", plan.input.id.clone())
             }
-            Task::Capture(capture) => polylogue_store::activity::doing_on(
+            Task::Capture(capture, _) => polylogue_store::activity::doing_on(
                 "storing a captured rollout",
                 capture.path.display().to_string(),
             ),
         };
         match task {
-            Task::Range(job) => {
+            Task::Range(job, queued) => {
                 let size = job.bytes();
                 let live = job.priority == Priority::Live;
-                let (batch, result) = run(*job, archive, store, true, None);
+                let started = Instant::now();
+                let (batch, mut result) = run(*job, archive, store, true, None);
+                if result.native_file {
+                    result.capture.worker_queue_seconds =
+                        started.duration_since(queued).as_secs_f64();
+                    result.capture.worker_seconds = started.elapsed().as_secs_f64();
+                }
                 group.waiting.push((batch, result, size));
                 group.bytes += size;
                 if (live || group.bytes >= GROUP_BYTES)
@@ -529,12 +539,15 @@ fn work(
                     return;
                 }
             }
-            Task::Capture(capture) => {
+            Task::Capture(capture, queued) => {
                 // Earlier ranges go to the writer before this worker waits on it.
                 if !flush(&mut group, shared, writer, acknowledge) {
                     return;
                 }
-                let captured = capture.run(archive, store, writer, chains.read_memory);
+                let started = Instant::now();
+                let mut captured = capture.run(archive, store, writer, chains.read_memory);
+                captured.capture.worker_queue_seconds =
+                    started.duration_since(queued).as_secs_f64();
                 if acknowledge
                     .send(Pending::Captured(Box::new(captured)))
                     .is_err()
@@ -607,7 +620,7 @@ fn work(
 impl Queue {
     fn take(&mut self, chain_limit: usize) -> Option<Task> {
         let chains_allowed = self.chains_running < chain_limit;
-        let eligible = |task: &Task| matches!(task, Task::Range(_)) || chains_allowed;
+        let eligible = |task: &Task| matches!(task, Task::Range(..)) || chains_allowed;
         let bulk = self.bulk.iter().position(eligible);
         let live = self.live.iter().position(eligible);
         let task = match (bulk, live) {
@@ -648,6 +661,7 @@ enum Pending {
 }
 
 struct PendingGroup {
+    queued_at: Instant,
     results: polylogue_store::Result<
         Receiver<Vec<polylogue_store::Result<polylogue_store::staging::StoredInput>>>,
     >,
@@ -706,8 +720,8 @@ fn acknowledge_groups(pending: Receiver<Pending>, done: Sender<Finished>) {
         match results {
             Ok(results) => {
                 let mut results = results.into_iter();
-                for (result, queued) in group.waiting.iter_mut().zip(group.queued) {
-                    if queued {
+                for (result, queued) in group.waiting.iter_mut().zip(&group.queued) {
+                    if *queued {
                         match results.next() {
                             Some(Err(polylogue_store::StoreError::Stopped)) => {
                                 result.write_failed = true;
@@ -755,7 +769,11 @@ fn acknowledge_groups(pending: Receiver<Pending>, done: Sender<Finished>) {
                 }
             }
         }
-        for result in group.waiting {
+        let write_ack_seconds = group.queued_at.elapsed().as_secs_f64();
+        for (mut result, queued) in group.waiting.into_iter().zip(group.queued) {
+            if result.native_file && queued {
+                result.capture.write_ack_seconds = write_ack_seconds;
+            }
             if done.send(Finished::Range(Box::new(result))).is_err() {
                 return;
             }
@@ -789,11 +807,13 @@ fn flush(
             release(shared, *size);
         }
     }
+    let queued_at = Instant::now();
     let results = writer.enqueue_group(batches);
     group.bytes = 0;
     let waiting = waiting.into_iter().map(|(_, result, _)| result).collect();
     acknowledge
         .send(Pending::Group(PendingGroup {
+            queued_at,
             results,
             waiting,
             queued,
@@ -1069,9 +1089,10 @@ fn native_range(
                 committed,
                 loaded,
                 &archive.staging_dir(),
-                &mut done.extra_source_read,
+                &mut done.capture,
             )? {
                 Some(range) => {
+                    done.extra_source_read += range.data.len() as u64;
                     done.frozen_file = range.snapshot;
                     Ok((range.data, range.observed))
                 }
@@ -1105,6 +1126,8 @@ pub(crate) fn run(
         parser_state: job.parser_state.take(),
         frozen_file: None,
         extra_source_read: 0,
+        capture: FileCaptureWork::default(),
+        native_file: job.source_read.is_some() || job.capture_followup,
         stored: 0,
         error: None,
         cancelled: false,
@@ -1140,7 +1163,12 @@ pub(crate) fn run(
             "stored bytes were not loaded before their job",
         )),
     };
-    add(Stage::Read, started.elapsed());
+    let elapsed = started.elapsed();
+    add(Stage::Read, elapsed);
+    if out.native_file {
+        out.capture.range_read_seconds =
+            (elapsed.as_secs_f64() - out.capture.prefix_seconds).max(0.0);
+    }
     let bytes = match read {
         Ok(b) => b,
         Err(e) => {
@@ -1270,10 +1298,15 @@ pub(crate) fn run(
             // becomes this input's failure, and every other input is parsed.
             let step = polylogue_model::caught(|| {
                 polylogue_store::fault::check("parse", &job.path.to_string_lossy())?;
-                Ok(time(Stage::Parse, || {
-                    parser.steps(out.parser_state.as_ref(), &bytes, job.start, job.finished)
-                })
-                .map_err(polylogue_model::ChainFailure::from))
+                let started = Instant::now();
+                let steps =
+                    parser.steps(out.parser_state.as_ref(), &bytes, job.start, job.finished);
+                let elapsed = started.elapsed();
+                add(Stage::Parse, elapsed);
+                if out.native_file {
+                    out.capture.parse_seconds += elapsed.as_secs_f64();
+                }
+                Ok(steps.map_err(polylogue_model::ChainFailure::from))
             });
             let step = match step {
                 Ok(Ok(step)) => step,

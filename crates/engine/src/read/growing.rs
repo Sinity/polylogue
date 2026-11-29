@@ -13,6 +13,32 @@ pub(crate) struct FrozenFile {
 }
 
 impl FrozenFile {
+    /// Pins the exact planned file version without copying its bytes into
+    /// memory. Use the source's identity and times only if they survive the
+    /// clone. A different generation is left to the ordinary retry path.
+    pub(crate) fn sample(
+        path: &Path,
+        expected: FileFacts,
+        staging: &Path,
+    ) -> io::Result<Option<Self>> {
+        let source = File::open(path)?;
+        let metadata = source.metadata()?;
+        if FileFacts::of(&metadata) != expected {
+            return Ok(None);
+        }
+        let Some(copy) = reflink(&source, staging, expected.size) else {
+            return Ok(None);
+        };
+        match check_source(&source, path, expected) {
+            Ok(()) => Ok(Some(Self {
+                file: Arc::new(copy),
+                observed: file_snapshot(&metadata)?,
+            })),
+            Err(error) if super::changed(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn open(&self) -> io::Result<File> {
         self.file.try_clone()
     }
@@ -98,7 +124,22 @@ fn reflink(source: &File, staging: &Path, through: u64) -> Option<File> {
         return None;
     }
     let clone = tempfile::tempfile_in(staging).ok()?;
-    rustix::fs::ioctl_ficlone(&clone, source).ok()?;
+    if let Err(error) = rustix::fs::ioctl_ficlone(&clone, source) {
+        use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
+        if error != rustix::io::Errno::INVAL {
+            return None;
+        }
+        // Btrfs reflinks require matching copy-on-write flags. The archive
+        // staging file normally inherits NOCOW, unlike the provider's file.
+        let mut flags = ioctl_getflags(&clone).ok()?;
+        let nocow = ioctl_getflags(source).ok()?.contains(IFlags::NOCOW);
+        if flags.contains(IFlags::NOCOW) == nocow {
+            return None;
+        }
+        flags.set(IFlags::NOCOW, nocow);
+        ioctl_setflags(&clone, flags).ok()?;
+        rustix::fs::ioctl_ficlone(&clone, source).ok()?;
+    }
     if clone.metadata().ok()?.len() < through {
         return None;
     }

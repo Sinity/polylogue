@@ -324,6 +324,46 @@ impl Config {
     }
 }
 
+/// Time and input bytes spent capturing ordinary files. Parallel ranges
+/// contribute their durations separately.
+#[derive(Debug, Default, Clone, Copy, Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct FileCaptureWork {
+    /// Source bytes read to establish equality with the archived prefix.
+    pub prefix_bytes: u64,
+    pub prefix_seconds: f64,
+    /// From worker submission to the start of the job.
+    pub worker_queue_seconds: f64,
+    /// Whole job time, including range reads, parsing, and preparing writes.
+    pub worker_seconds: f64,
+    /// Range checks and reads, apart from prefix comparison.
+    pub range_read_seconds: f64,
+    pub parse_seconds: f64,
+    /// From handing a prepared range to the writer until its result arrives.
+    pub write_ack_seconds: f64,
+}
+
+impl FileCaptureWork {
+    fn add(&mut self, other: Self) {
+        self.prefix_bytes += other.prefix_bytes;
+        self.prefix_seconds += other.prefix_seconds;
+        self.worker_queue_seconds += other.worker_queue_seconds;
+        self.worker_seconds += other.worker_seconds;
+        self.range_read_seconds += other.range_read_seconds;
+        self.parse_seconds += other.parse_seconds;
+        self.write_ack_seconds += other.write_ack_seconds;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.prefix_bytes == 0
+            && self.prefix_seconds == 0.0
+            && self.worker_queue_seconds == 0.0
+            && self.worker_seconds == 0.0
+            && self.range_read_seconds == 0.0
+            && self.parse_seconds == 0.0
+            && self.write_ack_seconds == 0.0
+    }
+}
+
 /// What one pass of the loop found and did, for `status`.
 #[derive(Debug, Default, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Pass {
@@ -336,6 +376,8 @@ pub struct Pass {
     pub inputs_changed: u64,
     /// Bytes read from input files (new bytes plus any parsed again).
     pub bytes_read: u64,
+    #[serde(default, skip_serializing_if = "FileCaptureWork::is_empty")]
+    pub file_capture: FileCaptureWork,
     /// Bytes the pass added to the archive: a blob or chunk it already
     /// held counts nothing.
     pub bytes_stored: u64,
@@ -371,6 +413,7 @@ impl Pass {
         self.inputs_seen += next.inputs_seen;
         self.inputs_changed += next.inputs_changed;
         self.bytes_read += next.bytes_read;
+        self.file_capture.add(next.file_capture);
         self.bytes_stored += next.bytes_stored;
         self.segment_syncs += next.segment_syncs;
         self.segment_bytes_written += next.segment_bytes_written;

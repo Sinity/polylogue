@@ -169,6 +169,8 @@ pub(crate) struct RolloutCapture {
 pub(crate) struct CapturedRollout {
     pub(crate) path: PathBuf,
     pub(crate) input: String,
+    pub(crate) capture: crate::FileCaptureWork,
+    priority: pool::Priority,
     found_origin: &'static OriginSpec,
     facts: FileFacts,
     storing_only: bool,
@@ -176,7 +178,7 @@ pub(crate) struct CapturedRollout {
     /// stored, and the capture is prepared again from the new file facts.
     outcome: Result<Option<Captured>, EngineError>,
     /// The writer's answer for the group the capture handed it.
-    reply: Option<GroupReply>,
+    reply: Option<(GroupReply, std::time::Instant)>,
 }
 
 struct Captured {
@@ -191,10 +193,12 @@ impl CapturedRollout {
     /// Waits for the writer's answer to the stored group: off the thread
     /// that hands out work, which then plans the reading.
     pub(crate) fn answered(&mut self) {
-        let Some(reply) = self.reply.take() else {
+        let Some((reply, queued_at)) = self.reply.take() else {
             return;
         };
-        let outcomes = match reply.recv() {
+        let outcomes = reply.recv();
+        self.capture.write_ack_seconds = queued_at.elapsed().as_secs_f64();
+        let outcomes = match outcomes {
             Ok(outcomes) => outcomes,
             Err(_) => {
                 self.outcome = Err(polylogue_store::StoreError::WriterGone.into());
@@ -223,17 +227,43 @@ impl RolloutCapture {
     ) -> CapturedRollout {
         let (path, input, facts) = (self.path.clone(), self.input.clone(), self.facts);
         let (found_origin, storing_only) = (self.found_origin, self.storing_only);
+        let mut capture = crate::FileCaptureWork::default();
+        let started = std::time::Instant::now();
         let stored = polylogue_store::timing::time(polylogue_store::timing::Stage::Store, || {
-            let first = self.store(archive, blobs, writer, read_memory, None)?;
-            if first.is_some() || self.found_origin.compressed_form_of.is_some() {
+            let compressed = self.found_origin.compressed_form_of.is_some();
+            // A live plain rollout can grow again while its committed
+            // prefix is read. Pin one version before expensive comparison
+            // when the source and staging mount can share its blocks.
+            let sample = if compressed {
+                None
+            } else {
+                read::FrozenFile::sample(&self.path, self.facts, &archive.staging_dir())?
+            };
+            let first = self.store(
+                archive,
+                blobs,
+                writer,
+                read_memory,
+                sample.as_ref(),
+                &mut capture,
+            )?;
+            if first.is_some() || compressed || sample.is_some() {
                 return Ok(first);
             }
             let frozen = read::freeze_after_growth(&self.path, self.facts, &archive.staging_dir())?;
             match frozen {
-                Some(frozen) => self.store(archive, blobs, writer, read_memory, Some(&frozen)),
+                Some(frozen) => self.store(
+                    archive,
+                    blobs,
+                    writer,
+                    read_memory,
+                    Some(&frozen),
+                    &mut capture,
+                ),
                 None => Ok(None),
             }
         });
+        capture.worker_seconds = started.elapsed().as_secs_f64();
         let (outcome, reply) = match stored {
             Ok(Some((captured, reply))) => (Ok(Some(captured)), Some(reply)),
             Ok(None) => (Ok(None), None),
@@ -242,6 +272,8 @@ impl RolloutCapture {
         CapturedRollout {
             path,
             input,
+            capture,
+            priority: self.priority,
             found_origin,
             facts,
             storing_only,
@@ -257,7 +289,8 @@ impl RolloutCapture {
         writer: &polylogue_store::writer::WriterSender,
         read_memory: u64,
         frozen: Option<&read::FrozenFile>,
-    ) -> Result<Option<(Captured, GroupReply)>, EngineError> {
+        work: &mut crate::FileCaptureWork,
+    ) -> Result<Option<(Captured, (GroupReply, std::time::Instant))>, EngineError> {
         let path = &self.path;
         let id = &self.input;
         let found_origin = self.found_origin;
@@ -313,33 +346,15 @@ impl RolloutCapture {
         // the chain's byte at its place: how many bytes it holds.
         let mut shorter = None;
         if let Some(chain) = chain {
-            let mut stored = chain.reader(Arc::clone(blobs));
-            let mut left = [0; 65536];
-            let mut right = [0; 65536];
-            let mut matches = true;
-            let mut compared = 0u64;
-            loop {
-                let n = stored.read(&mut left)?;
-                if n == 0 {
-                    break;
-                }
-                let held = read_up_to(&mut stream, &mut right[..n])?;
-                if left[..held] != right[..held] {
-                    matches = false;
-                    break;
-                }
-                compared += held as u64;
-                if held < n {
-                    // The copy ended inside the chain, equal so far.
-                    matches = false;
-                    shorter = (compared > 0).then_some(compared);
-                    break;
-                }
-            }
-            if matches {
+            let compared =
+                compare_rollout_prefix(chain.reader(Arc::clone(blobs)), &mut stream, path, work)?;
+            if compared == RolloutPrefix::Matches {
                 same = stream.fill_buf()?.is_empty();
                 appended = !same;
             } else {
+                if let RolloutPrefix::Shorter(length) = compared {
+                    shorter = (length > 0).then_some(length);
+                }
                 // A copy ending where a stored revision ends is that
                 // revision seen again; one ending between revisions is the
                 // chain seen back holding a prefix.
@@ -486,6 +501,7 @@ impl RolloutCapture {
                 },
             ),
         ));
+        let queued_at = std::time::Instant::now();
         let reply = writer.enqueue_group(group)?;
         Ok(Some((
             Captured {
@@ -494,9 +510,52 @@ impl RolloutCapture {
                 added,
                 read: facts.size,
             },
-            reply,
+            (reply, queued_at),
         )))
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum RolloutPrefix {
+    Matches,
+    Shorter(u64),
+    Different,
+}
+
+/// Compare through the latest stored prefix, or the end of a shorter copy.
+fn compare_rollout_prefix(
+    mut stored: impl Read,
+    source: &mut impl Read,
+    path: &std::path::Path,
+    work: &mut crate::FileCaptureWork,
+) -> std::io::Result<RolloutPrefix> {
+    let _doing = polylogue_store::activity::doing_on(
+        "comparing a source prefix",
+        path.display().to_string(),
+    );
+    let started = std::time::Instant::now();
+    let mut left = [0; 65536];
+    let mut right = [0; 65536];
+    let mut compared = 0;
+    let result = (|| {
+        loop {
+            let n = stored.read(&mut left)?;
+            if n == 0 {
+                return Ok(RolloutPrefix::Matches);
+            }
+            let held = read_up_to(source, &mut right[..n])?;
+            work.prefix_bytes += held as u64;
+            if left[..held] != right[..held] {
+                return Ok(RolloutPrefix::Different);
+            }
+            compared += held as u64;
+            if held < n {
+                return Ok(RolloutPrefix::Shorter(compared));
+            }
+        }
+    })();
+    work.prefix_seconds += started.elapsed().as_secs_f64();
+    result
 }
 
 impl Engine {
@@ -571,6 +630,8 @@ impl Engine {
         let CapturedRollout {
             path,
             input: id,
+            capture,
+            priority,
             found_origin,
             facts,
             storing_only,
@@ -578,6 +639,7 @@ impl Engine {
             reply,
         } = captured;
         debug_assert!(reply.is_none(), "a capture is recorded once answered");
+        pass.file_capture.add(capture);
         // A storage condition that passes (the index file held by a long
         // write) and a file that changed are both captured again.
         let outcome = match outcome {
@@ -617,7 +679,11 @@ impl Engine {
         if storing_only {
             return Ok(None);
         }
-        self.stored_plan(&path)
+        Ok(self.stored_plan(&path)?.map(|mut plan| {
+            plan.priority = priority;
+            plan.capture_followup = true;
+            plan
+        }))
     }
 
     /// Captures a rollout on this thread, as the pass does on a worker.

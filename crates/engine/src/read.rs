@@ -4,12 +4,14 @@
 
 mod growing;
 
+use crate::FileCaptureWork;
 pub(crate) use growing::FrozenFile;
 use growing::GrowingFile;
 use polylogue_store::{FileFacts, capture_read::FileSnapshot};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::Instant;
 
 /// Bytes `[start, end)` of a file. A file that shrank below `end` since it
 /// was looked at is an error; the next pass sees it as rewritten.
@@ -123,8 +125,12 @@ pub(crate) fn stored_prefix_intact(
     chain: polylogue_store::blobs::StoredChain,
     blobs: &std::sync::Arc<polylogue_store::blobs::Blobs>,
     staging: &Path,
-    bytes_read: &mut u64,
+    work: &mut FileCaptureWork,
 ) -> io::Result<(bool, Option<FrozenFile>)> {
+    let _doing = polylogue_store::activity::doing_on(
+        "comparing a source prefix",
+        path.display().to_string(),
+    );
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok((false, None)),
@@ -135,26 +141,30 @@ pub(crate) fn stored_prefix_intact(
         }
         Err(error) => return Err(error),
     };
+    let started = Instant::now();
     let compare = prefix_matches(
         &mut file,
         path,
         expected,
         chain.length,
         chain.reader(std::sync::Arc::clone(blobs)),
-        |size| *bytes_read += size,
+        |size| work.prefix_bytes += size,
     );
+    work.prefix_seconds += started.elapsed().as_secs_f64();
     match compare {
         Ok(equal) => Ok((equal, None)),
         Err(error) if changed(&error) => {
             let Some(mut source) = GrowingFile::open(path, expected, staging)? else {
                 return Err(error);
             };
+            let started = Instant::now();
             let compared = compare_prefix(
                 &mut source.file,
                 chain.length,
                 chain.reader(std::sync::Arc::clone(blobs)),
-                |size| *bytes_read += size,
+                |size| work.prefix_bytes += size,
             );
+            work.prefix_seconds += started.elapsed().as_secs_f64();
             let snapshot = source.finish(path)?;
             Ok((compared?, snapshot))
         }
@@ -196,23 +206,30 @@ pub(crate) fn read_after_growth<R: Read>(
     committed: u64,
     chain: impl FnOnce() -> io::Result<R>,
     staging: &Path,
-    bytes_read: &mut u64,
+    work: &mut FileCaptureWork,
 ) -> io::Result<Option<RangeAfterGrowth>> {
     let Some(mut source) = GrowingFile::open(path, expected, staging)? else {
         return Ok(None);
     };
-    if committed > 0
-        && !compare_prefix(&mut source.file, committed, chain()?, |size| {
-            *bytes_read += size;
-        })?
-    {
-        return Ok(None);
+    if committed > 0 {
+        let _doing = polylogue_store::activity::doing_on(
+            "comparing a source prefix",
+            path.display().to_string(),
+        );
+        let prior = chain()?;
+        let started = Instant::now();
+        let intact = compare_prefix(&mut source.file, committed, prior, |size| {
+            work.prefix_bytes += size;
+        });
+        work.prefix_seconds += started.elapsed().as_secs_f64();
+        if !intact? {
+            return Ok(None);
+        }
     }
     let observed = source.observed.clone();
     let data = source.read_range(range.start, range.end);
     let snapshot = source.finish(path)?;
     let data = data?;
-    *bytes_read += data.len() as u64;
     Ok(Some(RangeAfterGrowth {
         data,
         observed,
