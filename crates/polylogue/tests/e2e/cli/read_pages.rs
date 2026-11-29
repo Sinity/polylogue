@@ -146,8 +146,17 @@ fn read_without_json_on_pipe_prints_continue_command_on_stderr() {
     assert!(!stdout.contains("--cursor"), "the page alone is on stdout");
     let next = continue_command(&out).expect("a continue command on stderr");
     assert!(next.contains("--cursor"), "{next}");
+    // The first page named no format, so neither does the line that
+    // continues it, and that line prints the next page as text again.
+    assert!(!next.contains("--format"), "{next}");
     let continued = printed_cli(&env, &next);
     assert!(continued.status.success(), "{continued:?}");
+    let text = String::from_utf8(continued.stdout.clone()).unwrap();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&text).is_err(),
+        "the continued page is text: {text}"
+    );
+    assert!(text.contains("session:claude-code:pager"), "{text}");
 }
 
 #[test]

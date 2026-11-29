@@ -160,11 +160,23 @@ impl Worker {
     fn run(mut self, requests: &Receiver<DeriveWaiter>) {
         let _worker = crate::timing::worker();
         let mut queued = Vec::new();
+        // Sessions left waiting for a chain still being parsed: a pass
+        // nobody asked for runs once they have waited long enough.
+        let mut waiting_left = false;
         loop {
             if queued.is_empty() {
-                match requests.recv() {
+                let next = if waiting_left {
+                    match requests.recv_timeout(crate::summary::SETTLE_AFTER) {
+                        Ok(first) => Ok(first),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(DeriveWaiter::Nobody),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+                    }
+                } else {
+                    requests.recv().map_err(|_| ())
+                };
+                match next {
                     Ok(first) => queued.push(first),
-                    Err(_) => break,
+                    Err(()) => break,
                 }
             }
             queued.extend(requests.try_iter());
@@ -198,8 +210,18 @@ impl Worker {
                 }
                 asked
             };
-            let result =
-                crate::timing::time(crate::timing::PassStage::Derive, || self.pass(&asked));
+            // A caller that waits takes every due session; a pass after a
+            // commit leaves those whose chain is still being parsed.
+            let every = waiting
+                .iter()
+                .any(|w| matches!(w, DeriveWaiter::Derive(_) | DeriveWaiter::Flush(..)));
+            let result = crate::timing::time(crate::timing::PassStage::Derive, || {
+                self.pass(&asked, every)
+            });
+            waiting_left = self
+                .conn
+                .as_ref()
+                .is_some_and(|conn| crate::summary::any_waiting(conn).unwrap_or(false));
             queued.extend(later.into_inner());
             for waiting in waiting {
                 match waiting {
@@ -286,6 +308,7 @@ impl Worker {
     fn pass(
         &mut self,
         asked: &dyn Fn() -> Vec<crate::summary::ask::SummaryRequest>,
+        every: bool,
     ) -> Result<u64> {
         self.open()?;
         let conn = self.conn.as_ref().expect("opened above");
@@ -304,6 +327,7 @@ impl Worker {
             },
             &|| stopping.is_cancelled(),
             asked,
+            every,
         );
         match result {
             Err(StoreError::Sqlite(error))

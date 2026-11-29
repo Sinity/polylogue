@@ -96,6 +96,19 @@ pub(super) fn page(
                     let page = shown.page_after(place, tokens, items)?;
                     (page.entries, page.next)
                 }
+                // The page before a page that starts inside an entry ends
+                // with that entry's start, up to where the later page begins.
+                ReadDirection::Before if inside.is_some() => {
+                    let entry = shown
+                        .first_at(place)?
+                        .filter(|entry| entry.place() == place)
+                        .ok_or_else(|| {
+                            Error::stale_cursor("the message or event this page continues from is no longer shown by these options")
+                        })?;
+                    let mut entries = shown.page_before(place, tokens, items)?;
+                    entries.push(entry.clone());
+                    (entries, Some(entry))
+                }
                 ReadDirection::Before => (
                     shown.page_before(place, tokens, items)?,
                     shown.first_at(place)?,
@@ -122,11 +135,13 @@ pub(super) fn page(
     // A forward page at the start that left out the lead lines has them
     // on the page before it.
     let lead_before = start == 0 && continues_forward;
+    let mut lead_reserved = 0;
     if start == 0 && !continues_forward {
         items_out.extend(lead.iter().cloned());
+        lead_reserved = lead.len();
     }
     let mut cache = None;
-    let laid = reading
+    let mut laid = reading
         .lay_out(
             reader,
             services,
@@ -167,7 +182,33 @@ pub(super) fn page(
         _ => None,
     });
     let mut filled = used;
-    let (whole, cut) = if backward {
+    // A backward page that ends inside its last entry: that entry's items up
+    // to the place the later page starts, then the whole entries before it
+    // that fit.
+    let mut ends_inside = Vec::new();
+    let mut starts_inside = None;
+    if let (true, Some(place), Some(last)) = (backward, inside, page_entries.last()) {
+        let kind = match last.entry.key {
+            EntryKey::Message { .. } => ReadRecordKind::Message,
+            EntryKey::Event { .. } => ReadRecordKind::Event,
+        };
+        let items = laid.pop().expect("the entry the backward page ends in");
+        (ends_inside, starts_inside) = items_before(
+            items,
+            place,
+            target,
+            kind,
+            room.saturating_sub(used),
+            tokens,
+        )?;
+        filled += ends_inside
+            .iter()
+            .map(|item| serde_json::to_vec(item).map_or(0, |bytes| bytes.len()))
+            .sum::<usize>();
+    }
+    let (whole, cut) = if starts_inside.is_some() {
+        (laid.len()..laid.len(), None)
+    } else if backward {
         let mut count = 0;
         for index in (0..laid.len()).rev() {
             if count > 0 && filled + sizes[index] > room {
@@ -193,13 +234,17 @@ pub(super) fn page(
         }
         (0..count, (count < laid.len()).then_some(count))
     };
-    let mut laid = laid;
     for offset in whole.clone() {
         items_out.append(&mut laid[offset]);
     }
     let mut unfinished = None;
     let mut cut_ended = None;
     let mut kept_end = whole.end;
+    if let (Some(place), Some(last)) = (inside.filter(|_| backward), page_entries.last()) {
+        items_out.append(&mut ends_inside);
+        kept_end = page_entries.len();
+        unfinished = Some((last.entry.key.clone(), place));
+    }
     if let Some(offset) = cut {
         let entry = &page_entries[offset];
         let kind = match entry.entry.key {
@@ -228,6 +273,11 @@ pub(super) fn page(
     }
     let keep = whole.start..kept_end.max(whole.start);
     let start = start + keep.start as u64;
+    // A backward page that gave up its first entries does not reach the
+    // start, so the lead lines its room was reserved for are not on it.
+    if start > 0 && lead_reserved > 0 {
+        items_out.drain(..lead_reserved);
+    }
     let kept = &page_entries[keep.clone()];
     // The entry after the page: the first one left out, or the one after
     // every entry read.
@@ -315,8 +365,29 @@ pub(super) fn page(
             _ => None,
         },
         next,
-        previous: match first {
-            Some(first) if start > 0 || lead_before => Some(call(first, ReadDirection::Before)?),
+        previous: match (first, inside.filter(|_| !backward).or(starts_inside)) {
+            // A page that starts inside an entry: the page before ends there.
+            (Some(first), Some(place)) => Some(crate::next_call(
+                services,
+                continuation,
+                PageCursor {
+                    session_read: session_read(request).cloned(),
+                    target: continuation.target.clone(),
+                    digest: digest.clone(),
+                    alternates: request.alternates.clone(),
+                    versions,
+                    position: PagePosition::Entry {
+                        key: first.entry.key.clone(),
+                        inside: Some(place),
+                    },
+                    direction: ReadDirection::Before,
+                }
+                .seal(&key),
+                crate::deadline(operation),
+            )?),
+            (Some(first), None) if start > 0 || lead_before => {
+                Some(call(first, ReadDirection::Before)?)
+            }
             _ => None,
         },
         shown: items_out.len() as u64,
@@ -373,11 +444,10 @@ struct EntryPlacement {
 
 /// The items of one entry as whole items while they fit, starting at `from`
 /// when the page continues inside the entry, then the first item that does
-/// not fit cut into the room left. A text item is cut in its text: the page
-/// shows the start of the text and says how many characters follow and which
-/// bound ended the page, and the next page starts with the rest and says how
-/// many characters came before. Any other item is cut into fragments of its
-/// JSON encoding, whose concatenation gives back the encoding.
+/// not fit cut into the room left. A text item is cut in its text, as
+/// `TextPiece` items whose positions say how many characters came before and
+/// follow; any other item into fragments of its JSON encoding, whose
+/// concatenation gives back the encoding.
 fn fragments(
     items: Vec<ReadItem>,
     from: Option<ItemPlace>,
@@ -452,56 +522,34 @@ fn fragments(
                 "the part this page continues from is shorter than when this page was issued",
             ));
         }
-        let note = |count: usize, why: String| ReadItem {
-            source: item.source.clone(),
-            kind: ItemKind::Omission {
-                count: ValueState::known(count as u64),
-                unit: "characters".into(),
-                why,
-                continue_call: None,
-            },
-        };
-        let before = (text_cut && start > 0)
-            .then(|| note(start, "earlier in this text, on the previous page".into()));
-        let make = |until: usize| -> Vec<ReadItem> {
-            let piece = &text[boundaries[start]..boundaries[until]];
-            let mut made: Vec<ReadItem> = before.iter().cloned().collect();
+        let make = |until: usize| -> ReadItem {
+            let piece: String = text[boundaries[start]..boundaries[until]].into();
             if text_cut {
-                made.push(ReadItem {
+                ReadItem {
                     source: item.source.clone(),
-                    kind: ItemKind::Text { text: piece.into() },
-                });
-            } else {
-                // A fragment is sourced at the reading, as the row pager's
-                // are; its position names the item.
-                made.push(ReadItem {
-                    source: Source::record(target),
-                    kind: ItemKind::Fragment {
-                        text: piece.into(),
+                    kind: ItemKind::TextPiece {
+                        text: piece,
                         position: place(start),
                         until: until as u64,
                         total: total as u64,
                     },
-                });
+                }
+            } else {
+                // A fragment is sourced at the reading, as the row pager's
+                // are; its position names the item.
+                ReadItem {
+                    source: Source::record(target),
+                    kind: ItemKind::Fragment {
+                        text: piece,
+                        position: place(start),
+                        until: until as u64,
+                        total: total as u64,
+                    },
+                }
             }
-            if text_cut && until < total {
-                let ended = if estimate_tokens(&text[boundaries[start]..]) as u64 > tokens {
-                    token_bound
-                } else {
-                    bound
-                };
-                made.push(note(
-                    total - until,
-                    format!("the page reached {ended}; the next page continues this text"),
-                ));
-            }
-            made
         };
         let fits = |until: usize| -> Result<bool, Error> {
-            let mut bytes = used;
-            for made in make(until) {
-                bytes += size(&made)?;
-            }
+            let bytes = used + size(&make(until))?;
             let payload = &text[boundaries[start]..boundaries[until]];
             Ok(bytes <= room && estimate_tokens(payload) as u64 <= tokens)
         };
@@ -526,10 +574,9 @@ fn fragments(
             }
         }
         let low = low.min(total);
-        for made in make(low) {
-            used += size(&made)?;
-            out.push(made);
-        }
+        let made = make(low);
+        used += size(&made)?;
+        out.push(made);
         placed = true;
         if low < total {
             let ended = if estimate_tokens(&text[boundaries[start]..boundaries[low.min(total)]])
@@ -552,4 +599,123 @@ fn fragments(
         next: None,
         ended: None,
     })
+}
+
+/// The items of an entry before `place`, as much as `room` bytes and
+/// `tokens` hold: its
+/// whole items before the place's item, then that item up to the place's
+/// character, cut as the forward page that starts there cut it. When the
+/// room holds only the end of that, it is the last part of the item up to the
+/// place, and the place it starts at is returned for the page before.
+fn items_before(
+    items: Vec<ReadItem>,
+    place: ItemPlace,
+    target: &str,
+    kind: ReadRecordKind,
+    room: usize,
+    tokens: u64,
+) -> Result<(Vec<ReadItem>, Option<ItemPlace>), Error> {
+    let at = place.item as usize;
+    if at >= items.len() {
+        return Err(Error::stale_cursor(
+            "the part this page continues from is no longer in its message or event",
+        ));
+    }
+    let size = |item: &ReadItem| -> Result<usize, Error> {
+        Ok(polylogue_render::json_bytes(item)
+            .map_err(Error::internal)?
+            .len())
+    };
+    let mut items = items;
+    items.truncate(at + 1);
+    let item = items.pop().expect("the place's item");
+    let encoded = polylogue_render::json_bytes(&item).map_err(Error::internal)?;
+    let encoded = String::from_utf8(encoded).map_err(Error::internal)?;
+    let item_hash = polylogue_model::BlobHash::of(encoded.as_bytes());
+    if item_hash != place.item_hash {
+        return Err(Error::stale_cursor(
+            "the part this page continues from changed since this page was issued",
+        ));
+    }
+    let until = place.character as usize;
+    let (text, text_cut) = match &item.kind {
+        ItemKind::Text { text } => (text.as_str(), true),
+        _ => (encoded.as_str(), false),
+    };
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(at, _)| at)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let total = boundaries.len() - 1;
+    if until > total {
+        return Err(Error::stale_cursor(
+            "the part this page continues from is shorter than when this page was issued",
+        ));
+    }
+    let piece = |from: usize| -> ReadItem {
+        let position = ItemPlace {
+            selection: SelectionLocator {
+                row: 0,
+                record: ReadRecordLocator { kind, ordinal: 0 },
+            },
+            item: at as u64,
+            character: from as u64,
+            item_hash,
+        };
+        let text = text[boundaries[from]..boundaries[until]].to_owned();
+        if text_cut {
+            ReadItem {
+                source: item.source.clone(),
+                kind: ItemKind::TextPiece {
+                    text,
+                    position,
+                    until: until as u64,
+                    total: total as u64,
+                },
+            }
+        } else {
+            ReadItem {
+                source: Source::record(target),
+                kind: ItemKind::Fragment {
+                    text,
+                    position,
+                    until: until as u64,
+                    total: total as u64,
+                },
+            }
+        }
+    };
+    if until == 0 {
+        return Ok((items, None));
+    }
+    // The longest piece ending at the place that fits, at least one character.
+    let (mut low, mut high) = (0, until - 1);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let payload = &text[boundaries[middle]..boundaries[until]];
+        if size(&piece(middle))? <= room && estimate_tokens(payload) as u64 <= tokens {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    let from = low;
+    if from > 0 {
+        let start = ItemPlace {
+            selection: SelectionLocator {
+                row: 0,
+                record: ReadRecordLocator { kind, ordinal: 0 },
+            },
+            item: at as u64,
+            character: from as u64,
+            item_hash,
+        };
+        return Ok((vec![piece(from)], Some(start)));
+    }
+    // The whole items before it in the entry: the forward page held them
+    // beside the start of the cut item.
+    let mut before = items;
+    before.push(piece(0));
+    Ok((before, None))
 }

@@ -51,6 +51,21 @@ fn joined(items: Vec<ReadItem>, pending: &mut String, out: &mut Vec<ReadItem>) {
                     pending.clear();
                 }
             }
+            // A text cut at a page bound: the item is its source with the
+            // joined text.
+            ItemKind::TextPiece {
+                text, until, total, ..
+            } => {
+                pending.push_str(&text);
+                if until == total {
+                    out.push(ReadItem {
+                        source: item.source,
+                        kind: ItemKind::Text {
+                            text: std::mem::take(pending),
+                        },
+                    });
+                }
+            }
             _ => {
                 assert!(pending.is_empty(), "an item interrupted a fragmented item");
                 out.push(item);

@@ -703,11 +703,15 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
     let (_dir, f) = worked_directory();
     let pool = f.reads().unwrap();
     let scope = scope_of(&pool.reader().unwrap());
-    // A limit that has already passed: every section that needs a read is late.
-    let limit = ReadLimit::new(std::time::Duration::ZERO, Default::default());
-    // Checking a reader out is itself bounded by the limit; take it first.
-    let reader = pool.reader().unwrap();
+    // The reader is checked out under the limit, which binds it to the
+    // reader (an expired limit refuses the checkout), and the limit then
+    // passes before the brief runs: every section that needs a read is late.
+    let limit = ReadLimit::new(std::time::Duration::from_millis(50), Default::default());
     let p = limit.scope(|| {
+        let reader = pool.reader().unwrap();
+        while limit.check().is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         brief_of(
             &reader,
             &scope,

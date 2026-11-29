@@ -45,15 +45,16 @@ fn text(parts: &str) -> Value {
 /// A capture with the structure of a real turn: the prompt, three short
 /// commentary messages, a tool call and its output, another commentary
 /// message, then the final answer.
-fn capture(answer: &str) -> Value {
+fn capture(conversation: &str, answer: &str) -> Value {
+    let id = |name: &str| format!("{conversation}-{name}");
     let user = json!({
-        "id": "user-message", "author": {"role": "user", "name": null, "metadata": {}},
+        "id": id("user"), "author": {"role": "user", "name": null, "metadata": {}},
         "create_time": 1784164500.0, "update_time": null, "content": text("Synthetic question."),
         "status": "finished_successfully", "end_turn": null, "weight": 1.0, "metadata": {},
         "recipient": "all",
     });
     let tool = json!({
-        "id": "tool-result-message", "author": {"role": "tool", "name": "python", "metadata": {}},
+        "id": id("tool-result"), "author": {"role": "tool", "name": "python", "metadata": {}},
         "create_time": 1784164505.0, "update_time": null,
         "content": {"content_type": "execution_output", "text": "synthetic tool output"},
         "status": "finished_successfully", "end_turn": false, "weight": 1.0, "metadata": {},
@@ -62,21 +63,21 @@ fn capture(answer: &str) -> Value {
     let mapping = json!({
         "root": {"id": "root", "message": null, "parent": null, "children": ["user"]},
         "user": node("user", "root", Some("c1"), user),
-        "c1": node("c1", "user", Some("c2"), assistant("commentary-1", 1784164501.0, text("First short commentary."), "all", "commentary")),
-        "c2": node("c2", "c1", Some("c3"), assistant("commentary-2", 1784164502.0, text("Second short commentary."), "all", "commentary")),
-        "c3": node("c3", "c2", Some("call"), assistant("commentary-3", 1784164503.0, text("Third short commentary."), "all", "commentary")),
-        "call": node("call", "c3", Some("result"), assistant("tool-call-message", 1784164504.0, json!({"content_type": "code", "language": "python", "text": "print('synthetic')"}), "python", "commentary")),
+        "c1": node("c1", "user", Some("c2"), assistant(&id("commentary-1"), 1784164501.0, text("First short commentary."), "all", "commentary")),
+        "c2": node("c2", "c1", Some("c3"), assistant(&id("commentary-2"), 1784164502.0, text("Second short commentary."), "all", "commentary")),
+        "c3": node("c3", "c2", Some("call"), assistant(&id("commentary-3"), 1784164503.0, text("Third short commentary."), "all", "commentary")),
+        "call": node("call", "c3", Some("result"), assistant(&id("tool-call"), 1784164504.0, json!({"content_type": "code", "language": "python", "text": "print('synthetic')"}), "python", "commentary")),
         "result": node("result", "call", Some("c4"), tool),
-        "c4": node("c4", "result", Some("final"), assistant("commentary-4", 1784164506.0, text("Fourth short commentary."), "all", "commentary")),
-        "final": node("final", "c4", None, assistant("final-answer", 1784164507.0, text(answer), "all", "final")),
+        "c4": node("c4", "result", Some("final"), assistant(&id("commentary-4"), 1784164506.0, text("Fourth short commentary."), "all", "commentary")),
+        "final": node("final", "c4", None, assistant(&id("final"), 1784164507.0, text(answer), "all", "final")),
     });
     json!({
         "polylogue_capture_kind": "browser_llm_session",
         "schema_version": 1,
         "source": "browser-extension",
-        "capture_id": format!("chatgpt:{CONVERSATION}"),
+        "capture_id": format!("chatgpt:{conversation}"),
         "provenance": {
-            "source_url": format!("https://chatgpt.com/c/{CONVERSATION}"),
+            "source_url": format!("https://chatgpt.com/c/{conversation}"),
             "page_title": "Synthetic long answer",
             "captured_at": "2026-07-16T16:00:00+00:00",
             "extension_id": "synthetic-extension",
@@ -88,7 +89,7 @@ fn capture(answer: &str) -> Value {
         },
         "session": {
             "provider": "chatgpt",
-            "provider_session_id": CONVERSATION,
+            "provider_session_id": conversation,
             "session_kind": "standard",
             "title": "Synthetic long answer",
             "created_at": "2026-07-16T14:00:00+00:00",
@@ -98,7 +99,7 @@ fn capture(answer: &str) -> Value {
             "attachments": [],
         },
         "raw_provider_payload": {
-            "id": CONVERSATION, "conversation_id": CONVERSATION,
+            "id": conversation, "conversation_id": conversation,
             "title": "Synthetic long answer", "create_time": 1784164500.0,
             "update_time": 1784164507.0, "current_node": "final",
             "default_model_slug": "gpt-synthetic", "mapping": mapping,
@@ -158,7 +159,13 @@ impl ReadServices for Services {
     }
 }
 
-fn read(reader: &Reader<'_>, services: &Services, cursor: Option<String>) -> ReadPage {
+fn read(
+    reader: &Reader<'_>,
+    services: &Services,
+    conversation: &str,
+    budget: ReadBudget,
+    cursor: Option<String>,
+) -> ReadPage {
     let clock = polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap());
     let metadata = polylogue_model::user::RequestMetadata::new("test-machine".into(), clock);
     let invocation = Invocation::capture(&metadata, &Context::worker_authorship("test"));
@@ -169,13 +176,13 @@ fn read(reader: &Reader<'_>, services: &Services, cursor: Option<String>) -> Rea
     .unwrap();
     let operation = Arc::new(Context::standalone(invocation, day));
     let mut request = ReadRequest::new(
-        format!("session:chatgpt:{CONVERSATION}"),
+        format!("session:chatgpt:{conversation}"),
         ReadOptions {
             view: View::Dialogue,
             ..ReadOptions::default()
         },
     );
-    request.budget = ReadBudget::Unlimited;
+    request.budget = budget;
     request.cursor = cursor;
     crate::resolve_start(reader, &operation, &mut request).unwrap();
     let request = crate::with_alternates(reader, services, request).unwrap();
@@ -192,7 +199,11 @@ fn a_long_final_answer_is_read_whole_across_pages_cut_at_the_transfer_bound() {
         .join(".local/state/polylogue/browser-capture/chatgpt/capture.json");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let answer = answer();
-    std::fs::write(&path, serde_json::to_vec(&capture(&answer)).unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&capture(CONVERSATION, &answer)).unwrap(),
+    )
+    .unwrap();
     {
         let (mut engine, _lock) = home.engine(64 << 20);
         engine.run_pass().unwrap();
@@ -207,10 +218,22 @@ fn a_long_final_answer_is_read_whole_across_pages_cut_at_the_transfer_bound() {
     };
     let bound = PageBudget::default().bytes.get() as u64;
 
-    let mut pages = vec![read(&reader, &services, None)];
+    let mut pages = vec![read(
+        &reader,
+        &services,
+        CONVERSATION,
+        ReadBudget::Unlimited,
+        None,
+    )];
     while let Some(next) = pages.last().unwrap().document.footer.next.clone() {
         assert!(pages.len() < 10, "the reading ends");
-        pages.push(read(&reader, &services, next.request.cursor));
+        pages.push(read(
+            &reader,
+            &services,
+            CONVERSATION,
+            ReadBudget::Unlimited,
+            next.request.cursor,
+        ));
     }
 
     // The first page carries the short messages and as much of the answer
@@ -248,46 +271,274 @@ fn a_long_final_answer_is_read_whole_across_pages_cut_at_the_transfer_bound() {
         );
     }
 
-    // Every piece of the answer is its text, never an encoding fragment, and
-    // the pieces join to the whole answer.
-    let answer_items: Vec<&ReadItem> = pages
+    // The answer is cut in its text: pieces that say where they sit in it,
+    // never encoding fragments, joined in order to the whole answer.
+    let pieces: Vec<(u64, u64, u64, &str)> = pages
         .iter()
         .flat_map(|page| &page.document.items)
         .filter(|item| {
-            item.source
-                .message
-                .as_ref()
-                .is_some_and(|message| message.to_string() == "chatgpt:final-answer")
+            item.source.message.as_ref().is_some_and(|message| {
+                message.to_string() == format!("chatgpt:{CONVERSATION}-final")
+            })
         })
-        .collect();
-    assert!(
-        answer_items
-            .iter()
-            .all(|item| !matches!(item.kind, ItemKind::Fragment { .. }))
-    );
-    let joined: String = answer_items
-        .iter()
         .filter_map(|item| match &item.kind {
-            ItemKind::Text { text } => Some(text.as_str()),
+            ItemKind::TextPiece {
+                text,
+                position,
+                until,
+                total,
+            } => Some((position.character, *until, *total, text.as_str())),
+            ItemKind::Text { .. } => panic!("the answer is never whole on one page"),
             _ => None,
         })
         .collect();
-    assert_eq!(joined.chars().count(), answer.chars().count());
+    assert!(pieces.len() >= 2, "{}", pieces.len());
+    let mut joined = String::new();
+    for (from, until, total, text) in &pieces {
+        assert_eq!(*from, joined.chars().count() as u64, "pieces are in order");
+        assert_eq!(*total, ANSWER_CHARACTERS as u64);
+        joined.push_str(text);
+        assert_eq!(*until, joined.chars().count() as u64);
+    }
     assert_eq!(joined, answer);
-    // Each cut names how many characters follow and which bound ended it.
-    let cut = first
-        .items
-        .iter()
-        .filter(|item| answer_items.contains(item))
-        .find_map(|item| match &item.kind {
-            ItemKind::Omission { count, why, .. } => Some((count.clone(), why.clone())),
-            _ => None,
-        })
-        .expect("the first page says the answer continues");
-    assert!(
-        cut.1.contains(&format!("{bound}-byte transfer bound")),
-        "{cut:?}"
+    // The first page's piece starts the answer and leaves the rest.
+    assert!(first.items.last().is_some_and(|item| matches!(
+        &item.kind,
+        ItemKind::TextPiece { position, until, total, .. } if position.character == 0 && until < total
+    )));
+    // The page after the first, read backward, gives the first page again.
+    let back = pages[1]
+        .document
+        .footer
+        .previous
+        .clone()
+        .expect("a previous page");
+    assert_eq!(
+        read(
+            &reader,
+            &services,
+            CONVERSATION,
+            ReadBudget::Unlimited,
+            back.request.cursor
+        )
+        .document
+        .items,
+        first.items
     );
     assert!(pages.len() >= 2);
     assert!(pages.last().unwrap().document.footer.ended_by.is_none());
+}
+
+/// A text of `characters` characters mixing one-, two- and four-byte
+/// characters, so cuts fall beside multi-byte characters.
+fn mixed(characters: usize) -> String {
+    ["a", "é", "🙂", " ", "b", "\n"]
+        .iter()
+        .cycle()
+        .take(characters)
+        .copied()
+        .collect()
+}
+
+/// The items of a page with text pieces of one text joined: the whole text
+/// item of each finished text, and the pieces and items checked on the way.
+#[derive(Default)]
+struct Joined {
+    items: Vec<ReadItem>,
+    open: Option<(ItemPlace, Source, String)>,
+}
+impl Joined {
+    fn push(&mut self, item: &ReadItem) {
+        match &item.kind {
+            ItemKind::TextPiece {
+                text,
+                position,
+                until,
+                total,
+            } => {
+                let (place, source, joined) = self
+                    .open
+                    .get_or_insert_with(|| (*position, item.source.clone(), String::new()));
+                assert_eq!(
+                    (place.item, place.item_hash),
+                    (position.item, position.item_hash),
+                    "a piece of another item interrupted a text"
+                );
+                assert_eq!(*source, item.source);
+                assert_eq!(
+                    position.character,
+                    joined.chars().count() as u64,
+                    "a piece repeats or skips characters"
+                );
+                joined.push_str(text);
+                assert_eq!(*until, joined.chars().count() as u64);
+                if until == total {
+                    let (_, source, text) = self.open.take().unwrap();
+                    self.items.push(ReadItem {
+                        source,
+                        kind: ItemKind::Text { text },
+                    });
+                }
+            }
+            _ => {
+                assert!(self.open.is_none(), "an item interrupted a cut text");
+                assert!(
+                    !self.items.contains(item),
+                    "an item delivered twice: {item:?}"
+                );
+                self.items.push(item.clone());
+            }
+        }
+    }
+}
+
+/// Over text lengths (one character to a text cut several times at the
+/// transfer bound) and page limits (no token budget, budgets from one token
+/// to more than a page), following next cursors gives every item once and
+/// every character of a cut text exactly once; following previous cursors
+/// from the last page tiles the reading the same way (every item and
+/// character once), and the next page of the last page's previous page is
+/// the last page. Previous pages are packed backward, so their boundaries
+/// are not always the forward pages' own.
+#[test]
+fn next_and_previous_pages_tile_a_text_of_any_length_under_any_limits() {
+    let lengths = [1, 700, 20_990, 21_000, 47_000];
+    let home = polylogue_testkit::ClaudeHome::new();
+    let dir = home
+        .home
+        .join(".local/state/polylogue/browser-capture/chatgpt");
+    std::fs::create_dir_all(&dir).unwrap();
+    for length in lengths {
+        std::fs::write(
+            dir.join(format!("tile-{length}.json")),
+            serde_json::to_vec(&capture(&format!("tile-{length}"), &mixed(length))).unwrap(),
+        )
+        .unwrap();
+    }
+    {
+        let (mut engine, _lock) = home.engine(64 << 20);
+        engine.run_pass().unwrap();
+    }
+    let pool = home.reads();
+    let reader = pool.reader().unwrap();
+    let services = Services {
+        requests: polylogue_model::user::RequestMetadata::new(
+            "test-machine".into(),
+            polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
+        ),
+    };
+    for length in lengths {
+        let conversation = format!("tile-{length}");
+        let whole = read(
+            &reader,
+            &services,
+            &conversation,
+            ReadBudget::Unlimited,
+            None,
+        );
+        // A one-token page holds one word; it pages the short texts only.
+        let budgets: &[ReadBudget] = if length <= 700 {
+            &[
+                ReadBudget::Unlimited,
+                ReadBudget::Tokens(1),
+                ReadBudget::Tokens(37),
+                ReadBudget::Tokens(4_000),
+            ]
+        } else {
+            &[
+                ReadBudget::Unlimited,
+                ReadBudget::Tokens(600),
+                ReadBudget::Tokens(4_000),
+                ReadBudget::Tokens(9_000),
+            ]
+        };
+        for &budget in budgets {
+            let case = format!("{length} characters, {budget:?}");
+            let mut pages = vec![read(&reader, &services, &conversation, budget, None)];
+            while let Some(next) = pages.last().unwrap().document.footer.next.clone() {
+                assert!(pages.len() < 3_000, "{case}: the reading ends");
+                pages.push(read(
+                    &reader,
+                    &services,
+                    &conversation,
+                    budget,
+                    next.request.cursor,
+                ));
+            }
+            let mut joined = Joined::default();
+            for page in &pages {
+                assert!(!page.document.items.is_empty(), "{case}: an empty page");
+                for item in &page.document.items {
+                    joined.push(item);
+                }
+            }
+            assert!(
+                joined.open.is_none(),
+                "{case}: the reading ended inside a text"
+            );
+            let answer = joined
+                .items
+                .iter()
+                .find_map(|item| match &item.kind {
+                    ItemKind::Text { text }
+                        if item.source.message.as_ref().is_some_and(|message| {
+                            message.to_string() == format!("chatgpt:{conversation}-final")
+                        }) =>
+                    {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{case}: the answer is read"));
+            assert_eq!(answer, mixed(length), "{case}");
+            if budget == ReadBudget::Unlimited {
+                assert_eq!(pages[0].document.items, whole.document.items);
+            }
+            // Back from the last page to the first: previous pages tile the
+            // reading too, every item and every character once, and the
+            // next page of each previous page is the page it came from.
+            let mut back = vec![pages.last().unwrap().clone()];
+            while let Some(previous) = back.last().unwrap().document.footer.previous.clone() {
+                assert!(back.len() <= 2 * pages.len(), "{case}: previous pages end");
+                let earlier = read(
+                    &reader,
+                    &services,
+                    &conversation,
+                    budget,
+                    previous.request.cursor,
+                );
+                let next = earlier
+                    .document
+                    .footer
+                    .next
+                    .clone()
+                    .unwrap_or_else(|| panic!("{case}: a previous page has a next page"));
+                // A page packed forward is the next page of its previous one.
+                if back.len() == 1 {
+                    assert_eq!(
+                        read(
+                            &reader,
+                            &services,
+                            &conversation,
+                            budget,
+                            next.request.cursor
+                        )
+                        .document
+                        .items,
+                        back[0].document.items,
+                        "{case}: next of previous is the same page"
+                    );
+                }
+                back.push(earlier);
+            }
+            let mut joined_back = Joined::default();
+            for page in back.iter().rev() {
+                for item in &page.document.items {
+                    joined_back.push(item);
+                }
+            }
+            assert!(joined_back.open.is_none(), "{case}");
+            assert_eq!(joined_back.items, joined.items, "{case}: read backward");
+        }
+    }
 }

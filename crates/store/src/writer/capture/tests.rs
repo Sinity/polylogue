@@ -160,8 +160,13 @@ fn open_releases_encoded_preparations_after_process_death() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let path = directory.path().join("archive");
+        // A small encoding is held in memory: nothing is staged on disk
+        // while the process lives, so nothing is left once it dies.
         let staging = crate::paths::HomePaths::of(&path).staging_dir();
-        assert_eq!(std::fs::read_dir(staging).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(&staging).map_or(0, |entries| entries.count()),
+            0
+        );
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
         let (archive, _lock) = Archive::open_or_create(&path).unwrap();
@@ -189,8 +194,7 @@ fn late_encoding_refusal_spools_no_group_and_reopen_retries() {
                 files: vec![prepared],
             });
         }
-        let late = group[1].files[0].staged_path().to_path_buf();
-        std::fs::write(late, b"synthetic damaged encoding").unwrap();
+        group[1].files[0].replace_encoding(b"synthetic damaged encoding");
         let result = writer.store_group(group).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.iter().all(Result::is_err));
@@ -241,10 +245,10 @@ fn an_equal_length_change_to_a_staged_file_is_refused_at_append() {
     item.new_blob = Some(NewBlob::whole(prepared.hash(), prepared.len()));
     // One encoded byte changes and the length stays: only the append's
     // encoded digest can see it.
-    let path = prepared.staged_path().to_path_buf();
-    let mut encoded = std::fs::read(&path).unwrap();
+    let mut prepared = prepared;
+    let mut encoded = prepared.encoding();
     encoded[0] ^= 1;
-    std::fs::write(&path, &encoded).unwrap();
+    prepared.replace_encoding(&encoded);
     let results = writer
         .store_group(vec![crate::staging::PreparedBatch {
             batch: item,

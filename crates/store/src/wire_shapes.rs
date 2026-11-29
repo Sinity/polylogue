@@ -39,7 +39,7 @@ pub struct Source<'a> {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Occurrence {
-    pub write_counter: i64,
+    pub commit_number: i64,
     pub id: Option<String>,
     pub input: String,
     pub chain: i64,
@@ -50,7 +50,7 @@ pub struct Occurrence {
 impl From<Source<'_>> for Occurrence {
     fn from(source: Source<'_>) -> Self {
         Self {
-            write_counter: source.commit_sequence,
+            commit_number: source.commit_sequence,
             id: source.commit_id.map(str::to_owned),
             input: source.input.to_owned(),
             chain: source.chain,

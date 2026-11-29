@@ -63,14 +63,17 @@ fn is_compressed(found: &collect::FoundFile) -> bool {
 
 /// The origin whose parser reads a found file: its own, or for a compressed
 /// file the origin it is a compressed form of.
-fn read_as(found: &'static OriginSpec) -> &'static OriginSpec {
+pub(crate) fn read_as(found: &'static OriginSpec) -> &'static OriginSpec {
     found
         .compressed_form_of
         .and_then(polylogue_sources::origin::by_name)
         .unwrap_or(found)
 }
 
-fn decoded(source: &std::fs::File, compressed: bool) -> std::io::Result<Box<dyn BufRead>> {
+pub(crate) fn decoded(
+    source: &std::fs::File,
+    compressed: bool,
+) -> std::io::Result<Box<dyn BufRead>> {
     let mut file = source.try_clone()?;
     file.rewind()?;
     if compressed {
@@ -161,7 +164,7 @@ pub(crate) struct RolloutCapture {
     /// The input named by the rollout or, when it names none, by its location.
     pub(crate) input: String,
     pub(crate) priority: pool::Priority,
-    found_origin: &'static OriginSpec,
+    pub(crate) found_origin: &'static OriginSpec,
     pub(crate) facts: FileFacts,
     context: crate::source_read::SourceReadContext,
     observation: Observation,
@@ -169,6 +172,8 @@ pub(crate) struct RolloutCapture {
     /// the build's workers, as it does for every other found file
     /// ([`Plan::storing_only`]).
     pub(crate) storing_only: bool,
+    /// Its place in the turn's reading order ([`Plan::turn`]).
+    pub(crate) turn: Option<usize>,
 }
 
 /// What a worker's rollout capture did, for the feeder to record.
@@ -593,6 +598,7 @@ impl Engine {
             context,
             observation: self.observation(path, Some(facts)),
             storing_only: false,
+            turn: None,
         })))
     }
 

@@ -751,6 +751,7 @@ impl Engine {
                 .then_with(|| a.path.cmp(&b.path))
         });
         fresh = collect::interleave_origins(fresh, |plan| plan.origin.name);
+        self.order_new_work(&mut fresh);
         changed_inputs += (fresh.len() + self.rollout_captures.len()) as u64;
         if !fresh.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading new files");
@@ -874,6 +875,46 @@ impl Engine {
         pass.capture_pending |= self.captures.pending() || self.catch_up.running();
         self.pass_open = pass.capture_pending;
         Ok((pass, seen))
+    }
+
+    /// Numbers the bulk work of a turn's new files in the order it is read:
+    /// newest first, the origins taking turns, plain files, captured
+    /// rollouts and exports alike (`Plan::turn`).
+    fn order_new_work(&mut self, fresh: &mut [Plan]) {
+        enum Work {
+            Plan(usize),
+            Capture(usize),
+        }
+        let base = self
+            .rollout_captures
+            .iter()
+            .filter_map(|capture| capture.turn)
+            .max()
+            .map_or(0, |turn| turn + 1);
+        let mut work: Vec<(i128, &'static str, Work)> = Vec::new();
+        for (index, plan) in fresh.iter().enumerate() {
+            if plan.priority == Priority::Bulk {
+                let time = plan.facts.map_or(i128::MIN, |facts| facts.mtime_ns);
+                work.push((time, plan.origin.name, Work::Plan(index)));
+            }
+        }
+        for (index, capture) in self.rollout_captures.iter().enumerate() {
+            if capture.priority == Priority::Bulk && capture.turn.is_none() {
+                work.push((
+                    capture.facts.mtime_ns,
+                    capture.found_origin.name,
+                    Work::Capture(index),
+                ));
+            }
+        }
+        work.sort_by_key(|(time, _, _)| std::cmp::Reverse(*time));
+        let ordered = collect::interleave_origins(work, |(_, origin, _)| origin);
+        for (turn, (_, _, work)) in ordered.into_iter().enumerate() {
+            match work {
+                Work::Plan(index) => fresh[index].turn = Some(base + turn),
+                Work::Capture(index) => self.rollout_captures[index].turn = Some(base + turn),
+            }
+        }
     }
 
     /// Plans for found files; `seen` collects their paths.
@@ -1332,6 +1373,7 @@ impl Engine {
             priority,
             tracked: true,
             capture_followup: false,
+            turn: None,
             failed: false,
             failure_recorded: false,
             failed_at: None,
@@ -1959,6 +2001,10 @@ impl Engine {
             let mut exporting: HashSet<PathBuf> = HashSet::new();
             // Rollout captures on workers, by path, with the input each names.
             let mut capturing: HashMap<PathBuf, String> = HashMap::new();
+            // The reading-order turn of each capture on a worker: its
+            // reading takes that turn once the capture is stored, so later
+            // turns wait for it (`Plan::turn`).
+            let mut capture_turns: HashMap<PathBuf, usize> = HashMap::new();
             'work: loop {
                 if !yielding && self.import_deadline.is_some_and(|at| Instant::now() >= at) {
                     // An import answers now; what it has not parsed stays
@@ -2056,8 +2102,11 @@ impl Engine {
                     .any(|plan| plan.priority == Priority::Live);
                 while !stopping && !yielding && outstanding < room && exporting.len() < export_room
                 {
+                    let first =
+                        first_turn(&waiting, &exports, &self.rollout_captures, &capture_turns);
                     let Some(index) = exports.iter().position(|plan| {
                         (plan.priority == Priority::Live || !live_pending)
+                            && in_turn(plan.turn, first)
                             && !running.contains_key(&plan.path)
                             && !exporting.contains(&plan.path)
                             && !capturing.values().any(|input| *input == plan.input.id)
@@ -2084,8 +2133,11 @@ impl Engine {
                 while !stopping && !yielding && outstanding < room && capturing.len() < capture_room
                 {
                     // One input is captured or read by one worker at a time.
+                    let first =
+                        first_turn(&waiting, &exports, &self.rollout_captures, &capture_turns);
                     let eligible = |capture: &compressed::RolloutCapture| {
                         (bulk_captures > 0 || capture.priority == Priority::Live)
+                            && in_turn(capture.turn, first)
                             && !capturing.contains_key(&capture.path)
                             && !capturing.values().any(|input| *input == capture.input)
                             && !self.reparsing.contains_key(&capture.path)
@@ -2110,6 +2162,7 @@ impl Engine {
                         .remove(index)
                         .expect("a queued capture");
                     let (path, input) = (capture.path.clone(), capture.input.clone());
+                    let turn = capture.turn;
                     if capture.priority == Priority::Bulk {
                         bulk_captures -= 1;
                     }
@@ -2121,13 +2174,20 @@ impl Engine {
                     if !pool.submit_capture(capture) {
                         break;
                     }
+                    if let Some(turn) = turn {
+                        capture_turns.insert(path.clone(), turn);
+                    }
                     capturing.insert(path, input);
                     outstanding += 1;
                 }
                 // Plans of an input being captured wait for its new bytes.
                 while !stopping && !yielding && outstanding < room {
-                    let range_eligible =
-                        |plan: &Plan| !capturing.values().any(|input| *input == plan.input.id);
+                    let first =
+                        first_turn(&waiting, &exports, &self.rollout_captures, &capture_turns);
+                    let range_eligible = |plan: &Plan| {
+                        !capturing.values().any(|input| *input == plan.input.id)
+                            && in_turn(plan.turn, first)
+                    };
                     let initial = || {
                         waiting.iter().position(|plan| {
                             initial_paths.contains(&plan.path) && range_eligible(plan)
@@ -2283,6 +2343,7 @@ impl Engine {
                     }
                     pool::FinishedJob::Captured(captured) => {
                         capturing.remove(&captured.path);
+                        let turn = capture_turns.remove(&captured.path);
                         let path = captured.path.clone();
                         let plan = match self.captured_rollout(*captured, pass) {
                             Ok(Some(plan)) if !stopping && !yielding => plan,
@@ -2296,7 +2357,10 @@ impl Engine {
                             }
                         };
                         // Its bytes are durable: its reading goes next, in
-                        // place of any older plan of the same input.
+                        // place of any older plan of the same input, and
+                        // takes the capture's turn.
+                        let mut plan = plan;
+                        plan.turn = turn;
                         waiting.retain(|queued| queued.input.id != plan.input.id);
                         chains.retain(|queued| queued.input.id != plan.input.id);
                         if let Some(plan) = self.admit(plan, pass)? {
@@ -3070,4 +3134,27 @@ fn refused_input(input: &str, reason: &str) -> polylogue_model::Failure {
         polylogue_model::Code::Import,
         reason,
     )
+}
+
+/// The earliest reading-order turn of bulk work not yet handed to the pool,
+/// counting a capture on a worker as its reading still to come.
+fn first_turn(
+    waiting: &std::collections::VecDeque<Plan>,
+    exports: &std::collections::VecDeque<Plan>,
+    captures: &std::collections::VecDeque<compressed::RolloutCapture>,
+    running: &HashMap<PathBuf, usize>,
+) -> Option<usize> {
+    waiting
+        .iter()
+        .chain(exports)
+        .filter_map(|plan| plan.turn)
+        .chain(captures.iter().filter_map(|capture| capture.turn))
+        .chain(running.values().copied())
+        .min()
+}
+
+/// Work outside the reading order goes when it can; ordered work goes in its
+/// turn.
+fn in_turn(turn: Option<usize>, first: Option<usize>) -> bool {
+    turn.is_none_or(|turn| first.is_none_or(|first| turn <= first))
 }

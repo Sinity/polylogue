@@ -250,6 +250,39 @@ pub(crate) fn mark(
     Ok(())
 }
 
+/// How long a session whose chain is still being parsed waits for its
+/// summaries: a long input caught up in many parse batches is folded at
+/// most this often, not after every batch, and once when its parse reaches
+/// the end of what is stored (layout/WRITE-PATH.md 2.4).
+pub(crate) const SETTLE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Records which marked sessions still have a chain mid-parse: those the
+/// transaction's complete chains state (`settled`) wait no more, then those
+/// its incomplete chains state (`waiting`) wait from now if they did not
+/// already. Session IDs are as the chains state them.
+pub(crate) fn settle(conn: &Connection, settled: &[String], waiting: &[String]) -> Result<()> {
+    let now = polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms();
+    for (ids, value) in [(settled, None), (waiting, Some(now))] {
+        for id in ids {
+            conn.prepare_cached(
+                "UPDATE summary_pending SET waiting_since = CASE WHEN ?2 IS NULL THEN NULL
+                     ELSE coalesce(waiting_since, ?2) END
+                 WHERE session_pk IN (SELECT session_pk FROM session_name WHERE stated_id = ?1)",
+            )?
+            .execute(params![id, value])?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a session waits for a chain still being parsed.
+pub(crate) fn any_waiting(conn: &Connection) -> Result<bool> {
+    Ok(conn.exists(
+        "SELECT EXISTS(SELECT 1 FROM summary_pending WHERE waiting_since IS NOT NULL)",
+        [],
+    )?)
+}
+
 /// Marks row summaries stale without advancing any fold's restart key.
 /// The writer records this with the due mark in the same transaction.
 pub(crate) fn invalidate_marks(
@@ -297,6 +330,7 @@ pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Res
         &mut |write| apply(index, &write),
         &|| false,
         &Vec::new,
+        true,
     )
 }
 
@@ -403,18 +437,35 @@ impl<'a> Pass<'a> {
     /// once each, so one whose rows change while it is computed stays due
     /// for the next pass instead of being retried here.
     /// Sessions readers wait for (`asked`) are computed before the next
-    /// session of a round.
+    /// session of a round. A session waiting for a chain still being parsed
+    /// ([`settle`]) is left for [`SETTLE_AFTER`] unless `waiting` says to
+    /// take it too (a caller that waits for every summary).
     pub(crate) fn run(
         &self,
         read: &Connection,
         write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
         stopping: &dyn Fn() -> bool,
         asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
+        waiting: bool,
     ) -> Result<u64> {
         let mut below = (i64::MAX, i64::MAX);
         let mut done = 0;
         let mut whole = FromStartCount::default();
-        while let Some(n) = self.round(read, write, &mut below, stopping, asked, &mut whole)? {
+        let settled_before = if waiting {
+            i64::MAX
+        } else {
+            polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms()
+                - SETTLE_AFTER.as_millis() as i64
+        };
+        while let Some(n) = self.round(
+            read,
+            write,
+            &mut below,
+            settled_before,
+            stopping,
+            asked,
+            &mut whole,
+        )? {
             done += n;
         }
         if whole.sessions > 0 {
@@ -489,6 +540,7 @@ impl<'a> Pass<'a> {
         read: &Connection,
         write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
         below: &mut (i64, i64),
+        settled_before: i64,
         stopping: &dyn Fn() -> bool,
         asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
         whole: &mut FromStartCount,
@@ -499,11 +551,13 @@ impl<'a> Pass<'a> {
             .prepare_cached(
                 "SELECT session_pk, coalesce(observed_at, -1) AS at FROM summary_pending
                  WHERE (coalesce(observed_at, -1), session_pk) < (?1, ?2)
+                   AND (waiting_since IS NULL OR waiting_since <= ?4)
                  ORDER BY at DESC, session_pk DESC LIMIT ?3",
             )?
-            .query_map(params![below.0, below.1, SESSIONS_PER_ROUND as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
+            .query_map(
+                params![below.0, below.1, SESSIONS_PER_ROUND as i64, settled_before],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
             .collect::<rusqlite::Result<_>>()?;
         let Some(&(last, at)) = page.last() else {
             return Ok(None);
@@ -664,6 +718,7 @@ impl<'a> Pass<'a> {
             let id = session_id(snapshot, *pk)?;
             let doing = crate::activity::doing_on("folding session summaries", id.clone());
             let run = ordered::OrderedSummaryDriver { conn: snapshot }.session(*pk, from)?;
+            crate::writer::folded(run.read);
             drop(doing);
             if run.after.is_start() && run.read > 0 {
                 whole.sessions += 1;

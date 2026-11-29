@@ -438,6 +438,27 @@ impl<'a> Encoder<'a> {
                     }
                 }
             }
+            ItemKind::TextPiece {
+                text,
+                position,
+                until,
+                total,
+            } => {
+                if position.character > 0 {
+                    self.line(&format!(
+                        "… {} characters of this text came before",
+                        position.character
+                    ))?;
+                }
+                self.line(text)?;
+                if until < total {
+                    self.line(&format!(
+                        "… {} more characters of this text follow (characters {}..{until} of {total} shown)",
+                        total - until,
+                        position.character
+                    ))?;
+                }
+            }
             ItemKind::Fragment {
                 text,
                 position,

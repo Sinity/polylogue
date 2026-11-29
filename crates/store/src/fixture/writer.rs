@@ -22,6 +22,9 @@ pub struct WriterArchive {
     pub links: Vec<polylogue_model::Link>,
     /// Repository lookups sent with the next write.
     pub repo_lookups: Vec<polylogue_model::RepoLookup>,
+    /// The next write's parse stops short of its input's stored end, as a
+    /// chain still being parsed does: its session waits for its summary.
+    pub mid_parse: bool,
     _dir: tempfile::TempDir,
 }
 
@@ -159,6 +162,7 @@ impl WriterArchive {
             offset: 0,
             positions: Default::default(),
             links: vec![],
+            mid_parse: false,
             repo_lookups: vec![],
         }
     }
@@ -276,6 +280,72 @@ impl WriterArchive {
         );
     }
 
+    /// Writes each session as the first step of its own new input, every
+    /// input's bytes in one commit and their parses in one flush: an archive
+    /// of many sessions through the real writer, at the cost of a few
+    /// transactions rather than one per session.
+    pub fn write_many(&mut self, sessions: Vec<(Session, Vec<Message>)>) {
+        let mut stores = Vec::with_capacity(sessions.len());
+        let mut parses = Vec::with_capacity(sessions.len());
+        for (s, messages) in sessions {
+            let input = input_key(&s);
+            assert!(
+                !self.positions.contains_key(&input),
+                "write_many writes new inputs only"
+            );
+            let path = format!("/p/{}", s.id.native().as_str());
+            let records = messages.len() as u64;
+            let rows = messages
+                .into_iter()
+                .enumerate()
+                .map(|(i, message)| MessageRow {
+                    response: None,
+                    page_text: false,
+                    id_kind: polylogue_model::IdKind::Native,
+                    offset: i as u64,
+                    end: i as u64 + 1,
+                    message,
+                })
+                .collect();
+            let output = Output {
+                sessions: vec![s],
+                messages: rows,
+                ..Output::default()
+            };
+            let batch = step(&input, "claude-code", &path, output, 0, records);
+            let mut bytes = vec![b'r'; usize::try_from(records).expect("synthetic record count")];
+            bytes.push(b'\n');
+            let (new_blob, file) = self
+                .archive
+                .prepare_blob(&bytes)
+                .expect("prepare source bytes");
+            let mut raw = batch.clone();
+            raw.parse.clear();
+            raw.new_blob = Some(new_blob);
+            stores.push(crate::staging::PreparedBatch {
+                batch: raw,
+                files: file.into_iter().collect(),
+            });
+            parses.push(batch);
+        }
+        let stored = self
+            .writer
+            .store_group(stores)
+            .expect("commit source bytes");
+        for (result, mut batch) in stored.into_iter().zip(parses) {
+            let stored = result.expect("store one input").stored;
+            assert_eq!(stored.length, batch.length);
+            batch.change = crate::Change::Reparse {
+                chain: stored.chain,
+            };
+            batch.observation = None;
+            self.positions.insert(batch.input.id.clone(), stored.length);
+            self.writer.send(batch).expect("send the reading");
+        }
+        let report = self.writer.flush().expect("flush");
+        assert!(report.errors.is_empty(), "{report:?}");
+    }
+
     /// The last written input's next byte offset.
     pub fn offset(&self) -> u64 {
         self.offset
@@ -310,9 +380,11 @@ impl WriterArchive {
         let mut bytes = vec![b'r'; usize::try_from(records).expect("synthetic record count")];
         bytes.push(b'\n');
         let mut batch = step(input, format, path, output, start, records);
+        let mid_parse = std::mem::take(&mut self.mid_parse);
         for parsed in &mut batch.parse {
             parsed.repeats_whole_conversations = snapshot_from.is_some();
             parsed.order_from = snapshot_from;
+            parsed.at_end &= !mid_parse;
         }
         let mut raw = batch.clone();
         raw.parse.clear();

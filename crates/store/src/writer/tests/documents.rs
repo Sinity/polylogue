@@ -495,7 +495,14 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     assert!(commits.try_recv().is_ok_and(|change| change.content));
     drop(reader);
 
-    fault::arm("search.read_queue", "finish", Action::Fail, 0, 1);
+    // Each file's thread walks its own part of the queue: each fails.
+    fault::arm(
+        "search.read_queue",
+        "finish",
+        Action::Fail,
+        0,
+        crate::search::files::FILES as u32,
+    );
     assert!(w.writer.finish_search().is_err());
     assert!(pool.reader().unwrap().status(&[]).unwrap().search_pending > 0);
 
@@ -618,7 +625,15 @@ fn superseded_search_entry(pause: &str) {
     w.writer.flush_rows().unwrap();
 
     let (reply, finished) = sync_channel(1);
-    fault::arm(pause, "finish", Action::Hold, 0, 1);
+    // Every file thread is held at its first step of the finish walk, so
+    // none writes an entry before the later write supersedes it.
+    fault::arm(
+        pause,
+        "finish",
+        Action::Hold,
+        0,
+        crate::search::files::FILES as u32,
+    );
     w.writer
         .sender()
         .0

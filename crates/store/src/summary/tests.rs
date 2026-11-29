@@ -1029,6 +1029,9 @@ fn a_transcript_read_after_a_commit_shows_the_new_lines() {
         .item_index(&sid("s"))
         .unwrap()
         .unwrap();
+    // Written as part of a chain still being parsed, so the summary worker,
+    // which runs after every commit, leaves it to the read.
+    w.mid_parse = true;
     w.write_underived("s", prose("s", 1, 2_000, "a later question"));
     let due: i64 = rusqlite::Connection::open(w.archive.index_db())
         .unwrap()
@@ -1127,8 +1130,8 @@ fn a_run_from_the_first_row_keeps_states_flat_in_the_rows() {
 }
 
 /// A long session keeps few saved fold states, and no large end state: a
-/// state can grow with the session (here the time of 2,800 distinct shell
-/// pipelines), so states are kept at every 512th row only near the end and
+/// state can grow with the session (here the time of 2,800 distinct
+/// programs), so states are kept at every 512th row only near the end and
 /// at doubling distances before it, and an end state over 64 KB is left for
 /// the next run to recompute from the last kept one.
 #[test]
@@ -1140,7 +1143,7 @@ fn a_long_session_keeps_few_fold_states_and_no_large_end_state() {
             "long",
             n,
             1_000 + i64::from(n) * 20,
-            &format!("cat file{n} | wc -l"),
+            &format!("tool{n} run"),
             true,
             "1",
         ));
@@ -1176,4 +1179,23 @@ fn a_long_session_keeps_few_fold_states_and_no_large_end_state() {
         );
     }
     assert!(states.len() <= 12, "{states:?}");
+}
+
+/// A fold resumes from the session's saved state: ten messages appended to
+/// a session of 20,000 rows read those ten rows, counted by the writer's
+/// record, whatever the session's length.
+#[test]
+fn appending_ten_messages_to_a_session_of_20000_rows_folds_ten_rows() {
+    let mut w = WriterArchive::new();
+    let messages = (0..20_000u32)
+        .flat_map(|n| prose("s", n, 1_000 + i64::from(n) * 20, "a question"))
+        .collect();
+    w.write("s", messages);
+    let before = crate::writer::record();
+    let more = (20_000..20_010u32)
+        .flat_map(|n| prose("s", n, 1_000 + i64::from(n) * 20, "one more question"))
+        .collect();
+    w.write("s", more);
+    let after = crate::writer::record();
+    assert_eq!(after.fold_rows - before.fold_rows, 10);
 }

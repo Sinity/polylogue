@@ -66,7 +66,7 @@ pub(crate) fn line_page(
     page: &ReadPage,
     last_step: bool,
     destination: Option<&super::line::Destination>,
-    format: Option<&str>,
+    step_format: Option<&str>,
 ) -> Result<(), command_surface::Failure> {
     use super::line::Destination;
     use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome, StepReport, StepsAnswer};
@@ -85,7 +85,7 @@ pub(crate) fn line_page(
         serde_json::to_value(line).expect("a typed reading serializes"),
     );
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
-    let format = format
+    let format = step_format
         .map(polylogue_render::Format::parse)
         .unwrap_or(Some(polylogue_render::Format::Terminal))
         .ok_or_else(|| {
@@ -102,7 +102,7 @@ pub(crate) fn line_page(
         None if last_step && client.output.stdout_terminal => {
             through_pager(&daemon, client, answer, format)
         }
-        _ => one_page(client, answer, format),
+        _ => one_page(client, answer, format, step_format.is_none()),
     };
     result.map(|_| ()).map_err(|error| {
         crate::protocol::failure(
@@ -220,13 +220,29 @@ fn page_notes(client: &crate::config::Client, answer: &command_surface::Answer<s
 }
 
 /// Not a terminal: the page on standard output, then its notes and the
-/// command that continues it on standard error.
+/// command that continues it on standard error. The continuation is printed
+/// with the caller's own format: a read that named none is rendered here from
+/// the daemon's JSON, so its next page names none either (the daemon reads
+/// JSON for an absent format, the format its cursor was sealed with).
 fn one_page(
     client: &crate::config::Client,
     answer: command_surface::Answer<serde_json::Value>,
     format: polylogue_render::Format,
+    format_unnamed: bool,
 ) -> Result<u8, OutputError> {
-    let (encoded, next) = encode_page(client, &answer, format)?;
+    let (encoded, mut next) = encode_page(client, &answer, format)?;
+    if format_unnamed
+        && let Some(next) = next.as_mut()
+        && let Some(steps) = next.request.arguments["steps"].as_array_mut()
+    {
+        for step in steps {
+            if step["verb"] == "read"
+                && let Some(step) = step.as_object_mut()
+            {
+                step.remove("format");
+            }
+        }
+    }
     io::stdout()
         .lock()
         .write_all(&encoded)

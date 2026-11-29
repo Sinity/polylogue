@@ -119,6 +119,11 @@ pub(crate) struct Plan {
     pub(crate) tracked: bool,
     /// Parsing follows a rollout's capture in this pass.
     pub(crate) capture_followup: bool,
+    /// Its place in the order a turn reads new files in (newest first, the
+    /// origins taking turns); bulk work is handed to the pool in this order
+    /// across plain files, captured rollouts and exports. None for work
+    /// outside that order (live input, stored chains).
+    pub(crate) turn: Option<usize>,
     pub(crate) failed: bool,
     /// The chain's parse state records this plan's failure or refusal.
     pub(crate) failure_recorded: bool,
@@ -186,6 +191,7 @@ impl Plan {
             priority: Priority::Bulk,
             tracked,
             capture_followup: false,
+            turn: None,
             failed: false,
             failure_recorded: false,
             failed_at: None,

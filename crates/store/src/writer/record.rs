@@ -37,6 +37,11 @@ pub struct WriterRecord {
     pub compose: Duration,
     /// Time committing.
     pub commit: Duration,
+    /// Session summary runs (folds) and the session rows they read: a run
+    /// resumes from the session's saved state, so the rows read follow what
+    /// changed, not the session's length.
+    pub folds: u64,
+    pub fold_rows: u64,
     /// Checkpoints of the index's log, the pages they copied into the index
     /// file and their time.
     pub checkpoints: u64,
@@ -55,6 +60,8 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     parse_rows: Duration::ZERO,
     compose: Duration::ZERO,
     commit: Duration::ZERO,
+    folds: 0,
+    fold_rows: 0,
     checkpoints: 0,
     checkpoint_pages: 0,
     checkpoint_time: Duration::ZERO,
@@ -74,7 +81,8 @@ impl WriterRecord {
             "{} transactions, {} messages ({} composed on the writer), {} rows, \
              {} statements ({:.1} per message), {} VM steps ({:.0} per message), \
              {} pages written ({:.2} per message); parse rows {:.3} s, compose {:.3} s, \
-             commit {:.3} s; {} checkpoints copied {} pages in {:.3} s",
+             commit {:.3} s; {} folds read {} session rows; \
+             {} checkpoints copied {} pages in {:.3} s",
             self.transactions,
             self.messages,
             self.composed_messages,
@@ -88,6 +96,8 @@ impl WriterRecord {
             self.parse_rows.as_secs_f64(),
             self.compose.as_secs_f64(),
             self.commit.as_secs_f64(),
+            self.folds,
+            self.fold_rows,
             self.checkpoints,
             self.checkpoint_pages,
             self.checkpoint_time.as_secs_f64(),
@@ -148,6 +158,13 @@ impl TransactionMeter {
         record.compose += self.compose;
         record.commit += commit;
     }
+}
+
+/// Records one summary run that read `rows` session rows.
+pub(crate) fn folded(rows: u64) {
+    let mut record = RECORD.locked();
+    record.folds += 1;
+    record.fold_rows += rows;
 }
 
 /// Records one checkpoint of the index's log.

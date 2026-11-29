@@ -281,10 +281,10 @@ fn latest_occurrence(drift: &Drift) -> i64 {
             source
                 .last
                 .as_ref()
-                .map(|occurrence| occurrence.write_counter)
+                .map(|occurrence| occurrence.commit_number)
         })
         .max()
-        .unwrap_or(drift.shape.last.write_counter)
+        .unwrap_or(drift.shape.last.commit_number)
 }
 fn integer(row: &rusqlite::Row<'_>, at: usize) -> Result<u64> {
     u64::try_from(row.get::<_, i64>(at)?).or_stored("negative wire count in index")
@@ -361,7 +361,7 @@ impl Aggregate<Option<Occurrence>, Option<String>> for OccurrenceOrder {
         let next: Occurrence = serde_json::from_value(value).map_err(error)?;
         let key = |occurrence: &Occurrence| {
             (
-                occurrence.write_counter,
+                occurrence.commit_number,
                 occurrence.input.clone(),
                 occurrence.chain,
                 occurrence.observation.clone(),
