@@ -243,9 +243,11 @@ impl Inner {
             return Ok(0);
         }
         drop(reader);
+        // A replacement reads its chain whole: its sessions wait for nothing.
         self.commit_parse_rows(
             &[input.id.as_str()],
             Some(&input.id),
+            &super::Settling::default(),
             |tx, archive, changes, touched| {
                 changes.observed(super::activity_time(tx, &input.id)?);
                 write_reading(

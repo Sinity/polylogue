@@ -1692,3 +1692,59 @@ fn a_user_write_wakes_an_idle_writer_while_the_bulk_queue_lock_is_held() {
     drop(held);
     assert_eq!(committed, Ok(true));
 }
+
+/// A session whose chain is still being parsed is not summarized after
+/// every parse batch: the summary worker leaves it until the parse reaches
+/// the end of the stored bytes (or a few seconds pass), then folds it once.
+/// A caller that waits for every summary (`derive`) takes it at once.
+#[test]
+fn a_session_mid_parse_waits_for_its_chain_before_its_summary() {
+    let w = test_archive();
+    let mut first = batch(
+        "long",
+        Route::Live,
+        0,
+        vec![row(
+            1,
+            text_message("a", "s", Role::User, "first part", None),
+        )],
+        &["s"],
+    );
+    first.parse[0].at_end = false;
+    w.store_reading(first, Some(&SOURCE_RECORD)).unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let waiting = |pool: &ReadPool| {
+        pool.reader()
+            .unwrap()
+            .query(
+                "SELECT d.waiting_since IS NOT NULL AS waiting FROM summary_pending d
+                 JOIN session s ON s.pk = d.session_pk WHERE s.id = 'claude-code:s'",
+                &[],
+            )
+            .unwrap()
+    };
+    assert_eq!(waiting(&pool), [serde_json::json!({"waiting": 1})]);
+    // The parse reaches the end of the stored bytes: the session is settled
+    // and summarized without a caller asking.
+    let mut rest = batch(
+        "long",
+        Route::Live,
+        100,
+        vec![row(
+            110,
+            text_message("b", "s", Role::User, "last part", None),
+        )],
+        &["s"],
+    );
+    rest.parse[0].at_end = true;
+    w.store_reading(rest, Some(&SOURCE_RECORD)).unwrap();
+    let started = std::time::Instant::now();
+    while w.writer.summaries_pending().unwrap() > 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "a settled session was not summarized"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(waiting(&pool).is_empty());
+}

@@ -22,6 +22,9 @@ pub struct WriterArchive {
     pub links: Vec<polylogue_model::Link>,
     /// Repository lookups sent with the next write.
     pub repo_lookups: Vec<polylogue_model::RepoLookup>,
+    /// The next write's parse stops short of its input's stored end, as a
+    /// chain still being parsed does: its session waits for its summary.
+    pub mid_parse: bool,
     _dir: tempfile::TempDir,
 }
 
@@ -159,6 +162,7 @@ impl WriterArchive {
             offset: 0,
             positions: Default::default(),
             links: vec![],
+            mid_parse: false,
             repo_lookups: vec![],
         }
     }
@@ -310,9 +314,11 @@ impl WriterArchive {
         let mut bytes = vec![b'r'; usize::try_from(records).expect("synthetic record count")];
         bytes.push(b'\n');
         let mut batch = step(input, format, path, output, start, records);
+        let mid_parse = std::mem::take(&mut self.mid_parse);
         for parsed in &mut batch.parse {
             parsed.repeats_whole_conversations = snapshot_from.is_some();
             parsed.order_from = snapshot_from;
+            parsed.at_end &= !mid_parse;
         }
         let mut raw = batch.clone();
         raw.parse.clear();
