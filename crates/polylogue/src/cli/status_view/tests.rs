@@ -260,8 +260,9 @@ polylogue  ⚠ 31 claude-code inputs failed to parse  (+1 more under NOTES)
 ARCHIVE    37,419 sessions (41,208 physical)   11.24M messages   4.77M tool calls   288 documents
            132,286 inputs (98.6 GiB decoded) · 134,089 revisions
 
-READING    #############################.  99.9%   109,793 of 109,887 files read
-           48 parsing · 31 failed · 15 without a parser
+READING    109,793 saved file copies parsed
+           48 parsing · 31 failed
+           15 stored without a parser
            48 codex inputs have bytes not parsed yet · session figures current · search current
            31 claude-code inputs failed to parse
 
@@ -451,7 +452,7 @@ INDEX      building the index from 63.1 GiB of stored files: the archive had no 
            · search index
            · installing
 
-           whole build: time left known once the last step runs (3 steps to come)
+           whole build: no estimate yet (3 steps to come)
            database writer busy 100% of the last minute
 
 NOTES      ⚠ AI Studio through Drive is not authorized
@@ -505,7 +506,7 @@ INDEX      building the index from 65.6 GiB of stored files: its format changed 
            · sorting texts
            · installing
 
-           whole build: time left known once the last step runs (2 steps to come)
+           whole build: no estimate yet (2 steps to come)
            2 parse workers, 3.1 s CPU/min each
 "
     );
@@ -1122,7 +1123,7 @@ INDEX      building the index from 4.0 GiB of stored files: its tables changed
                                           estimate after a minute of progress
            · installing
 
-           whole build: time left known once the last step runs (1 step to come)
+           whole build: no estimate yet (1 step to come)
 "
     );
     assert_eq!(line(&status, &[], NOW), "building the index, step 1 of 2");
@@ -1295,7 +1296,33 @@ fn every_chain_state_the_census_counts_has_its_words() {
         .unwrap_or_else(|| panic!("{view}"));
     assert_eq!(
         reading.trim(),
-        "1 parsing · 1 waiting to grow · 1 refused · 1 failed · 1 without a parser · 1 repeated"
+        "1 parsing · 1 waiting to grow · 1 refused · 1 failed · 1 repeated"
+    );
+    assert!(view.contains("1 stored without a parser"), "{view}");
+}
+
+#[test]
+fn current_parsing_reports_saved_bytes_separately() {
+    let mut status = answer();
+    status.store = Some(crate::protocol::status::Store::from_snapshot(
+        polylogue_store::Status {
+            parse_states: [("done".into(), 112_603), ("no_parser".into(), 34_800)].into(),
+            ..Default::default()
+        },
+        true,
+        &[],
+        "host",
+    ));
+    status.freshness.local.kept_chains = Some(22_290);
+    status.freshness.local.raw_only_chains = Some(12_510);
+    let text = plain(&status, &[]);
+    let reading = text
+        .split("\n\n")
+        .find(|section| section.starts_with("READING"))
+        .unwrap();
+    assert_eq!(
+        reading,
+        "READING    112,603 saved file copies parsed\n           22,290 kept as supporting data · 12,510 stored as bytes only\n           parsing current · session figures current · search current"
     );
 }
 
