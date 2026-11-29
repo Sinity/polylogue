@@ -11,7 +11,7 @@
 
 mod save;
 use crate::{Result, StoreError};
-use rusqlite::{Transaction, params};
+use rusqlite::params;
 
 use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
 
@@ -189,16 +189,16 @@ pub(crate) fn prepare_delivery(
 }
 
 /// Applies one request in `tx`, which the writer commits. `seq` is the
-/// archive's write counter for this transaction; `original` is the index
-/// snapshot the request's references resolve against.
+/// authored.db commit number of this transaction; `original` is the
+/// preparation connection (the index with inputs.db, authored.db and
+/// queries.db attached read-only) the request's references resolve against.
 pub(crate) fn apply_resolving(
-    tx: &Transaction<'_>,
+    tx: &rusqlite::Connection,
     original: &rusqlite::Connection,
     r: &UserRequest,
     seq: i64,
     preparation: Preparation<'_>,
 ) -> Result<WriteResult> {
-    let source = crate::source::Source::of(tx)?;
     if let Some(known) = crate::authored_records::known_request(tx, r)? {
         let mut outcome = known.outcome.clone();
         outcome.repeat = true;
@@ -239,10 +239,8 @@ pub(crate) fn apply_resolving(
     }
     let hash = crate::authored_records::request_hash(r)?;
     tx.execute(
-        &source.sql(
-            "INSERT INTO @source.client_request(id, content_hash, created_at, request, commit_seq)
+        "INSERT INTO authored.request(id, content_hash, created_at, request, commit_number)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        ),
         params![
             r.id,
             &hash[..],
@@ -410,7 +408,7 @@ pub(crate) fn apply_resolving(
             detail,
         } => {
             let known: bool = tx
-                .prepare_cached(&source.sql("SELECT 1 FROM @source.delivery WHERE id = ?1"))?
+                .prepare_cached("SELECT 1 FROM authored.delivery WHERE id = ?1")?
                 .exists([delivery])?;
             if !known {
                 return Err(StoreError::NotFound(format!("delivery {delivery}")));
@@ -433,7 +431,7 @@ pub(crate) fn apply_resolving(
             })
         }
         UserWrite::ChatEnqueue(new) => {
-            let id = crate::chat_actions::enqueue(tx, new, at, seq, &r.id)?;
+            let id = crate::chat_actions::enqueue(tx, original, new, at, seq, &r.id)?;
             Ok(UserOutcome {
                 pending: false,
                 repeat: id != new.id,
@@ -553,8 +551,7 @@ pub(crate) fn apply_resolving(
     });
     let accepted = accepted.as_ref().unwrap_or(r);
     tx.execute(
-        &source
-            .sql("UPDATE @source.client_request SET outcome=?2,effect=?3,request=?4 WHERE id=?1"),
+        "UPDATE authored.request SET outcome=?2,effect=?3,request=?4 WHERE id=?1",
         params![
             r.id,
             crate::authored_records::pack(&outcome)?,

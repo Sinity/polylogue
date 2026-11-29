@@ -44,7 +44,7 @@ pub(crate) struct State {
 impl Fold for Counts {
     type State = State;
     const NAME: &'static str = "counts";
-    const VERSION: i64 = 2;
+    const VERSION: i64 = 1;
 
     fn step(state: &mut State, row: &SessionRow, _: &Context<'_>, _: &mut Output) -> Result<Flow> {
         match row {

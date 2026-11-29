@@ -106,7 +106,8 @@ struct TestArchive {
 }
 
 impl TestArchive {
-    /// The archive opened again without its index file, so a build is due.
+    /// The archive opened again without its index file, so it starts with
+    /// an empty index that the ordinary writer fills.
     fn reopened_without_index(self) -> Self {
         let Self {
             mut writer,
@@ -117,15 +118,15 @@ impl TestArchive {
         writer.stop();
         drop(writer);
         let root = archive.root.clone();
+        let index = archive.paths.index_db();
         drop(archive);
         drop(_lock);
         for suffix in ["", "-wal", "-shm"] {
-            let mut name = root.join("index.db").into_os_string();
+            let mut name = index.clone().into_os_string();
             name.push(suffix);
             let _ = std::fs::remove_file(name);
         }
         let (archive, lock) = Archive::open_or_create(&root).unwrap();
-        assert!(archive.index_build().is_some());
         let writer = Writer::start(&archive).unwrap();
         Self {
             writer,
@@ -1281,8 +1282,6 @@ mod observation_order;
 
 mod parse_positions;
 
-pub(super) mod private_build;
-
 mod authorship;
 
 mod hash_order;
@@ -1308,7 +1307,7 @@ fn a_user_write_goes_ahead_of_queued_batches() {
                 .commit_source(batch(name, Route::Live, 0, vec![], &[]), &SOURCE_RECORD)
                 .unwrap();
             let committed = committed.clone();
-            let archive = w.archive.archive_db();
+            let archive = w.archive.paths.inputs_db();
             reading.release = InFlight::new(move || {
                 let db = crate::archive::open_read(&archive).unwrap();
                 let value = db
@@ -1429,27 +1428,6 @@ fn parse_positions_and_rows_commit_atomically_during_build() {
             .parsed_to(),
         100
     );
-}
-
-#[test]
-fn a_completed_empty_index_does_not_begin_another_build() {
-    let dir = tempfile::tempdir().unwrap();
-    let (archive, lock) = crate::Archive::open_or_create(dir.path()).unwrap();
-    let writer = Writer::start(&archive).unwrap();
-    assert!(
-        archive.index_build().is_some(),
-        "a new archive's index is built"
-    );
-    crate::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
-    assert!(archive.index_build().is_none());
-    drop(writer);
-    drop(lock);
-    let (archive, _lock) = crate::Archive::open_or_create(dir.path()).unwrap();
-    let writer = Writer::start(&archive).unwrap();
-    assert!(archive.index_build().is_none());
-    let index = crate::archive::open_read(&archive.index_db()).unwrap();
-    assert!(crate::schema::same_schema(&index, &*crate::schema::INDEX_SCHEMA).unwrap());
-    drop(writer);
 }
 
 #[test]

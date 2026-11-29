@@ -6,7 +6,7 @@ use polylogue_model::{
 #[test]
 fn completed_walks_replace_all_roots_regardless_of_source_time() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(SCHEMA).unwrap();
+    crate::schema::create_index(&db).unwrap();
     let root = |path: &[u8], status| RootCoverage {
         path_bytes: path.to_vec(),
         status,
@@ -31,9 +31,7 @@ fn completed_walks_replace_all_roots_regardless_of_source_time() {
     apply(&db, &fact).unwrap();
     let stored = || -> Coverage {
         let payload: String = db
-            .query_row("SELECT payload_json FROM capture_coverage", [], |r| {
-                r.get(0)
-            })
+            .query_row("SELECT payload_json FROM file_walk", [], |r| r.get(0))
             .unwrap();
         serde_json::from_str(&payload).unwrap()
     };

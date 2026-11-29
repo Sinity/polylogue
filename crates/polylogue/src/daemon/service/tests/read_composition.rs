@@ -1,6 +1,6 @@
 //! A stream of a reading and the pages of the same reading come from one
 //! composition (docs/reading.md, Paging and budgets), over the Morrow archive.
-use crate::daemon::service::{ArchiveMode, Daemon, Runtime};
+use crate::daemon::service::{Daemon, Runtime};
 use crate::test_daemon::{Call, read_call};
 use polylogue_model::Reference;
 use polylogue_model::read::*;
@@ -8,9 +8,7 @@ use polylogue_testkit::{Morrow, Set, session};
 
 fn morrow() -> (Morrow, Runtime) {
     let archive = Morrow::build(Set::Main);
-    let runtime =
-        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
-            .unwrap();
+    let runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     (archive, runtime)
 }
 

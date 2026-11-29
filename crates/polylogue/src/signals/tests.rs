@@ -281,7 +281,7 @@ fn reads_and_content_preserve_the_checkpoint_before_an_authored_rule() {
         );
         status["signals"]["rules"].is_array()
     });
-    let writes = fixture.daemon.writes.as_ref().unwrap();
+    let writes = &fixture.daemon.writes;
     let committed = writes.completion_commits();
     let read = crate::test_daemon::Call::new(
         "rows",
@@ -365,7 +365,7 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
         load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
         baseline
     );
-    let writes = fixture.daemon.writes.as_ref().unwrap();
+    let writes = &fixture.daemon.writes;
     let committed = writes.completion_commits();
     let write = UserWrite::Assert {
         annotations: vec![polylogue_model::annotation::NewAnnotation {
@@ -382,7 +382,6 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
         .archive()
         .user(context.request("cue:rule".into(), write))
         .unwrap();
-    assert!(!outcome.pending);
     assert!(!outcome.repeat);
     let reader = fixture.daemon.reads.reader().unwrap();
     let stored = reader

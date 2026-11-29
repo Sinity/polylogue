@@ -2,26 +2,6 @@ use super::*;
 use serde_json::{Value, json};
 
 #[test]
-fn a_pending_write_is_degraded_with_its_note_and_http_success() {
-    let write_result = json!({"id":"record:one", "pending":true});
-    let answer = written(write_result.clone(), true);
-    assert_eq!(answer.exit_code(), 5);
-    assert_eq!(answer.http_status(), Some(200));
-    assert_eq!(answer.value(), Some(&write_result));
-    assert_eq!(
-        crate::protocol::notes(&answer).collect::<Vec<_>>(),
-        [AWAITING_CONFIRMATION]
-    );
-    assert!(matches!(
-        written(write_result, false),
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Ok(_),
-            ..
-        }
-    ));
-}
-
-#[test]
 fn failures_follow_the_shared_table() {
     use polylogue_model::Code::*;
     // Expected transport behavior is written from the Exit codes table.
@@ -234,13 +214,16 @@ fn failures_follow_the_shared_table() {
 
 #[test]
 fn a_degraded_answer_keeps_its_outcome_and_notes_on_the_socket_wire() {
-    let answer = written(json!({"id":"record:pending", "pending":true}), true);
+    let answer = Answer::degraded(
+        json!({"id":"record:synthetic"}),
+        vec!["session figures are still being computed".into()],
+    );
     let bytes = serde_json::to_vec(&answer).unwrap();
     let read: Answer<Value> = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(read, answer);
     assert_eq!(
         crate::protocol::notes(&read).collect::<Vec<_>>(),
-        [AWAITING_CONFIRMATION]
+        ["session figures are still being computed"]
     );
     assert_eq!(read.exit_code(), 5);
 }
@@ -290,75 +273,25 @@ fn an_ambiguous_reference_names_every_candidate() {
 }
 
 #[test]
-fn pending_parsing_count_is_a_note_on_a_completed_read() {
-    use polylogue_model::freshness::{
-        CompletenessDimension, CompletenessReason, CountedReason, IndexFreshness, ReadCompleteness,
-        ReadFreshness,
-    };
-
-    let pending = "parsing coverage is still being counted";
-    let mut freshness = ReadFreshness {
-        local: ReadCompleteness::empty(),
-        sinex: IndexFreshness::Standalone,
-    };
-    freshness.local.parsing = CompletenessDimension::Unknown(vec![CountedReason::new(
-        CompletenessReason::ParsingCoveragePending,
-    )]);
-    let answer = read("delivered text", &freshness);
+fn a_count_from_the_previous_run_is_a_note_and_missing_work_degrades() {
+    use polylogue_model::missing::{Missing, MissingKind};
+    let note = Missing::new(MissingKind::CountFromPreviousRun);
+    let answer = read("delivered text", std::slice::from_ref(&note));
     assert_eq!(answer.value(), Some(&"delivered text"));
     assert_eq!(answer.exit_code(), 0);
-    assert_eq!(answer.envelope.notes, [pending]);
+    assert_eq!(answer.envelope.notes, [note.sentence()]);
 
-    freshness.local.search = CompletenessDimension::Incomplete(vec![CountedReason::new(
-        CompletenessReason::SearchPending,
-    )]);
-    let answer = read("delivered text", &freshness);
+    let search = Missing::counted(MissingKind::SearchText, 12, false);
+    let answer = read("delivered text", &[note.clone(), search.clone()]);
     assert_eq!(answer.value(), Some(&"delivered text"));
     assert_eq!(answer.exit_code(), 5);
-    assert!(crate::protocol::notes(&answer).any(|note| note == pending));
-}
+    assert_eq!(answer.http_status(), Some(200));
+    let notes: Vec<&str> = crate::protocol::notes(&answer).collect();
+    assert!(notes.contains(&search.sentence().as_str()), "{notes:?}");
+    assert!(notes.contains(&note.sentence().as_str()), "{notes:?}");
 
-#[test]
-fn noncurrent_primary_reads_keep_their_data_and_say_why() {
-    use polylogue_model::freshness::IndexFreshness;
-    for (freshness, reason) in [
-        (
-            IndexFreshness::primary(Some(5), Some(8), Some(0.5), Some(true), None),
-            "the index is behind the observed Sinex position",
-        ),
-        (
-            IndexFreshness::primary(Some(5), Some(8), Some(9.0), Some(true), None),
-            "the Sinex position is unknown",
-        ),
-        (
-            IndexFreshness::primary(Some(5), None, None, Some(false), Some("unreachable".into())),
-            "Sinex is unavailable",
-        ),
-    ] {
-        let value = json!({"rows":[{"ref":"session:synthetic"}]});
-        let freshness = polylogue_model::freshness::ReadFreshness {
-            local: polylogue_model::freshness::ReadCompleteness::empty(),
-            sinex: freshness.clone(),
-        };
-        let result = read(value.clone(), &freshness);
-        assert_eq!(result.exit_code(), 5);
-        assert_eq!(result.http_status(), Some(200));
-        assert_eq!(result.value(), Some(&value));
-        assert_eq!(
-            crate::protocol::notes(&result).collect::<Vec<_>>(),
-            [reason],
-            "{freshness:?}"
-        );
-    }
-    let current = IndexFreshness::primary(Some(8), Some(8), Some(0.5), Some(true), None);
     assert!(matches!(
-        read(
-            json!({}),
-            &polylogue_model::freshness::ReadFreshness {
-                local: polylogue_model::freshness::ReadCompleteness::empty(),
-                sinex: current
-            }
-        ),
+        read(json!({}), &[]),
         command_surface::Answer {
             outcome: command_surface::Outcome::Ok(_),
             ..

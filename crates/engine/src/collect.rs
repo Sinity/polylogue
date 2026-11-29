@@ -71,9 +71,74 @@ pub struct Scan {
     pub errors: Vec<polylogue_model::Failure>,
 }
 
-pub fn scan(config: &Config) -> (Vec<Found>, Vec<PathBuf>) {
-    let scan = scan_with_coverage(config);
-    (scan.found, scan.unreadable)
+/// What a discovered file is to the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    /// A file its origin's parser reads as it grows or is rewritten.
+    Watched,
+    /// A tool's database, read as one consistent snapshot.
+    ToolDatabase,
+    /// An export, parsed item by item.
+    Export,
+    /// A file under a collected location that no origin reads on its own.
+    Side,
+}
+
+/// One file the product's discovery finds, as `polylogue dev discover`
+/// prints it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DiscoveredFile {
+    pub path: PathBuf,
+    pub origin: &'static str,
+    pub bytes: u64,
+    /// Modification time in milliseconds since the Unix epoch.
+    pub modified_ms: Option<u64>,
+    pub kind: FileKind,
+}
+
+/// Every file the loop's discovery walk finds under `config`'s locations,
+/// newest first, without opening an archive.
+pub fn discover(config: &Config) -> Vec<DiscoveredFile> {
+    let mut files: Vec<_> = scan_with_coverage(config)
+        .found
+        .into_iter()
+        .filter_map(|found| {
+            let meta = fs::metadata(&found.path).ok()?;
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+            let kind = if database_path(config, &found.path).is_some()
+                || found.origin.is_row_dump(&found.path)
+            {
+                FileKind::ToolDatabase
+            } else if matches!(
+                (found.origin.open)(&found.path),
+                Some(polylogue_sources::Parse::Export(_))
+            ) {
+                FileKind::Export
+            } else if recognize(&found) {
+                FileKind::Watched
+            } else {
+                FileKind::Side
+            };
+            Some(DiscoveredFile {
+                origin: found.origin.name,
+                bytes: meta.len(),
+                modified_ms,
+                kind,
+                path: found.path,
+            })
+        })
+        .collect();
+    files.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    files
 }
 
 /// Changed files and the contents of newly created or moved directories.

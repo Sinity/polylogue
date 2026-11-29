@@ -104,7 +104,11 @@ fn note_kind(name: &str) -> Result<AnnotationKind, Failure> {
         .any(|prefix| name.starts_with(prefix))
         || matches!(name, "simplification" | "summary");
     Err(if alternate {
-        not_built(&format!("note --as {name} (an alternate)"), "alternates.md").into()
+        not_built(
+            &format!("note --as {name} (an alternate)"),
+            "annotations.md#alternates",
+        )
+        .into()
     } else if name == "heading" {
         not_built("note --as heading", "pages.md#writing").into()
     } else {

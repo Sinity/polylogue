@@ -44,9 +44,7 @@ fn annotation(
     fact
 }
 fn archive() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.pragma_update(None, "foreign_keys", true).unwrap();
-    conn.execute_batch(&crate::schema::ARCHIVE).unwrap();
+    let conn = crate::authored_records::test_db::archive();
 
     conn
 }
@@ -206,12 +204,14 @@ fn withdrawals_cover_alternate_roots_and_restore_together() {
 }
 
 fn states(conn: &Connection, root: &str) -> Vec<(String, bool, bool)> {
-    conn.prepare("SELECT id,current,withdrawn FROM revision_state WHERE root=?1 ORDER BY id")
-        .unwrap()
-        .query_map([root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+    conn.prepare(
+        "SELECT id,current,withdrawn FROM authored.annotation_current WHERE root=?1 ORDER BY id",
+    )
+    .unwrap()
+    .query_map([root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
 }
 
 #[test]
@@ -312,7 +312,7 @@ fn an_annotation_applied_before_its_rubric_occupies_one_slot() {
     apply(&conn, std::slice::from_ref(&annotation), 1).unwrap();
     let slots: i64 = conn
         .query_row(
-            "SELECT count(*) FROM annotation_unique_key WHERE id='answer'",
+            "SELECT count(*) FROM authored.annotation_key WHERE id='answer'",
             [],
             |row| row.get(0),
         )
@@ -333,7 +333,7 @@ fn annotation_links_store_and_read_their_reference_text() {
     apply(&conn, &[fact], 1).unwrap();
     let stored: String = conn
         .query_row(
-            "SELECT ref FROM annotation_link WHERE annotation='note'",
+            "SELECT ref FROM authored.annotation_link WHERE annotation='note'",
             [],
             |row| row.get(0),
         )

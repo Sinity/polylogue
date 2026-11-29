@@ -39,7 +39,7 @@ impl Found {
 impl Fold for Links {
     type State = ();
     const NAME: &'static str = "links";
-    const VERSION: i64 = 5;
+    const VERSION: i64 = 1;
 
     fn step(_: &mut (), row: &SessionRow, cx: &Context<'_>, out: &mut Output) -> Result<Flow> {
         let SessionRow::Message(m) = row else {

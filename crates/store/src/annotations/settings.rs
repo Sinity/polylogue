@@ -7,8 +7,7 @@ use std::collections::BTreeSet;
 type Candidate = (Reference, AnnotationFact, settings::Value);
 
 fn roots(conn: &Connection, key: &str) -> Result<Vec<String>> {
-    let source = Source::reading(conn)?;
-    Ok(conn.prepare_cached(&source.sql("SELECT DISTINCT root FROM @source.annotation WHERE kind='setting' AND key=?1 ORDER BY root"))?
+    Ok(conn.prepare_cached("SELECT DISTINCT root FROM authored.annotation WHERE kind='setting' AND key=?1 ORDER BY root")?
         .query_map([key], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -70,8 +69,7 @@ fn history_boundaries(
     until: Timestamp,
 ) -> Result<(BTreeSet<String>, BTreeSet<Timestamp>)> {
     let mut links = StoredLinks::as_of(conn, until)?;
-    let source = Source::reading(conn)?;
-    let mut statement = conn.prepare_cached(&source.sql("SELECT root,created_at FROM @source.annotation WHERE kind='setting' AND key=?1 ORDER BY root,id"))?;
+    let mut statement = conn.prepare_cached("SELECT root,created_at FROM authored.annotation WHERE kind='setting' AND key=?1 ORDER BY root,id")?;
     let mut rows = statement.query([key])?;
     let mut relevant = BTreeSet::new();
     while let Some(row) = rows.next()? {
@@ -176,10 +174,7 @@ impl crate::Reader<'_> {
             settings::target_machine(key, None, machine).map_err(polylogue_model::Reason::from)?;
         let current = self.setting_current(key, machine)?;
         let conn = self.conn()?;
-        let source = Source::reading(conn)?;
-        let ids = conn.prepare_cached(&source.sql(
-            "SELECT id FROM @source.annotation WHERE kind='setting' AND key=?1 ORDER BY created_at DESC,id DESC"
-        ))?.query_map([key], |row| row.get::<_, String>(0))?
+        let ids = conn.prepare_cached("SELECT id FROM authored.annotation WHERE kind='setting' AND key=?1 ORDER BY created_at DESC,id DESC")?.query_map([key], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut history = Vec::new();
         for id in ids {

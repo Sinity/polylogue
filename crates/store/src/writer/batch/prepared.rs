@@ -6,7 +6,7 @@ use super::*;
 pub(crate) struct PreparedRows {
     pub(crate) messages: Vec<PreparedMessage>,
     pub(in crate::writer) documents: Vec<PreparedDocument>,
-    pub(in crate::writer) fragments: crate::fragment::PreparedFragments,
+    pub(in crate::writer) fragments: crate::writer::fragment::PreparedFragments,
     pub(in crate::writer) texts: crate::text_rows::PreparedTexts,
     pub(in crate::writer) events: Vec<crate::encoding::PreparedEvent>,
     /// The groups holding the messages' and events' content.
@@ -209,7 +209,8 @@ impl ParsePart {
         let Ok(content) = content.finish() else {
             return;
         };
-        let Ok(fragments) = crate::fragment::PreparedFragments::prepare(&self.output) else {
+        let Ok(fragments) = crate::writer::fragment::PreparedFragments::prepare(&self.output)
+        else {
             return;
         };
         let Ok(texts) = crate::text_rows::PreparedTexts::pack(

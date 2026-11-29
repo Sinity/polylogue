@@ -1,6 +1,6 @@
 //! Archive identity and acknowledged completion for an executed query.
 use super::{Ask, Failure, Options, Program};
-use crate::daemon::{handler::Call, service};
+use crate::daemon::handler::Call;
 use polylogue_model::{
     ChangePosition, RunId,
     query_objects::{ExecutionBinding, ExecutionPresentation, QueryObject, QueryRun, RunBinding},
@@ -31,7 +31,7 @@ impl StartedQuery<'_> {
         result: Result<Completed<T>, Failure>,
     ) -> Result<Completed<T>, Failure> {
         execution::finish(
-            service::writer(self.daemon)?,
+            &self.daemon.writes,
             &self.run,
             self.hash,
             || self.daemon.config.requests.now(),
@@ -119,7 +119,7 @@ impl<'a> RecordedQuery<'a> {
     }
 
     pub(super) fn start(self) -> Result<StartedQuery<'a>, Failure> {
-        let writer = service::writer(self.daemon)?;
+        let writer = &self.daemon.writes;
         let context = self.context;
         let hash = self.run.binding_hash().map_err(Failure::internal)?;
         context.check_parent_lifetime()?;

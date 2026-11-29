@@ -1,5 +1,5 @@
-//! Time spent per stage of a build, summed over the process, so a benchmark
-//! can say where a first build's time goes instead of only how long it took.
+//! Time spent per stage of capture and catch-up, summed over the process, so
+//! a run can say where its time goes instead of only how long it took.
 //!
 //! Pool stages (read, store, parse) run on many threads at once: their sums
 //! are thread-seconds and can exceed the wall time. Writer stages run on the
@@ -29,14 +29,10 @@ polylogue_model::stored_names! {
         Writer => "writer",
         /// Committing a replacement transaction, including its SQLite sync wait.
         Commit => "commit",
-        /// A first build's full-text entries, read, folded and written on
-        /// threads of their own while it composes (thread-seconds).
+        /// Full-text entries, read, folded and written on threads of their
+        /// own (thread-seconds).
         SearchIndex => "search_index",
-        /// A first build's trigram index rebuild.
-        TrigramIndex => "trigram_index",
-        /// A first build's secondary indexes, created at its end.
-        SecondaryIndexes => "secondary_indexes",
-        /// Syncing installed blob directories or a finished first-build index.
+        /// Syncing stored segments and the index.
         Sync => "sync",
         /// Deriving session facts from written rows.
         Derive => "derive",
@@ -97,34 +93,11 @@ impl Drop for StageTimer {
 }
 
 /// The writer thread's busy seconds so far, the message it is working on
-/// included: a first build is one message that runs for minutes, so its
-/// busy time is read while it runs, from the writer's activity.
+/// included: one message can run for minutes, so its busy time is read
+/// while it runs, from the writer's activity.
 pub fn writer_seconds() -> f64 {
     NANOS[Stage::Writer.index()].load(Ordering::Relaxed) as f64 / 1e9
         + crate::activity::busy_seconds(crate::writer::WRITER_THREAD)
-}
-
-use std::sync::atomic::AtomicI64;
-#[derive(Clone, Copy)]
-pub enum Queue {
-    Parse,
-    Writer,
-}
-static PARSE_WAITING: AtomicI64 = AtomicI64::new(0);
-static WRITER_WAITING: AtomicI64 = AtomicI64::new(0);
-pub fn queue(queue: Queue, count: i64) {
-    match queue {
-        Queue::Parse => &PARSE_WAITING,
-        Queue::Writer => &WRITER_WAITING,
-    }
-    .fetch_add(count, Ordering::Relaxed);
-}
-#[cfg(any(test, feature = "fixture"))]
-pub fn queues() -> [(&'static str, i64); 2] {
-    [
-        ("parse", PARSE_WAITING.load(Ordering::Relaxed)),
-        ("writer", WRITER_WAITING.load(Ordering::Relaxed)),
-    ]
 }
 
 /// Completed worker lifetimes include threads shorter than the sampler period.

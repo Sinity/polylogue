@@ -498,9 +498,9 @@ pub(crate) fn leave_stored(
 /// varints, then the parts one after another.
 pub(crate) fn join_parts(parts: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(parts.iter().map(|p| p.len() + 3).sum::<usize>() + 3);
-    crate::sorted_runs::put_varint(&mut out, parts.len() as u64);
+    crate::row::put_varint(parts.len() as u64, &mut out);
     for part in parts {
-        crate::sorted_runs::put_varint(&mut out, part.len() as u64);
+        crate::row::put_varint(part.len() as u64, &mut out);
     }
     for part in parts {
         out.extend_from_slice(part);

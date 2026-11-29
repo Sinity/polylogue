@@ -207,19 +207,23 @@ fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_replayi
         assert!((progress.state == polylogue_model::chain::ChainState::Unparsed));
         let rows = reader.query("SELECT count(*) AS n FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk WHERE i.id=?1", &[polylogue_store::read::SqlValue::Text(input)]).unwrap();
         assert_eq!(rows[0]["n"], 0);
-        let completeness = reader.completeness(&crate::reading_contracts()).unwrap();
-        assert_eq!(
-            completeness.parsing,
-            polylogue_model::freshness::CompletenessDimension::Complete
+        let contracts = crate::reading_contracts();
+        let missing = reader.missing(&contracts).unwrap();
+        assert!(
+            missing.iter().all(|item| item.origin.is_none()),
+            "{missing:?}"
         );
-        assert_eq!(completeness.raw_only_chains, Some(1));
-        assert!(completeness.caught_up());
+        let files = reader.file_counts(&contracts).unwrap();
+        assert_eq!(
+            files.total(polylogue_store::read::FileState::Side)
+                + files.total(polylogue_store::read::FileState::NoReader),
+            1
+        );
     }
 }
 
 #[test]
 fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versions() {
-    use polylogue_model::freshness::CompletenessDimension;
     use polylogue_store::ReadingContract;
     let home = ClaudeHome::new();
     let (engine, _lock) = crate::import::tests::engine(&home, 1024);
@@ -228,11 +232,12 @@ fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versi
         .reads
         .reader()
         .unwrap()
-        .completeness(&contracts)
+        .file_counts(&contracts)
         .unwrap();
-    assert_eq!(report.parsing, CompletenessDimension::Complete);
-    assert_eq!(report.raw_only_chains, Some(0));
-    assert_eq!(report.kept_chains, Some(0));
+    assert!(
+        report.counts.iter().all(|count| count.count == 0),
+        "{report:?}"
+    );
     for name in ["pi", "tool-context"] {
         assert!(matches!(
             contracts.iter().find(|contract| contract.origin() == name),

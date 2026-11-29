@@ -595,8 +595,12 @@ fn other(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> FromSqlE
 // The byte form: integers as LEB128 varints (signed ones zigzagged), lengths
 // before byte strings, one tag byte before an optional value.
 
-fn put_varint(value: u64, out: &mut Vec<u8>) {
-    crate::sorted_runs::put_varint(out, value);
+pub(crate) fn put_varint(mut value: u64, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
 }
 
 /// Reads one LEB128 varint from the front of `input` and advances it.
@@ -868,14 +872,46 @@ macro_rules! name_columns {
         }
     )+};
 }
+// Every closed set a stored column holds. No stored schema lists the names
+// (no `CHECK ... IN (...)`), so a column of one of these types is checked here:
+// a typed value binds only its own names, a name read back must be one of
+// them, and a writer holding text checks it with [`known_name`].
 name_columns!(
     polylogue_model::Role,
     polylogue_model::PromptKind,
     polylogue_model::CallOutcome,
     polylogue_model::Route,
     polylogue_model::ChainFailureKind,
-    crate::parse_state::StateWord
+    crate::parse_state::StateWord,
+    crate::input_rows::Produced,
+    crate::input_rows::ObservationClass,
+    polylogue_model::DeliveryOutcome,
+    polylogue_model::authored::RunsHere,
+    polylogue_model::query_objects::QueryEdgeKind,
+    polylogue_model::batch::IdKind,
+    polylogue_model::Completion,
+    polylogue_model::FieldGroup,
+    crate::measure::time::Party,
+    polylogue_model::SessionKind,
+    polylogue_model::WrittenBy,
+    polylogue_model::BlockKind,
+    polylogue_model::ToolAction,
+    polylogue_model::LinkKind,
+    polylogue_model::ReferenceReason
 );
+
+/// `name` when it is one of `T`'s stored names, for a writer that holds the
+/// name as text; any other text is refused before it is written.
+pub(crate) fn known_name<T: StoredName>(name: &str) -> Result<&str> {
+    if T::from_name(name).is_some() {
+        Ok(name)
+    } else {
+        Err(StoreError::internal(format!(
+            "{name:?} is not a stored name of {}",
+            std::any::type_name::<T>()
+        )))
+    }
+}
 
 /// Store keys: the integer primary key of a row, typed by its table, bound
 /// and read as an SQLite integer.

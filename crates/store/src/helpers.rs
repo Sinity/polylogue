@@ -66,11 +66,13 @@ pub fn meta_set(conn: &Connection, key: &str, value: impl rusqlite::ToSql) -> Re
     conn.execute("INSERT INTO meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", rusqlite::params![key,value])?;
     Ok(())
 }
-/// The write counter of the last committed transaction (`meta`).
+/// The commit number of the last committed transaction of the main
+/// database (its `meta`); an archive file attached under a schema name is
+/// read with `source::commit_number`.
 pub(crate) fn write_counter(conn: &Connection) -> Result<i64> {
     Ok(conn
         .scalar_optional(
-            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'write_counter'",
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'commit_number'",
             [],
         )?
         .unwrap_or(0))

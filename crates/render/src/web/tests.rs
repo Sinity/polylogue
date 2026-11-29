@@ -1,5 +1,6 @@
 use super::*;
 use command_surface::{FailureKind, JsonSchema, OperationDeclarations, OperationSpec, ToolFamily};
+use polylogue_model::missing::MissingKind;
 use polylogue_model::{ChangePosition, Timestamp, read::*};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -45,10 +46,7 @@ fn page() -> ReadPage {
                 index: 4,
                 archive: 7,
             },
-            freshness: polylogue_model::freshness::ReadFreshness {
-                local: polylogue_model::freshness::ReadCompleteness::empty(),
-                sinex: IndexFreshness::primary(Some(4), Some(7), Some(1.), Some(true), None),
-            },
+            missing: vec![Missing::counted(MissingKind::SearchText, 3, false)],
         },
         document: ReadDocument {
             header: ReadHeader {
@@ -74,7 +72,7 @@ fn page() -> ReadPage {
     }
 }
 #[test]
-fn typed_page_shares_the_frame_and_shows_freshness() {
+fn typed_page_shares_the_frame_and_says_what_is_missing() {
     let table = read_table();
     let request = RunnableRequest::new(
         "read",
@@ -86,32 +84,23 @@ fn typed_page_shares_the_frame_and_shows_freshness() {
     assert!(output.contains("/assets/tokens.css"));
     assert!(output.contains("&lt;script&gt;"));
     assert!(!output.contains("<script>archived"));
-    assert!(output.contains(
-        "<span data-mode=\"primary\" data-state=\"behind\">Primary: behind · applied 4 · Sinex 7 · observed 1 seconds ago · reachable true · lag 3</span>"
-    ));
+    assert!(output.contains("<span data-state=\"behind\">Catching up</span>"));
+    assert!(output.contains("3 texts are not in the search index yet"));
     assert!(output.contains("polylogue read --request"));
     assert!(output.contains("Read view"));
 }
 #[test]
-fn unavailable_sinex_note_carries_its_own_state() {
+fn a_page_over_current_data_says_up_to_date_and_no_notice() {
     let request = RunnableRequest::new(
         "read",
         json!({"selection":"session:test:session","view":"transcript"}),
         "synthetic",
     );
-    let mut unavailable = page();
-    unavailable.snapshot.freshness.sinex =
-        IndexFreshness::primary(Some(4), Some(7), Some(1.), Some(false), None);
-    let output = read(
-        &unavailable,
-        &read_table(),
-        &request,
-        |_| Ok("/rows".into()),
-    )
-    .unwrap();
-    assert!(output.contains("Sinex is unavailable"));
+    let mut current = page();
+    current.snapshot.missing.clear();
+    let output = read(&current, &read_table(), &request, |_| Ok("/rows".into())).unwrap();
+    assert!(output.contains("<span data-state=\"current\">Up to date</span>"));
     assert!(!output.contains("data-state=\"behind\""));
-    assert_eq!(output.matches("data-state=\"unavailable\"").count(), 2);
 }
 #[test]
 fn continuation_encodes_the_complete_ready_call_without_decoding_its_cursor() {

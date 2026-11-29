@@ -66,12 +66,6 @@ impl Failure {
             ),
         )
     }
-    pub fn sinex_unavailable(message: impl ToString) -> Self {
-        Self::new(polylogue_model::Code::SinexUnavailable, message)
-    }
-    pub fn primary_context_invalid(message: impl ToString) -> Self {
-        Self::new(polylogue_model::Code::PrimaryContextInvalid, message)
-    }
 
     pub fn store(error: &polylogue_store::StoreError) -> Self {
         Self::from(crate::protocol::store_failure(error))

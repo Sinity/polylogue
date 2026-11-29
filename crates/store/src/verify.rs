@@ -2,9 +2,9 @@
 //! committed blob and checks its encoded bytes against the committed digest
 //! and, for a plain blob, its decoded bytes against its name (a sealed
 //! blob is checked by digest alone: the check holds no key), checks every extent against the
-//! blob it cites and every revision against its chain's extents, compares
-//! the kept counters with the rows they count, and runs SQLite's own check
-//! on each database. It changes nothing: what it finds is reported, and
+//! blob it cites and every revision against its chain's extents, and runs
+//! SQLite's own check on each database. [`verify_index`] checks the index
+//! and its full-text files alone. It changes nothing: what it finds is reported, and
 //! recovery is a restore from backup.
 //!
 //! With a manifest it also reads every revision's bytes through its chain
@@ -40,7 +40,7 @@ row! {
     statements {
         const ALL = "SELECT i.origin, count(DISTINCT i.id) AS inputs,
             count(r.number) AS revisions, coalesce(sum(r.length), 0) AS revision_bytes
-            FROM source_input i LEFT JOIN source_revision r ON r.input = i.id
+            FROM inputs.input i LEFT JOIN inputs.revision r ON r.input = i.id
             GROUP BY i.origin ORDER BY i.origin";
     }
 }
@@ -51,20 +51,10 @@ row! {
         count: i64,
     }
     statements {
-        const OBSERVATIONS = "SELECT class, count(*) AS count FROM source_observation
-            GROUP BY class ORDER BY class";
-        const REVISIONS = "SELECT produced AS class, count(*) AS count FROM source_revision
-            GROUP BY produced ORDER BY produced";
-    }
-}
-
-row! {
-    struct StoredCount {
-        name: String,
-        count: i64,
-    }
-    statements {
-        const ALL = "SELECT name, count FROM source_row_count ORDER BY name";
+        const OBSERVATIONS = "SELECT kind AS class, count(*) AS count FROM inputs.observation
+            GROUP BY kind ORDER BY kind";
+        const REVISIONS = "SELECT kind AS class, count(*) AS count FROM inputs.revision
+            GROUP BY kind ORDER BY kind";
     }
 }
 
@@ -74,33 +64,33 @@ row! {
         detail: String,
     }
     statements {
-        const EXTENTS_WITHOUT_BLOBS = "SELECT e.input || '/' || e.chain || '@' || e.offset AS subject, 'blob ' || lower(hex(e.blob)) AS detail
-         FROM source_extent e
-         WHERE NOT EXISTS (SELECT 1 FROM source_blob b WHERE b.hash = e.blob)
-         ORDER BY e.input, e.chain, e.offset";
-        const EXTENTS_OUTSIDE_BLOBS = "SELECT e.input || '/' || e.chain || '@' || e.offset AS subject,
+        const EXTENTS_WITHOUT_BLOBS = "SELECT e.input || '/' || e.chain || '@' || e.chain_offset AS subject, 'blob ' || lower(hex(e.blob)) AS detail
+         FROM inputs.extent e
+         WHERE NOT EXISTS (SELECT 1 FROM inputs.blob b WHERE b.hash = e.blob)
+         ORDER BY e.input, e.chain, e.chain_offset";
+        const EXTENTS_OUTSIDE_BLOBS = "SELECT e.input || '/' || e.chain || '@' || e.chain_offset AS subject,
                 'bytes ' || e.blob_offset || '..' || (e.blob_offset + e.length)
-                || ' of a blob of ' || b.size AS detail
-         FROM source_extent e JOIN source_blob b ON b.hash = e.blob
-         WHERE e.length <= 0 OR e.offset < 0 OR e.blob_offset < 0
-            OR e.blob_offset + e.length > b.size
-         ORDER BY e.input, e.chain, e.offset";
+                || ' of a blob of ' || b.length AS detail
+         FROM inputs.extent e JOIN inputs.blob b ON b.hash = e.blob
+         WHERE e.length <= 0 OR e.chain_offset < 0 OR e.blob_offset < 0
+            OR e.blob_offset + e.length > b.length
+         ORDER BY e.input, e.chain, e.chain_offset";
         const EXTENT_GAPS = "SELECT g.input || '/' || g.chain || '@' || g.start AS subject,
                 CASE WHEN g.start > g.previous_end THEN 'gap after ' ELSE 'overlap with bytes before ' END
                 || g.previous_end AS detail
-         FROM (SELECT x.input AS input, x.chain AS chain, x.offset AS start,
-                      lag(x.offset + x.length, 1, 0)
-                        OVER (PARTITION BY x.input, x.chain ORDER BY x.offset) AS previous_end
-               FROM source_extent x) g
+         FROM (SELECT x.input AS input, x.chain AS chain, x.chain_offset AS start,
+                      lag(x.chain_offset + x.length, 1, 0)
+                        OVER (PARTITION BY x.input, x.chain ORDER BY x.chain_offset) AS previous_end
+               FROM inputs.extent x) g
          WHERE g.start != g.previous_end
          ORDER BY g.input, g.chain, g.start";
         const UNCOVERED_REVISIONS = "WITH coverage AS (
-            SELECT input, chain, max(offset + length) AS end_offset FROM source_extent GROUP BY input, chain
+            SELECT input, chain, max(chain_offset + length) AS end_offset FROM inputs.extent GROUP BY input, chain
          )
          SELECT r.input || '#' || r.number AS subject,
                 'length ' || r.length || ', extents of chain ' || r.chain || ' cover '
                 || coalesce(c.end_offset, 0) AS detail
-         FROM source_revision r LEFT JOIN coverage c ON c.input = r.input AND c.chain = r.chain
+         FROM inputs.revision r LEFT JOIN coverage c ON c.input = r.input AND c.chain = r.chain
          WHERE r.length < 0 OR r.length > coalesce(c.end_offset, 0)
          ORDER BY r.input, r.number";
     }
@@ -135,7 +125,8 @@ row! {
         storage: Vec<u8>,
     }
     statements {
-        const BATCH = "SELECT rowid, hash, size, stored_size, storage FROM source_blob
+        const BATCH = "SELECT rowid, hash, length AS size, stored_length AS stored_size,
+            location AS storage FROM inputs.blob
             WHERE rowid BETWEEN ?1 AND ?2 ORDER BY rowid LIMIT ?3";
     }
 }
@@ -145,7 +136,7 @@ row! {
         id: String,
     }
     statements {
-        const BATCH = "SELECT id FROM source_input WHERE id > ?1 ORDER BY id LIMIT ?2";
+        const BATCH = "SELECT id FROM inputs.input WHERE id > ?1 ORDER BY id LIMIT ?2";
     }
 }
 
@@ -156,7 +147,7 @@ row! {
         length: i64,
     }
     statements {
-        const OF_INPUT = "SELECT chain, number, length FROM source_revision
+        const OF_INPUT = "SELECT chain, number, length FROM inputs.revision
             WHERE input = ?1 ORDER BY chain, length, number";
     }
 }
@@ -165,7 +156,6 @@ row! {
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<OriginCount>();
     check.row::<CountByClass>();
-    check.row::<StoredCount>();
     check.row::<ProblemRow>();
     check.row::<DatabaseFile>();
     check.row::<QuickCheck>();
@@ -249,8 +239,9 @@ pub struct BlobCheck {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DatabaseCheck {
-    /// The schema name on the reader: `main` is the index, `a` the archive;
-    /// `embeddings` is `embeddings.db`, checked on a connection of its own.
+    /// The schema name on the reader: `main` is the index, `search_N` its
+    /// full-text files, `inputs`, `authored` and `queries` the archive
+    /// files; `vectors` is `vectors.db`, checked on a connection of its own.
     pub schema: String,
     pub file: String,
     /// `["ok"]`, or SQLite's messages.
@@ -293,8 +284,6 @@ pub enum ProblemKind {
     RevisionUncovered,
     /// A revision's bytes could not be read while writing the manifest.
     RevisionUnreadable,
-    /// A kept counter differs from the rows it counts.
-    RowCount,
     /// SQLite's `quick_check` reported something.
     Database,
 }
@@ -324,6 +313,18 @@ pub type Pace<'a> = dyn FnMut(&dyn Fn()) -> Result<()> + 'a;
 /// while writing a manifest, holding no reader: the daemon
 /// waits there for foreground work and stops on cancellation. A manifest,
 /// when given, receives one line per revision.
+/// The check of the index alone: SQLite's `quick_check` of `index/index.db`
+/// and its full-text files, reading no stored byte. The archive files and
+/// segments are left out; `status --verify --index` runs it.
+pub fn verify_index(pool: &ReadPool, pace: &mut Pace<'_>) -> Result<Verification> {
+    let mut found = Verification::default();
+    let started = Instant::now();
+    pace(&|| ())?;
+    databases(pool, &mut found, true)?;
+    found.timings.databases_ms = elapsed_ms(started);
+    Ok(found)
+}
+
 pub fn verify(
     pool: &ReadPool,
     blobs: &Arc<crate::blobs::Blobs>,
@@ -345,7 +346,7 @@ pub fn verify(
     );
     let pages_started = Instant::now();
     pace(&|| ())?;
-    databases(pool, blobs.root(), &mut found)?;
+    databases(pool, &mut found, false)?;
     found.timings.databases_ms = elapsed_ms(pages_started);
     let blobs_started = Instant::now();
     blob_bytes(pool, blobs.root(), last_blob, &mut found, pace)?;
@@ -368,7 +369,7 @@ pub fn verify(
 }
 
 /// A stored count; a negative value cannot be one, and every check that could
-/// meet one (kept counters, blob sizes, revision lengths) reports it as a problem.
+/// meet one (blob sizes, revision lengths) reports it as a problem.
 fn count(n: i64) -> u64 {
     u64::try_from(n).unwrap_or(0)
 }
@@ -379,12 +380,12 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
     let conn = reader.conn()?;
     let one = |sql: &str| -> Result<i64> { conn.scalar(sql, []) };
     found.counts = Counts {
-        inputs: count(one("SELECT count(*) FROM source_input")?),
-        revisions: count(one("SELECT count(*) FROM source_revision")?),
-        extents: count(one("SELECT count(*) FROM source_extent")?),
-        observations: count(one("SELECT count(*) FROM source_observation")?),
-        blobs: count(one("SELECT count(*) FROM source_blob")?),
-        blob_bytes: count(one("SELECT coalesce(sum(size), 0) FROM source_blob")?),
+        inputs: count(one("SELECT count(*) FROM inputs.input")?),
+        revisions: count(one("SELECT count(*) FROM inputs.revision")?),
+        extents: count(one("SELECT count(*) FROM inputs.extent")?),
+        observations: count(one("SELECT count(*) FROM inputs.observation")?),
+        blobs: count(one("SELECT count(*) FROM inputs.blob")?),
+        blob_bytes: count(one("SELECT coalesce(sum(length), 0) FROM inputs.blob")?),
     };
     found.formats = conn
         .all(&OriginCount::ALL, [])?
@@ -409,23 +410,6 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
     found.observation_classes = classes(&CountByClass::OBSERVATIONS)?;
     found.revision_kinds = classes(&CountByClass::REVISIONS)?;
 
-    // The counters `status` reads instead of counting.
-    for StoredCount { name, count: n } in conn.all(&StoredCount::ALL, [])? {
-        let counted = match name.as_str() {
-            "input" => found.counts.inputs,
-            "revision" => found.counts.revisions,
-            "stored_bytes" => found.counts.blob_bytes,
-            _ => continue,
-        };
-        if count(n) != counted || n < 0 {
-            found.problem(
-                ProblemKind::RowCount,
-                name,
-                format!("kept {n}, counted {counted}"),
-            );
-        }
-    }
-
     for (kind, statement) in [
         (
             ProblemKind::ExtentWithoutBlob,
@@ -445,21 +429,26 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
             found.problem(kind, subject, detail);
         }
     }
-    conn.scalar("SELECT max(rowid) FROM source_blob", [])
+    conn.scalar("SELECT max(rowid) FROM inputs.blob", [])
 }
 
-/// SQLite's `quick_check` of every attached database but the temporary one,
-/// and of `embeddings.db`, which holds paid vectors and is not attached to
-/// readers.
-fn databases(pool: &ReadPool, root: &Path, found: &mut Verification) -> Result<()> {
-    {
+/// SQLite's `quick_check` of every database a reader attaches but the
+/// temporary one (the index, its full-text files and the archive files), and
+/// of `vectors.db`, which holds paid vectors and is not attached to readers.
+/// `index_only` checks the index and its full-text files alone.
+fn databases(pool: &ReadPool, found: &mut Verification, index_only: bool) -> Result<()> {
+    let vectors = {
         let reader = pool.reader()?;
         let conn = reader.conn()?;
         for DatabaseFile {
             name: schema, file, ..
         } in conn.all(&DatabaseFile::ALL, [])?
         {
+            let archive_file = crate::source::ArchiveSchema::ALL
+                .iter()
+                .any(|archive| archive.name() == schema);
             if schema == "temp"
+                || (index_only && archive_file)
                 || !schema
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -468,19 +457,19 @@ fn databases(pool: &ReadPool, root: &Path, found: &mut Verification) -> Result<(
             }
             quick_check(conn, &schema, schema.clone(), file, found)?;
         }
-    }
-    let embeddings = root.join("embeddings.db");
-    if embeddings.try_exists()? {
+        reader.archive().paths.vectors_db()
+    };
+    if !index_only && vectors.try_exists()? {
         let conn = rusqlite::Connection::open_with_flags(
-            &embeddings,
+            &vectors,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
         quick_check(
             &conn,
             "main",
-            "embeddings".to_owned(),
-            embeddings.display().to_string(),
+            "vectors".to_owned(),
+            vectors.display().to_string(),
             found,
         )?;
     }

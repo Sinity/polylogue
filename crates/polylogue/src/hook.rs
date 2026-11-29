@@ -340,7 +340,7 @@ fn ask_daemon(
         u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
     );
     exchange(
-        &Archive::at(&startup.config.archive).socket(),
+        &startup.config.paths.socket(&startup.config.archive),
         &request,
         budget,
     )
@@ -641,8 +641,9 @@ fn ask_for_context(
         format: Default::default(),
     };
     let archive = Archive::at(&startup.config.archive);
-    exchange(&archive.socket(), &request, allowance).map_err(|cause| {
-        if matches!(cause, Unanswered::NotRunning(_)) && !archive.archive_db().is_file() {
+    let socket = startup.config.paths.socket(&startup.config.archive);
+    exchange(&socket, &request, allowance).map_err(|cause| {
+        if matches!(cause, Unanswered::NotRunning(_)) && !archive.paths.archive_json().is_file() {
             Unanswered::ArchiveUnavailable(archive.root.clone())
         } else {
             cause

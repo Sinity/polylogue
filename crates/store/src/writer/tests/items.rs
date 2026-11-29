@@ -264,7 +264,7 @@ fn identical_lower_priority_messages_leave_items_unchanged() {
         "CREATE TABLE test_message_updates(n INTEGER NOT NULL);
          INSERT INTO test_message_updates VALUES(0);
          CREATE TRIGGER test_message_updates AFTER UPDATE OF
-         input_pk,source_chain,source_start,source_end,session_order,in_progress ON message
+         input_pk,source_chain,source_start,source_length,session_order,in_progress ON message
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();
@@ -368,7 +368,7 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
     w.writer.flush().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let shown = || {
-        pool.reader().unwrap().query("SELECT input_pk,source_chain,source_start,source_end,session_order,in_progress FROM message", &[]).unwrap()
+        pool.reader().unwrap().query("SELECT input_pk,source_chain,source_start,source_length,session_order,in_progress FROM message", &[]).unwrap()
     };
     let before = shown();
     assert_eq!(
@@ -417,7 +417,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
     let before = stored(&w, "s").entries;
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM summary_due", [], |r| r
+        conn.query_row("SELECT count(*) FROM summary_pending", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
         0
@@ -426,7 +426,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
         "CREATE TABLE test_message_updates(n INTEGER NOT NULL);
          INSERT INTO test_message_updates VALUES(0);
          CREATE TRIGGER test_message_updates AFTER UPDATE OF
-         input_pk,source_chain,source_start,source_end,session_order,in_progress ON message
+         input_pk,source_chain,source_start,source_length,session_order,in_progress ON message
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();
@@ -436,7 +436,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
     let report = w.writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM held_message_parse", [], |r| r
+        conn.query_row("SELECT count(*) FROM current_message_parse", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
         1
@@ -449,7 +449,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
     );
     assert_eq!(
         conn.query_row(
-            "SELECT count(*) FROM summary_due WHERE from_order < X'FF'",
+            "SELECT count(*) FROM summary_pending WHERE from_order < X'FF'",
             [],
             |r| r.get::<_, i64>(0)
         )

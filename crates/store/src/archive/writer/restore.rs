@@ -64,7 +64,7 @@ impl Inner {
             });
         }
         let tx = self.begin()?;
-        let counter = bump_counter(&tx)?;
+        let counter = self.bump(&tx)?;
         let outcome = crate::authored_records::restore(&tx, &prepared, counter)?;
         let position = self.commit(tx, counter, crate::completion::Committed::AUTHORED)?;
         Ok(Committed { position, outcome })
@@ -96,7 +96,7 @@ impl Inner {
             });
         }
         let tx = self.begin()?;
-        let counter = bump_counter(&tx)?;
+        let counter = self.bump(&tx)?;
         if !outcome.repeat {
             crate::annotations::apply(&tx, std::slice::from_ref(&fact), counter)?;
         }

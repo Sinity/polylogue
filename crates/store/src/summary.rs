@@ -220,7 +220,7 @@ pub(crate) fn current_versions() -> Result<BTreeMap<String, String>> {
 
 pub(crate) fn is_current(conn: &Connection, name: &str, pk: i64) -> Result<bool> {
     conn.scalar(
-        "SELECT NOT EXISTS(SELECT 1 FROM summary_due WHERE session_pk = ?2)
+        "SELECT NOT EXISTS(SELECT 1 FROM summary_pending WHERE session_pk = ?2)
             AND EXISTS(SELECT 1 FROM summary_state d WHERE d.name = ?1 AND d.session_pk = ?2
                        AND pl_summary_current(d.name, d.version))",
         params![name, pk],
@@ -228,15 +228,25 @@ pub(crate) fn is_current(conn: &Connection, name: &str, pk: i64) -> Result<bool>
 }
 
 /// Marks `session_pk` due from `from`, the earliest row key a change
-/// reached ([`Key::past_every_row`] when none did): a mark already there
-/// keeps the earlier key.
-pub(crate) fn mark(conn: &Connection, session_pk: i64, from: &Key) -> Result<()> {
+/// reached ([`Key::past_every_row`] when none did), at `observed_at`, the
+/// activity time of the newest chain whose change marked it: a mark already
+/// there keeps the earlier key and the later activity time, and the summary
+/// worker takes sessions newest first by it.
+pub(crate) fn mark(
+    conn: &Connection,
+    session_pk: i64,
+    from: &Key,
+    observed_at: Option<i64>,
+) -> Result<()> {
     conn.prepare_cached(
-        "INSERT INTO summary_due(session_pk, from_order) VALUES (?1, ?2)
+        "INSERT INTO summary_pending(session_pk, from_order, observed_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(session_pk) DO UPDATE SET from_order = min(from_order, excluded.from_order),
+           observed_at = CASE WHEN excluded.observed_at IS NULL THEN observed_at
+                              WHEN observed_at IS NULL THEN excluded.observed_at
+                              ELSE max(observed_at, excluded.observed_at) END,
            marked = marked + 1",
     )?
-    .execute(params![session_pk, from.0])?;
+    .execute(params![session_pk, from.0, observed_at])?;
     Ok(())
 }
 
@@ -261,7 +271,7 @@ pub(crate) fn invalidate_marks(
 #[cfg(test)]
 pub(crate) fn mark_every_session(conn: &Connection) -> Result<()> {
     conn.execute(
-        "INSERT INTO summary_due(session_pk, from_order) SELECT pk, X'' FROM session WHERE true
+        "INSERT INTO summary_pending(session_pk, from_order) SELECT pk, X'' FROM session WHERE true
          ON CONFLICT(session_pk) DO UPDATE SET from_order = X'', marked = marked + 1",
         [],
     )?;
@@ -290,54 +300,11 @@ pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Res
     )
 }
 
-/// Runs both summary waves in the composer's private batch transaction.
-pub(crate) fn build_batch(
-    tx: &Transaction<'_>,
-    counter: i64,
-    stop: &crate::cancellation::Cancellation,
-) -> Result<()> {
-    let mut pass = Pass::builtin()?;
-    pass.composing = true;
-    pass.run(
-        tx,
-        &mut |write| apply_in(tx, &write, counter),
-        &|| stop.is_cancelled(),
-        &Vec::new,
-    )?;
-    Ok(())
-}
-
-/// Finishes due summaries that required the full private index.
-pub(crate) fn finish_build(
-    index: &Connection,
-    stop: &crate::cancellation::Cancellation,
-    measurements: &crate::archive::build_progress::RebuildMeasurements,
-    progressed: &mut dyn FnMut(u64),
-) -> Result<()> {
-    let pass = Pass::builtin()?;
-    measurements.derive(|| {
-        pass.run(
-            index,
-            &mut |write| {
-                let applied = apply_measured(index, &write, Some(&measurements.commit))?;
-                progressed(applied.iter().filter(|applied| **applied).count() as u64);
-                Ok(applied)
-            },
-            &|| stop.is_cancelled(),
-            &Vec::new,
-        )
-        .map(drop)
-    })
-}
-
 /// One summary pass: the resolved declarations, and the sessions due taken
 /// a round at a time.
 pub(crate) struct Pass<'a> {
     catalog: &'a Catalog,
     versions: Vec<String>,
-    /// A private composer's batch has its own rows and all link statements,
-    /// but may lack the parent sessions.
-    composing: bool,
 }
 
 /// The shipped summaries' versions, resolved once: the catalog's version
@@ -368,7 +335,6 @@ impl Pass<'static> {
         Ok(Pass {
             catalog: Catalog::builtin(),
             versions: builtin_versions()?.to_vec(),
-            composing: false,
         })
     }
 }
@@ -403,7 +369,8 @@ impl<'a> Pass<'a> {
             let started = std::time::Instant::now();
             let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let queued = tx.execute(
-                "INSERT INTO summary_due(session_pk, from_order) SELECT pk, X'FF' FROM session WHERE true
+                "INSERT INTO summary_pending(session_pk, from_order, observed_at)
+                 SELECT pk, X'FF', last_active_at FROM session WHERE true
                  ON CONFLICT(session_pk) DO NOTHING",
                 [],
             )?;
@@ -427,16 +394,12 @@ impl<'a> Pass<'a> {
                 );
             }
         }
-        Ok(Self {
-            catalog,
-            versions,
-            composing: false,
-        })
+        Ok(Self { catalog, versions })
     }
 
     /// Computes rounds of due sessions until none is left below the last
     /// round, reading through `read` and writing each wave through `write`;
-    /// returns the sessions done. Sessions are taken in descending order
+    /// returns the sessions done. Sessions are taken newest activity first,
     /// once each, so one whose rows change while it is computed stays due
     /// for the next pass instead of being retried here.
     /// Sessions readers wait for (`asked`) are computed before the next
@@ -448,7 +411,7 @@ impl<'a> Pass<'a> {
         stopping: &dyn Fn() -> bool,
         asked: &dyn Fn() -> Vec<ask::Asked>,
     ) -> Result<u64> {
-        let mut below = i64::MAX;
+        let mut below = (i64::MAX, i64::MAX);
         let mut done = 0;
         let mut whole = Whole::default();
         while let Some(n) = self.round(read, write, &mut below, stopping, asked, &mut whole)? {
@@ -490,7 +453,7 @@ impl<'a> Pass<'a> {
         for (session, questions) in sessions {
             let result: Result<bool> = (|| {
                 let pk: Option<i64> = read.scalar_optional(
-                    "SELECT s.pk FROM session s JOIN summary_due d ON d.session_pk=s.pk WHERE s.id=?1",
+                    "SELECT s.pk FROM session s JOIN summary_pending d ON d.session_pk=s.pk WHERE s.id=?1",
                     [session.to_string()],
                 )?;
                 if let Some(pk) = pk {
@@ -525,22 +488,28 @@ impl<'a> Pass<'a> {
         &self,
         read: &Connection,
         write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
-        below: &mut i64,
+        below: &mut (i64, i64),
         stopping: &dyn Fn() -> bool,
         asked: &dyn Fn() -> Vec<ask::Asked>,
         whole: &mut Whole,
     ) -> Result<Option<u64>> {
-        let due: Vec<i64> = read
+        // Newest activity first, so the sessions a person is working in now
+        // are summarized before old ones a catch-up reached.
+        let page: Vec<(i64, i64)> = read
             .prepare_cached(
-                "SELECT session_pk FROM summary_due WHERE session_pk < ?1
-                 ORDER BY session_pk DESC LIMIT ?2",
+                "SELECT session_pk, coalesce(observed_at, -1) AS at FROM summary_pending
+                 WHERE (coalesce(observed_at, -1), session_pk) < (?1, ?2)
+                 ORDER BY at DESC, session_pk DESC LIMIT ?3",
             )?
-            .query_map(params![*below, SESSIONS_PER_ROUND as i64], |r| r.get(0))?
+            .query_map(params![below.0, below.1, SESSIONS_PER_ROUND as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
-        let Some(&last) = due.last() else {
+        let Some(&(last, at)) = page.last() else {
             return Ok(None);
         };
-        *below = last;
+        *below = (at, last);
+        let due = page.into_iter().map(|(pk, _)| pk).collect();
         self.compute(read, write, due, stopping, asked, whole)
             .map(Some)
     }
@@ -747,14 +716,9 @@ impl<'a> Pass<'a> {
         Ok(applied.into_iter().filter(|ok| *ok).count() as u64)
     }
 
-    /// Upkeep reads a pinned snapshot for each session. A composer's open
-    /// batch transaction already pins every row the pass reads.
+    /// Each session is read in a pinned snapshot.
     fn snapshot<'c>(&self, read: &'c Connection) -> Result<Option<Transaction<'c>>> {
-        if self.composing {
-            Ok(None)
-        } else {
-            Ok(Some(read.unchecked_transaction()?))
-        }
+        Ok(Some(read.unchecked_transaction()?))
     }
 
     /// Computes the sessions readers wait for now, before going on.
@@ -789,27 +753,8 @@ impl<'a> Pass<'a> {
         let moved = |i: usize| stored.get(ALL[i].name) != Some(&self.versions[i]);
         let folds_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Fold) && moved(i));
         let lines_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Lines) && moved(i));
-        let defer_lineage = self.composing
-            && read
-                .prepare_cached(&format!(
-                    "SELECT EXISTS(SELECT 1 FROM session s JOIN session_link l ON l.child_id=s.id
-                     WHERE s.pk=?1 AND l.kind IN ({}))",
-                    crate::query::fields::STRUCTURAL_KINDS,
-                ))?
-                .query_row([pk], |r| r.get::<_, bool>(0))?;
         let stale = (0..ALL.len())
             .filter(|&i| {
-                if defer_lineage
-                    && matches!(
-                        ALL[i].kind,
-                        Kind::Marks {
-                            when: When::Lineage,
-                            ..
-                        }
-                    )
-                {
-                    return false;
-                }
                 moved(i)
                     || match ALL[i].kind {
                         Kind::Row(_) => false,
@@ -868,7 +813,7 @@ impl Token {
     fn read(conn: &Connection, pk: i64) -> Result<Option<(Self, Due)>> {
         let due = conn
             .prepare_cached(
-                "SELECT marked, from_order, lineage FROM summary_due WHERE session_pk = ?1",
+                "SELECT marked, from_order, lineage FROM summary_pending WHERE session_pk = ?1",
             )?
             .query_row([pk], |r| {
                 Ok((
@@ -884,7 +829,7 @@ impl Token {
             return Ok(None);
         };
         let changed = conn
-            .prepare_cached("SELECT changed FROM session WHERE pk = ?1")?
+            .prepare_cached("SELECT commit_number FROM session WHERE pk = ?1")?
             .query_row([pk], |r| r.get(0))
             .optional()?;
         Ok(Some((Self { changed, marked }, due)))
@@ -923,23 +868,12 @@ impl Write {
 /// read under. Returns, per session, whether it was applied; one that was
 /// not keeps its mark and its earlier values.
 pub(crate) fn apply(index: &Connection, write: &Write) -> Result<Vec<bool>> {
-    apply_measured(index, write, None)
-}
-
-fn apply_measured(
-    index: &Connection,
-    write: &Write,
-    commit: Option<&crate::archive::build_progress::WorkTime>,
-) -> Result<Vec<bool>> {
     // Immediate, like the writer's and the search thread's: a deferred
     // transaction fails to upgrade while the search thread writes.
     let tx = Transaction::new_unchecked(index, TransactionBehavior::Immediate)?;
     let counter = crate::archive::bump_counter(&tx)?;
     let applied = apply_in(&tx, write, counter)?;
-    match commit {
-        Some(timing) => timing.time(|| tx.commit())?,
-        None => tx.commit()?,
-    }
+    tx.commit()?;
     Ok(applied)
 }
 
@@ -959,7 +893,7 @@ fn apply_in(tx: &Transaction<'_>, write: &Write, counter: i64) -> Result<Vec<boo
         if let Some(restart) = &session.restart {
             // A retry still has to reach these rows once their marks are stored.
             tx.prepare_cached(
-                "UPDATE summary_due SET from_order = min(from_order, ?2) WHERE session_pk = ?1",
+                "UPDATE summary_pending SET from_order = min(from_order, ?2) WHERE session_pk = ?1",
             )?
             .execute(params![session.pk, restart.0])?;
         }
@@ -976,11 +910,11 @@ fn apply_in(tx: &Transaction<'_>, write: &Write, counter: i64) -> Result<Vec<boo
         if !session.computed.is_empty() {
             // Its summaries reach the change feed; its own rows did not
             // change.
-            tx.prepare_cached("UPDATE session SET summary_changed = ?2 WHERE pk = ?1")?
+            tx.prepare_cached("UPDATE session SET summary_commit_number = ?2 WHERE pk = ?1")?
                 .execute(params![session.pk, counter])?;
         }
         if write.finish {
-            tx.prepare_cached("DELETE FROM summary_due WHERE session_pk = ?1")?
+            tx.prepare_cached("DELETE FROM summary_pending WHERE session_pk = ?1")?
                 .execute([session.pk])?;
         }
         applied.push(true);
@@ -1028,7 +962,7 @@ pub(crate) fn caught_up(conn: &Connection) -> Result<bool> {
     let due: bool = conn.scalar(
         // CROSS JOIN keeps the due marks the outer loop: an empty
         // `summary_due` answers without visiting any session.
-        "SELECT EXISTS(SELECT 1 FROM summary_due d CROSS JOIN session s ON s.pk = d.session_pk WHERE s.has_transcript = 1)",
+        "SELECT EXISTS(SELECT 1 FROM summary_pending d CROSS JOIN session s ON s.pk = d.session_pk WHERE s.has_transcript = 1)",
         [])?;
     if due {
         return Ok(false);

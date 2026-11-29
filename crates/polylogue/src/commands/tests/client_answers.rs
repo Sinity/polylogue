@@ -81,7 +81,7 @@ fn cli_answer(w: &test_daemon::TestDaemon, argv: &[&str], request_id: &str) -> (
         Err(e) => return (Err(format!("bad_request: {e}")), None),
     };
     let request = crate::client::request(c.name, values.request.arguments, request_id.into());
-    let answer = crate::client::call_ready(&w.daemon.archive, &request).unwrap();
+    let answer = crate::client::call_ready(&w.daemon.address(), &request).unwrap();
     let exit = answer.exit_code();
     let shown = crate::protocol::into_value(answer).map_err(|error| {
         format!(
@@ -348,10 +348,10 @@ fn every_client_writes_repeats_and_reads_a_setting_the_same_way() {
             other => panic!("{client}: a write answers with its result: {other:?}"),
         };
         let first = outcome(answer_from(client, &w, &web, &write, &request_id));
-        assert!(!first.pending && !first.repeat, "{client}");
+        assert!(!first.repeat, "{client}");
         let repeat = outcome(answer_from(client, &w, &web, &write, &request_id));
         assert_eq!(repeat.id, first.id, "{client}");
-        assert!(repeat.repeat && !repeat.pending, "{client}");
+        assert!(repeat.repeat, "{client}");
     }
     let read = ["polylogue", "set", "reading.alternates"];
     let current: Vec<Value> = ["cli", "mcp", "http"]

@@ -77,17 +77,8 @@ pub(crate) fn publish_mcp_link(path: &Path, target: &Path) -> io::Result<()> {
 /// The caller owns the path through its archive lock or hosted-session identity.
 /// Publish only after bind has also made the socket listen.
 pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
-    // The archive's socket is reached by its own path; a caller binding a
-    // longer one goes through `with_short_path`.
-    if path.as_os_str().as_bytes().len() > SOCKET_PATH_LIMIT {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "the socket path {} is longer than the {SOCKET_PATH_LIMIT} bytes a Unix socket allows; use a shorter archive directory",
-                path.display()
-            ),
-        ));
-    }
+    // A path longer than a socket address allows is bound, and reached by
+    // every client ([`connect`]), through its open parent directory.
     let mut private = path.as_os_str().to_os_string();
     private.push(".binding");
     let private = PathBuf::from(private);
@@ -134,6 +125,21 @@ impl Watch {
                 | inotify::WatchFlags::ONLYDIR,
         )?;
         Ok(Self { descriptor, name })
+    }
+
+    /// Also watches the archive lock in `home`: its closing by the daemon
+    /// that held it wakes a client whose daemon failed before it could
+    /// publish its socket.
+    pub(crate) fn add_lock(&self, home: &Path) -> io::Result<()> {
+        // Added to the socket directory's mask when the lock is in it.
+        inotify::add_watch(
+            &self.descriptor,
+            home,
+            inotify::WatchFlags::CLOSE_WRITE
+                | inotify::WatchFlags::ONLYDIR
+                | inotify::WatchFlags::MASK_ADD,
+        )?;
+        Ok(())
     }
 
     /// Drain notifications. Closing the writable archive lock also wakes a

@@ -449,8 +449,8 @@ impl Reader<'_> {
         let found: Option<Located> = conn
             .query_row(
                 &format!(
-                    "SELECT x.input_pk, i.id, x.source_chain, x.source_start, x.source_end
-                     FROM {table} x JOIN input_ref i ON i.pk = x.input_pk WHERE x.id = ?1"
+                    "SELECT x.input_pk, i.id, x.source_chain, x.source_start, x.source_start + x.source_length
+                     FROM {table} x JOIN input_key i ON i.pk = x.input_pk WHERE x.id = ?1"
                 ),
                 [id],
                 |row| <(_, _, _, _, _)>::try_from(row),
@@ -466,7 +466,7 @@ impl Reader<'_> {
                         SELECT source_start AS s FROM message_parse WHERE input_pk = ?1 AND chain = ?2 AND source_start > ?3
                         UNION ALL
                         SELECT source_start FROM event WHERE input_pk = ?1 AND source_chain = ?2 AND source_start > ?3)),
-                    (SELECT parsed_to FROM parse_state WHERE input_pk = ?1 AND chain = ?2),
+                    (SELECT parsed_length FROM parse_state WHERE input_pk = ?1 AND chain = ?2),
                     ?3)", params![input_pk, chain, start])?,
         };
         let (Ok(start), Ok(end)) = (u64::try_from(start), u64::try_from(end)) else {
@@ -546,8 +546,7 @@ impl Reader<'_> {
     /// Waits for the summary of a session that is due: the summary worker
     /// of this process is asked for it, this reader's read ends, and the
     /// next access starts a read that sees what the summary wrote. Without
-    /// a worker (no writer in this process, or a build in progress), the
-    /// lines are read as stored. The wait ends with the reader's limit.
+    /// a worker (no writer in this process), the lines are read as stored. The wait ends with the reader's limit.
     fn summarized(&self, session: &SessionId) -> Result<Option<i64>> {
         while self.restarts() < SUMMARY_WAITS {
             let Some(crate::row::SessionPk(session_pk)) = self.session_pk(session)? else {
@@ -555,7 +554,9 @@ impl Reader<'_> {
             };
             let due: bool = self
                 .conn()?
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM summary_due WHERE session_pk = ?1)")?
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM summary_pending WHERE session_pk = ?1)",
+                )?
                 .query_row([session_pk], |row| row.get(0))?;
             if !due {
                 return Ok(Some(session_pk));

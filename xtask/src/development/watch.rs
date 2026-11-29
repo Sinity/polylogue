@@ -22,7 +22,6 @@ const INPUTS: &[&str] = &[
     "examples/morrow",
     "docs/agent-guide.md",
     "docs/agent-manual.md",
-    "docs/vocabulary.md",
     "extension/native-host.json",
 ];
 

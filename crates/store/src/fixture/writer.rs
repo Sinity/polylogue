@@ -148,11 +148,9 @@ impl WriterArchive {
         let dir = tempfile::tempdir().expect("temporary directory");
         let (archive, lock) =
             Archive::open_or_create(&dir.path().join("archive")).expect("open the archive");
+        // The archive's open created its empty index; the writer catches up
+        // into it as the daemon's does.
         let writer = Writer::start(&archive).expect("start the writer");
-        // The new archive's empty build is installed, as a daemon's first
-        // pass over nothing does; the fixture's writes then go to `index.db`.
-        crate::fixture::install_empty_rebuild(&archive, &writer.sender())
-            .expect("install the empty build");
         Self {
             _dir: dir,
             archive,
@@ -344,7 +342,7 @@ impl WriterArchive {
     }
 
     pub fn corrupt_document_block(&self, ordinal: u64) {
-        let index = rusqlite::Connection::open(self.archive.index_db()).unwrap();
+        let index = rusqlite::Connection::open(self.archive.paths.index_db()).unwrap();
         assert_eq!(
             index
                 .execute(

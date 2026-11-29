@@ -191,17 +191,23 @@ fn delivery_sender_and_event_refuse_unknown_values() {
         .unwrap();
     assert_eq!(row[0].sender, polylogue_model::DeliverySender::Send);
     assert_eq!(row[0].event, polylogue_model::DeliveryEvent::Message);
-    let register = rusqlite::Connection::open(archive.archive.root.join("archive.db")).unwrap();
+    let register = rusqlite::Connection::open_in_memory().unwrap();
+    crate::source::attach_writable(
+        &register,
+        &archive.archive.paths,
+        crate::source::ArchiveSchema::Authored,
+    )
+    .unwrap();
     for (column, value) in [("sender", "pager"), ("event", "takeover")] {
         register
             .execute(
-                "UPDATE delivery SET sender='send', event='message' WHERE id='to-session'",
+                "UPDATE authored.delivery SET sender='send', event='message' WHERE id='to-session'",
                 [],
             )
             .unwrap();
         register
             .execute(
-                &format!("UPDATE delivery SET {column}=?1 WHERE id='to-session'"),
+                &format!("UPDATE authored.delivery SET {column}=?1 WHERE id='to-session'"),
                 [value],
             )
             .unwrap();

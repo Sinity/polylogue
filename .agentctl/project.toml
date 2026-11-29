@@ -11,7 +11,9 @@ unset = ["CARGO_TARGET_DIR", "PYTHONPATH", "PYTHONHOME"]
 
 [environment.values]
 # Operations that agents run many at once share CPU and memory with each
-# other. `compile` and `check` run one build at a time and use every core.
+# other. `compile` and `check` run one build at a time and get more: the
+# number set on each, chosen for this job plane's machine (logical CPUs, with
+# room left for memory and for the desktop).
 CARGO_BUILD_JOBS = "2"
 # Avoid extra incremental-cache reads and writes on the shared drive; only
 # `compile` re-checks the same packages often enough to gain from them.
@@ -32,17 +34,17 @@ description = "Type-check while writing: selected packages and targets, e.g. -p 
 exec = ["nix", "develop", "--command", "cargo", "check", "--locked"]
 arguments = "required"
 pool = "compile"
-environment = { CARGO_BUILD_JOBS = "default" }
+environment = { CARGO_BUILD_JOBS = "10" }
 result = "exit"
 timeout_seconds = 1800
 scratch = "nvme"
 unit_properties = ["MemoryHigh=16G"]
 
 [operations.check]
-description = "Formatting, Clippy and all tests in one batch build with every core: to reproduce a failure the hosted check reported, or to verify a batch of changes"
+description = "Formatting, Clippy and all tests in one batch build: to reproduce a failure the hosted check reported, or to verify a batch of changes"
 exec = ["nix", "develop", "--command", "cargo", "run", "--locked", "-p", "xtask", "--", "check"]
 pool = "bulk"
-environment = { CARGO_BUILD_JOBS = "default" }
+environment = { CARGO_BUILD_JOBS = "10" }
 result = "exit"
 timeout_seconds = 7200
 scratch = "tmpfs"

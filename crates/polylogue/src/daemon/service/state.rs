@@ -1,8 +1,8 @@
-//! Shared daemon state and its archive mode.
+//! Shared daemon state.
 use crate::daemon::Failure;
 use polylogue_engine::{LoopMsg, SharedLoopStatus};
 use polylogue_model::LockExt as _;
-use polylogue_store::{Archive, ReadPool, StoreError, WriterSender};
+use polylogue_store::{Archive, ReadPool, WriterSender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -25,15 +25,18 @@ pub struct Daemon {
     pub(crate) status_snapshot: super::status::StatusSnapshot,
     pub(crate) live_spool: crate::live_events::SharedStatus,
     pub(crate) advisories: crate::advisory::Cooldowns,
-    /// User writes (notes, deliveries, settings) through the one writer.
-    pub(crate) writes: Option<WriterSender>,
+    /// Every write: user writes (notes, deliveries, settings) reach the
+    /// archive files' writers, parsed rows the index writer.
+    pub(crate) writes: WriterSender,
     /// Live-session acts: the mailbox, resumed runs and hosted sessions.
     pub(crate) acts: crate::live_acts::Acts,
-    pub(super) mode: ModeState,
     pub(super) loop_tx: Mutex<crossbeam_channel::Sender<LoopMsg>>,
     pub(crate) status: Arc<SharedLoopStatus>,
     pub(super) captures_sources: bool,
     pub(super) started: Instant,
+    /// Polylogue's state directory (`$XDG_STATE_HOME/polylogue`): the spools
+    /// and the Drive credential.
+    pub(crate) state_dir: std::path::PathBuf,
     /// The signal rules in force and the ones refused, for `status`.
     pub(crate) signals: Mutex<serde_json::Value>,
     pub(in crate::daemon) idle_gate: crate::daemon::idle::IdleGate,
@@ -133,19 +136,14 @@ impl Daemon {
         &self,
         invocation: polylogue_reading::operation::Invocation,
     ) -> Result<Arc<polylogue_reading::operation::Context>, Failure> {
-        let context = match &self.mode {
-            ModeState::Standalone => polylogue_reading::operation::Context::standalone(
-                invocation,
-                self.config
-                    .standalone_day()
-                    .map_err(|problem| Failure::not_yet_available(problem.to_string()))?
-                    .clone(),
-            ),
-            ModeState::Blocked { error: reason, .. } => {
-                return Err(Failure::sinex_unavailable(reason.clone()));
-            }
-        };
-        Ok(Arc::new(context))
+        let day = self
+            .config
+            .standalone_day()
+            .map_err(|problem| Failure::not_yet_available(problem.to_string()))?
+            .clone();
+        Ok(Arc::new(polylogue_reading::operation::Context::standalone(
+            invocation, day,
+        )))
     }
 
     pub(crate) fn ready_call(
@@ -172,98 +170,48 @@ impl Daemon {
         })
     }
 
-    /// Freshness describes this reader snapshot. The background worker
-    /// measures parsing coverage so an interactive read can return its rows
-    /// without waiting for an archive-wide census.
-    pub(crate) fn freshness(
+    /// What this reader's snapshot is missing. The status worker counts
+    /// the stored files so an interactive read returns its rows without
+    /// waiting for an archive-wide count; until it has, the counts stored
+    /// before the restart stand in.
+    pub(crate) fn missing(
         &self,
         reader: &polylogue_store::Reader<'_>,
-    ) -> polylogue_store::Result<polylogue_model::freshness::ReadFreshness> {
-        // The filesystem can still hold not-yet-discovered inputs, which
-        // a snapshot of the archive cannot count.
+    ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
         let loop_status = self.status.get();
         let contracts = polylogue_engine::reading_contracts();
-        let local = reader.completeness_during_catch_up(&contracts)?;
-        Ok(self.freshness_at(local, &loop_status))
+        let missing = reader.missing_during_catch_up(&contracts)?;
+        let mut missing = self.missing_at(missing, &loop_status);
+        super::status::with_time_left(&mut missing, &polylogue_store::activity::stages());
+        Ok(missing)
     }
 
-    pub(super) fn freshness_at(
+    /// `missing` with what the index cannot count: the watched folders not
+    /// checked through once since the start, or a check still collecting.
+    pub(super) fn missing_at(
         &self,
-        mut local: polylogue_model::freshness::ReadCompleteness,
+        mut missing: Vec<polylogue_model::missing::Missing>,
         status: &polylogue_engine::LoopStatus,
-    ) -> polylogue_model::freshness::ReadFreshness {
-        use polylogue_model::freshness::{
-            CompletenessDimension, CompletenessReason, CountedReason,
-        };
-        if self.captures_sources
-            && (status.full_scans == 0 || status.last_pass.capture_pending)
-            && local.parsing == CompletenessDimension::Complete
-        {
-            local.parsing = CompletenessDimension::Incomplete(vec![CountedReason::new(
-                CompletenessReason::CapturePending,
-            )]);
+    ) -> Vec<polylogue_model::missing::Missing> {
+        use polylogue_model::missing::{Missing, MissingKind};
+        if self.captures_sources && (status.full_scans == 0 || status.last_pass.capture_pending) {
+            missing.insert(0, Missing::new(MissingKind::FoldersBeingChecked));
         }
-        freshness_of(local)
-    }
-}
-
-/// Freshness from the index's completeness. A blocked archive's
-/// configuration is reported by status, not as freshness.
-pub(crate) fn freshness_of(
-    local: polylogue_model::freshness::ReadCompleteness,
-) -> polylogue_model::freshness::ReadFreshness {
-    polylogue_model::freshness::ReadFreshness {
-        local,
-        sinex: polylogue_model::freshness::IndexFreshness::Standalone,
+        missing
     }
 }
 
 impl Daemon {
-    /// Writes are paused until the Sinex configuration is fixed or Sinex
-    /// can be reached.
-    pub(crate) fn blocked(&self) -> bool {
-        self.mode.blocked()
+    /// Where this daemon answers: its socket in the archive's runtime directory.
+    pub(crate) fn address(&self) -> crate::client::Address {
+        crate::client::Address {
+            archive: self.archive.clone(),
+            socket: self.config.paths.socket(&self.archive.root),
+        }
     }
-    pub(crate) fn write_refusal(&self) -> Failure {
-        self.mode.write_refusal()
-    }
+
     /// Holds idle-priority jobs back while an ordinary request runs.
     pub(in crate::daemon) fn foreground(&self) -> crate::daemon::idle::Foreground<'_> {
         self.idle_gate.foreground()
-    }
-}
-
-#[derive(serde::Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub(super) enum ModeState {
-    Standalone,
-    Blocked {
-        configured: Option<&'static str>,
-        path: std::path::PathBuf,
-        error: String,
-    },
-}
-
-impl ModeState {
-    /// Writes are paused until the Sinex configuration is fixed or Sinex
-    /// can be reached.
-    pub(super) fn blocked(&self) -> bool {
-        matches!(self, Self::Blocked { .. })
-    }
-
-    /// The answer to a write the daemon cannot take.
-    pub(super) fn write_refusal(&self) -> Failure {
-        if let Self::Blocked {
-            path,
-            error: reason,
-            ..
-        } = self
-        {
-            let mut failure =
-                Failure::sinex_unavailable(format!("archive writes are paused: {reason}"));
-            failure.error.hint = Some(format!("fix the Sinex settings in {}", path.display()));
-            return failure;
-        }
-        Failure::from(StoreError::WriterGone)
     }
 }

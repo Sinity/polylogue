@@ -470,8 +470,6 @@ fn selected_chain_planning_does_not_scan_unselected_history() {
     );
 }
 
-mod selection;
-
 #[test]
 fn parser_paths_keep_raw_bytes_of_one_observation() {
     let dir = tempfile::tempdir().unwrap();

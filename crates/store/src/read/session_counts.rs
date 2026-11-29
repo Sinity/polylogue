@@ -57,9 +57,6 @@ impl Reader<'_> {
 
     fn linked_session_count(&self) -> Result<u64> {
         let conn = self.conn()?;
-        if self.pool.reads_build() {
-            return count_linked(conn);
-        }
         let links_revision = conn.scalar(
             "SELECT coalesce((SELECT cast(value AS INTEGER) FROM main.meta WHERE key=?1),0)",
             [LINKS_REVISION],

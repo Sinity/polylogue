@@ -28,17 +28,18 @@ pub struct Fixture {
     input_pk: i64,
     seq: i64,
     commit_seq: i64,
-    /// Each session's `changed` when its transcript lines were last written.
+    /// Each session's `commit_number` when its transcript lines were last written.
     lines_written: std::cell::RefCell<std::collections::HashMap<i64, i64>>,
 }
 
 /// A file's bytes, or `None` for a directory, at a path under an archive root.
 type ArchiveFile = (std::path::PathBuf, Option<Vec<u8>>);
 
-/// The files and directories of a new archive whose empty build is
-/// installed, parents first, made once per process and read once its
-/// writer has stopped. The lock file and the databases' shared-memory
-/// files belong to that archive's open connections and are left out.
+/// The files and directories of a new archive home (its four archive files
+/// and the empty index its open creates), parents first, made once per
+/// process and read once it is closed. The lock file and the databases'
+/// shared-memory files belong to that archive's open connections and are
+/// left out.
 fn empty_archive() -> Result<&'static [ArchiveFile]> {
     static FILES: std::sync::OnceLock<Vec<ArchiveFile>> = std::sync::OnceLock::new();
     if let Some(files) = FILES.get() {
@@ -46,10 +47,7 @@ fn empty_archive() -> Result<&'static [ArchiveFile]> {
     }
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("archive");
-    {
-        let (archive, _lock) = Archive::open_or_create(&root)?;
-        install_empty_rebuild(&archive, &crate::Writer::start(&archive)?.sender())?;
-    }
+    drop(Archive::open_or_create(&root)?);
     let mut files = Vec::new();
     let mut pending = vec![root.clone()];
     while let Some(directory) = pending.pop() {
@@ -136,10 +134,9 @@ pub struct CallFacts<'a> {
 
 impl Fixture {
     pub fn new(root: &Path) -> Result<Self> {
-        // Fixture rows are written directly into an installed index: the
-        // new archive's empty build is installed first, as a daemon's first
-        // pass over nothing does. That build is the same for every fixture,
-        // so it is made once per process and its files written out here.
+        // Fixture rows are written directly into the index a new archive's
+        // open creates. That home is the same for every fixture, so it is
+        // made once per process and its files written out here.
         std::fs::create_dir_all(root)?;
         for (path, bytes) in empty_archive()? {
             let path = root.join(path);
@@ -149,34 +146,44 @@ impl Fixture {
             }
         }
         // Each fixture has its own index generation and cursor key, as a
-        // fresh build gives, so a cursor from one fixture is foreign to
+        // fresh index gives, so a cursor from one fixture is foreign to
         // another.
         crate::archive::generation::rotate(&open_write(
-            &root.join("index.db"),
+            &crate::paths::HomePaths::of(root).index_db(),
             crate::archive::cache::SETUP,
         )?)?;
         let (archive, lock) = Archive::open_or_create(root)?;
-        let index = open_write(&archive.index_db(), crate::archive::cache::SETUP)?;
-        // Fixture rows count their changes from 1, after a write position of
-        // 0; the empty build's own commits are not part of the fixture.
-        index.execute("DELETE FROM meta WHERE key='write_counter'", [])?;
+        let paths = &archive.paths;
+        let index = open_write(&paths.index_db(), crate::archive::cache::SETUP)?;
+        // Fixture rows count their changes from 1, after a commit number of
+        // 0; the empty index's own commits are not part of the fixture.
+        index.execute("DELETE FROM meta WHERE key='commit_number'", [])?;
         // Fixture rows are written outside the writer, which marks a session
-        // due when it changes the session's rows: here each change of a
-        // session's own rows marks it due from its first row.
+        // pending when it changes the session's rows: here each change of a
+        // session's own rows marks it pending from its first row.
         index.execute_batch(
-            "CREATE TEMP TRIGGER fixture_session_due AFTER INSERT ON main.session BEGIN
-               INSERT INTO summary_due(session_pk, from_order) VALUES (NEW.pk, X'')
+            "CREATE TEMP TRIGGER fixture_session_pending AFTER INSERT ON main.session BEGIN
+               INSERT INTO summary_pending(session_pk, from_order) VALUES (NEW.pk, X'')
                  ON CONFLICT(session_pk) DO UPDATE SET from_order = X'', marked = marked + 1;
              END;
-             CREATE TEMP TRIGGER fixture_rows_due AFTER UPDATE OF changed ON main.session
-             WHEN NEW.changed IS NOT OLD.changed BEGIN
-               INSERT INTO summary_due(session_pk, from_order) VALUES (NEW.pk, X'')
+             CREATE TEMP TRIGGER fixture_rows_pending AFTER UPDATE OF commit_number ON main.session
+             WHEN NEW.commit_number IS NOT OLD.commit_number BEGIN
+               INSERT INTO summary_pending(session_pk, from_order) VALUES (NEW.pk, X'')
                  ON CONFLICT(session_pk) DO UPDATE SET from_order = X'', marked = marked + 1;
              END;",
         )?;
-        let archive_conn = open_write(&archive.archive_db(), crate::archive::cache::SETUP)?;
+        // Authored records and query objects go through the same functions
+        // as the authored and query writers, on a connection like theirs:
+        // main `:memory:`, each archive file attached under its name.
+        let archive_conn = Connection::open_in_memory()?;
+        for schema in [
+            crate::source::ArchiveSchema::Authored,
+            crate::source::ArchiveSchema::Queries,
+        ] {
+            crate::source::attach_writable(&archive_conn, paths, schema)?;
+        }
         index.execute(
-            "INSERT INTO input_ref(id,origin) VALUES ('fixture','fixture')",
+            "INSERT INTO input_key(id,origin) VALUES ('fixture','fixture')",
             [],
         )?;
         let input_pk = index.last_insert_rowid();
@@ -240,12 +247,14 @@ impl Fixture {
     pub fn session(&mut self, s: SessionFacts<'_>) -> Result<i64> {
         let (origin, native) = s.id.split_once(':').unwrap_or(("test", s.id));
         let kind = if s.kind.is_empty() { "main" } else { s.kind };
+        // No stored schema lists the closed sets; their names are checked here.
+        crate::row::known_name::<polylogue_model::SessionKind>(kind)?;
         // Fixture titles explicitly represent synthetic harness-generated titles.
         let title_source =
             serde_json::to_value(s.title.map(|_| polylogue_model::TitleSource::Generated))?;
         self.index.execute(
             "INSERT INTO session(id, origin, native_id, kind, title, cwd, cwd_json, repo, record_repo,
-                 started_at, last_active_at, changed, started_time, title_source,
+                 started_at, last_active_at, commit_number, started_time, title_source,
                  started_precision, last_active_precision)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, 1, ?11, ?12,
                  iif(?9 IS NULL, NULL, 'instant'), iif(?10 IS NULL, NULL, 'instant'))",
@@ -284,7 +293,7 @@ impl Fixture {
         let time = crate::encoding::TimeColumns::of(at, accuracy);
         self.index.execute(
             "UPDATE session SET started_at=?2, started_time=?3, started_until=?4, started_precision=?5,
-                 changed=changed+1 WHERE pk=?1",
+                 commit_number=commit_number+1 WHERE pk=?1",
             params![session_pk, time.at, bytes, time.until, time.precision_name()],
         )?;
         Ok(())
@@ -328,7 +337,7 @@ impl Fixture {
         drop(times);
         let (last, until, precision) = latest.columns();
         self.index.execute(
-            "UPDATE session SET changed=changed+1, last_active_at=?2, last_active_until=?3,
+            "UPDATE session SET commit_number=commit_number+1, last_active_at=?2, last_active_until=?3,
                  last_active_precision=?4 WHERE pk=?1",
             params![session, last, until, precision],
         )?;
@@ -452,13 +461,19 @@ impl Fixture {
                 crate::encoding::session_order(None, "fixture", self.seq, 0),
                 // Facts that leave the role or the author unstated store
                 // what the writer stores for them.
-                if m.role.is_empty() { "user" } else { m.role },
-                if m.written_by.is_empty() {
+                crate::row::known_name::<polylogue_model::Role>(if m.role.is_empty() {
+                    "user"
+                } else {
+                    m.role
+                })?,
+                crate::row::known_name::<polylogue_model::WrittenBy>(if m.written_by.is_empty() {
                     "unknown"
                 } else {
                     m.written_by
-                },
-                m.prompt_kind,
+                })?,
+                m.prompt_kind
+                    .map(crate::row::known_name::<polylogue_model::PromptKind>)
+                    .transpose()?,
                 m.model,
                 m.at,
                 m.cost_nusd,
@@ -471,7 +486,7 @@ impl Fixture {
         // As the writer does: a new message changes its session, so its
         // derived rows are made again.
         self.index.execute(
-            "UPDATE session SET changed = changed + 1 WHERE pk = ?1",
+            "UPDATE session SET commit_number = commit_number + 1 WHERE pk = ?1",
             [session_pk],
         )?;
         let mut idx = 0;
@@ -547,21 +562,24 @@ impl Fixture {
                 result.map(|_| message_pk),
                 t.at,
                 t.tool,
-                (!t.action.is_empty()).then_some(t.action),
+                (!t.action.is_empty())
+                    .then_some(t.action)
+                    .map(crate::row::known_name::<polylogue_model::ToolAction>)
+                    .transpose()?,
                 t.command,
                 t.path,
-                if t.outcome.is_empty() {
+                crate::row::known_name::<polylogue_model::CallOutcome>(if t.outcome.is_empty() {
                     "unknown"
                 } else {
                     t.outcome
-                },
+                })?,
                 t.exit_code,
                 result.map(|_| idx + 1),
             ],
         )?;
         let pk = self.index.last_insert_rowid();
         self.index.execute(
-            "UPDATE session SET changed=changed+1 WHERE pk=?1",
+            "UPDATE session SET commit_number=commit_number+1 WHERE pk=?1",
             [session_pk],
         )?;
         self.refresh_counts(session_pk)?;
@@ -602,7 +620,7 @@ impl Fixture {
         {
             let mut session = tx.prepare(
                 "INSERT INTO session(id, origin, native_id, kind, cwd, cwd_json, started_at,
-                     last_active_at, changed, started_time, started_precision, last_active_precision)
+                     last_active_at, commit_number, started_time, started_precision, last_active_precision)
                  VALUES (?1, 'test', ?2, 'main', ?3, ?4, ?5, ?6, 1, ?7, 'instant', 'instant')",
             )?;
             let mut message = tx.prepare(
@@ -791,7 +809,7 @@ impl Fixture {
             ],
         )?;
         self.index.execute(
-            "UPDATE session SET changed=changed+1 WHERE pk=?1",
+            "UPDATE session SET commit_number=commit_number+1 WHERE pk=?1",
             [session_pk],
         )?;
         self.refresh_counts(session_pk)?;
@@ -850,7 +868,7 @@ impl Fixture {
             ],
         )?;
         self.index.execute(
-            "UPDATE session SET changed = changed + 1
+            "UPDATE session SET commit_number = commit_number + 1
              WHERE pk = (SELECT session_pk FROM message WHERE pk = ?1)",
             [message_pk],
         )?;
@@ -865,7 +883,8 @@ impl Fixture {
     pub fn kept_result(&mut self, id: &str, query: &str, rows_json: &str) -> Result<()> {
         crate::selection::decode_kept_body(id, rows_json)?;
         self.archive_conn.execute(
-            "INSERT INTO saved_rows(id, query, ran_at, read_position, rows_json) VALUES (?1, ?2, 0, '{}', ?3)",
+            "INSERT INTO authored.saved_result(id, query, ran_at, read_position, rows_json, commit_number)
+             VALUES (?1, ?2, 0, '{}', ?3, 0)",
             params![id, query, rows_json],
         )?;
         Ok(())
@@ -874,7 +893,7 @@ impl Fixture {
     /// Replace a stored kept body with deliberately damaged bytes for read tests.
     pub fn corrupt_kept_body(&mut self, id: &str, body: &str) -> Result<()> {
         self.archive_conn.execute(
-            "UPDATE saved_rows SET rows_json=?1 WHERE id=?2",
+            "UPDATE authored.saved_result SET rows_json=?1 WHERE id=?2",
             params![body, id],
         )?;
         Ok(())
@@ -1061,16 +1080,25 @@ pub fn synthetic_contracts() -> Vec<crate::ReadingContract> {
 /// Marks one origin's readings as older, in an isolated test or benchmark archive.
 /// The caller serializes writes and keeps the archive lock.
 pub fn older_reading(archive: &Archive, origin: &str) -> Result<(u64, u64)> {
-    let conn = open_write(&archive.index_db(), crate::archive::cache::SETUP)?;
-    conn.execute(
-        "ATTACH DATABASE ?1 AS a",
-        [archive.archive_db().to_string_lossy().as_ref()],
+    let conn = open_write(&archive.paths.index_db(), crate::archive::cache::SETUP)?;
+    crate::source::attach(
+        &conn,
+        &archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
     )?;
-    crate::source::views(&conn)?;
-    let size=conn.query_row("SELECT count(*),coalesce(sum((SELECT max(length) FROM a.revision r WHERE r.input=i.id AND r.chain=p.chain)),0)
-        FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk WHERE i.origin=?1",[origin],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? as u64)))?;
+    let size = conn.query_row(
+        "SELECT count(*), coalesce(sum((SELECT max(length) FROM inputs.revision r
+             WHERE r.input = i.id AND r.chain = p.chain)), 0)
+         FROM parse_state p JOIN input_key i ON i.pk = p.input_pk WHERE i.origin = ?1",
+        [origin],
+        |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+    )?;
     let tx = conn.unchecked_transaction()?;
-    tx.execute("UPDATE parse_state SET parser_version='older reading' WHERE input_pk IN (SELECT pk FROM input_ref WHERE origin=?1)",[origin])?;
+    tx.execute(
+        "UPDATE parse_state SET parser_version = 'older reading'
+         WHERE input_pk IN (SELECT pk FROM input_key WHERE origin = ?1)",
+        [origin],
+    )?;
     let counter = crate::archive::bump_counter(&tx)?;
     crate::meta_set(&tx, "parsing_position", counter)?;
     tx.commit()?;
@@ -1091,26 +1119,3 @@ fn fixture_time(at: Option<i64>) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests;
-
-/// Runs and installs the rebuild of an archive with nothing parsed, as a
-/// daemon's first pass over a new archive does, and returns its stages.
-pub fn install_empty_rebuild(
-    archive: &Archive,
-    writer: &crate::WriterSender,
-) -> Result<Vec<crate::index::rebuild::StageRecord>> {
-    rebuild_from_runs(archive, writer, Vec::new())
-}
-
-/// Runs the stages of the archive's rebuild after parsing, from parse
-/// workers' sorted files `runs`, and installs it; returns its stages.
-pub fn rebuild_from_runs(
-    archive: &Archive,
-    writer: &crate::WriterSender,
-    runs: Vec<std::path::PathBuf>,
-) -> Result<Vec<crate::index::rebuild::StageRecord>> {
-    crate::index::rebuild::Rebuild::start(
-        archive,
-        polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
-    )?
-    .finish(runs, 0, 2, writer)
-}

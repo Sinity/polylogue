@@ -3,7 +3,11 @@ use polylogue_model::Timestamp;
 
 /// Applies one request in `tx`, which the test commits; `seq` is the
 /// archive's write counter for this transaction.
-pub(crate) fn apply(tx: &Transaction<'_>, r: &UserRequest, seq: i64) -> Result<UserOutcome> {
+pub(crate) fn apply(
+    tx: &rusqlite::Transaction<'_>,
+    r: &UserRequest,
+    seq: i64,
+) -> Result<UserOutcome> {
     apply_resolving(tx, tx, r, seq, Preparation::plain(None)).map(|receipt| receipt.outcome)
 }
 
@@ -53,10 +57,9 @@ fn search_requests_with_resolved_content_hashes_conflict_without_changing_data()
             })
             .unwrap();
         let hash = blake3::hash(&serde_json::to_vec(&request.write).unwrap());
-        crate::archive::open_archive_writer(&w.archive)
-            .unwrap()
+        crate::authored_records::test_db::writer(&w.archive.paths)
             .execute(
-                "UPDATE client_request SET content_hash=?1 WHERE id=?2",
+                "UPDATE authored.request SET content_hash=?1 WHERE id=?2",
                 rusqlite::params![hash.as_bytes().as_slice(), request.id],
             )
             .unwrap();
@@ -81,7 +84,10 @@ fn search_requests_with_resolved_content_hashes_conflict_without_changing_data()
         assert_eq!(recorded, request);
     }
     let stored = reader
-        .query("SELECT rows_json FROM a.saved_rows WHERE id='kept'", &[])
+        .query(
+            "SELECT rows_json FROM authored.saved_result WHERE id='kept'",
+            &[],
+        )
         .unwrap();
     let body: serde_json::Value =
         serde_json::from_str(stored[0]["rows_json"].as_str().unwrap()).unwrap();
@@ -142,7 +148,7 @@ fn a_kept_body_later_preparations_cannot_decode_is_refused_without_recording_a_r
         assert!(reader.user_request(id).unwrap().is_none());
         assert_eq!(
             reader
-                .query("SELECT count(*) AS n FROM a.saved_rows", &[])
+                .query("SELECT count(*) AS n FROM authored.saved_result", &[])
                 .unwrap()[0]["n"],
             0
         );
@@ -343,8 +349,8 @@ fn annotation_retry_ignores_object_key_order_and_preserves_array_and_value_ident
 #[test]
 fn save_selection_rolls_back_every_effect_when_the_kept_insert_fails() {
     let w = crate::fixture::writer::WriterArchive::new();
-    let conn = crate::archive::open_archive_writer(&w.archive).unwrap();
-    conn.execute_batch("CREATE TRIGGER reject_kept BEFORE INSERT ON saved_rows BEGIN SELECT RAISE(ABORT,'synthetic kept insert failure'); END;").unwrap();
+    let conn = crate::authored_records::test_db::writer(&w.archive.paths);
+    conn.execute_batch("CREATE TRIGGER authored.reject_kept BEFORE INSERT ON saved_result BEGIN SELECT RAISE(ABORT,'synthetic kept insert failure'); END;").unwrap();
     let request = crate::fixture::authored::operator_request(
         "atomic-save".into(),
         UserWrite::Save(Box::new(polylogue_model::user::Save {
@@ -390,13 +396,16 @@ fn save_selection_rolls_back_every_effect_when_the_kept_insert_fails() {
         error.to_string().contains("synthetic kept insert failure"),
         "{error:?}"
     );
-    for table in ["annotation", "saved_rows", "client_request"] {
+    for table in ["annotation", "saved_result", "request"] {
         let count: i64 = conn
-            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .query_row(&format!("SELECT count(*) FROM authored.{table}"), [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(count, 0, "{table}");
     }
-    conn.execute_batch("DROP TRIGGER reject_kept").unwrap();
+    conn.execute_batch("DROP TRIGGER authored.reject_kept")
+        .unwrap();
     let first = submitted().unwrap();
     assert!(!first.outcome.repeat);
     let repeated = submitted().unwrap();
@@ -412,7 +421,7 @@ fn save_selection_rolls_back_every_effect_when_the_kept_insert_fails() {
     );
     assert_eq!(first.outcome.id, "atomic-save");
     let ids: Vec<String> = conn
-        .prepare("SELECT id FROM annotation ORDER BY id")
+        .prepare("SELECT id FROM authored.annotation ORDER BY id")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -420,11 +429,11 @@ fn save_selection_rolls_back_every_effect_when_the_kept_insert_fails() {
         .unwrap();
     assert_eq!(ids, ["atomic-save.1", "atomic-save.2"]);
     let kept: String = conn
-        .query_row("SELECT id FROM saved_rows", [], |r| r.get(0))
+        .query_row("SELECT id FROM authored.saved_result", [], |r| r.get(0))
         .unwrap();
     assert_eq!(kept, "atomic-save");
     let journal: i64 = conn
-        .query_row("SELECT count(*) FROM client_request", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM authored.request", [], |r| r.get(0))
         .unwrap();
     assert_eq!(journal, 1, "one Save step has one receipt");
 }
@@ -452,7 +461,7 @@ fn authored_text_links_live_in_the_effect_without_rewriting_the_request() {
     );
     let first = archive.writer.archive().user(request.clone()).unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let before_repeat = pool.reader().unwrap().change_position().unwrap();
+    let before_repeat = pool.reader().unwrap().read_position().unwrap();
     assert!(
         archive
             .writer
@@ -462,7 +471,7 @@ fn authored_text_links_live_in_the_effect_without_rewriting_the_request() {
             .repeat
     );
     let reader = pool.reader().unwrap();
-    assert_eq!(reader.change_position().unwrap(), before_repeat);
+    assert_eq!(reader.read_position().unwrap(), before_repeat);
     assert_eq!(reader.user_request(&request.id).unwrap().unwrap(), request);
     let stored = reader
         .annotation(&RevisionReference {

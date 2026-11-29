@@ -664,7 +664,7 @@ pub fn current_cached(
             .collect::<Vec<_>>()
             .join(",");
         let mut sessions = conn.prepare(&format!(
-            "SELECT pk, origin, last_active_at, changed FROM session
+            "SELECT pk, origin, last_active_at, commit_number FROM session
          WHERE last_active_at >= ?1 AND origin IN ({placeholders})
          ORDER BY last_active_at DESC"
         ))?;

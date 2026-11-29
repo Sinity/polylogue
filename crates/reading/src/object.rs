@@ -60,7 +60,7 @@ fn execute<T>(
     let record = prepared.into_record()?;
     let is_run = matches!(&record, polylogue_store::read::ObjectRecord::Run(_));
     let scope = reader.scope_token();
-    let positions = reader.change_position()?;
+    let positions = reader.read_position()?;
     let binding = ObjectExecutionBinding {
         reference: reference.clone(),
         content_hash,
@@ -109,7 +109,7 @@ fn execute<T>(
                 query_text: reference.to_string(),
                 ran_at: operation.ran_at,
                 read_position: positions,
-                freshness: services.freshness(reader)?,
+                missing: services.missing(reader)?,
                 enabled_alternates: vec![],
                 author: operation.authorship.author.clone(),
                 notes: vec![],

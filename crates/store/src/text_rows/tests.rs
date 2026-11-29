@@ -104,39 +104,10 @@ fn matching(conn: &Connection, table: &str, expression: Option<&str>) -> Vec<i64
         .unwrap()
 }
 
-/// Fills the full-text files of the index `conn` has open from its texts'
-/// membership, as a build's settling does when its composition ends.
-/// The files are attached afterwards, as the installed index's are.
-fn fill(conn: &Connection) -> Result<()> {
-    let filled = (|| {
-        let mut fill = SearchFill::start(
-            conn,
-            64 << 20,
-            &crate::cancellation::Cancellation::default(),
-            Default::default(),
-        )?;
-        fill.settle(
-            conn,
-            std::path::Path::new(conn.path().unwrap()).with_file_name("sorted"),
-        )?;
-        fill.wait()?;
-        Ok(())
-    })();
-    crate::search::files::attach(conn).unwrap();
-    filled
-}
-
-/// A connection to a build's file, whose full-text files a fill writes, or
-/// to an installed index, whose files upkeep writes.
-fn index(dir: &std::path::Path, built: bool) -> Connection {
-    if built {
-        let conn = open_write(&dir.join("build.db"), cache::SETUP).unwrap();
-        crate::schema::ensure_build_index(&conn).unwrap();
-        conn
-    } else {
-        let fixture = Fixture::new(&dir.join("archive")).unwrap();
-        open_write(&fixture.archive.index_db(), cache::SETUP).unwrap()
-    }
+/// A connection to an installed index, whose files upkeep writes.
+fn index(dir: &std::path::Path) -> Connection {
+    let fixture = Fixture::new(&dir.join("archive")).unwrap();
+    open_write(&fixture.archive.index_db(), cache::SETUP).unwrap()
 }
 
 /// Stores `body` as a member of the search index `bit` names, as a block
@@ -241,58 +212,46 @@ fn pending_byte_limit_commits_complete_entries_and_retry_keeps_the_rest() {
 
 #[test]
 fn a_later_decode_failure_rolls_back_earlier_search_entries_in_its_transaction() {
-    for built in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = index(dir.path(), built);
-        text(&conn, "walrus", 1, !built);
-        let second = text(&conn, "narwhal", 1, !built);
-        replace_group_body(&conn, second, b"\0");
-        if built {
-            assert!(fill(&conn).is_err());
-        } else {
-            assert!(index_pending(&conn).is_err());
-            assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 2);
-        }
-        assert_eq!(entries(&conn, "text_fts"), 0);
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let conn = index(dir.path());
+    text(&conn, "walrus", 1, true);
+    let second = text(&conn, "narwhal", 1, true);
+    replace_group_body(&conn, second, b"\0");
+    assert!(index_pending(&conn).is_err());
+    assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 2);
+    assert_eq!(entries(&conn, "text_fts"), 0);
 }
 
 #[test]
-fn build_and_pending_searches_keep_ascii_unicode_and_search_kinds() {
-    for built in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = index(dir.path(), built);
-        let tx = conn.transaction().unwrap();
-        for n in 0..SEARCH_ROWS + 3 {
-            text(&tx, &format!("walrus{n}"), 1, !built);
-        }
-        let shared = "Łódź Straße Øresund";
-        let id = text(&tx, shared, 1, !built);
-        assert_eq!(text(&tx, shared, 2, !built), id);
-        text(&tx, "notindexed", 0, !built);
-        tx.commit().unwrap();
-        if built {
-            fill(&conn).unwrap();
-        } else {
-            assert_eq!(index_pending(&conn).unwrap(), (SEARCH_ROWS + 5) as u64);
-        }
-        assert_eq!(entries(&conn, "text_fts"), SEARCH_ROWS + 4);
-        assert_eq!(entries(&conn, "output_fts"), 1);
-        assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 0);
-        for table in ["text_fts", "output_fts"] {
-            assert_eq!(matching(&conn, table, Some("lodz strasse oresund")), [id]);
-            assert!(matching(&conn, table, Some("notindexed")).is_empty());
-        }
-        assert_eq!(
-            matching(
-                &conn,
-                "text_fts",
-                Some(format!("walrus{}", SEARCH_ROWS + 2).as_str())
-            )
-            .len(),
-            1
-        );
+fn pending_searches_keep_ascii_unicode_and_search_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = index(dir.path());
+    let tx = conn.transaction().unwrap();
+    for n in 0..SEARCH_ROWS + 3 {
+        text(&tx, &format!("walrus{n}"), 1, true);
     }
+    let shared = "Łódź Straße Øresund";
+    let id = text(&tx, shared, 1, true);
+    assert_eq!(text(&tx, shared, 2, true), id);
+    text(&tx, "notindexed", 0, true);
+    tx.commit().unwrap();
+    assert_eq!(index_pending(&conn).unwrap(), (SEARCH_ROWS + 5) as u64);
+    assert_eq!(entries(&conn, "text_fts"), SEARCH_ROWS + 4);
+    assert_eq!(entries(&conn, "output_fts"), 1);
+    assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 0);
+    for table in ["text_fts", "output_fts"] {
+        assert_eq!(matching(&conn, table, Some("lodz strasse oresund")), [id]);
+        assert!(matching(&conn, table, Some("notindexed")).is_empty());
+    }
+    assert_eq!(
+        matching(
+            &conn,
+            "text_fts",
+            Some(format!("walrus{}", SEARCH_ROWS + 2).as_str())
+        )
+        .len(),
+        1
+    );
 }
 
 #[test]
@@ -427,7 +386,6 @@ fn the_trigram_index_follows_tool_calls() {
 
 #[cfg(feature = "faults")]
 mod durability;
-mod search_fill;
 
 #[test]
 fn search_work_follows_the_queue_instead_of_text_history() {

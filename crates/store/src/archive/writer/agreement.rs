@@ -161,7 +161,7 @@ row! {
         agrees_to: i64,
     }
     statements {
-        const OF_INPUT = "SELECT number, begins_like, agrees_to FROM source_chain
+        const OF_INPUT = "SELECT number, agrees_with_chain AS begins_like, agrees_through AS agrees_to FROM inputs.chain
             WHERE input = ?1 ORDER BY number";
     }
 }

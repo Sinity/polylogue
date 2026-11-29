@@ -205,13 +205,13 @@ fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
     let index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
     index
         .execute_batch(
-            "UPDATE parse_state SET parsed_to=40,waiting=60
-            WHERE input_pk=(SELECT pk FROM input_ref WHERE id='waiting');
-         UPDATE parse_state SET parsed_to=40,waiting=0
-            WHERE input_pk=(SELECT pk FROM input_ref WHERE id='partial');
+            "UPDATE parse_state SET parsed_length=40,waiting=60
+            WHERE input_pk=(SELECT pk FROM input_key WHERE id='waiting');
+         UPDATE parse_state SET parsed_length=40,waiting=0
+            WHERE input_pk=(SELECT pk FROM input_key WHERE id='partial');
          UPDATE parse_state SET parser_version='older'
-            WHERE input_pk=(SELECT pk FROM input_ref WHERE id='changed');
-         DELETE FROM parse_state WHERE input_pk=(SELECT pk FROM input_ref WHERE id='unparsed');",
+            WHERE input_pk=(SELECT pk FROM input_key WHERE id='changed');
+         DELETE FROM parse_state WHERE input_pk=(SELECT pk FROM input_key WHERE id='unparsed');",
         )
         .unwrap();
     drop(index);
@@ -276,7 +276,7 @@ fn natural_rows(w: &TestArchive) -> Json {
     for (name, sql) in [
         (
             "sources",
-            "SELECT m.id,i.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,(s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_ref i ON i.pk=s.input_pk ORDER BY m.id,i.id,s.chain",
+            "SELECT m.id,i.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,(s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_key i ON i.pk=s.input_pk ORDER BY m.id,i.id,s.chain",
         ),
         (
             "order",
@@ -284,27 +284,27 @@ fn natural_rows(w: &TestArchive) -> Json {
         ),
         (
             "events",
-            "SELECT e.id,s.id AS session,e.kind,e.at,i.id AS input,e.source_chain,e.source_start,e.source_end,(SELECT pl_text_at(g.body,e.content_start+e.content_length,e.data_length) FROM content_group g WHERE g.id=e.content_group) AS data FROM event e LEFT JOIN session s ON s.pk=e.session_pk JOIN input_ref i ON i.pk=e.input_pk ORDER BY e.id",
+            "SELECT e.id,s.id AS session,e.kind,e.at,i.id AS input,e.source_chain,e.source_start,e.source_start+e.source_length AS source_end,(SELECT pl_text_at(g.body,e.content_start+e.content_length,e.data_length) FROM content_group g WHERE g.id=e.content_group) AS data FROM event e LEFT JOIN session s ON s.pk=e.session_pk JOIN input_key i ON i.pk=e.input_pk ORDER BY e.id",
         ),
         (
             "links",
-            "SELECT parent_id,child_id,kind,reason,branch_point,spawning_call,evidence,i.id AS input,source_chain FROM session_link l JOIN input_ref i ON i.pk=l.input_pk ORDER BY parent_id,child_id,kind,reason,branch_point,spawning_call,evidence,input,source_chain",
+            "SELECT parent_id,child_id,kind,reason,branch_point,spawning_call,evidence,i.id AS input,source_chain FROM session_link l JOIN input_key i ON i.pk=l.input_pk ORDER BY parent_id,child_id,kind,reason,branch_point,spawning_call,evidence,input,source_chain",
         ),
         (
             "event_sources",
-            "SELECT s.event_id AS id,i.id AS input,s.chain,hex(s.hash) AS hash FROM event_parse s JOIN input_ref i ON i.pk=s.input_pk ORDER BY s.event_id,i.id,s.chain",
+            "SELECT s.event_id AS id,i.id AS input,s.chain,hex(s.hash) AS hash FROM event_parse s JOIN input_key i ON i.pk=s.input_pk ORDER BY s.event_id,i.id,s.chain",
         ),
         (
             "link_sources",
-            "SELECT s.parent_id,s.child_id,i.id AS input,s.chain,hex(s.hash) AS hash FROM link_parse s JOIN input_ref i ON i.pk=s.input_pk ORDER BY s.parent_id,s.child_id,i.id,s.chain",
+            "SELECT s.parent_id,s.child_id,i.id AS input,s.chain,hex(s.hash) AS hash FROM link_parse s JOIN input_key i ON i.pk=s.input_pk ORDER BY s.parent_id,s.child_id,i.id,s.chain",
         ),
         (
             "documents",
-            "SELECT d.id,i.id AS input,source_chain,source_start,source_end,hex(d.version_hash) AS version FROM document d JOIN input_ref i ON i.pk=d.input_pk ORDER BY d.id",
+            "SELECT d.id,i.id AS input,source_chain,source_start,source_start+source_length AS source_end,hex(d.version_hash) AS version FROM document d JOIN input_key i ON i.pk=d.input_pk ORDER BY d.id",
         ),
         (
             "parse",
-            "SELECT i.id,p.chain,p.parser_version AS parse_version,p.used+p.skipped+p.unreadable AS records,p.parsed_to AS parsed_upto,CASE WHEN p.state='failed' AND p.failure_kind='refused' THEN 'refused' WHEN p.state='failed' THEN 'failed' WHEN p.waiting>0 THEN 'waiting' ELSE 'done' END AS status FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk ORDER BY i.id,p.chain",
+            "SELECT i.id,p.chain,p.parser_version AS parse_version,p.used+p.skipped+p.unreadable AS records,p.parsed_length AS parsed_upto,CASE WHEN p.state='failed' AND p.failure_kind='refused' THEN 'refused' WHEN p.state='failed' THEN 'failed' WHEN p.waiting>0 THEN 'waiting' ELSE 'done' END AS status FROM parse_state p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id,p.chain",
         ),
     ] {
         result.insert(name.into(), json!(r.query(sql, &[]).unwrap()));
@@ -690,7 +690,10 @@ fn changing_a_shared_event_marks_the_old_and_restored_sessions() {
     let changed = || {
         pool.reader()
             .unwrap()
-            .query("SELECT changed FROM session WHERE id='claude-code:b'", &[])
+            .query(
+                "SELECT commit_number FROM session WHERE id='claude-code:b'",
+                &[],
+            )
             .unwrap()[0]["changed"]
             .as_i64()
             .unwrap()
@@ -833,7 +836,7 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
         pool.reader()
             .unwrap()
             .query(
-                "SELECT changed FROM session WHERE id='claude-code:events'",
+                "SELECT commit_number FROM session WHERE id='claude-code:events'",
                 &[],
             )
             .unwrap()[0]["changed"]

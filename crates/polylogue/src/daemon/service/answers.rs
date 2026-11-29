@@ -6,29 +6,31 @@ use command_surface::{Answer, Outcome};
 use polylogue_model::user::{Delivery, UserWrite};
 use polylogue_model::{Cause, Code};
 use polylogue_reading::operation::{Context, Invocation};
-use polylogue_store::{StoreError, WriterSender, archive::writer::Committed, user_writes};
+use polylogue_store::{StoreError, archive::writer::Committed, user_writes};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// A query's answer over a snapshot of the given freshness: degraded, with a
-/// note, when the index is not current or a part is incomplete; empty when
-/// it matched nothing; ok otherwise.
+/// A query's answer over a snapshot missing `missing`: degraded, with the
+/// missing work's sentences, when the index has not caught up or a part is
+/// incomplete; empty when it matched nothing; ok otherwise.
 pub(crate) fn query_outcome(
     answer: crate::daemon::query::QueryAnswer,
-    freshness: &polylogue_model::freshness::ReadFreshness,
+    missing: &[polylogue_model::missing::Missing],
 ) -> Answer<crate::protocol::query::Answer> {
     let crate::daemon::query::QueryAnswer {
-        mut value,
+        value,
         outcome,
         notes,
         ..
     } = answer;
-    value.read_position_mut().freshness = Some(freshness.clone());
+    let (gaps, missing_notes) = polylogue_model::missing::sentences(missing);
     let mut notes = notes;
-    notes.extend(freshness.notes());
-    if !freshness.up_to_date() || outcome == crate::daemon::query::Outcome::Incomplete {
+    let degraded = !gaps.is_empty();
+    notes.extend(gaps);
+    notes.extend(missing_notes);
+    if degraded || outcome == crate::daemon::query::Outcome::Incomplete {
         return Answer::degraded(value, notes);
     }
     let mut answer = if outcome == crate::daemon::query::Outcome::Empty {
@@ -82,9 +84,6 @@ pub(crate) fn import_answer(
             "import incomplete: {}",
             missing.join(" | ").replace('\n', " | ")
         );
-    }
-    if report.user_state.pending > 0 {
-        missing.push(crate::protocol::AWAITING_CONFIRMATION.into());
     }
     match &report.readable {
         polylogue_engine::Readable::Now => {}
@@ -158,14 +157,11 @@ pub(crate) fn answer_reserve(left: std::time::Duration) -> std::time::Duration {
 /// The answer of an advisory that has nothing to offer: also its answer
 /// when preparation cannot finish within its cap, on every surface.
 pub(crate) fn advisory_silence() -> Answer<crate::brief::BriefReply> {
-    crate::protocol::written(
-        crate::brief::BriefReply {
-            delivery: None,
-            prepared: crate::advisory::empty(),
-            coverage: None,
-        },
-        false,
-    )
+    Answer::ok(crate::brief::BriefReply {
+        delivery: None,
+        prepared: crate::advisory::empty(),
+        coverage: None,
+    })
 }
 
 /// Prepares context and, when a sender is named, queues its delivery record
@@ -199,10 +195,7 @@ pub(crate) fn context(
     };
     // Read pending records before opening the snapshot, so every accepted
     // delivery is represented here or in the committed rows we read.
-    let pending_deliveries = d
-        .writes
-        .as_ref()
-        .map_or_else(Vec::new, |writes| writes.archive().pending_deliveries());
+    let pending_deliveries = d.writes.archive().pending_deliveries();
     let pending_refs: Vec<_> = pending_deliveries
         .iter()
         .filter_map(|pending| match (&pending.write, ask.recipient()) {
@@ -255,11 +248,8 @@ pub(crate) fn context(
         let prepared_position = position.archive;
         let coverage = matches!(ask, Ask::SessionStart { .. })
             .then(|| {
-                d.freshness(&reader)
-                    .map(|freshness| brief::ArchiveCoverage {
-                        position,
-                        freshness,
-                    })
+                d.missing(&reader)
+                    .map(|missing| brief::ArchiveCoverage { position, missing })
             })
             .transpose()
             .map_err(|e| Box::new(store_error(&e)))?;
@@ -355,10 +345,7 @@ pub(crate) fn context(
             left_out: prepared.left_out.clone(),
             prepared_position: Some(prepared_position),
         });
-        let writes = match writer(d) {
-            Ok(writes) => writes,
-            Err(failure) => return failure.answer(),
-        };
+        let writes = &d.writes;
         if let Err(error) = operation.check_parent_lifetime() {
             return store_error(&error);
         }
@@ -377,14 +364,11 @@ pub(crate) fn context(
         }
         delivery = Some(request_id);
     }
-    crate::protocol::written(
-        crate::brief::BriefReply {
-            delivery,
-            prepared,
-            coverage,
-        },
-        false,
-    )
+    Answer::ok(crate::brief::BriefReply {
+        delivery,
+        prepared,
+        coverage,
+    })
 }
 
 /// Queues what happened to a delivery and answers at once: the writer
@@ -398,10 +382,7 @@ pub(crate) fn delivery_event(
     request_id: String,
     write: UserWrite,
 ) -> Answer<Value> {
-    let writes = match writer(d) {
-        Ok(writes) => writes,
-        Err(failure) => return failure.answer(),
-    };
+    let writes = &d.writes;
     if let UserWrite::DeliveryEvent {
         delivery,
         outcome: polylogue_model::DeliveryOutcome::NotSent,
@@ -430,17 +411,10 @@ pub(crate) fn delivery_event(
     {
         Ok(written) => {
             d.acts.watch_delivery(&request_id, written);
-            crate::protocol::written(
-                serde_json::json!({ "id": request_id, "queued": true }),
-                false,
-            )
+            Answer::ok(serde_json::json!({ "id": request_id, "queued": true }))
         }
         Err(error) => store_error(&error),
     }
-}
-
-pub(crate) fn writer(d: &Daemon) -> Result<&WriterSender, Failure> {
-    d.writes.as_ref().ok_or_else(|| d.mode.write_refusal())
 }
 
 pub(crate) fn authored_preparation() -> user_writes::PreparationContext {
@@ -475,7 +449,7 @@ pub(crate) fn submit_result(
     selected_scope: Option<polylogue_store::ReadScopeToken>,
 ) -> Answer<Committed<user_writes::WriteResult>> {
     let accepted = || -> Result<_, Failure> {
-        let writes = writer(d)?;
+        let writes = &d.writes;
         invocation.check_parent_lifetime()?;
         crate::daemon::handler::hand_over("write")?;
         Ok(writes)
@@ -495,10 +469,7 @@ pub(crate) fn submit_result(
         },
         None,
     ) {
-        Ok(committed) => {
-            let pending = committed.outcome.outcome.pending;
-            crate::protocol::written(committed, pending)
-        }
+        Ok(committed) => Answer::ok(committed),
         Err(error) => store_error(&error),
     }
 }
@@ -650,7 +621,7 @@ pub(crate) fn query_targets_in(
             },
         };
         let hash = run.binding_hash().map_err(Failure::internal)?;
-        let writes = writer(d)?;
+        let writes = &d.writes;
         operation.check_parent_lifetime()?;
         writes
             .archive()

@@ -23,8 +23,8 @@ row! {
     statements {
         const OF_MESSAGE = "SELECT i.id AS input, s.chain, s.source_start, s.source_start + s.source_length AS source_end, s.route,
             (s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown,
-            (SELECT max(r.length) FROM source_revision r WHERE r.input=i.id AND r.chain=s.chain) AS stored
-            FROM message m JOIN assembled_message_parse s ON s.message_pk=m.pk JOIN input_ref i ON i.pk=s.input_pk
+            (SELECT max(r.length) FROM inputs.revision r WHERE r.input=i.id AND r.chain=s.chain) AS stored
+            FROM message m JOIN composed_message_parse s ON s.message_pk=m.pk JOIN input_key i ON i.pk=s.input_pk
             WHERE m.id=?1 ORDER BY 6 DESC, i.id, s.chain";
     }
 }
@@ -39,11 +39,11 @@ row! {
         blob_offset: u64,
     }
     statements {
-        const COVERING = "SELECT e.blob, b.size, e.offset, e.length, e.blob_offset
-            FROM source_extent e JOIN source_blob b ON b.hash=e.blob
-            WHERE e.input=?1 AND e.chain=?2 AND e.offset<?3 AND e.offset+e.length>?4
-              AND e.offset>=coalesce((SELECT max(prior.offset) FROM source_extent prior WHERE prior.input=?1 AND prior.chain=?2 AND prior.offset<=?4),?4)
-            ORDER BY e.offset";
+        const COVERING = "SELECT e.blob, b.length AS size, e.chain_offset AS offset, e.length, e.blob_offset
+            FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
+            WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<?3 AND e.chain_offset+e.length>?4
+              AND e.chain_offset>=coalesce((SELECT max(prior.chain_offset) FROM inputs.extent prior WHERE prior.input=?1 AND prior.chain=?2 AND prior.chain_offset<=?4),?4)
+            ORDER BY e.chain_offset";
     }
 }
 

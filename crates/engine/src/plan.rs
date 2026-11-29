@@ -147,6 +147,9 @@ pub(crate) struct Plan {
     /// The end of the last range parsed: once it reaches a copy's stop, the
     /// parse has read every complete record the shared bytes hold.
     pub(crate) read_to: u64,
+    /// How the file's new bytes are recorded as read, for a task that
+    /// stores them on a worker (an export's file).
+    pub(crate) source_read: Option<crate::capture_read::SourceReadContext>,
 }
 
 impl Plan {
@@ -201,6 +204,7 @@ impl Plan {
             source,
             frozen_file: None,
             read_to: parse_pos,
+            source_read: None,
         }
     }
 

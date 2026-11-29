@@ -139,12 +139,23 @@ pub(crate) enum Task {
     },
     /// A rollout's bytes to store; its reading is planned once they are.
     Capture(Box<crate::compressed::RolloutCapture>, Instant),
+    /// An export: its file's new bytes stored, then its items parsed and
+    /// delivered batch by batch ([`crate::import::exports::run_export`]).
+    Export(Box<Plan>),
 }
 
 pub(crate) enum Finished {
     Range(Box<Done>),
     Chain(Box<ChainDone>),
     Captured(Box<crate::compressed::CapturedRollout>),
+    Export(Box<ExportDone>),
+}
+
+/// What an export task did: its plan, advanced as far as it got, and the
+/// outcome of its parse.
+pub(crate) struct ExportDone {
+    pub plan: Plan,
+    pub outcome: Result<crate::import::exports::ExportRead, EngineError>,
 }
 
 pub(crate) struct ChainDone {
@@ -163,6 +174,7 @@ pub(crate) struct Cancelled {
     pub ranges: usize,
     pub chains: Vec<(u64, Plan)>,
     pub captures: Vec<crate::compressed::RolloutCapture>,
+    pub exports: Vec<Plan>,
 }
 
 impl Task {
@@ -171,8 +183,9 @@ impl Task {
             Self::Range(job, _) => job.bytes(),
             Self::Chain { plan, .. } => plan.size - plan.parse_pos,
             // Stored bytes stream to their staging file; no parsed batch
-            // waits on the writer.
-            Self::Capture(..) => 0,
+            // waits on the writer. An export waits for each of its batches
+            // to commit, so it holds at most one batch of its own.
+            Self::Capture(..) | Self::Export(..) => 0,
         }
     }
 
@@ -181,6 +194,7 @@ impl Task {
             Self::Range(job, _) => job.priority,
             Self::Chain { plan, .. } => plan.priority,
             Self::Capture(capture, _) => capture.priority,
+            Self::Export(plan) => plan.priority,
         }
     }
 }
@@ -340,6 +354,11 @@ impl Pool {
     }
 
     #[must_use]
+    pub(crate) fn submit_export(&self, plan: Plan) -> bool {
+        self.submit_task(Task::Export(Box::new(plan)))
+    }
+
+    #[must_use]
     pub(crate) fn submit_capture(&self, capture: crate::compressed::RolloutCapture) -> bool {
         self.submit_task(Task::Capture(Box::new(capture), Instant::now()))
     }
@@ -356,7 +375,6 @@ impl Pool {
             }
             q = self.shared.room.wait(q).expect("pool lock");
         }
-        polylogue_store::timing::queue(polylogue_store::timing::Queue::Parse, 1);
         q.in_flight += bytes;
         match task.priority() {
             Priority::Live => q.live.push_back(task),
@@ -376,20 +394,18 @@ impl Pool {
         q.in_flight -= tasks.iter().map(Task::bytes).sum::<u64>();
         drop(guard);
         self.shared.room.notify_all();
-        polylogue_store::timing::queue(
-            polylogue_store::timing::Queue::Parse,
-            -(tasks.len() as i64),
-        );
         let mut cancelled = Cancelled {
             ranges: 0,
             chains: Vec::new(),
             captures: Vec::new(),
+            exports: Vec::new(),
         };
         for task in tasks {
             match task {
                 Task::Range(..) => cancelled.ranges += 1,
                 Task::Chain { id, plan } => cancelled.chains.push((id, *plan)),
                 Task::Capture(capture, _) => cancelled.captures.push(*capture),
+                Task::Export(plan) => cancelled.exports.push(*plan),
             }
         }
         cancelled
@@ -466,7 +482,6 @@ fn work(
                 if !shared.stop.is_cancelled()
                     && let Some(task) = q.take(shared.chains_running_limit)
                 {
-                    polylogue_store::timing::queue(polylogue_store::timing::Queue::Parse, -1);
                     break Some(task);
                 }
                 if !group.waiting.is_empty() {
@@ -519,6 +534,10 @@ fn work(
                 "storing a captured rollout",
                 capture.path.display().to_string(),
             ),
+            Task::Export(plan) => polylogue_store::activity::doing_on(
+                "parsing an export",
+                plan.path.display().to_string(),
+            ),
         };
         match task {
             Task::Range(job, queued) => {
@@ -550,6 +569,29 @@ fn work(
                     started.duration_since(queued).as_secs_f64();
                 if acknowledge
                     .send(Pending::Captured(Box::new(captured)))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Task::Export(plan) => {
+                // Earlier ranges go to the writer before the export's batches.
+                if !flush(&mut group, shared, writer, acknowledge) {
+                    return;
+                }
+                let mut plan = *plan;
+                let outcome = polylogue_model::caught(|| {
+                    crate::import::exports::run_export(
+                        &mut plan,
+                        archive,
+                        store,
+                        writer,
+                        chains.read_memory,
+                    )
+                })
+                .unwrap_or_else(|panic| Err(polylogue_model::ChainFailure::from(panic).into()));
+                if acknowledge
+                    .send(Pending::Export(Box::new(ExportDone { plan, outcome })))
                     .is_err()
                 {
                     return;
@@ -658,6 +700,7 @@ impl Queue {
 enum Pending {
     Group(PendingGroup),
     Captured(Box<crate::compressed::CapturedRollout>),
+    Export(Box<ExportDone>),
     Chain {
         id: u64,
         plan: Box<Plan>,
@@ -682,6 +725,12 @@ fn acknowledge_groups(pending: Receiver<Pending>, done: Sender<Finished>) {
             Pending::Captured(mut captured) => {
                 captured.answered();
                 if done.send(Finished::Captured(captured)).is_err() {
+                    return;
+                }
+                continue;
+            }
+            Pending::Export(exported) => {
+                if done.send(Finished::Export(exported)).is_err() {
                     return;
                 }
                 continue;

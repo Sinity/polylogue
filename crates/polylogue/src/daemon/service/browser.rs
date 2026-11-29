@@ -5,7 +5,7 @@
 //! captured conversations. Every change goes through the one writer
 //! ([`polylogue_store::chat_actions`], [`polylogue_store::import_jobs`]).
 
-use super::{Daemon, browser_refusal, store_error, writer};
+use super::{Daemon, browser_refusal, store_error};
 use crate::browser::{actions, import_job};
 use crate::cli::print;
 use crate::commands::ToolAccess;
@@ -53,7 +53,7 @@ fn apply(
     invocation: &Invocation,
     write: UserWrite,
 ) -> Result<Option<UserOutcome>, Failure> {
-    let writes = writer(d)?;
+    let writes = &d.writes;
     invocation.check_parent_lifetime()?;
     let request = invocation.request(user_writes::new_request_id(), write);
     let result = writes
@@ -87,9 +87,6 @@ pub(super) fn chat_then_view(
         }
         Err(failure) => return failure.answer(),
     };
-    if outcome.pending {
-        return crate::protocol::written(protocol::ChatAnswer::Outcome(outcome), true);
-    }
     let reader = match d.reads.reader() {
         Ok(reader) => reader,
         Err(e) => return store_error(&e),
@@ -121,9 +118,6 @@ fn import_job_then_view(
         }
         Err(failure) => return failure.answer(),
     };
-    if outcome.pending {
-        return crate::protocol::written(protocol::ImportJobAnswer::Outcome(outcome), true);
-    }
     let reader = match d.reads.reader() {
         Ok(reader) => reader,
         Err(e) => return store_error(&e),
@@ -249,7 +243,7 @@ pub(super) fn store_files(
     d: &Daemon,
     files: &[actions::ChatFile],
 ) -> Result<Vec<polylogue_model::user::ChatAttachment>, Failure> {
-    let writes = writer(d)?;
+    let writes = &d.writes;
     let mut attachments = Vec::with_capacity(files.len());
     for file in files {
         let result = d

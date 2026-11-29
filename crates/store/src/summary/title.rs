@@ -26,7 +26,7 @@ pub(crate) enum State {
 impl Fold for Title {
     type State = State;
     const NAME: &'static str = "title";
-    const VERSION: i64 = 8;
+    const VERSION: i64 = 1;
 
     fn step(state: &mut State, row: &SessionRow, cx: &Context<'_>, _: &mut Output) -> Result<Flow> {
         if matches!(state, State::Seen(_)) {

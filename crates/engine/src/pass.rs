@@ -1,4 +1,5 @@
-//! One pass of the loop: collect, store, parse, derive; and the loop that
+//! One pass of the loop: capture what changed, then parse stored chains
+//! pending a parse, newest first ([`crate::catch_up`]); and the loop that
 //! runs passes.
 
 use crate::capture_read::PlannedFile;
@@ -6,7 +7,6 @@ use crate::plan::{InputState, Plan, batch, input_key, span, whole};
 use crate::*;
 use crossbeam_channel::RecvTimeoutError;
 use polylogue_sources::export::ExportParser;
-use polylogue_store::RevisionChains;
 use polylogue_store::activity::{self, Doing};
 
 /// The loop has one current phase. Worker and per-root work can report
@@ -87,16 +87,6 @@ const IN_POOL_PER_WORKER: usize = 64;
 pub(super) const LIVE_BURST: usize = 8;
 /// Reconcile sources at a lower rate in case the watcher silently missed an event.
 const SOURCE_RECONCILE_EVERY: Duration = Duration::from_secs(5 * 60);
-
-/// Only the next planning page, never parser progress. Committed checkpoints
-/// decide which chains in a repeated page still need work.
-pub(super) struct StoredPlanning {
-    phase: Option<RevisionChains>,
-    after: Option<String>,
-    through: Option<String>,
-    archive_counter: i64,
-    retry: bool,
-}
 
 /// The export parser that reads `plan`'s input item by item, when its
 /// origin opens the path as an export. Every plan is routed by it before
@@ -191,11 +181,6 @@ impl Requests {
 
     fn try_recv(&mut self) -> Result<LoopMsg, crossbeam_channel::TryRecvError> {
         self.queued().map_or_else(|| self.receiver.try_recv(), Ok)
-    }
-
-    /// The channel requests arrive on, to wait on beside other work.
-    pub(crate) fn receiver(&self) -> &crossbeam_channel::Receiver<LoopMsg> {
-        &self.receiver
     }
 
     fn queued(&mut self) -> Option<LoopMsg> {
@@ -412,9 +397,10 @@ impl Engine {
                     .spool_dir()
                     .expect("an origin with a collector has a spool"),
             );
+            let state = self.config.state_dir();
             let paths = polylogue_sources::origin::CollectorPaths {
                 home: &self.config.home,
-                archive: &self.archive.root,
+                state: &state,
                 spool: &spool,
             };
             if let Err(error) = self.advance_collector(origin.name, collector, &paths) {
@@ -446,8 +432,7 @@ impl Engine {
         let mut progress = PassProgress::new();
         self.planned.clear();
         let result = (|| {
-            let (mut total, seen) =
-                self.one_pass_with_progress(true, &Default::default(), &mut progress)?;
+            let (mut total, seen) = self.read_pass(true, &Default::default(), &mut progress)?;
             let mut paths: std::collections::BTreeSet<_> = seen.into_iter().collect();
             // A database capture can still be running after all other work ends:
             // pass again with what it wrote.
@@ -462,7 +447,7 @@ impl Engine {
                 if completed.finished && self.capture_checked.is_some() {
                     self.capture_checked = Some(Instant::now());
                 }
-                let (next, seen) = self.one_pass_with_progress(false, &paths, &mut progress)?;
+                let (next, seen) = self.read_pass(false, &paths, &mut progress)?;
                 paths.extend(seen);
                 total.add(next);
             }
@@ -512,7 +497,7 @@ impl Engine {
     pub(super) fn discard_confirmed_state(&mut self) {
         self.discard_confirmed_progress();
         self.read_scope = None;
-        self.stored_planning = None;
+        self.catch_up.restart();
     }
 
     fn discard_confirmed_progress(&mut self) {
@@ -520,122 +505,11 @@ impl Engine {
             state.discard_confirmed();
         }
         self.watched_loaded = false;
-        self.readings_pending = true;
         self.pass_open = true;
         self.capture_checked = None;
         self.collectors_at = None;
         self.lookups.forget();
         self.lookups_at = None;
-    }
-
-    /// One pass. An archive without a current index, a new one included, stores the files no earlier pass stored, builds the index
-    /// from the record as it then stands, and reads what arrived since.
-    fn one_pass_with_progress(
-        &mut self,
-        discover: bool,
-        paths: &std::collections::BTreeSet<PathBuf>,
-        progress: &mut PassProgress,
-    ) -> Result<(Pass, HashSet<PathBuf>), EngineError> {
-        self.found_before_build = None;
-        if self.archive.index_build().is_none() {
-            return self.read_pass(discover, paths, progress);
-        }
-        self.plan_build_steps();
-        let (mut built, mut seen) = self.read_pass(discover, paths, progress)?;
-        // Requests are answered as they come and storing goes on, as the
-        // build answers them while it reads: a stream of requests never
-        // keeps the build from starting.
-        while self.answer_waiting(&mut built)? {
-            let first = self.found_before_build.take();
-            let looked_at: std::collections::BTreeSet<_> = first
-                .iter()
-                .flat_map(|(_, found)| found.iter().map(|f| f.path.clone()))
-                .chain(paths.iter().cloned())
-                .collect();
-            let (more, again) = self.read_pass(false, &looked_at, progress)?;
-            built.add(more);
-            seen.extend(again);
-            if let Some((true, found)) = first {
-                // The walk stays the record of what the sources hold.
-                self.found_before_build = Some((true, found));
-            }
-        }
-        if self.archive.stop().is_cancelled() {
-            self.found_before_build = None;
-            return Ok((built, seen));
-        }
-        if self.recent_replay_pending && self.archive.rebuild_needs_recent_seed() {
-            progress.enter("reading newest stored files");
-            let through = self.import_reads.reader()?.last_input_id()?;
-            self.reparse_recent(through.as_deref(), &crate::parser_versions(), &mut built)?;
-        }
-        built.capture_pending = false;
-        progress.enter("building the index");
-        built.add(self.build_index()?.0);
-        progress.enter("preparing the pass");
-        // The turn after the build looks again at what the storing turn
-        // found ([`Engine::read_turn`]). After a walk it is a discovery turn,
-        // so a known file the walk did not find is observed gone; otherwise
-        // the state of known files is loaded first, so that only the paths
-        // looked at count.
-        let walked = matches!(self.found_before_build, Some((true, _)));
-        if !walked {
-            self.load()?;
-        }
-        let (mut pass, more) = self.read_pass(walked, paths, progress)?;
-        // The storing turn counted the files this turn looks at again.
-        pass.inputs_seen = 0;
-        built.add(pass);
-        seen.extend(more);
-        Ok((built, seen))
-    }
-
-    /// A build's storing turn: the files no earlier pass stored are stored,
-    /// the newest first ([`Engine::execute`]), and not read; the build reads
-    /// them with every other stored chain. Files already known (`seen`
-    /// holds them too) and stored chains wait for the turn after the build.
-    fn store_for_build(
-        &mut self,
-        mut fresh: Vec<Plan>,
-        mut pass: Pass,
-        seen: HashSet<PathBuf>,
-        progress: &mut PassProgress,
-    ) -> Result<(Pass, HashSet<PathBuf>), EngineError> {
-        progress.enter("storing new files");
-        let mut bytes = 0;
-        for plan in &mut fresh {
-            if matches!(plan.source, pool::Bytes::File) {
-                plan.storing_only = true;
-                if has_reading(plan.origin) {
-                    bytes += plan.size;
-                }
-            }
-        }
-        // A rollout's capture reads its first record for the session ID that
-        // names its input, and compares its bytes with what is stored; its
-        // reading is the build's, like every other stored chain's. Each
-        // capture adds what it stored to the build's bytes as it is recorded.
-        for capture in &mut self.rollout_captures {
-            capture.storing_only = true;
-        }
-        // The build counts what it reads once it starts; until then its
-        // progress names the bytes to be stored for it.
-        self.archive.record_build_bytes(bytes, 0);
-        pass.inputs_changed = (fresh.len() + self.rollout_captures.len()) as u64;
-        if !fresh.is_empty() || !self.rollout_captures.is_empty() {
-            self.log_build_step(
-                crate::build_log::STORING_FILES,
-                format_args!(
-                    "{} files to store, {} rollouts to capture",
-                    fresh.len(),
-                    self.rollout_captures.len()
-                ),
-            );
-            self.execute_plans(fresh, &mut pass, false)?;
-        }
-        pass.capture_pending |= self.yielding() || self.poll_request();
-        self.pass_open = pass.capture_pending;
-        Ok((pass, seen))
     }
 
     fn read_pass(
@@ -720,22 +594,14 @@ impl Engine {
         progress: &mut PassProgress,
     ) -> Result<(Pass, HashSet<PathBuf>), EngineError> {
         progress.enter("loading source state");
-        let started = Instant::now();
         let continuing = self.pass_open;
         self.load()?;
-        if discover && !self.readings_pending {
-            self.readings_pending = self.stored_readings_are_behind()?;
-        }
         let collectors_due = self
             .collectors_at
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
         let mut errors = Vec::new();
         let sources = self.config.reads_sources;
-        // The turn after a build looks again at the files its storing turn
-        // found, those the build stored, for what they gained meanwhile; a
-        // file that failed is found again by the next walk or change.
-        let found_before_build = self.found_before_build.take();
-        let walked = sources && discover && found_before_build.is_none();
+        let walked = sources && discover;
         if sources && (walked || collectors_due) {
             progress.enter("collecting source data");
             self.collectors_at = Some(Instant::now());
@@ -745,13 +611,7 @@ impl Engine {
         if sources {
             progress.enter("finding source files");
         }
-        let (found, unreadable) = if let Some((_, found)) = found_before_build {
-            let found = found
-                .into_iter()
-                .filter(|f| self.inputs.contains_key(&f.path))
-                .collect();
-            (found, Vec::new())
-        } else if !sources {
+        let (found, unreadable) = if !sources {
             (Vec::new(), Vec::new())
         } else if discover {
             let scan = collect::scan_with_coverage(&self.config);
@@ -763,18 +623,12 @@ impl Engine {
                     .ok_or_else(|| {
                         EngineError::internal("capture observation time is out of range")
                     })?;
-            // With no installed index the walk after the rebuild's install
-            // reports it.
-            let coverage = if self.archive.index_files()?.serves() {
-                self.writer.coverage(polylogue_model::capture::Coverage {
-                    version: 1,
-                    machine: self.config.machine.clone(),
-                    observed_at,
-                    roots: scan.roots,
-                })
-            } else {
-                Ok(())
-            };
+            let coverage = self.writer.coverage(polylogue_model::capture::Coverage {
+                version: 1,
+                machine: self.config.machine.clone(),
+                observed_at,
+                roots: scan.roots,
+            });
             if let Err(error) = coverage {
                 errors.push(polylogue_model::Failure::new("capture coverage", &error));
             }
@@ -789,16 +643,6 @@ impl Engine {
             errors,
             ..Pass::default()
         };
-        if walked {
-            self.log_build_step(
-                crate::build_log::FINDING_FILES,
-                format_args!(
-                    "found {} files in {:.0} s",
-                    found.len(),
-                    started.elapsed().as_secs_f64()
-                ),
-            );
-        }
         let (deferred_database, database_changed) = if sources {
             progress.enter("checking database captures");
             self.capture_databases(&found, discover, &mut pass)?
@@ -812,12 +656,8 @@ impl Engine {
             .collect();
         found.sort_by(|a, b| a.path.cmp(&b.path));
         found.dedup_by(|a, b| a.path == b.path);
-        let building = self.archive.index_build().is_some();
-        if building {
-            self.found_before_build = Some((discover, found.clone()));
-        }
         if !discover
-            && !self.readings_pending
+            && !self.catch_up_due()?
             && !continuing
             && paths.is_empty()
             && !pass.capture_pending
@@ -843,11 +683,6 @@ impl Engine {
         let (fresh, found): (Vec<_>, Vec<_>) = found
             .into_iter()
             .partition(|f| !self.inputs.contains_key(&f.path));
-        if building {
-            let fresh = self.plan_found(fresh, Priority::Bulk, &mut pass, &mut seen)?;
-            seen.extend(found.into_iter().map(|f| f.path));
-            return self.store_for_build(fresh, pass, seen, progress);
-        }
         // Give already watched files that changed a turn before a discovery
         // backlog. Unchanged paths are planned after stored catch-up, from
         // the checkpoints it leaves.
@@ -862,16 +697,8 @@ impl Engine {
         changed_plans.retain(|plan| planned.insert(plan.input.id.clone()));
         let mut changed_inputs = (changed_plans.len() + self.rollout_captures.len()) as u64;
         if !changed_plans.is_empty() || !self.rollout_captures.is_empty() {
-            self.log_build_step(
-                "storing and reading changed files",
-                format_args!(
-                    "{} files to store, {} rollouts to capture",
-                    changed_plans.len(),
-                    self.rollout_captures.len()
-                ),
-            );
             progress.enter("storing and reading changed files");
-            self.execute_plans(changed_plans, &mut pass, false)?;
+            self.execute_plans(changed_plans, &mut pass)?;
         }
         if self.yielding() {
             seen.extend(fresh.into_iter().chain(found).map(|file| file.path));
@@ -881,44 +708,21 @@ impl Engine {
         }
         progress.enter("planning file reads");
         let mut fresh = self.plan_found(fresh, Priority::Bulk, &mut pass, &mut seen)?;
-        // These paths have no captured observation yet. Their modification
-        // times order discovery work, not the sessions inside the files.
-        if walked {
-            fresh.sort_by(|a, b| {
-                b.facts
-                    .map(|facts| facts.mtime_ns)
-                    .cmp(&a.facts.map(|facts| facts.mtime_ns))
-                    .then_with(|| a.path.cmp(&b.path))
-            });
-            fresh = collect::interleave_origins(fresh, |plan| plan.origin.name);
-        }
+        // These paths have no captured observation yet: their modification
+        // times order them, newest first.
+        fresh.sort_by(|a, b| {
+            b.facts
+                .map(|facts| facts.mtime_ns)
+                .cmp(&a.facts.map(|facts| facts.mtime_ns))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        fresh = collect::interleave_origins(fresh, |plan| plan.origin.name);
         changed_inputs += (fresh.len() + self.rollout_captures.len()) as u64;
         if !fresh.is_empty() || !self.rollout_captures.is_empty() {
-            self.log_build_step(
-                "storing and reading new files",
-                format_args!(
-                    "{} files to store, {} rollouts to capture",
-                    fresh.len(),
-                    self.rollout_captures.len()
-                ),
-            );
             progress.enter("storing and reading new files");
-            self.execute_plans(fresh, &mut pass, walked)?;
+            self.execute_plans(fresh, &mut pass)?;
         }
-        let mut live_waiting = false;
-        if self.readings_pending && !self.yielding() && !self.archive.stop().is_cancelled() {
-            self.log_build_step(
-                "reading the newest stored files",
-                format_args!(
-                    "{:.0} MB stored, {:.0} MB read so far",
-                    pass.bytes_stored as f64 / 1e6,
-                    pass.bytes_read as f64 / 1e6
-                ),
-            );
-            progress.enter("reading newest stored files");
-            live_waiting = self.reparse_behind(RevisionChains::Newest, &mut pass)?;
-        }
-        if self.yielding() || live_waiting {
+        if self.yielding() {
             // The files found and not yet planned go to the next pass.
             seen.extend(found.into_iter().map(|f| f.path));
             pass.inputs_changed = changed_inputs;
@@ -985,19 +789,9 @@ impl Engine {
             pass.record_writes(self.flush_writes()?);
         }
         if !plans.is_empty() || !self.rollout_captures.is_empty() {
-            self.log_build_step(
-                "storing and reading changed files",
-                format_args!(
-                    "{} files to store, {} rollouts to capture",
-                    plans.len(),
-                    self.rollout_captures.len()
-                ),
-            );
-        }
-        if !plans.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading changed files");
         }
-        self.execute_plans(plans, &mut pass, false)?;
+        self.execute_plans(plans, &mut pass)?;
         if self.yielding() {
             pass.capture_pending = true;
             return Ok((pass, seen));
@@ -1005,30 +799,14 @@ impl Engine {
         if self.archive.stop().is_cancelled() {
             return Ok((pass, seen));
         }
-        if self.readings_pending {
-            // Every input's newest chain is read: derive now, so listings
-            // are current while the older chains are read.
-            if !pass.capture_pending && !self.captures.pending() {
-                self.log_build_step(
-                    "finishing the index",
-                    format_args!(
-                        "{:.0} MB stored, {:.0} MB read",
-                        pass.bytes_stored as f64 / 1e6,
-                        pass.bytes_read as f64 / 1e6
-                    ),
-                );
-                progress.enter("computing session figures");
-                pass.sessions_derived += self.derive()?;
-            }
-            if !self.poll_request() {
-                self.log_build_step(
-                    "reading older stored files",
-                    format_args!("{} sessions derived", pass.sessions_derived),
-                );
-                progress.enter("reading older stored files");
-                live_waiting = self.reparse_behind(RevisionChains::Older, &mut pass)?;
-            }
-        }
+        // Stored chains pending a parse, newest first, until a watched
+        // source changes or a request needs the loop.
+        let live_waiting = if self.poll_request() {
+            false
+        } else {
+            progress.enter("parsing stored files");
+            self.catch_up(&mut pass)?
+        };
         if self.yielding() || live_waiting {
             pass.capture_pending = true;
             return Ok((pass, seen));
@@ -1043,42 +821,11 @@ impl Engine {
             progress.enter("checking database captures");
             self.capture_databases(&[], false, &mut pass)?;
         }
-        pass.capture_pending |= self.captures.pending();
-        if !pass.capture_pending {
-            self.log_build_step(
-                "finishing the index",
-                format_args!(
-                    "{:.0} MB stored, {:.0} MB read",
-                    pass.bytes_stored as f64 / 1e6,
-                    pass.bytes_read as f64 / 1e6
-                ),
-            );
-            progress.enter("computing session figures");
-            pass.sessions_derived += self.derive()?;
-        }
-        if pass.errors.is_empty() {
-            // A source admitted or a reading that failed behind the bookmark
-            // gets another scan. A moving file does not restart completed pages.
-            let again = if let Some(planning) = &self.stored_planning {
-                (planning.retry
-                    || self.reads.reader()?.change_position()?.archive != planning.archive_counter)
-                    && self.stored_readings_are_behind()?
-            } else {
-                false
-            };
-            self.readings_pending = again;
-            pass.capture_pending |= again;
-            self.stored_planning = None;
-        }
-        if self.archive.index_build().is_none()
-            && let Some((step, began)) = self.build_step.take()
-        {
-            polylogue_store::log!(
-                info,
-                "index: installed; {step} took {:.0} s",
-                began.elapsed().as_secs_f64()
-            );
-        }
+        // Session summaries are drained by the writer's summary worker
+        // beside the parses, newest first; the loop is idle only once they are.
+        pass.capture_pending |= self.captures.pending()
+            || self.catch_up.running()
+            || self.writer.summaries_pending()? > 0;
         self.pass_open = pass.capture_pending;
         Ok((pass, seen))
     }
@@ -1259,22 +1006,7 @@ impl Engine {
                 plans.push(plan);
             }
         }
-        if self.archive.index_build().is_some() && !self.archive.index_files()?.serves() {
-            self.store_without_parsing(&mut plans);
-        }
         Ok(plans)
-    }
-
-    /// Keeps source capture runnable before there is an installed index.
-    fn store_without_parsing(&mut self, plans: &mut Vec<Plan>) {
-        plans.retain_mut(|plan| {
-            let local = matches!(plan.source, pool::Bytes::File);
-            plan.storing_only |= local;
-            local
-        });
-        for capture in &mut self.rollout_captures {
-            capture.storing_only = true;
-        }
     }
 
     /// The chain a file holds fewer bytes of, each equal to the stored byte
@@ -1531,14 +1263,6 @@ impl Engine {
             Change::Appended { .. } => st.chain,
             _ => None,
         };
-        if parsed {
-            let parsed_before = if parse_pos == 0 { st.parsed_upto } else { 0 };
-            crate::build_log::recount_bytes(
-                &self.archive,
-                (st.stored, now.size),
-                (parsed_before, 0),
-            );
-        }
         Ok(Some(Plan {
             path: path.to_path_buf(),
             origin: st.origin,
@@ -1567,148 +1291,8 @@ impl Engine {
             source: pool::Bytes::File,
             frozen_file,
             read_to: parse_pos,
+            source_read: None,
         }))
-    }
-
-    /// Parses again, from what the archive stored, every revision chain of
-    /// `chains` the index is behind, except the current chain of a watched
-    /// location, which follows its file ([`Engine::stored_plan`]). Older
-    /// chains go through the same parser and writer, where a newer chain
-    /// wins. A pass reads every input's newest chain before any older chain.
-    ///
-    /// Replacements commit each chain once. Continuing readings run in
-    /// rounds with one range plan per path, preserving each path's order.
-    ///
-    /// True when it stopped after a page because a live input changed: the
-    /// pass ends so the next one reads that input first, and this catch-up
-    /// resumes after the last page it finished.
-    pub(crate) fn reparse_behind(
-        &mut self,
-        chains: RevisionChains,
-        pass: &mut Pass,
-    ) -> Result<bool, EngineError> {
-        let versions = crate::parser_versions();
-        if chains == RevisionChains::Newest
-            && self
-                .stored_planning
-                .as_ref()
-                .is_some_and(|planning| planning.phase == Some(RevisionChains::Older))
-        {
-            return Ok(false);
-        }
-        if self
-            .stored_planning
-            .as_ref()
-            .is_none_or(|planning| planning.phase != Some(chains))
-        {
-            let reader = self.reads.reader()?;
-            let (archive_counter, retry) = match &self.stored_planning {
-                Some(planning) => (planning.archive_counter, planning.retry),
-                None => (reader.change_position()?.archive, false),
-            };
-            let through = reader.last_input_id()?;
-            self.stored_planning = Some(StoredPlanning {
-                phase: Some(chains),
-                after: None,
-                through,
-                archive_counter,
-                retry,
-            });
-        }
-        if chains == RevisionChains::Newest
-            && self.recent_replay_pending
-            && self.archive.index_files()?.serves()
-            && !self.archive.stop().is_cancelled()
-            && !self.poll_request()
-        {
-            let through = self
-                .stored_planning
-                .as_ref()
-                .expect("planning started")
-                .through
-                .clone();
-            self.reparse_recent(through.as_deref(), &versions, pass)?;
-            // Unfinished plans remain due. Catch-up visits them through its
-            // ordinary finite scan even if a new request interrupted the seed.
-            if self.source_changes_waiting() {
-                return Ok(true);
-            }
-        }
-        loop {
-            if self.archive.stop().is_cancelled() || self.poll_request() {
-                return Ok(false);
-            }
-            let planning = self.stored_planning.as_ref().expect("planning started");
-            let ids = if let Some(through) = &planning.through {
-                self.reads
-                    .reader()?
-                    .input_ids_after(
-                        planning.after.as_deref(),
-                        self.config.workers.max(1) * IN_POOL_PER_WORKER,
-                    )?
-                    .into_iter()
-                    .filter(|input| input <= through)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            let Some(last) = ids.last().cloned() else {
-                let planning = self.stored_planning.as_mut().expect("planning started");
-                planning.phase = if chains == RevisionChains::Newest {
-                    Some(RevisionChains::Older)
-                } else {
-                    None
-                };
-                planning.after = None;
-                return Ok(false);
-            };
-            let behind = self
-                .reads
-                .reader()?
-                .chains_behind_index(&versions, chains, Some(&ids))?;
-            let errors_before = pass.errors.len();
-            self.reparse_chains(behind, pass, false)?;
-            self.stored_planning
-                .as_mut()
-                .expect("planning started")
-                .retry |= pass.errors.len() != errors_before;
-            if self.yielding() || self.archive.stop().is_cancelled() {
-                return Ok(false);
-            }
-            self.stored_planning
-                .as_mut()
-                .expect("planning started")
-                .after = Some(last);
-            if self.source_changes_waiting() {
-                return Ok(true);
-            }
-        }
-    }
-
-    /// Gives the newest due chains a bounded head start on the serving
-    /// index. A private build's planning pool reads a separate database.
-    fn reparse_recent(
-        &mut self,
-        through: Option<&str>,
-        versions: &[(String, String)],
-        pass: &mut Pass,
-    ) -> Result<(), EngineError> {
-        if let Some(through) = through {
-            let recent = self.import_reads.reader()?.recent_unread_chains(
-                versions,
-                through,
-                self.config.workers.max(1),
-            )?;
-            if !recent.is_empty() {
-                self.reparse_chains(recent, pass, true)?;
-                // Date-filtered listings need the committed activity time.
-                if !self.archive.stop().is_cancelled() {
-                    self.writer.derive_committed_summaries()?;
-                }
-            }
-        }
-        self.recent_replay_pending = false;
-        Ok(())
     }
 
     /// Reconcile notifications or a missed-event backstop between stored pages.
@@ -1724,34 +1308,10 @@ impl Engine {
                 .is_some_and(|walk| walk.elapsed() >= SOURCE_RECONCILE_EVERY)
     }
 
-    fn stored_readings_are_behind(&self) -> Result<bool, EngineError> {
-        use polylogue_model::freshness::{CompletenessDimension, CompletenessReason};
-        Ok(
-            match self
-                .reads
-                .reader()?
-                .completeness(&crate::reading_contracts())?
-                .parsing
-            {
-                CompletenessDimension::Incomplete(reasons)
-                | CompletenessDimension::Unknown(reasons) => reasons.into_iter().any(|reason| {
-                    matches!(
-                        reason.reason,
-                        CompletenessReason::MissingCheckpoint
-                            | CompletenessReason::ParseVersionChanged
-                            | CompletenessReason::ParserBehind
-                    )
-                }),
-                CompletenessDimension::Complete | CompletenessDimension::NotApplicable => false,
-            },
-        )
-    }
-
     fn reparse_chains(
         &mut self,
         behind: Vec<polylogue_store::read::BehindChain>,
         pass: &mut Pass,
-        recent_first: bool,
     ) -> Result<(), EngineError> {
         let mut replacements = Vec::new();
         let mut parse = Vec::new();
@@ -1847,7 +1407,7 @@ impl Engine {
                 tracked,
             )?;
             plan.input_finished = c.imported;
-            if !recent_first && c.current && origin.arrival == polylogue_sources::Arrival::Live {
+            if c.current && origin.arrival == polylogue_sources::Arrival::Live {
                 plan.priority = Priority::Live;
             }
             if from.is_none() && replaces(&c.state, origin) {
@@ -1861,18 +1421,13 @@ impl Engine {
         if self.yielding() {
             return Ok(());
         }
-        self.execute_by_path(parse, pass, recent_first)
+        self.execute_by_path(parse, pass)
     }
 
     /// Runs plans of stored chains on the parse pool together, in rounds that
     /// hold one chain per path, since the pool runs one plan per path at a
     /// time; within a path, plans keep their order.
-    fn execute_by_path(
-        &mut self,
-        plans: Vec<Plan>,
-        pass: &mut Pass,
-        recent_first: bool,
-    ) -> Result<(), EngineError> {
+    fn execute_by_path(&mut self, plans: Vec<Plan>, pass: &mut Pass) -> Result<(), EngineError> {
         let mut rounds: Vec<Vec<Plan>> = Vec::new();
         let mut chains_per_path: HashMap<PathBuf, usize> = HashMap::new();
         for plan in plans {
@@ -1887,7 +1442,7 @@ impl Engine {
             if self.poll_request() {
                 break;
             }
-            self.execute_plans(round, pass, recent_first)?;
+            self.execute_plans(round, pass)?;
             if self.yielding() {
                 break;
             }
@@ -2130,14 +1685,6 @@ impl Engine {
                 }
             };
             planned_again = true;
-            // Planning counts the file's bytes into the build's total again.
-            if has_reading(plan.origin) {
-                crate::build_log::recount_bytes(
-                    &self.archive,
-                    (plan.size, plan.stored_upto),
-                    (0, 0),
-                );
-            }
             let Some(mut again) = self.plan_file(&plan.path, now, pass)? else {
                 return Ok(None);
             };
@@ -2149,68 +1696,32 @@ impl Engine {
 
     /// Runs plans on the parse pool, one job per input at a time, until
     /// every input is stored and parsed up to its size; then waits for the
-    /// writer to commit. `recent_first` keeps the order the caller chose.
+    /// writer to commit. Live work goes first, the newest file first.
     pub(crate) fn execute_plans(
         &mut self,
         plans: Vec<Plan>,
         pass: &mut Pass,
-        recent_first: bool,
     ) -> Result<(), EngineError> {
         if plans.is_empty() && self.rollout_captures.is_empty() {
             return Ok(());
         }
-        // A build keeps each input's work together. Plans that store new
-        // bytes go first, the newest first, so capture does not wait for
-        // stored chains to be read. Arrays run serially only after preceding
-        // pool work has committed.
         let mut plans = plans;
-        // With no installed index there is nothing to parse into, so no
-        // parse is planned: files are stored, chains already stored stay
-        // due, and the rebuild (which covers the archive up to the position
-        // it starts at) or the incremental update after its install parses
-        // them.
-        if !self.archive.index_files()?.serves() {
-            self.store_without_parsing(&mut plans);
-        }
-        // Recent discovery and replay already interleave origins by age.
-        if !recent_first && self.archive.index_build().is_some() {
-            let key = |plan: &Plan| {
-                let stores =
-                    matches!(plan.source, pool::Bytes::File) && plan.stored_upto < plan.size;
-                (
-                    plan.priority == Priority::Bulk,
-                    !stores,
-                    std::cmp::Reverse(
-                        plan.facts
-                            .filter(|_| stores)
-                            .map_or(0, |facts| facts.mtime_ns),
-                    ),
-                )
-            };
-            plans.sort_by(|a, b| {
-                key(a)
-                    .cmp(&key(b))
-                    .then_with(|| (&a.input.id, &a.path).cmp(&(&b.input.id, &b.path)))
-            });
-        } else if !recent_first {
-            plans.sort_by_key(|plan| {
-                let source_mtime = plan
-                    .facts
-                    .filter(|_| {
-                        plan.priority == Priority::Live && matches!(plan.source, pool::Bytes::File)
-                    })
-                    .map(|facts| facts.mtime_ns);
-                (
-                    plan.priority == Priority::Bulk,
-                    std::cmp::Reverse(source_mtime),
-                    std::cmp::Reverse(plan.size),
-                )
-            });
-        }
+        plans.sort_by_key(|plan| {
+            let source_mtime = plan
+                .facts
+                .filter(|_| {
+                    plan.priority == Priority::Live && matches!(plan.source, pool::Bytes::File)
+                })
+                .map(|facts| facts.mtime_ns);
+            (
+                plan.priority == Priority::Bulk,
+                std::cmp::Reverse(source_mtime),
+                std::cmp::Reverse(plan.size),
+            )
+        });
         let mut pooled = Vec::new();
         let mut replacements = Vec::new();
-        let mut summarized_origins =
-            (recent_first && self.recent_replay_pending).then(HashSet::new);
+        let mut exports = Vec::new();
         let mut plans: std::collections::VecDeque<Plan> = plans.into();
         while let Some(plan) = plans.pop_front() {
             if self.archive.stop().is_cancelled() || self.poll_request() {
@@ -2223,6 +1734,12 @@ impl Engine {
             };
             if plan.storing_only {
                 pooled.push(plan);
+                continue;
+            }
+            // An export is a task of its own on a worker: its file's new
+            // bytes are stored and its items delivered there.
+            if !plan.replace && export_parser(&plan).is_some() {
+                exports.push(plan);
                 continue;
             }
             // A file read from its first byte over a chain whose parse holds
@@ -2243,10 +1760,9 @@ impl Engine {
                 self.execute_pool(
                     std::mem::take(&mut pooled),
                     Vec::new(),
+                    Vec::new(),
                     &later,
                     pass,
-                    false,
-                    &mut None,
                 )?;
                 if self.yielding() {
                     return Ok(());
@@ -2269,101 +1785,32 @@ impl Engine {
                 replacements.push(plan);
                 continue;
             }
-            if let Some(parser) = export_parser(&plan) {
-                let later = later_paths(&plan, &plans);
-                self.execute_pool(
-                    std::mem::take(&mut pooled),
-                    Vec::new(),
-                    &later,
-                    pass,
-                    recent_first,
-                    &mut summarized_origins,
-                )?;
-                if self.yielding() {
-                    return Ok(());
-                }
-                self.read_export(plan, parser, pass, &mut summarized_origins)?;
-            } else {
-                pooled.push(plan);
-            }
+            pooled.push(plan);
         }
-        self.execute_pool(
-            pooled,
-            replacements,
-            &[],
-            pass,
-            false,
-            &mut summarized_origins,
-        )?;
+        self.execute_pool(pooled, replacements, exports, &[], pass)?;
         if self.archive.stop().is_cancelled() {
             return Err(EngineError::Stopped);
         }
         Ok(())
     }
 
-    /// Reads an export's items on this thread and records a failure on its
-    /// chain. Pool work queued before it has committed.
-    fn read_export(
-        &mut self,
-        mut plan: Plan,
-        mut parser: Box<dyn ExportParser>,
-        pass: &mut Pass,
-        summarized_origins: &mut Option<HashSet<&'static str>>,
-    ) -> Result<(), EngineError> {
-        let _doing = activity::doing_on("reading an export", plan.path.display().to_string());
-        if !self.load_stored(&mut plan)? {
-            return Ok(());
-        }
-        let result = polylogue_model::caught(|| self.execute_export(&mut plan, &mut *parser, pass))
-            .unwrap_or_else(|panic| Err(polylogue_model::ChainFailure::from(panic).into()));
-        match result {
-            Ok(()) => self.summarize_first_capture(summarized_origins, plan.origin.name)?,
-            // A stop is no failure of the export: its committed
-            // deliveries stay and the next parse continues after them.
-            Err(EngineError::Stopped) => return Err(EngineError::Stopped),
-            Err(error) if error.source_changed() => {
-                self.retry_source(plan.path.clone(), pass);
-                return Ok(());
-            }
-            Err(error) => self.chain_failed(&mut plan, "parse", error, pass),
-        }
-        self.finish_plan(plan, pass);
-        Ok(())
-    }
-
-    /// Let the first committed reading of each discovered origin advance
-    /// listings and directory context while the remaining files are read.
-    fn summarize_first_capture(
-        &self,
-        summarized_origins: &mut Option<HashSet<&'static str>>,
-        origin: &'static str,
-    ) -> Result<(), EngineError> {
-        if summarized_origins
-            .as_mut()
-            .is_some_and(|origins| origins.insert(origin))
-        {
-            self.writer.derive_committed_summaries()?;
-        }
-        Ok(())
-    }
-
     /// Runs `plans` range by range and `chains` whole on the parse pool.
     /// Live inputs found meanwhile join it, except paths in `later`, which
-    /// the caller plans itself afterwards; a live export is read after the
-    /// pool's work has committed. With `early_export`, only a few bulk
-    /// rollout captures start before the caller's next export;
-    /// `summarized_origins` collects origins whose first reading queued
-    /// summaries.
+    /// the caller plans itself afterwards. `exports` run as export tasks, a
+    /// few at once ([`pool::Task::Export`]).
     pub(crate) fn execute_pool(
         &mut self,
         plans: Vec<Plan>,
         chains: Vec<Plan>,
+        exports: Vec<Plan>,
         later: &[&Path],
         pass: &mut Pass,
-        early_export: bool,
-        summarized_origins: &mut Option<HashSet<&'static str>>,
     ) -> Result<(), EngineError> {
-        if plans.is_empty() && chains.is_empty() && self.rollout_captures.is_empty() {
+        if plans.is_empty()
+            && chains.is_empty()
+            && exports.is_empty()
+            && self.rollout_captures.is_empty()
+        {
             return Ok(());
         }
         if chains
@@ -2396,9 +1843,11 @@ impl Engine {
             let mut chains = chains;
             chains.sort_by_key(|plan| plan.priority == Priority::Bulk);
             let mut chains: std::collections::VecDeque<Plan> = chains.into();
+            let mut exports: std::collections::VecDeque<Plan> = exports.into();
             let mut initial_paths: HashSet<_> = waiting
                 .iter()
                 .chain(&chains)
+                .chain(&exports)
                 .map(|plan| plan.path.clone())
                 .chain(
                     self.rollout_captures
@@ -2428,17 +1877,12 @@ impl Engine {
             let capture_room = (self.config.workers / 2).max(1);
             // Let the newest rollouts start before a serial export without
             // delaying that export for the entire compressed backlog.
-            let mut bulk_captures = if early_export {
-                capture_room
-            } else {
-                usize::MAX
-            };
-            let mut progress = build_log::Progress::start(pass, pool.worker_cpu_seconds());
+            let mut bulk_captures = usize::MAX;
+            // Exports on workers, by path; at most a quarter of the workers.
+            let export_room = (self.config.workers / 4).max(1);
+            let mut exporting: HashSet<PathBuf> = HashSet::new();
             // Rollout captures on workers, by path, with the input each names.
             let mut capturing: HashMap<PathBuf, String> = HashMap::new();
-            // Live exports, read once the pool's work has committed.
-            let mut exports: std::collections::VecDeque<(Plan, Box<dyn ExportParser>)> =
-                std::collections::VecDeque::new();
             'work: loop {
                 if !yielding && self.poll_request() {
                     yielding = true;
@@ -2448,7 +1892,8 @@ impl Engine {
                     self.rollout_captures.clear();
                     // No worker read these jobs. The next turn revalidates them;
                     // chunks already in hand keep their normal commit and ACK.
-                    outstanding -= self.cancel_pool(&pool, &mut active_chains, &mut capturing);
+                    outstanding -=
+                        self.cancel_pool(&pool, &mut active_chains, &mut capturing, &mut exporting);
                 }
                 if !stopping && self.archive.stop().is_cancelled() {
                     // What workers are parsing commits; nothing else starts.
@@ -2457,7 +1902,8 @@ impl Engine {
                     chains.clear();
                     exports.clear();
                     self.rollout_captures.clear();
-                    outstanding -= self.cancel_pool(&pool, &mut active_chains, &mut capturing);
+                    outstanding -=
+                        self.cancel_pool(&pool, &mut active_chains, &mut capturing, &mut exporting);
                 }
                 if !stopping && !yielding && !initial_paths.is_empty() && checked.elapsed() >= every
                 {
@@ -2476,7 +1922,8 @@ impl Engine {
                         .chain(chains.iter().map(|plan| plan.path.as_path()))
                         .chain(active_chains.values().map(PathBuf::as_path))
                         .chain(capturing.keys().map(PathBuf::as_path))
-                        .chain(exports.iter().map(|(plan, _)| plan.path.as_path()))
+                        .chain(exports.iter().map(|plan| plan.path.as_path()))
+                        .chain(exporting.iter().map(PathBuf::as_path))
                         .chain(queued.iter().filter_map(|(path, priority)| {
                             (bulk_captures > 0 || *priority == Priority::Live)
                                 .then_some(path.as_path())
@@ -2497,8 +1944,8 @@ impl Engine {
                                     waiting.push_front(plan);
                                 } else if plan.replace {
                                     chains.push_front(plan);
-                                } else if let Some(parser) = export_parser(&plan) {
-                                    exports.push_front((plan, parser));
+                                } else if export_parser(&plan).is_some() {
+                                    exports.push_front(plan);
                                 } else {
                                     waiting.push_front(plan);
                                 }
@@ -2508,6 +1955,32 @@ impl Engine {
                             .errors
                             .push(polylogue_model::Failure::new("live inputs", &e)),
                     }
+                }
+                while !stopping && !yielding && outstanding < room && exporting.len() < export_room
+                {
+                    let Some(index) = exports.iter().position(|plan| {
+                        !running.contains_key(&plan.path)
+                            && !exporting.contains(&plan.path)
+                            && !capturing.values().any(|input| *input == plan.input.id)
+                    }) else {
+                        break;
+                    };
+                    let mut plan = exports.remove(index).expect("a waiting export");
+                    if matches!(plan.source, pool::Bytes::File) {
+                        let mut context = self.source_read_context(
+                            &plan.path,
+                            plan.origin.name,
+                            polylogue_store::capture_read::ReadRoute::NativeCapture,
+                        );
+                        context.facts = plan.facts;
+                        plan.source_read = Some(context);
+                    }
+                    let path = plan.path.clone();
+                    if !pool.submit_export(plan) {
+                        break;
+                    }
+                    exporting.insert(path);
+                    outstanding += 1;
                 }
                 while !stopping && !yielding && outstanding < room && capturing.len() < capture_room
                 {
@@ -2672,7 +2145,6 @@ impl Engine {
                 if outstanding == 0 {
                     break;
                 }
-                progress.record(self, pass, || pool.worker_cpu_seconds());
                 let d = match done_rx.recv_timeout(every.max(Duration::from_millis(10))) {
                     Ok(d) => d,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -2680,17 +2152,32 @@ impl Engine {
                 };
                 outstanding -= 1;
                 activity::progressed();
-                progress.file_done(self, pass);
                 let d = match d {
                     pool::Finished::Range(done) => *done,
                     pool::Finished::Chain(done) => {
                         active_chains.remove(&done.id);
                         pass.bytes_read += done.bytes_read;
-                        let committed = matches!(&done.written, Ok(Some(_)));
-                        let origin = done.plan.origin.name;
                         self.finish_chain(done.plan, done.written, pass);
-                        if committed {
-                            self.summarize_first_capture(summarized_origins, origin)?;
+                        continue;
+                    }
+                    pool::Finished::Export(done) => {
+                        let pool::ExportDone { mut plan, outcome } = *done;
+                        exporting.remove(&plan.path);
+                        match outcome {
+                            Ok(read) => {
+                                pass.bytes_read += read.bytes_read;
+                                self.finish_plan(plan, pass);
+                            }
+                            // Its committed deliveries stay; the next parse
+                            // continues after them.
+                            Err(EngineError::Stopped) => {}
+                            Err(error) if error.source_changed() => {
+                                self.retry_source(plan.path.clone(), pass);
+                            }
+                            Err(error) => {
+                                self.chain_failed(&mut plan, "parse", error, pass);
+                                self.finish_plan(plan, pass);
+                            }
                         }
                         continue;
                     }
@@ -2776,12 +2263,6 @@ impl Engine {
                     None => {}
                 }
                 let parsed = has_reading(plan.origin);
-                let committed = parsed && d.error.is_none() && d.parsed_upto > plan.parse_pos;
-                let origin = plan.origin.name;
-                if parsed {
-                    self.archive
-                        .advance_build_bytes(d.parsed_upto.saturating_sub(plan.parse_pos));
-                }
                 plan.apply(d, parsed);
                 if plan.finished() {
                     self.finish_plan(plan, pass);
@@ -2789,21 +2270,12 @@ impl Engine {
                     // The next part of the same input keeps its place.
                     waiting.push_front(plan);
                 }
-                if committed {
-                    self.summarize_first_capture(summarized_origins, origin)?;
-                }
             }
             drop(pool);
             pass.record_writes(self.flush_writes()?);
             for (mut plan, failure) in refused {
                 self.record_failure(&mut plan, failure, pass);
                 self.finish_plan(plan, pass);
-            }
-            for (plan, parser) in exports {
-                if self.archive.stop().is_cancelled() || self.yielding() {
-                    break;
-                }
-                self.read_export(plan, parser, pass, summarized_origins)?;
             }
             Ok(())
         })();
@@ -2818,9 +2290,13 @@ impl Engine {
         pool: &Pool,
         active_chains: &mut HashMap<u64, PathBuf>,
         capturing: &mut HashMap<PathBuf, String>,
+        exporting: &mut HashSet<PathBuf>,
     ) -> usize {
         let cancelled = pool.cancel_queued();
-        let count = cancelled.ranges + cancelled.chains.len() + cancelled.captures.len();
+        let count = cancelled.ranges
+            + cancelled.chains.len()
+            + cancelled.captures.len()
+            + cancelled.exports.len();
         for (id, plan) in cancelled.chains {
             active_chains.remove(&id);
             self.finish_chain_path(&plan.path);
@@ -2828,6 +2304,9 @@ impl Engine {
         // Not yet read: the next pass finds these files again.
         for capture in cancelled.captures {
             capturing.remove(&capture.path);
+        }
+        for plan in cancelled.exports {
+            exporting.remove(&plan.path);
         }
         count
     }
@@ -2991,8 +2470,7 @@ impl Engine {
             let mut completed = false;
             let doing = activity::doing("running a pass");
             let mut progress = PassProgress::new();
-            let mut finished = match self.one_pass_with_progress(discover, &changed, &mut progress)
-            {
+            let mut finished = match self.read_pass(discover, &changed, &mut progress) {
                 Err(EngineError::Stopped) => {
                     // Writes the pass queued before stopping are committed.
                     progress.enter("committing changes");
@@ -3011,7 +2489,6 @@ impl Engine {
                 }
                 Ok((pass, seen)) => {
                     // Imports a build answered while it ran.
-                    summary.imports += std::mem::take(&mut self.imports_during_build);
                     let yielded = self.yielding();
                     pending = pass.capture_pending
                         || yielded
@@ -3342,13 +2819,11 @@ impl Engine {
     }
 
     fn stopped(&mut self, mut summary: RunSummary) -> RunSummary {
-        summary.imports += std::mem::take(&mut self.imports_during_build);
         self.captures = Databases::default();
         self.wake = None;
         self.requests = None;
         self.watcher = None;
         self.pass_open = false;
-        self.stored_planning = None;
         summary
     }
 }
@@ -3385,6 +2860,3 @@ fn refused_input(input: &str, reason: &str) -> polylogue_model::Failure {
         reason,
     )
 }
-
-#[cfg(test)]
-mod tests;

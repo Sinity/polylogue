@@ -3,7 +3,7 @@
 //! module stores them unchanged.
 use crate::ConnExt as _;
 use crate::OptionExt as _;
-use crate::{Result, StoreError, source::Source};
+use crate::{Result, StoreError};
 use polylogue_model::{
     DeliverySender,
     authored::{AuthoredEffect, DeliveryRecord, RunsHere},
@@ -14,32 +14,24 @@ use rusqlite::{Connection, params};
 use shared_signals::notifications::Outlets;
 use std::collections::BTreeSet;
 
-pub(crate) fn checkpoint(
-    conn: &Connection,
-    source: Source,
-    evaluator: &str,
-) -> Result<Option<Checkpoint>> {
+pub(crate) fn checkpoint(conn: &Connection, evaluator: &str) -> Result<Option<Checkpoint>> {
     let body: Option<Vec<u8>> = conn.scalar_optional(
-        &source.sql("SELECT body FROM @source.signal_state WHERE owner=?1"),
+        "SELECT body FROM authored.notice_state WHERE evaluator=?1",
         [evaluator],
     )?;
     body.map(|body| crate::encoding::unpack_json(&body))
         .transpose()
 }
-pub(crate) fn metadata(conn: &Connection, source: Source, id: &str) -> Result<Option<Metadata>> {
+pub(crate) fn metadata(conn: &Connection, id: &str) -> Result<Option<Metadata>> {
     let body: Option<Vec<u8>> = conn
-        .scalar_optional(
-            &source.sql("SELECT signal FROM @source.delivery WHERE id=?1"),
-            [id],
-        )?
+        .scalar_optional("SELECT notice FROM authored.delivery WHERE id=?1", [id])?
         .flatten();
     body.map(|body| crate::encoding::unpack_json(&body))
         .transpose()
 }
-pub(crate) fn events(conn: &Connection, source: Source, id: &str) -> Result<Vec<EventRecord>> {
-    let mut query = conn.prepare(
-        &source.sql("SELECT body FROM @source.signal_event WHERE delivery=?1 ORDER BY position"),
-    )?;
+pub(crate) fn events(conn: &Connection, id: &str) -> Result<Vec<EventRecord>> {
+    let mut query =
+        conn.prepare("SELECT body FROM authored.notice_event WHERE delivery=?1 ORDER BY position")?;
     let rows = query.query_map([id], |r| r.get::<_, Vec<u8>>(0))?;
     rows.map(|body| crate::encoding::unpack_json(&body?))
         .collect()
@@ -64,13 +56,12 @@ pub(crate) fn write(
     commit: &Commit,
     counter: i64,
 ) -> Result<UserOutcome> {
-    let source = Source::of(conn)?;
     if commit.checkpoint.owner != request.machine {
         return Err(StoreError::internal(
             "signal checkpoint evaluator differs from the accepting machine",
         ));
     }
-    let prior = checkpoint(conn, source, &commit.checkpoint.owner)?
+    let prior = checkpoint(conn, &commit.checkpoint.owner)?
         .map(|s| s.identity())
         .transpose()?;
     if prior != commit.prior {
@@ -109,11 +100,9 @@ pub(crate) fn write(
     }
     for (request_position, event) in commit.events.iter().enumerate() {
         let id = event.delivery_id();
-        let Some(base) = metadata(conn, source, id)? else {
-            let stored: Option<i64> = conn.scalar_optional(
-                &source.sql("SELECT 1 FROM @source.delivery WHERE id=?1"),
-                [id],
-            )?;
+        let Some(base) = metadata(conn, id)? else {
+            let stored: Option<i64> =
+                conn.scalar_optional("SELECT 1 FROM authored.delivery WHERE id=?1", [id])?;
             return Err(if stored.is_some() {
                 StoreError::internal(format!("delivery {id} is not a signal delivery"))
             } else {
@@ -129,9 +118,7 @@ pub(crate) fn write(
             ));
         }
         let last: i64 = conn.scalar(
-            &source.sql(
-                "SELECT COALESCE(MAX(position),0) FROM @source.signal_event WHERE delivery=?1",
-            ),
+            "SELECT COALESCE(MAX(position),0) FROM authored.notice_event WHERE delivery=?1",
             [id],
         )?;
         let position = crate::to_u64(last, "stored signal position is negative")?
@@ -160,8 +147,7 @@ pub(crate) fn write(
     })
 }
 fn store_checkpoint(conn: &Connection, value: &Checkpoint, counter: i64) -> Result<()> {
-    let source = Source::of(conn)?;
-    conn.execute(&source.sql("INSERT INTO @source.signal_state(owner,body,commit_seq) VALUES(?1,?2,?3) ON CONFLICT(owner) DO UPDATE SET body=excluded.body,commit_seq=excluded.commit_seq"),params![value.owner,crate::authored_records::pack(value)?,counter])?;
+    conn.execute("INSERT INTO authored.notice_state(evaluator,body,commit_number) VALUES(?1,?2,?3) ON CONFLICT(evaluator) DO UPDATE SET body=excluded.body,commit_number=excluded.commit_number",params![value.owner,crate::authored_records::pack(value)?,counter])?;
     Ok(())
 }
 fn request_position(value: &EventRecord) -> Result<i64> {
@@ -177,9 +163,8 @@ fn insert_event(conn: &Connection, value: &EventRecord, counter: i64) -> Result<
     if value.position == 0 || value.request.is_empty() {
         return Err(StoreError::internal("signal event identity is empty"));
     }
-    let source = Source::of(conn)?;
     let id = value.event.delivery_id();
-    let old:Option<Vec<u8>>=conn.scalar_optional(&source.sql("SELECT body FROM @source.signal_event WHERE (request=?1 AND request_position=?2) OR (delivery=?3 AND position=?4)"),params![value.request,request_position(value)?,id,position(value)?])?;
+    let old:Option<Vec<u8>>=conn.scalar_optional("SELECT body FROM authored.notice_event WHERE (request=?1 AND request_position=?2) OR (delivery=?3 AND position=?4)",params![value.request,request_position(value)?,id,position(value)?])?;
     if let Some(old) = old {
         let old: EventRecord = crate::encoding::unpack_json(&old)?;
         return if old == *value {
@@ -188,7 +173,7 @@ fn insert_event(conn: &Connection, value: &EventRecord, counter: i64) -> Result<
             Err(StoreError::internal("a signal event identity was reused"))
         };
     }
-    conn.execute(&source.sql("INSERT INTO @source.signal_event(request,request_position,delivery,position,at,body,commit_seq) VALUES(?1,?2,?3,?4,?5,?6,?7)"),params![value.request,request_position(value)?,id,position(value)?,value.at.unix_ms(),crate::authored_records::pack(value)?,counter])?;
+    conn.execute("INSERT INTO authored.notice_event(request,request_position,delivery,position,at,body,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![value.request,request_position(value)?,id,position(value)?,value.at.unix_ms(),crate::authored_records::pack(value)?,counter])?;
     Ok(())
 }
 pub(crate) fn capture(
@@ -197,16 +182,15 @@ pub(crate) fn capture(
     counter: i64,
     effect: &mut AuthoredEffect,
 ) -> Result<Vec<String>> {
-    let source = Source::of(conn)?;
     if let polylogue_model::user::UserWrite::SignalCommit(commit) = &request.write {
         effect.signal_checkpoints.push(
-            checkpoint(conn, source, &commit.checkpoint.owner)?
+            checkpoint(conn, &commit.checkpoint.owner)?
                 .ok_or_else(|| StoreError::internal("signal checkpoint missing after commit"))?,
         );
     }
-    let ids:Vec<String>=conn.prepare(&source.sql("SELECT DISTINCT delivery FROM @source.signal_event WHERE commit_seq=?1 ORDER BY delivery"))?.query_map([counter],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let ids:Vec<String>=conn.prepare("SELECT DISTINCT delivery FROM authored.notice_event WHERE commit_number=?1 ORDER BY delivery")?.query_map([counter],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
     for id in &ids {
-        effect.signal_events.extend(events(conn, source, id)?);
+        effect.signal_events.extend(events(conn, id)?);
     }
     Ok(ids)
 }
@@ -226,23 +210,6 @@ pub(crate) fn apply(
     }
     Ok(())
 }
-pub(crate) fn copy(from: &Connection, to: &Connection) -> Result<()> {
-    let source = Source::of(from)?;
-    let mut query =
-        from.prepare(&source.sql("SELECT body FROM @source.signal_state ORDER BY owner"))?;
-    for body in query.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
-        let value: Checkpoint = crate::encoding::unpack_json(&body?)?;
-        store_checkpoint(to, &value, 0)?;
-    }
-    let mut query = from
-        .prepare(&source.sql("SELECT body FROM @source.signal_event ORDER BY delivery,position"))?;
-    for body in query.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
-        let value: EventRecord = crate::encoding::unpack_json(&body?)?;
-        insert_event(to, &value, 0)?;
-    }
-    Ok(())
-}
-
 /// Validate imported recorded histories before any row is applied.
 pub(crate) fn validate(prepared: &polylogue_model::authored::PreparedRequest) -> Result<()> {
     let effect = &prepared.effect;

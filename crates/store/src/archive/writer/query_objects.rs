@@ -20,10 +20,9 @@ impl PreparedObjects {
             ));
         }
         scope.check()?;
-        let source = crate::source::Source::reading(authored)?;
         for object in queries.objects() {
             crate::query_objects::validate_object(object)?;
-            crate::query_objects::validate_result_bindings(authored, source, object)?;
+            crate::query_objects::validate_result_bindings(authored, object)?;
             scope.check()?;
         }
         Ok(Self { scope, queries })
@@ -61,7 +60,7 @@ impl HistorySlot {
                 }),
                 reply,
             ))?;
-            self.writer.wake();
+            self.writer.wake(super::Queue::Queries);
             wait.recv().map_err(|_| StoreError::WriterGone)?
         })
     }
@@ -73,7 +72,7 @@ impl ArchiveSender {
     pub fn reserve_history(&self) -> Result<HistorySlot> {
         crate::read::limit::ReadLimit::during_stage("query history reservation", || {
             let limit = crate::read::limit::ReadLimit::current();
-            let slot = self.0.users.reserve(limit.as_ref())?;
+            let slot = self.0.query_queue.reserve(limit.as_ref())?;
             Ok(HistorySlot {
                 slot,
                 writer: self.clone(),
@@ -89,7 +88,10 @@ impl ArchiveSender {
     ) -> Result<()> {
         crate::read::limit::ReadLimit::during_stage("query question acknowledgement", || {
             let (reply, wait) = sync_channel(1);
-            self.send_user(UserMsg::QueryObject(Box::new(object), parent, reply))?;
+            self.send_user(
+                super::Queue::Queries,
+                UserMsg::QueryObject(Box::new(object), parent, reply),
+            )?;
             wait.recv().map_err(|_| StoreError::WriterGone)?
         })
     }
@@ -102,7 +104,10 @@ impl ArchiveSender {
     ) -> Result<()> {
         crate::read::limit::ReadLimit::during_stage("query start acknowledgement", || {
             let (reply, wait) = sync_channel(1);
-            self.send_user(UserMsg::QueryRun(Box::new(run), parent, reply))?;
+            self.send_user(
+                super::Queue::Queries,
+                UserMsg::QueryRun(Box::new(run), parent, reply),
+            )?;
             wait.recv().map_err(|_| StoreError::WriterGone)?
         })
     }
@@ -110,7 +115,10 @@ impl ArchiveSender {
     /// Dropping the completion answer never cancels accepted history work.
     pub fn finish_query_run(&self, outcome: QueryRunOutcome) -> Result<Receiver<Result<()>>> {
         let (reply, wait) = sync_channel(1);
-        self.send_user(UserMsg::QueryRunOutcome(Box::new(outcome), reply))?;
+        self.send_user(
+            super::Queue::Queries,
+            UserMsg::QueryRunOutcome(Box::new(outcome), reply),
+        )?;
         Ok(wait)
     }
 }
@@ -148,16 +156,12 @@ impl Inner {
                 "query history has inconsistent execution identities".into(),
             ));
         }
-        crate::query_objects::validate_result_bindings(
-            &self.conn,
-            crate::source::Source::of(&self.conn)?,
-            object,
-        )?;
+        crate::query_objects::validate_result_bindings(&self.conn, object)?;
         let tx = self.begin()?;
-        let commit_seq = bump_counter(&tx)?;
+        let commit_seq = self.bump(&tx)?;
         let before = tx.total_changes();
         crate::query_objects::apply_object(&tx, object, commit_seq)?;
-        crate::query_objects::apply_run(&tx, run, commit_seq, 0)?;
+        crate::query_objects::apply_run(&tx, run, commit_seq)?;
         crate::query_objects::apply_run_outcome(&tx, outcome)?;
         if tx.total_changes() != before {
             self.commit(tx, commit_seq, Changed::QUERY_RECORDS)?;
@@ -169,11 +173,7 @@ impl Inner {
 
     pub(super) fn write_query_object(&mut self, object: &QueryObject) -> Result<()> {
         crate::query_objects::validate_object(object)?;
-        crate::query_objects::validate_result_bindings(
-            &self.conn,
-            crate::source::Source::of(&self.conn)?,
-            object,
-        )?;
+        crate::query_objects::validate_result_bindings(&self.conn, object)?;
         self.persist_query_object(object, None)
     }
 
@@ -187,7 +187,7 @@ impl Inner {
     ) -> Result<()> {
         scoped::require_current(&self.shared.location, scope)?;
         let tx = self.begin()?;
-        let commit_seq = bump_counter(&tx)?;
+        let commit_seq = self.bump(&tx)?;
         let before = tx.total_changes();
         crate::query_objects::apply_object(&tx, object, commit_seq)?;
         if tx.total_changes() != before {
@@ -202,9 +202,9 @@ impl Inner {
     pub(super) fn write_query_run(&mut self, run: &QueryRun) -> Result<()> {
         crate::query_objects::validate_run(run)?;
         let tx = self.begin()?;
-        let commit_seq = bump_counter(&tx)?;
+        let commit_seq = self.bump(&tx)?;
         let before = tx.total_changes();
-        crate::query_objects::apply_run(&tx, run, commit_seq, 0)?;
+        crate::query_objects::apply_run(&tx, run, commit_seq)?;
         if tx.total_changes() != before {
             self.commit(tx, commit_seq, Changed::QUERY_RECORDS)?;
         } else {
@@ -218,7 +218,7 @@ impl Inner {
         let before = tx.total_changes();
         crate::query_objects::apply_run_outcome(&tx, outcome)?;
         if tx.total_changes() != before {
-            let commit_seq = bump_counter(&tx)?;
+            let commit_seq = self.bump(&tx)?;
             self.commit(tx, commit_seq, Changed::QUERY_RECORDS)?;
         } else {
             tx.rollback()?;

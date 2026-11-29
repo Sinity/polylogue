@@ -8,11 +8,9 @@
 
 use crate::{Result, StoreError};
 mod groups;
-mod search_fill;
 use crate::row::{Rows as _, row};
 pub(crate) use groups::{PreparedTexts, column, joined, read};
 use rusqlite::{Connection, TransactionBehavior, params};
-pub(crate) use search_fill::SearchFill;
 
 /// The row of a complete text hash: the stored one, or a new row holding
 /// the prepared body.
@@ -333,7 +331,6 @@ pub(crate) fn remove(i: &Connection, id: i64) -> Result<()> {
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<PendingEntry>();
     groups::declared_rows(check);
-    search_fill::declared_rows(check);
 }
 
 #[cfg(test)]

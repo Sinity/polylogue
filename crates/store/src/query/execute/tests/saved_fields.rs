@@ -754,7 +754,7 @@ fn queries_runs_results_units_list_rows() {
     assert_eq!(kept[0]["id"], "result:018f0000-0000-7000-8000-000000000001");
     assert_eq!(kept[0]["rows"], 1);
     assert!(
-        rows(&f, "runs", &["id", "query", "at"]).is_empty(),
+        rows(&f, "runs", &["id", "query", "started_at"]).is_empty(),
         "the fixture has no executed run; listing must not invent one"
     );
 }
@@ -1269,9 +1269,10 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     assert_eq!(begun[0]["query"], format!("query:{}", object.id));
     assert_eq!(begun[0]["author"], "operator");
     assert_eq!(begun[0]["via"], "mcp");
-    assert_eq!(begun[0]["read_at"], position.to_string());
+    assert_eq!(begun[0]["read_position"], position.to_string());
+    assert!(begun[0]["finished_at"].is_null());
     assert_eq!(
-        serde_json::from_value::<Timestamp>(begun[0]["at"].clone()).unwrap(),
+        serde_json::from_value::<Timestamp>(begun[0]["started_at"].clone()).unwrap(),
         expected.at
     );
     assert!(begun[0]["count"].is_null());
@@ -1435,7 +1436,7 @@ fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
             .conn()
             .unwrap()
             .query_row(
-                "SELECT rows_json FROM source_saved_rows WHERE id=?1",
+                "SELECT rows_json FROM authored.saved_result WHERE id=?1",
                 [id],
                 |row| row.get(0),
             )
@@ -1755,7 +1756,10 @@ fn since_seen_returns_a_session_whose_live_or_derived_counter_passed_the_mark() 
     // changed again (docs/live-sessions.md: live-state changes are session
     // changes on the change feed).
     let index = crate::archive::open_write(&archive.archive.index_db(), 16).unwrap();
-    for (column, name) in [("live_changed", "live"), ("summary_changed", "derived")] {
+    for (column, name) in [
+        ("live_commit_number", "live"),
+        ("summary_commit_number", "derived"),
+    ] {
         index
             .execute(
                 &format!("UPDATE session SET {column} = ?1 WHERE id = ?2"),

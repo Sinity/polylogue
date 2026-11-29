@@ -112,7 +112,6 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
     let mut runtime = service::start(
         deployment,
         config,
-        service::ArchiveMode::Standalone,
         polylogue_engine::Lifetime::UntilStopped,
         &Default::default(),
     )

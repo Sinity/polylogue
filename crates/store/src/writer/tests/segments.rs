@@ -83,7 +83,7 @@ fn group_commits_one_sync_and_one_blob_for_equal_bytes() {
         (3, 3 * b"the exact source bytes\n".len() as u64, 1, 1, 1)
     );
     assert!(writer.flush_rows().unwrap().archive_write.is_empty());
-    let conn = crate::archive::open_read(&archive.archive_db()).unwrap();
+    let conn = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
     assert_eq!(
         conn.query_row("SELECT count(*) FROM blob", [], |r| r.get::<_, i64>(0))
             .unwrap(),
@@ -122,7 +122,7 @@ fn segment_crash_child() {
 /// The rows an uninterrupted run leaves, apart from observation identities.
 #[cfg(feature = "faults")]
 fn record(archive: &Archive) -> Vec<String> {
-    let conn = crate::archive::open_read(&archive.archive_db()).unwrap();
+    let conn = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
     let mut rows = Vec::new();
     for sql in [
         "SELECT 'revision', input, number, chain, length, produced FROM revision ORDER BY input, number",
@@ -215,7 +215,7 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
         assert_eq!(bytes, first);
-        let conn = crate::archive::open_read(&archive.archive_db()).unwrap();
+        let conn = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
         let end: i64 = conn
             .query_row("SELECT committed_end FROM segment", [], |row| row.get(0))
             .unwrap();

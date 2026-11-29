@@ -102,7 +102,6 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
             "query:beta",
             &bindings(),
             None,
-            None,
         )
         .unwrap()
         .query_object()
@@ -124,7 +123,6 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
         reader.conn().unwrap(),
         "query:beta",
         &bindings(),
-        None,
         None,
     )
     .unwrap();
@@ -304,7 +302,6 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
             text,
             &bindings(),
             None,
-            None,
         )
         .unwrap()
     };
@@ -342,7 +339,6 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
         reader.conn().unwrap(),
         "result:chronological",
         &bindings(),
-        None,
         None,
     )
     .unwrap();

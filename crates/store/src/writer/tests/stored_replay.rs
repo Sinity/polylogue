@@ -1,8 +1,8 @@
 use super::*;
 
 fn archive_state(w: &TestArchive) -> (i64, i64, i64, String) {
-    let conn = crate::archive::open_read(&w.archive.archive_db()).unwrap();
-    conn.query_row("SELECT (SELECT count(*) FROM input),(SELECT count(*) FROM revision),(SELECT count(*) FROM observation),(SELECT value FROM meta WHERE key='write_counter')",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap()
+    let conn = crate::archive::open_read(&w.archive.paths.inputs_db()).unwrap();
+    conn.query_row("SELECT (SELECT count(*) FROM input),(SELECT count(*) FROM revision),(SELECT count(*) FROM observation),(SELECT value FROM meta WHERE key='commit_number')",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap()
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn queued_stored_reading_changes_only_the_index() {
     );
     assert_eq!(
         reader
-            .query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,parsed_to AS parsed_upto FROM parse_state", &[])
+            .query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,parsed_length AS parsed_upto FROM parse_state", &[])
             .unwrap(),
         vec![serde_json::json!({"status":"done","parsed_upto":100})]
     );
@@ -112,7 +112,7 @@ fn sparse_stored_readings_commit_their_diagnosis_during_stop() {
             )
             .unwrap();
         {
-            let conn = crate::archive::open_write(&w.archive.archive_db(), 1).unwrap();
+            let conn = crate::archive::open_write(&w.archive.paths.inputs_db(), 1).unwrap();
             if missing == "prefix" {
                 conn.execute(
                     "UPDATE extent SET offset=50,length=50,blob_offset=50 WHERE input='partial'",
@@ -140,7 +140,7 @@ fn sparse_stored_readings_commit_their_diagnosis_during_stop() {
             reads
                 .reader()
                 .unwrap()
-                .query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,failure_detail AS reason,parsed_to AS parsed_upto FROM parse_state", &[])
+                .query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,failure_detail AS reason,parsed_length AS parsed_upto FROM parse_state", &[])
                 .unwrap(),
             vec![
                 serde_json::json!({"status":"refused","reason":format!("missing source {missing}"),"parsed_upto":0})

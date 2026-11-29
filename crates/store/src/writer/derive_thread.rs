@@ -124,8 +124,8 @@ struct Worker {
     queue: WriterQueue,
     stopping: crate::cancellation::Cancellation,
     interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>>,
-    /// The connection and the generation its calculations belong to.
-    conn: Option<(Connection, String)>,
+    /// The read connection the calculations read on.
+    conn: Option<Connection>,
     /// Failures of passes nobody waited for, reported with the next flush.
     unreported: Unreported,
 }
@@ -232,21 +232,9 @@ impl Worker {
         }
     }
 
-    /// Computes the sessions readers wait for. While no index this build
-    /// reads is installed none is computed: there is nothing to read.
+    /// Computes the sessions readers wait for.
     fn answer(&mut self, asked: Vec<crate::summary::ask::Asked>) {
         if asked.is_empty() {
-            return;
-        }
-        if !self
-            .queue
-            .location
-            .index_files()
-            .is_ok_and(|files| files.serves())
-        {
-            for question in asked {
-                question.answer(Ok(false));
-            }
             return;
         }
         let pass = match self.open().and_then(|_| crate::summary::Pass::builtin()) {
@@ -259,7 +247,7 @@ impl Worker {
                 return;
             }
         };
-        let (conn, generation) = self.conn.as_ref().expect("opened above");
+        let conn = self.conn.as_ref().expect("opened above");
         let queue = &self.queue;
         let stopping = &self.stopping;
         let result = pass.answer(
@@ -270,7 +258,7 @@ impl Worker {
                     .archive
                     .dispatch()
                     .reach(REQUESTED_SUMMARY_COMPUTED, DispatchPhase::Owned)?;
-                queue.ask(|reply| Msg::DeriveWrite(generation.clone(), Box::new(write), reply))
+                queue.ask(|reply| Msg::DeriveWrite(Box::new(write), reply))
             },
             &|| stopping.is_cancelled(),
             asked,
@@ -282,30 +270,21 @@ impl Worker {
     }
 
     fn open(&mut self) -> Result<()> {
-        if self
-            .conn
-            .as_ref()
-            .is_none_or(|(_, generation)| !self.queue.published.is_generation(generation))
-        {
-            self.conn.take();
-            let conn = self.queue.location.open_index_connection(
-                &self.index_db,
-                crate::archive::index_build::Reads::Serving,
-            )?;
-            let generation = index_generation(&conn)?;
+        if self.conn.is_none() {
+            let conn = self.queue.location.open_index_connection(&self.index_db)?;
             conn.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
             let stopping = self.stopping.clone();
             conn.progress_handler(10_000, Some(move || stopping.is_cancelled()))?;
             *self.interrupt.lock().map_err(|_| StoreError::WriterGone)? =
                 Some(conn.get_interrupt_handle());
-            self.conn = Some((conn, generation));
+            self.conn = Some(conn);
         }
         Ok(())
     }
 
     fn pass(&mut self, asked: &dyn Fn() -> Vec<crate::summary::ask::Asked>) -> Result<u64> {
         self.open()?;
-        let (conn, generation) = self.conn.as_ref().expect("opened above");
+        let conn = self.conn.as_ref().expect("opened above");
         let pass = crate::summary::Pass::builtin()?;
         let queue = &self.queue;
         let stopping = &self.stopping;
@@ -317,7 +296,7 @@ impl Worker {
                     .archive
                     .dispatch()
                     .reach(DERIVE_COMPUTED, DispatchPhase::Owned)?;
-                queue.ask(|reply| Msg::DeriveWrite(generation.clone(), Box::new(write), reply))
+                queue.ask(|reply| Msg::DeriveWrite(Box::new(write), reply))
             },
             &|| stopping.is_cancelled(),
             asked,

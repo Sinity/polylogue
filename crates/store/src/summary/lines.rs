@@ -39,7 +39,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// Its key in `summary_state`.
 pub(crate) const NAME: &str = "transcript_lines";
 /// Bumped when the rules change; every session's lines are written again.
-pub(crate) const VERSION: i64 = 2;
+pub(crate) const VERSION: i64 = 1;
 
 row! {
     /// A session's line counters and totals, stored as the `state` of its
@@ -206,7 +206,7 @@ pub(crate) fn compute(conn: &Connection, session_pk: i64, from: &Key) -> Result<
     };
     let links = links_identity(conn, session_pk)?;
     let changed: i64 = conn
-        .prepare_cached("SELECT changed FROM session WHERE pk = ?1")?
+        .prepare_cached("SELECT commit_number FROM session WHERE pk = ?1")?
         .query_row([session_pk], |r| r.get(0))?;
     match (start, state) {
         (Start::Links, Some(state)) => Ok(Lines {
@@ -1336,7 +1336,7 @@ pub(crate) fn write_fixture_lines(
     written: &mut std::collections::HashMap<i64, i64>,
 ) -> Result<()> {
     let sessions: Vec<(i64, i64)> = conn
-        .prepare("SELECT pk, changed FROM session ORDER BY pk")?
+        .prepare("SELECT pk, commit_number FROM session ORDER BY pk")?
         .query_map([], |row| <(i64, i64)>::try_from(row))?
         .filter(|row| !matches!(row, Ok((pk, changed)) if written.get(pk) == Some(changed)))
         .collect::<rusqlite::Result<_>>()?;

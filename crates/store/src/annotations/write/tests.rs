@@ -59,9 +59,7 @@ use polylogue_model::user::UserWrite;
 use serde_json::json;
 
 fn db() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.pragma_update(None, "foreign_keys", true).unwrap();
-    conn.execute_batch(&crate::schema::ARCHIVE).unwrap();
+    let conn = crate::authored_records::test_db::archive();
 
     conn
 }
@@ -553,7 +551,7 @@ fn accepting_withdrawal_refuses_a_cycle_closed_by_an_imported_forward_link() {
     );
     assert!(
         !conn
-            .prepare("SELECT 1 FROM client_request WHERE id='local'")
+            .prepare("SELECT 1 FROM authored.request WHERE id='local'")
             .unwrap()
             .exists([])
             .unwrap()

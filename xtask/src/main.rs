@@ -89,7 +89,8 @@ enum Cli {
     /// build and xtask's own build do not use:
     /// master's saved build, before it is saved.
     PruneBuild,
-    /// Corpus builds and interactive read measurements of the real binary.
+    /// Representative measurements of the shipped binary: population
+    /// inventory, nested samples, workloads, paired comparison, profiles.
     Bench(bench::Bench),
     /// Build against a local checkout of polylogue-sinex-common instead of
     /// the commit Cargo.lock pins.

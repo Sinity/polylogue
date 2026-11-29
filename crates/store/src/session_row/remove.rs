@@ -8,8 +8,8 @@ pub(crate) fn remove(i: &Transaction<'_>, pk: i64, id: &str, counter: i64) -> Re
     // The completion/change feed shares this replacement transaction's index
     // counter. It is derived index metadata, separate from source commits.
     i.execute(
-        "INSERT INTO removed_session(session_id,changed) VALUES (?1,?2)
-         ON CONFLICT(session_id) DO UPDATE SET changed=excluded.changed",
+        "INSERT INTO removed_session(session_id,commit_number) VALUES (?1,?2)
+         ON CONFLICT(session_id) DO UPDATE SET commit_number=excluded.commit_number",
         params![id, counter],
     )?;
     // Every table that names the session, its messages or its tool calls,

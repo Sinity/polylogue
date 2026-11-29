@@ -36,7 +36,7 @@ pub(super) enum Reply {
     Stored {
         stored: Vec<StoredInput>,
         positions: Vec<usize>,
-        reply: SyncSender<Vec<Result<StoredInput>>>,
+        reply: SyncSender<Vec<Result<Committed>>>,
     },
 }
 
@@ -141,8 +141,9 @@ impl WriterSender {
     }
 
     /// Stores a group of batches and their prepared files and waits for
-    /// their parsed rows to commit.
-    pub fn store_group(&self, group: Vec<PreparedBatch>) -> Result<Vec<Result<StoredInput>>> {
+    /// their parsed rows to commit; answers, per batch, where its bytes are
+    /// stored and what its parse committed.
+    pub fn store_group(&self, group: Vec<PreparedBatch>) -> Result<Vec<Result<Committed>>> {
         self.enqueue_group(group)?
             .recv()
             .map_err(|_| StoreError::WriterGone)
@@ -157,7 +158,7 @@ impl WriterSender {
     pub fn enqueue_group(
         &self,
         mut group: Vec<PreparedBatch>,
-    ) -> Result<Receiver<Vec<Result<StoredInput>>>> {
+    ) -> Result<Receiver<Vec<Result<Committed>>>> {
         let mut batches: Vec<_> = group.iter_mut().map(|item| &mut item.batch).collect();
         prepare_batches(&self.0.location, &mut batches)?;
         let (reply, wait) = sync_channel(1);
@@ -255,16 +256,13 @@ impl WriterSender {
                 continue;
             };
             if reads.is_none() {
-                let conn = rusqlite::Connection::open_in_memory()?;
-                let uri = format!("file:{}?mode=ro", self.0.location.archive_db().display());
-                conn.execute("ATTACH DATABASE ?1 AS a", [uri])?;
-                crate::source::views(&conn)?;
+                let conn = super::open_archive_reads(&self.0.location)?;
                 reads = Some((conn, Arc::new(self.0.location.blobs()?)));
             }
             let (conn, store) = reads.as_ref().expect("opened reads");
             let lengths: BTreeMap<i64, u64> = conn
                 .prepare_cached(
-                    "SELECT chain, max(length) FROM source_revision WHERE input = ?1 GROUP BY chain",
+                    "SELECT chain, max(length) FROM inputs.revision WHERE input = ?1 GROUP BY chain",
                 )?
                 .query_map([&b.input.id], |row| {
                     Ok((row.get(0)?, row.get::<_, i64>(1)?))
@@ -273,7 +271,7 @@ impl WriterSender {
                 .collect::<rusqlite::Result<_>>()?;
             let latest: Option<i64> = conn
                 .prepare_cached(
-                    "SELECT chain FROM source_revision WHERE input = ?1 ORDER BY number DESC LIMIT 1",
+                    "SELECT chain FROM inputs.revision WHERE input = ?1 ORDER BY number DESC LIMIT 1",
                 )?
                 .query_row([&b.input.id], |row| row.get(0))
                 .optional()?;
@@ -293,7 +291,6 @@ impl WriterSender {
                 let length = lengths.get(&chain).copied().unwrap_or(0);
                 let stored = crate::blobs::StoredChain::load_on(
                     conn,
-                    "source_",
                     &source,
                     &b.input.id,
                     chain,
@@ -338,6 +335,7 @@ impl WriterSender {
         }])?
         .pop()
         .or_internal("a stored group answered nothing")?
+        .map(|committed| committed.stored)
     }
 
     /// Stores bytes no input holds as one blob; `file` is the private file
@@ -348,9 +346,8 @@ impl WriterSender {
         file: Option<PreparedBytes>,
     ) -> Result<BlobHash> {
         let Some(file) = file else {
-            let conn = crate::archive::open_read(&self.0.location.archive_db())?;
-            return match crate::blobs::load_extent(&conn, "", &hashed_blobs::Hash(new_blob.hash.0))?
-            {
+            let conn = super::open_archive_reads(&self.0.location)?;
+            return match crate::blobs::load_extent(&conn, &hashed_blobs::Hash(new_blob.hash.0))? {
                 Some(_) => Ok(new_blob.hash),
                 None => Err(StoreError::Invalid("new blob has no prepared bytes".into())),
             };
@@ -367,6 +364,138 @@ impl WriterSender {
         put.report(&mut self.0.archive.report().locked());
         Ok(new_blob.hash)
     }
+}
+
+/// Takes in what the index keeps of inputs.db commits after `after` through
+/// `through` (group `capture_facts`, layout/GROUPS.md): each touched input's
+/// place in the catch-up order, with its newest activity (the file's
+/// modification time when the observation has file facts, else the time it
+/// was read), and, for an input whose path is a side file of its origin, the
+/// file's kind and the session its path names. Upserts only, so taking a
+/// commit in again changes nothing.
+pub(crate) fn take_in_inputs(tx: &Transaction<'_>, after: u64, through: u64) -> Result<()> {
+    let (after, through) = (after as i64, through as i64);
+    tx.prepare_cached(
+        "INSERT INTO catch_up_order(input, format, chain, observed_at)
+         SELECT t.input, i.origin,
+                coalesce((SELECT r.chain FROM inputs.revision r
+                          WHERE r.input = t.input AND r.commit_number <= ?2
+                          ORDER BY r.number DESC LIMIT 1), 0),
+                max(t.at)
+         FROM (SELECT input, coalesce(file_mtime_ns / 1000000, seen_at) AS at FROM inputs.observation
+               WHERE commit_number > ?1 AND commit_number <= ?2
+               UNION ALL
+               SELECT input, coalesce(file_mtime_ns / 1000000, seen_at) FROM inputs.revision
+               WHERE commit_number > ?1 AND commit_number <= ?2) t
+         JOIN inputs.input i ON i.id = t.input
+         WHERE true
+         GROUP BY t.input
+         ON CONFLICT(input) DO UPDATE SET chain = excluded.chain, format = excluded.format,
+             observed_at = CASE WHEN excluded.observed_at IS NULL THEN observed_at
+                                WHEN observed_at IS NULL THEN excluded.observed_at
+                                ELSE max(observed_at, excluded.observed_at) END",
+    )?
+    .execute(params![after, through])?;
+    // Side files: the newest path each touched input was observed at.
+    let observed: Vec<(String, String, Vec<u8>)> = tx
+        .prepare_cached(
+            "SELECT o.input, i.origin, o.path_bytes FROM inputs.observation o
+             JOIN inputs.input i ON i.id = o.input
+             WHERE o.commit_number > ?1 AND o.commit_number <= ?2
+               AND o.id = (SELECT max(n.id) FROM inputs.observation n
+                           WHERE n.input = o.input AND n.commit_number <= ?2)",
+        )?
+        .query_map(params![after, through], |row| {
+            <(String, String, Vec<u8>)>::try_from(row)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (input, origin, path) in observed {
+        let path = String::from_utf8_lossy(&path);
+        let Some(side) = polylogue_sources::locations::side_file(&origin, &path) else {
+            continue;
+        };
+        tx.prepare_cached(
+            "INSERT INTO side_file(input, origin, kind, session_id) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(input) DO UPDATE SET origin = excluded.origin, kind = excluded.kind,
+                 session_id = excluded.session_id",
+        )?
+        .execute(params![
+            input,
+            origin,
+            side.kind,
+            side.session_native_id
+                .map(|native| format!("{origin}:{native}")),
+        ])?;
+    }
+    Ok(())
+}
+
+impl WriterSender {
+    /// Replaces the stored file census with `counts`, measured now: replies
+    /// use it, marked as from the previous run, after a start until the
+    /// first new census is in. Sent without waiting; a failure is logged.
+    pub fn record_file_census(&self, counts: crate::read::FileCounts) {
+        if self.0.send(Msg::Census(counts)).is_err() {
+            crate::log!(warning, "writer: file census: the writer has stopped");
+        }
+    }
+
+    /// Stores finished stages' rates for later estimates (`stage_run`),
+    /// keeping the latest 20 of each stage. Sent without waiting.
+    pub fn record_stage_runs(&self, runs: Vec<crate::activity::StageRun>) {
+        if runs.is_empty() {
+            return;
+        }
+        if self.0.send(Msg::StageRuns(runs)).is_err() {
+            crate::log!(warning, "writer: stage runs: the writer has stopped");
+        }
+    }
+}
+
+/// Writes a census in one index transaction, replacing the last one.
+pub(super) fn write_census(tx: &Transaction<'_>, counts: &crate::read::FileCounts) -> Result<()> {
+    let measured_at = Timestamp::from(jiff::Timestamp::now()).unix_ms();
+    tx.execute("DELETE FROM file_census", [])?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO file_census(origin, kind, state, count, measured_at) VALUES (?1, '', ?2, ?3, ?4)
+         ON CONFLICT(origin, kind, state) DO UPDATE SET count = count + excluded.count",
+    )?;
+    for count in &counts.counts {
+        insert.execute(params![
+            count.origin,
+            polylogue_model::StoredName::as_str(count.state),
+            i64::try_from(count.count).unwrap_or(i64::MAX),
+            measured_at
+        ])?;
+    }
+    Ok(())
+}
+
+/// Stores stage runs, keeping the latest 20 of each stage.
+pub(super) fn write_stage_runs(
+    tx: &Transaction<'_>,
+    runs: &[crate::activity::StageRun],
+) -> Result<()> {
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO stage_run(name, unit, done, seconds, ended_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for run in runs {
+        insert.execute(params![
+            run.name,
+            polylogue_model::StoredName::as_str(run.unit),
+            i64::try_from(run.done).unwrap_or(i64::MAX),
+            run.seconds,
+            run.ended_at
+        ])?;
+    }
+    drop(insert);
+    tx.execute(
+        "DELETE FROM stage_run WHERE id IN (
+             SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY name ORDER BY ended_at DESC, id DESC) AS n
+                             FROM stage_run) WHERE n > 20)",
+        [],
+    )?;
+    Ok(())
 }
 
 /// What a batch's private files must satisfy before any of them is put.
@@ -399,7 +528,7 @@ fn check_files(item: &PreparedBatch, root: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn errors(count: usize, error: StoreError) -> Vec<Result<StoredInput>> {
+fn errors(count: usize, error: StoreError) -> Vec<Result<Committed>> {
     if count == 1 {
         return vec![Err(error)];
     }
@@ -419,29 +548,39 @@ fn rows_refused(stored: &StoredInput, error: StoreError) -> Result<StoredInput> 
     Err(error)
 }
 
-/// Where each batch of a capture group is stored, given what became of the
-/// parsed rows of the batches at `positions`. When the rows of an atomic
-/// group fail, every batch of the group answers with the failure.
+/// Where each batch of a capture group is stored and what its parse
+/// committed, given what became of the parsed rows of the batches at
+/// `positions`. When the rows of an atomic group fail, every batch of the
+/// group answers with the failure.
 pub(super) fn stored_answer(
     stored: Vec<StoredInput>,
     positions: &[usize],
-    rows: Vec<Result<()>>,
+    rows: Vec<Result<Option<ParseCommitted>>>,
     atomic: bool,
-) -> Vec<Result<StoredInput>> {
+) -> Vec<Result<Committed>> {
     let failed = rows.iter().position(Result::is_err);
     if atomic && let Some(at) = failed {
         let Some(Err(error)) = rows.into_iter().nth(at) else {
             unreachable!("a failed row")
         };
         if stored.len() == 1 {
-            return vec![rows_refused(&stored[0], error)];
+            return vec![rows_refused(&stored[0], error).map(|stored| Committed {
+                stored,
+                parse: None,
+            })];
         }
         return stored
             .iter()
-            .map(|stored| rows_refused(stored, error.for_group_member()))
+            .map(|stored| {
+                rows_refused(stored, error.for_group_member()).map(|stored| Committed {
+                    stored,
+                    parse: None,
+                })
+            })
             .collect();
     }
-    let mut answers: Vec<Option<Result<()>>> = stored.iter().map(|_| None).collect();
+    let mut answers: Vec<Option<Result<Option<ParseCommitted>>>> =
+        stored.iter().map(|_| None).collect();
     for (position, row) in positions.iter().zip(rows) {
         answers[*position] = Some(row);
     }
@@ -449,8 +588,15 @@ pub(super) fn stored_answer(
         .into_iter()
         .zip(answers)
         .map(|(stored, row)| match row {
-            Some(Err(error)) => rows_refused(&stored, error),
-            _ => Ok(stored),
+            Some(Err(error)) => rows_refused(&stored, error).map(|stored| Committed {
+                stored,
+                parse: None,
+            }),
+            Some(Ok(parse)) => Ok(Committed { stored, parse }),
+            None => Ok(Committed {
+                stored,
+                parse: None,
+            }),
         })
         .collect()
 }

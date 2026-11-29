@@ -62,10 +62,6 @@ fn open_refuses_mode_mismatch_before_creating_files() {
         Archive::open_or_create(&root).unwrap_err().to_string(),
         expected
     );
-    let Err(blocked) = Archive::open_blocked(&root) else {
-        panic!("a primary archive opened as blocked");
-    };
-    assert_eq!(blocked.to_string(), expected);
     assert_eq!(files(&root), before);
 }
 
@@ -73,24 +69,29 @@ fn open_refuses_mode_mismatch_before_creating_files() {
 fn a_segment_log_without_its_record_is_refused_and_left_as_it_is() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("archive");
-    fs::create_dir_all(root.join("segments")).unwrap();
-    fs::write(root.join("meta.json"), "{\"mode\":\"standalone\"}\n").unwrap();
-    let segment = root.join(crate::bytes::CURRENT_SEGMENT);
+    let paths = crate::paths::HomePaths::of(&root);
+    {
+        let (_archive, _lock) = Archive::open_or_create(&root).unwrap();
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(crate::index::file::with_suffix(&paths.inputs_db(), suffix));
+    }
+    let segment = paths.segment(1);
     fs::write(&segment, b"synthetic stored bytes").unwrap();
-    let refused = Archive::open_for_serving(&root).unwrap_err().to_string();
+    let refused = Archive::open_or_create(&root).unwrap_err().to_string();
     assert_eq!(
         refused,
         format!(
-            "archive {} has a segment log but no archive.db; put archive.db back from the backup it was taken with",
+            "archive {} has segments but no inputs.db; put archive/ back from the backup it was taken with",
             root.display()
         )
     );
-    assert!(!root.join("archive.db").exists());
+    assert!(!paths.inputs_db().exists());
     assert_eq!(fs::read(&segment).unwrap(), b"synthetic stored bytes");
 
     // An archive whose first open stopped before any bytes were stored opens.
-    fs::write(&segment, b"").unwrap();
-    Archive::open_for_serving(&root).unwrap();
+    fs::remove_file(&segment).unwrap();
+    Archive::open_or_create(&root).unwrap();
 }
 
 #[test]
@@ -603,7 +604,7 @@ fn serving_archive_setup_keeps_committed_wal_until_normal_checkpoint() {
     })
     .unwrap();
     {
-        let (archive, _lock) = Archive::open_for_serving(&root).unwrap();
+        let (archive, _lock) = Archive::open_or_create(&root).unwrap();
         let mut writer = open_archive_writer(&archive).unwrap();
         let tx = writer.transaction().unwrap();
         crate::meta_set(&tx, key, "committed").unwrap();
@@ -614,7 +615,7 @@ fn serving_archive_setup_keeps_committed_wal_until_normal_checkpoint() {
     assert_eq!(fs::read(&path).unwrap(), checkpointed);
 
     for _ in 0..2 {
-        let (archive, _lock) = Archive::open_for_serving(&root).unwrap();
+        let (archive, _lock) = Archive::open_or_create(&root).unwrap();
         assert_eq!(read(&archive.archive_db()).as_deref(), Some("committed"));
         assert!(
             fs::read(&log).unwrap() == pending,
@@ -631,7 +632,7 @@ fn serving_archive_setup_keeps_committed_wal_until_normal_checkpoint() {
     fs::copy(&log, copy.join("archive.db-wal")).unwrap();
     assert_eq!(read(&copied).as_deref(), Some("committed"));
 
-    let (archive, lock) = Archive::open_for_serving(&root).unwrap();
+    let (archive, lock) = Archive::open_or_create(&root).unwrap();
     let mut writer = open_archive_writer(&archive).unwrap();
     assert!(restart_full_log(&writer, "main", &path, 0, std::time::Duration::ZERO).unwrap());
     assert_eq!(fs::metadata(&log).unwrap().len(), 0);
@@ -661,14 +662,14 @@ fn a_fresh_serving_archive_reopens_with_its_schema_in_the_wal() {
         crate::meta_get(&reader, "archive_id").unwrap().unwrap()
     };
     let first = {
-        let (archive, _lock) = Archive::open_for_serving(&root).unwrap();
+        let (archive, _lock) = Archive::open_or_create(&root).unwrap();
         assert!(archive.index_files().unwrap().serves());
         archive_id()
     };
     let wal = fs::read(root.join("archive.db-wal")).unwrap();
     assert!(!wal.is_empty());
     {
-        let (_archive, _lock) = Archive::open_for_serving(&root).unwrap();
+        let (_archive, _lock) = Archive::open_or_create(&root).unwrap();
         assert_eq!(archive_id(), first);
         assert!(fs::read(root.join("archive.db-wal")).unwrap() == wal);
     }

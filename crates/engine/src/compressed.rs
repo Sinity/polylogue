@@ -660,15 +660,6 @@ impl Engine {
         let progress = self.reads.reader()?.latest_chain(&id)?.ok_or_else(|| {
             EngineError::internal("captured rollout input has no current revision")
         })?;
-        let previous = captured.previous;
-        crate::build_log::recount_bytes(
-            &self.archive,
-            (previous.as_ref().map_or(0, |p| p.stored), progress.stored),
-            (
-                previous.as_ref().map_or(0, |p| p.state.parsed_to()),
-                progress.state.parsed_to(),
-            ),
-        );
         let mut state = InputState::new(id, read_as(found_origin));
         state.facts = Some(facts);
         state.take_progress(&progress);

@@ -114,13 +114,13 @@ const READING_TABLES: &[&str] = &[
     "event_parse",
     "link_parse",
     "document_parse",
-    "call_outcome",
-    "message_injection_field",
+    "background_outcome",
+    "message_hook_field",
     "shared_prefix_message",
     "shared_prefix",
-    "unused",
-    "export_parse",
-    "repo_lookup",
+    "parse_unused",
+    "complete_export",
+    "repository",
 ];
 
 /// Deletes a chain's reading: its rows in every reading table. What they
@@ -181,7 +181,7 @@ pub(crate) fn delete(
     )?);
     for row in tx
         .prepare_cached(
-            "SELECT session_id,call_id FROM call_outcome WHERE input_pk=?1 AND chain=?2",
+            "SELECT session_id,call_id FROM background_outcome WHERE input_pk=?1 AND chain=?2",
         )?
         .query_map(key, |row| <(String, String)>::try_from(row))?
     {
@@ -212,7 +212,7 @@ pub(crate) fn delete(
     for child in strings("SELECT child_id FROM shared_prefix WHERE input_pk=?1 AND chain=?2")? {
         changes.link_child(tx, &child)?;
     }
-    crate::fragment::retract(tx, input_pk, chain)?;
+    crate::writer::fragment::retract(tx, input_pk, chain)?;
     for table in READING_TABLES {
         tx.prepare_cached(&format!(
             "DELETE FROM {table} WHERE input_pk=?1 AND chain=?2"
@@ -246,7 +246,7 @@ struct EventFacts {
 impl ReplacedEvents {
     pub(crate) fn load(tx: &Connection, input: &str, chain: i64) -> Result<Self> {
         let Some((input_pk, format)) = tx
-            .prepare_cached("SELECT pk,origin FROM input_ref WHERE id=?1")?
+            .prepare_cached("SELECT pk,origin FROM input_key WHERE id=?1")?
             .query_row([input], |row| <(i64, String)>::try_from(row))
             .optional()?
         else {
@@ -268,7 +268,7 @@ impl ReplacedEvents {
         chain: i64,
         touched: &mut Touched,
     ) -> Result<()> {
-        let input_pk: i64 = tx.scalar("SELECT pk FROM input_ref WHERE id=?1", [&input.id])?;
+        let input_pk: i64 = tx.scalar("SELECT pk FROM input_key WHERE id=?1", [&input.id])?;
         let same_format = self.format.as_deref() == Some(input.format.as_str());
         let mut reader = crate::content::Reader::default();
         let mut identities = super::identity::Identities::new(tx);
@@ -459,7 +459,7 @@ pub(crate) fn write(
                 chain: chain.chain,
                 parse_version: step.parse_version.clone(),
             });
-        tx.prepare_cached("INSERT INTO shared_prefix_message(input_pk,chain,parent_id,child_id,message_id,source_input,source_chain,source_version,position,record_position,committed) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT DO UPDATE SET committed=coalesce(max(shared_prefix_message.committed,excluded.committed),shared_prefix_message.committed,excluded.committed)")?
+        tx.prepare_cached("INSERT INTO shared_prefix_message(input_pk,chain,parent_id,child_id,message_id,source_input,source_chain,source_version,position,record_position,commit_number) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT DO UPDATE SET commit_number=coalesce(max(shared_prefix_message.commit_number,excluded.commit_number),shared_prefix_message.commit_number,excluded.commit_number)")?
             .execute(params![chain.input_pk,chain.chain,parent,child,member.message.to_string(),source.input,source.chain,source.parse_version,member.position[0].to_string(),member.position[1].to_string(),chain.committed])?;
         write_prefix_copy(tx, chain, &parent, &child, true, touched)?;
     }
@@ -479,7 +479,7 @@ pub(crate) fn write(
         }
         for (origin, at) in latest {
             tx.prepare_cached(
-                "INSERT INTO export_parse(input_pk,chain,origin,latest_at) VALUES (?1,?2,?3,?4)
+                "INSERT INTO complete_export(input_pk,chain,origin,latest_at) VALUES (?1,?2,?3,?4)
                  ON CONFLICT(input_pk,chain,origin) DO UPDATE SET latest_at=max(latest_at,excluded.latest_at)",
             )?
             .execute(params![chain.input_pk, chain.chain, origin, at])?;
@@ -494,11 +494,11 @@ pub(crate) fn write(
         };
         let session = update.session.to_string();
         let next: i64 = tx.scalar(
-            "SELECT coalesce(max(position)+1,0) FROM call_outcome WHERE input_pk=?1 AND chain=?2",
+            "SELECT coalesce(max(position)+1,0) FROM background_outcome WHERE input_pk=?1 AND chain=?2",
             key,
         )?;
         tx.prepare_cached(
-            "INSERT INTO call_outcome(input_pk,chain,session_id,call_id,position,body) VALUES (?1,?2,?3,?4,?5,?6)
+            "INSERT INTO background_outcome(input_pk,chain,session_id,call_id,position,body) VALUES (?1,?2,?3,?4,?5,?6)
              ON CONFLICT(input_pk,chain,session_id,call_id) DO UPDATE SET position=excluded.position,body=excluded.body",
         )?
         .execute(params![
@@ -542,9 +542,9 @@ fn write_prefix_copy(
 ) -> Result<()> {
     chain.changes.link_child(tx, child)?;
     tx.prepare_cached(
-        "INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,committed,explicit_members) VALUES (?1,?2,?3,?4,?5,?6)
+        "INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,commit_number,explicit_members) VALUES (?1,?2,?3,?4,?5,?6)
          ON CONFLICT DO UPDATE SET explicit_members=max(explicit_members,excluded.explicit_members),
-         committed=coalesce(max(shared_prefix.committed,excluded.committed),shared_prefix.committed,excluded.committed)",
+         commit_number=coalesce(max(shared_prefix.commit_number,excluded.commit_number),shared_prefix.commit_number,excluded.commit_number)",
     )?
     .execute(params![chain.input_pk, chain.chain, parent, child, chain.committed, explicit_members])?;
     touched.sessions.insert(parent.to_owned());
@@ -561,7 +561,7 @@ fn write_sessions(
     for session in &step.output.sessions {
         let id = session.id.to_string();
         let stored: Option<String> = tx.scalar_optional(
-            "SELECT facts FROM session_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
+            "SELECT session_json FROM session_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
             params![chain.input_pk, chain.chain, id],
         )?;
         let stored: Option<Session> = stored
@@ -570,9 +570,9 @@ fn write_sessions(
         let mut merged = stored.clone().unwrap_or_else(|| session.clone());
         merged.merge(session);
         tx.prepare_cached(
-            "INSERT INTO session_parse(input_pk,chain,session_id,facts,committed) VALUES (?1,?2,?3,?4,?5)
-             ON CONFLICT(input_pk,chain,session_id) DO UPDATE SET facts=excluded.facts,
-             committed=coalesce(max(session_parse.committed,excluded.committed),session_parse.committed,excluded.committed)",
+            "INSERT INTO session_parse(input_pk,chain,session_id,session_json,commit_number) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(input_pk,chain,session_id) DO UPDATE SET session_json=excluded.session_json,
+             commit_number=coalesce(max(session_parse.commit_number,excluded.commit_number),session_parse.commit_number,excluded.commit_number)",
         )?
         .execute(params![chain.input_pk, chain.chain, id, serde_json::to_string(&merged)?, chain.committed])?;
         let before: BTreeSet<String> = stored
@@ -772,13 +772,13 @@ fn write_messages(
             let message = &row.message;
             tx.prepare_cached(
                 "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,position,record_position,
-                     at,route,state,id_kind,hash,layout,response_key,content_name,
+                     at,route,finish_state,id_kind,hash,layout,response_key,content_name,
                      content_group,content_start,content_length)
                  VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
                  ON CONFLICT(input_pk,chain,message_id) DO UPDATE SET session_id=excluded.session_id,
                      source_start=excluded.source_start,source_length=excluded.source_length,position=excluded.position,
                      record_position=excluded.record_position,at=excluded.at,route=excluded.route,
-                     state=excluded.state,id_kind=excluded.id_kind,hash=excluded.hash,
+                     finish_state=excluded.finish_state,id_kind=excluded.id_kind,hash=excluded.hash,
                      layout=excluded.layout,response_key=excluded.response_key,content_name=excluded.content_name,
                      content_group=excluded.content_group,
                      content_start=excluded.content_start,content_length=excluded.content_length",
@@ -886,13 +886,13 @@ fn write_injection_fields(
 ) -> Result<()> {
     use polylogue_model::injection::StatedHookField;
     tx.prepare_cached(
-        "DELETE FROM message_injection_field WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
+        "DELETE FROM message_hook_field WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
     )?
     .execute(params![chain.input_pk, chain.chain, message])?;
     let insert = |block: u64, field: StatedHookField| -> Result<()> {
         field.validate()?;
         tx.prepare_cached(
-            "INSERT OR IGNORE INTO message_injection_field(input_pk,chain,message_id,source_block_position,field) VALUES (?1,?2,?3,?4,?5)",
+            "INSERT OR IGNORE INTO message_hook_field(input_pk,chain,message_id,source_block_position,field) VALUES (?1,?2,?3,?4,?5)",
         )?
         .execute(params![chain.input_pk, chain.chain, message, block.to_string(), serde_json::to_string(&field)?])?;
         Ok(())
@@ -1120,7 +1120,7 @@ fn write_links(
     for link in &step.output.links {
         let statement = link_statement(link)?;
         let stored: Option<Vec<u8>> = tx.scalar_optional(
-            "SELECT body FROM link_parse WHERE input_pk=?1 AND chain=?2 AND statement=?3",
+            "SELECT link_json FROM link_parse WHERE input_pk=?1 AND chain=?2 AND statement=?3",
             params![chain.input_pk, chain.chain, statement],
         )?;
         let mut merged = link.clone();
@@ -1129,10 +1129,10 @@ fn write_links(
             merged = merge_link(merged, stored);
         }
         tx.prepare_cached(
-            "INSERT INTO link_parse(input_pk,chain,statement,parent_id,child_id,kind,reason,route,hash,body,committed)
+            "INSERT INTO link_parse(input_pk,chain,statement,parent_id,child_id,kind,reason,route,hash,link_json,commit_number)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(input_pk,chain,statement) DO UPDATE SET route=excluded.route,hash=excluded.hash,
-                 body=excluded.body,committed=coalesce(max(link_parse.committed,excluded.committed),link_parse.committed,excluded.committed)",
+                 link_json=excluded.link_json,commit_number=coalesce(max(link_parse.commit_number,excluded.commit_number),link_parse.commit_number,excluded.commit_number)",
         )?
         .execute(params![
             chain.input_pk,
@@ -1398,7 +1398,7 @@ pub(crate) fn read_version_reading(
     for id in ids {
         let rows = conn
             .prepare_cached(
-                "SELECT i.id,r.input_pk,r.chain FROM message_parse r JOIN input_ref i ON i.pk=r.input_pk
+                "SELECT i.id,r.input_pk,r.chain FROM message_parse r JOIN input_key i ON i.pk=r.input_pk
                  WHERE r.message_id=?1 AND r.hash=?2",
             )?
             .query_map(params![id, hash], |row| <(String, i64, i64)>::try_from(row))?
@@ -1505,7 +1505,7 @@ pub(crate) fn event_readings(conn: &Connection, event_pk: i64) -> Result<Vec<Eve
         let mut statement = conn.prepare_cached(
             "SELECT i.id,i.origin,r.chain,r.source_start,r.source_start+r.source_length,r.imported_sources,r.hash,
                  r.event_id,r.content_group,r.content_start,r.content_length,r.data_length
-             FROM event_parse r JOIN input_ref i ON i.pk=r.input_pk
+             FROM event_parse r JOIN input_key i ON i.pk=r.input_pk
              WHERE (?1 IS NOT NULL AND r.event_id=?1) OR (?2 IS NOT NULL AND r.session_id=?2)",
         )?;
         let rows = statement

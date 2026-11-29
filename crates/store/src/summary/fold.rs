@@ -462,20 +462,6 @@ fn rest(states: &mut States) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(states)?)
 }
 
-/// Carries the checkpoint's references from a composer's index to the
-/// assembled index. All other fold state uses stable source identities.
-pub(crate) fn offset_keys(state: &mut Vec<u8>, messages: i64, calls: i64) -> Result<()> {
-    if messages != 0 || calls != 0 {
-        let mut states: States = serde_json::from_slice(state)?;
-        let prompt_moved = states.values.offset_key(messages);
-        let calls_moved = states.calls.offset_keys(calls);
-        if prompt_moved || calls_moved {
-            *state = serde_json::to_vec(&states)?;
-        }
-    }
-    Ok(())
-}
-
 /// Stores a run's states: those after its start are replaced by the ones
 /// it kept; of the rest, the latest few and those at every [`EVERY`]th
 /// row stay.

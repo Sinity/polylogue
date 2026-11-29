@@ -103,6 +103,15 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+/// Where the daemon `spawn` starts for `root` answers: the runtime
+/// directory of the configuration `isolated_signal_child` builds.
+fn daemon_address(root: &Path) -> crate::client::Address {
+    let home = root.parent().unwrap().join("home");
+    let engine = crate::test_daemon::engine_config(home);
+    let config = crate::config::Config::for_test(&engine, root);
+    crate::client::Address::of(&config.paths, root)
+}
+
 fn spawn(mode: &str, root: &Path, notify: Option<&Path>, watchdog: bool) -> Process {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
@@ -158,7 +167,7 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
         let root = dir.path().join("archive");
         let mut process = spawn("daemon", &root, Some(&notify), false);
         until(&receiver, "READY=1");
-        let archive = polylogue_store::Archive::at(&root);
+        let daemon = daemon_address(&root);
         let call = command_surface::Request {
             operation: "set".into(),
             arguments: serde_json::json!({"key":"browser.actions", "value":"on"}),
@@ -169,7 +178,7 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
             fresh: false,
             format: Default::default(),
         };
-        let answer = crate::client::call_ready(&archive, &call).unwrap();
+        let answer = crate::client::call_ready(&daemon, &call).unwrap();
         assert!(
             matches!(
                 answer,
@@ -270,7 +279,7 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
     assert!(serving.starts_with("STATUS=Serving"), "{serving}");
 
     let status = crate::client::call_ready(
-        &polylogue_store::Archive::at(&root),
+        &daemon_address(&root),
         &command_surface::Request {
             operation: "status".into(),
             arguments: serde_json::json!({"log": true}),
@@ -296,7 +305,7 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
             assert!(seconds.is_finite() && seconds >= 0.0);
             step
         })
-        .take_while(|step| *step != "starting the writer")
+        .take_while(|step| *step != "starting the writers")
         .collect::<Vec<_>>();
     assert_eq!(
         opening,
@@ -430,10 +439,9 @@ fn watchdog_requires_a_response_from_the_request_path() {
     until(&receiver, "READY=1");
     until(&receiver, "WATCHDOG=1");
     until(&receiver, "WATCHDOG=1");
-    let archive = polylogue_store::Archive::at(&root);
-    let socket = archive.socket();
+    let socket = daemon_address(&root).socket;
     std::fs::rename(&socket, dir.path().join("responding-socket")).unwrap();
-    let blackhole = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let blackhole = crate::socket::bind(&socket).unwrap();
     receiver.set_nonblocking(true).unwrap();
     while notification(&receiver).is_ok() {}
     receiver.set_nonblocking(false).unwrap();
@@ -552,7 +560,6 @@ fn isolated_signal_child() {
         let runtime = super::super::service::start(
             std::sync::Arc::clone(&startup.config),
             startup.engine.clone(),
-            startup.mode.clone(),
             polylogue_engine::Lifetime::UntilStopped,
             &Progress::default(),
         )
@@ -620,19 +627,19 @@ fn isolated_signal_child() {
 
 use crate::test_daemon::embeddings::VectorLoad;
 
-fn probe_now(archive: &polylogue_store::Archive, budget: Duration) -> bool {
+fn probe_now(daemon: &crate::client::Address, budget: Duration) -> bool {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(probe(archive, budget))
+        .block_on(probe(daemon, budget))
 }
 
 #[test]
 fn readiness_succeeds_during_a_vector_load() {
     let daemon = crate::test_daemon::start("readiness during a vector load");
     let _load = VectorLoad::start(&daemon);
-    assert!(probe_now(&daemon.daemon.archive, READINESS_BUDGET));
+    assert!(probe_now(&daemon.daemon.address(), READINESS_BUDGET));
 }
 
 #[test]
@@ -643,7 +650,7 @@ fn probe_fits_the_watchdog_budget_during_a_vector_load() {
     // WatchdogSec the tests above use.
     for _ in 0..3 {
         assert!(probe_now(
-            &daemon.daemon.archive,
+            &daemon.daemon.address(),
             Duration::from_millis(500)
         ));
     }

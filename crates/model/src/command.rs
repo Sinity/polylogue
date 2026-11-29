@@ -3,7 +3,7 @@
 //! Nothing here reads meaning from a command's text; it only finds its shape.
 
 /// Version of command normalization used while parsing.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 1;
 
 /// Programs whose exit code 1 means that no match was found.
 pub const NO_MATCH_PROGRAMS: &[&str] =

@@ -208,13 +208,16 @@ fn fields_choose_the_columns() {
 
 #[test]
 fn changes_continue_from_a_feed_position() {
-    let p = c("feed where after:generation:12:3");
+    let p = c("feed where after:generation:12:9:3:1");
     let sql = statements(&p);
-    // Annotations follow the archive counter, removals and sessions the index.
+    // Annotations follow the authored.db commit, removals and sessions the index.
     assert!(sql.contains(".seq > 3) OR ("), "{sql}");
     assert!(sql.contains(".seq > 12) OR"), "{sql}");
     assert!(sql.contains(".changed > 12 OR"), "{sql}");
-    assert!(compile_err("feed where after:12").contains("INDEX_INSTANCE:INDEX:ARCHIVE"));
+    assert!(
+        compile_err("feed where after:generation:12:3")
+            .contains("INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES")
+    );
 }
 
 #[test]
@@ -223,7 +226,7 @@ fn deliveries_take_their_outcome_from_the_latest_event() {
     let sql = statements(&p);
     // The outcome is the latest event's, not a column of the delivery.
     assert!(
-        sql.contains("SELECT e.outcome FROM source_delivery_event e"),
+        sql.contains("SELECT e.outcome FROM authored.delivery_event e"),
         "{sql}"
     );
 }

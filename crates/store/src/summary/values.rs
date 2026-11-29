@@ -23,19 +23,6 @@ pub(crate) struct Value {
     first_prompt: Option<i64>,
 }
 
-impl Value {
-    pub(super) fn offset_key(&mut self, offset: i64) -> bool {
-        if let Some(pk) = &mut self.first_prompt
-            && offset != 0
-        {
-            *pk += offset;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 impl Fold for Values {
     type State = Value;
     const NAME: &'static str = "values";
@@ -81,14 +68,16 @@ impl Fold for Values {
 /// when it moved.
 pub(super) fn apply(conn: &Connection, session_pk: i64, value: &Value, counter: i64) -> Result<()> {
     let stored: Vec<((String, String), i64)> = conn
-        .prepare_cached("SELECT field, value, count FROM session_value WHERE session_pk = ?1")?
+        .prepare_cached(
+            "SELECT field, value, count FROM session_field_count WHERE session_pk = ?1",
+        )?
         .query_map([session_pk], |row| {
             Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut set = conn.prepare_cached(
-        "INSERT INTO session_value(session_pk, field, value, count, changed) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(session_pk, field, value) DO UPDATE SET count = excluded.count, changed = excluded.changed",
+        "INSERT INTO session_field_count(session_pk, field, value, count, commit_number) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(session_pk, field, value) DO UPDATE SET count = excluded.count, commit_number = excluded.commit_number",
     )?;
     let mut wanted: BTreeMap<(String, String), i64> = value
         .counts
@@ -114,9 +103,9 @@ pub(super) fn apply(conn: &Connection, session_pk: i64, value: &Value, counter: 
         .optional()?;
     if first != Some(value.first_prompt) {
         conn.prepare_cached(
-            "INSERT INTO session_first_prompt(session_pk, message_pk, changed) VALUES (?1, ?2, ?3)
+            "INSERT INTO session_first_prompt(session_pk, message_pk, commit_number) VALUES (?1, ?2, ?3)
              ON CONFLICT(session_pk) DO UPDATE SET message_pk = excluded.message_pk,
-               changed = excluded.changed",
+               commit_number = excluded.commit_number",
         )?
         .execute(params![session_pk, value.first_prompt, counter])?;
     }

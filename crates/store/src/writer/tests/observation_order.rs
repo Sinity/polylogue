@@ -25,7 +25,8 @@ fn observe(tx: &Transaction<'_>, b: &Batch, seq: i64) {
 fn the_latest_observation_is_the_last_inserted_despite_earlier_times() {
     let w = test_archive();
     let mut db =
-        crate::archive::open_write(&w.archive.archive_db(), crate::archive::cache::SETUP).unwrap();
+        crate::archive::open_write(&w.archive.paths.inputs_db(), crate::archive::cache::SETUP)
+            .unwrap();
     db.execute("INSERT INTO input VALUES ('input','synthetic-text')", [])
         .unwrap();
     let tx = db.transaction().unwrap();
@@ -57,7 +58,7 @@ fn independent_archives_cannot_assign_the_same_observation_identity() {
     for seen_at in [900, 1] {
         let w = test_archive();
         let mut db =
-            crate::archive::open_write(&w.archive.archive_db(), crate::archive::cache::SETUP)
+            crate::archive::open_write(&w.archive.paths.inputs_db(), crate::archive::cache::SETUP)
                 .unwrap();
         db.execute("INSERT INTO input VALUES ('input','synthetic-text')", [])
             .unwrap();
@@ -73,7 +74,7 @@ fn independent_archives_cannot_assign_the_same_observation_identity() {
         );
         coordinates.push(
             db.query_row(
-                "SELECT commit_seq,substr(id,1,33),input,CAST(path_bytes AS TEXT) FROM observation",
+                "SELECT commit_number,substr(id,1,33),input,CAST(path_bytes AS TEXT) FROM observation",
                 [],
                 |r| {
                     Ok((

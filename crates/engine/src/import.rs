@@ -79,19 +79,10 @@ impl Engine {
         self.refresh_import_assets(&mut report.pass, None)?;
         report.position = self.writer.archive().committed_position();
         if stored_packages.iter().any(|package| !package.is_empty()) {
-            match self.read_import_receipt(&stored_packages, &mut report) {
-                Ok(()) => match self.writer.derive_in_background() {
-                    Ok(pending) => report.pass.derivation_pending = pending,
-                    Err(error) => report.pass.errors.push(polylogue_model::Failure::new(
-                        "starting background derivation",
-                        &error,
-                    )),
-                },
-                Err(polylogue_store::StoreError::IndexBuilding(build)) => {
-                    report.readable = Readable::AfterBuild { build: *build };
-                }
-                Err(error) => return Err(error.into()),
-            }
+            self.read_import_receipt(&stored_packages, &mut report)?;
+            // The writer's summary worker computes the imported sessions'
+            // summaries beside their parses, newest first.
+            report.pass.derivation_pending = self.writer.summaries_pending()? > 0;
         }
         report.pass.seconds = started.elapsed().as_secs_f64();
         Ok(report)
@@ -348,7 +339,7 @@ impl Engine {
                     .iter()
                     .any(|plan| plan.input.id == input.id || plan.path == at)
             {
-                self.execute_plans(std::mem::take(&mut lines), &mut report.pass, false)?;
+                self.execute_plans(std::mem::take(&mut lines), &mut report.pass)?;
             }
             let stored = match outcome {
                 Ok(stored) => stored,
@@ -374,18 +365,18 @@ impl Engine {
                 stored,
             });
             if plan.is_err() {
-                self.execute_plans(std::mem::take(&mut lines), &mut report.pass, false)?;
+                self.execute_plans(std::mem::take(&mut lines), &mut report.pass)?;
             }
             if let Some(plan) = plan? {
                 executed.insert(plan.input.id.clone());
                 if batch_lines {
                     lines.push(plan);
                 } else {
-                    self.execute_plans(vec![plan], &mut report.pass, false)?;
+                    self.execute_plans(vec![plan], &mut report.pass)?;
                 }
             }
         }
-        self.execute_plans(lines, &mut report.pass, false)?;
+        self.execute_plans(lines, &mut report.pass)?;
         Ok((executed, accepted))
     }
 
@@ -526,11 +517,7 @@ impl Engine {
         if origin.support != Support::Parsed {
             return Ok(None);
         }
-        let reader = match self.import_reads.reader() {
-            Ok(reader) => reader,
-            Err(polylogue_store::StoreError::IndexBuilding(_)) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
+        let reader = self.import_reads.reader()?;
         let state = reader.chain_state(&input.id, stored.chain)?;
         let due = polylogue_model::chain::due(&state, &import_chain_facts(origin, stored));
         if due == Due::No {

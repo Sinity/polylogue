@@ -67,7 +67,7 @@ fn unmarked_sessions_do_not_read_all_message_rows_and_marks_without_capture_clea
     });
     let index = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
     let input: i64 = index
-        .query_row("SELECT pk FROM input_ref LIMIT 1", [], |r| r.get(0))
+        .query_row("SELECT pk FROM input_key LIMIT 1", [], |r| r.get(0))
         .unwrap();
     let attrs = format!("{{\"kept\":\"{}\"}}", "x".repeat(2048));
     for session in sessions {

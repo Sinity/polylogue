@@ -10,7 +10,7 @@ use crate::{RecordOutcome, Records};
 use polylogue_model::{Event, Json, JsonExt, Link, LinkKind, Session, SessionKind, TitleSource};
 use std::path::Path;
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 pub const LOCATIONS: &[&str] = &[".gemini/antigravity-cli/conversation_summaries.db"];

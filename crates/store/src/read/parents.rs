@@ -55,7 +55,7 @@ row! {
             FROM message m
             JOIN record_ranks c ON c.pk=m.pk
             JOIN message_parse s ON s.message_id = m.id
-            JOIN input_ref ir ON ir.pk=s.input_pk
+            JOIN input_key ir ON ir.pk=s.input_pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL
               AND EXISTS(SELECT 1 FROM shared_prefix p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=0)
               AND NOT EXISTS(SELECT 1 FROM shared_prefix p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=1)

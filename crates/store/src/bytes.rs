@@ -5,12 +5,11 @@
 //! file and range that hold it, so the catalog reader ([`crate::blobs::Blobs`])
 //! and the stored-chain reader read either home the same way.
 //!
-//! Two homes: [`Segments`], the append-only segment log of the shared
-//! `hashed-blobs` container, and `Directory`, one file per blob hash, which
-//! only the tests run so that every home is checked against the trait. Each
-//! home has one thread that takes every put waiting, stores their bytes with
-//! one sync, and records their blob rows (and the segment's committed end) in
-//! one small `archive.db` transaction of its own before any of them returns.
+//! The home is [`Segments`], the append-only segment log of the shared
+//! `hashed-blobs` container. Its thread takes every put waiting, stores their
+//! bytes with one sync, and records their blob rows (and the segment's
+//! committed length) in one small `inputs.db` transaction of its own before
+//! any of them returns.
 //! A blob put before a crash is therefore found by the next put of the same
 //! bytes, which stores nothing. This thread writes only the `blob` and
 //! `segment` tables; every other archive row is the archive writer's
@@ -31,12 +30,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-#[cfg(test)]
-mod directory;
 mod segments;
-#[cfg(test)]
-pub(crate) use directory::Directory;
-pub(crate) use segments::CURRENT as CURRENT_SEGMENT;
 pub use segments::Segments;
 
 /// Bytes hashed and encoded off the writers, ready for a home to store.
@@ -94,8 +88,8 @@ impl Put {
 struct Stored {
     /// One descriptor for each blob, in the order given.
     extents: Vec<hashed_blobs::Extent>,
-    /// The segment's end once these rows commit; `None` for a home without one.
-    end: Option<u64>,
+    /// The segment written and its committed length once these rows commit.
+    end: Option<(String, u64)>,
     syncs: u64,
     bytes_written: u64,
     append_seconds: f64,
@@ -183,12 +177,14 @@ struct PutThread {
 
 impl PutThread {
     fn start(archive: &Archive, name: &str, home: impl Home) -> Result<Self> {
-        let conn = crate::archive::open_archive_writer(archive)?;
+        let conn =
+            crate::archive::open_archive_writer(archive, crate::source::ArchiveSchema::Inputs)?;
         let (tx, rx) = channel();
         let recent = Arc::new(Mutex::new(Recent::default()));
         let thread_recent = Arc::clone(&recent);
+        let paths = archive.paths.clone();
         let handle = polylogue_model::spawn_named(name, move || {
-            run(conn, home, &rx, &thread_recent);
+            run(conn, home, &paths, &rx, &thread_recent);
         })?;
         Ok(Self {
             requests: Mutex::new(Some(tx)),
@@ -275,6 +271,7 @@ impl Drop for PutThread {
 fn run(
     mut conn: Connection,
     mut home: impl Home,
+    paths: &crate::paths::HomePaths,
     requests: &Receiver<Request>,
     recent: &Mutex<Recent>,
 ) {
@@ -283,7 +280,7 @@ fn run(
         let mut waiting = vec![first];
         waiting.extend(requests.try_iter());
         let _busy = crate::timing::start_stage(crate::timing::Stage::Writer);
-        let answers: Vec<Result<Put>> = match put_group(&mut conn, &mut home, &waiting) {
+        let answers: Vec<Result<Put>> = match put_group(&mut conn, &mut home, paths, &waiting) {
             Ok(answers) => {
                 let mut recent = recent.locked();
                 for answer in &answers {
@@ -318,7 +315,12 @@ fn run(
 /// Stores every blob of `waiting` with one sync and commits their rows. A
 /// blob the archive holds already is not stored again, and a put of only
 /// such blobs writes and syncs nothing.
-fn put_group(conn: &mut Connection, home: &mut impl Home, waiting: &[Request]) -> Result<Vec<Put>> {
+fn put_group(
+    conn: &mut Connection,
+    home: &mut impl Home,
+    paths: &crate::paths::HomePaths,
+    waiting: &[Request],
+) -> Result<Vec<Put>> {
     let mut answers: Vec<Put> = vec![Put::default(); waiting.len()];
     let lookup = Instant::now();
     let mut prepared = Vec::new();
@@ -332,7 +334,7 @@ fn put_group(conn: &mut Connection, home: &mut impl Home, waiting: &[Request]) -
                 continue;
             }
             answers[n].work.blob_catalog_lookups += 1;
-            if crate::blobs::load_extent(conn, "", &hashed_blobs::Hash(hash.0))?.is_some() {
+            if crate::blobs::load_extent(conn, &hashed_blobs::Hash(hash.0))?.is_some() {
                 answers[n].deduplicated += 1;
                 continue;
             }
@@ -363,11 +365,11 @@ fn put_group(conn: &mut Connection, home: &mut impl Home, waiting: &[Request]) -
             answer.deduplicated += 1;
         }
     }
-    if let Some(end) = stored.end {
-        crate::blobs::record_committed_end(&tx, end)?;
+    if let Some((segment, end)) = &stored.end {
+        crate::blobs::record_committed_end(&tx, segment, *end)?;
     }
     crate::fault::check("bytes.rows", "")?;
-    crate::write_lock::commit(tx)?;
+    crate::write_lock::commit(tx, paths, crate::source::ArchiveSchema::Inputs)?;
     answers[first_owner].work.blob_catalog_commits = 1;
     answers[first_owner].work.blob_catalog_commit_seconds = committing.elapsed().as_secs_f64();
     home.recorded(stored)?;

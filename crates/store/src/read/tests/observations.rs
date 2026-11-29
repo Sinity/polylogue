@@ -14,11 +14,11 @@ fn history(count: i64) -> (tempfile::TempDir, Fixture) {
     for number in 1..=count {
         let produced = if number == 1 { "first" } else { "appended" };
         tx.execute(
-            "INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES('source',?1,?2,1,?1,?1)",
+            "INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES('source',?1,?2,1,?1,?1)",
             params![number, produced],
         )
         .unwrap();
-        tx.execute("INSERT INTO observation(id,input,machine,path_bytes,class,revision,length,device,inode,size,mtime_ns,ctime_ns,polylogue_version,seen_at,commit_seq) VALUES(?1,'source','synthetic', CAST('/source' AS BLOB),?4,?2,?2,1,1,?2,?2,?2,'test',?3,?2)", params![format!("{number:016x}-observation"),number,count-number,produced]).unwrap();
+        tx.execute("INSERT INTO observation(id,input,machine,path_bytes,kind,revision,length,file_device,file_inode,file_length,file_mtime_ns,file_ctime_ns,polylogue_version,seen_at,commit_number) VALUES(?1,'source','synthetic', CAST('/source' AS BLOB),?4,?2,?2,1,1,?2,?2,?2,'test',?3,?2)", params![format!("{number:016x}-observation"),number,count-number,produced]).unwrap();
     }
     for (input, produced, length) in [
         ("imported", "imported", 9000),
@@ -26,12 +26,12 @@ fn history(count: i64) -> (tempfile::TempDir, Fixture) {
         ("other", "first", 7000),
     ] {
         tx.execute(
-            "INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES(?1,1,?2,1,?3,1)",
+            "INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES(?1,1,?2,1,?3,1)",
             params![input, produced, length],
         )
         .unwrap();
     }
-    tx.execute_batch("INSERT INTO observation(id,input,machine,path_bytes,class,polylogue_version,seen_at,commit_seq) VALUES ('ffffffffffffff01-import','imported','synthetic', CAST('/source' AS BLOB),'imported','test',1,1), ('ffffffffffffff02-gone','gone','synthetic', CAST('/gone' AS BLOB),'deleted','test',3,1), ('ffffffffffffff03-other','other','elsewhere', CAST('/source' AS BLOB),'first','test',4,1)").unwrap();
+    tx.execute_batch("INSERT INTO observation(id,input,machine,path_bytes,kind,polylogue_version,seen_at,commit_number) VALUES ('ffffffffffffff01-import','imported','synthetic', CAST('/source' AS BLOB),'imported','test',1,1), ('ffffffffffffff02-gone','gone','synthetic', CAST('/gone' AS BLOB),'deleted','test',3,1), ('ffffffffffffff03-other','other','elsewhere', CAST('/source' AS BLOB),'first','test',4,1)").unwrap();
     tx.commit().unwrap();
     (dir, fixture)
 }

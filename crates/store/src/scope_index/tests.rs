@@ -182,7 +182,7 @@ fn a_written_title_lists_its_session_as_changed_after_the_held_position() {
     let held = pool.reader().unwrap().scope_changes(None).unwrap().position;
     let reader = pool.reader().unwrap();
     assert!(
-        crate::read::retitled_sessions(reader.conn().unwrap(), held.archive)
+        crate::read::retitled_sessions(reader.conn().unwrap(), held.authored)
             .unwrap()
             .is_empty()
     );
@@ -191,7 +191,7 @@ fn a_written_title_lists_its_session_as_changed_after_the_held_position() {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(
-        crate::read::retitled_sessions(reader.conn().unwrap(), held.archive)
+        crate::read::retitled_sessions(reader.conn().unwrap(), held.authored)
             .unwrap()
             .into_iter()
             .collect::<Vec<_>>(),

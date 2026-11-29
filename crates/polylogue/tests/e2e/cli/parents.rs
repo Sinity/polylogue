@@ -59,10 +59,7 @@ fn write_bundle(path: &Path, sessions: Vec<Vec<Record>>) -> Vec<u8> {
             index: 1,
             archive: 1,
         },
-        freshness: polylogue_model::freshness::ReadFreshness {
-            local: polylogue_model::freshness::ReadCompleteness::empty(),
-            sinex: polylogue_model::freshness::IndexFreshness::Standalone,
-        },
+        missing: Vec::new(),
         counts: bundle::Counts {
             sessions: records
                 .iter()

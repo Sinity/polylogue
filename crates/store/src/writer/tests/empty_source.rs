@@ -17,7 +17,7 @@ fn empty_source_keeps_its_blob_and_committed_revision() {
     let hash = prepared.hash();
     let stored = w.writer.store_bytes(prepared, bytes_only).unwrap();
     assert_eq!(stored.length, 0);
-    let archive = Connection::open(w.archive.archive_db()).unwrap();
+    let archive = Connection::open(w.archive.paths.inputs_db()).unwrap();
     assert_eq!(
         archive
             .query_row("SELECT count(*) FROM extent", [], |row| row
@@ -62,7 +62,7 @@ fn empty_source_keeps_its_blob_and_committed_revision() {
         crate::source::Source::reading_commit(&archive, "empty-source", stored.chain, 0).unwrap();
     let committed: i64 = archive
         .query_row(
-            "SELECT commit_seq FROM revision WHERE input='empty-source'",
+            "SELECT commit_number FROM revision WHERE input='empty-source'",
             [],
             |row| row.get(0),
         )

@@ -299,7 +299,7 @@ fn writer_dispatch_refuses_queued_expiry_but_finishes_an_already_owned_write() {
         } else {
             "queued-before-expiry"
         };
-        let writer = daemon.daemon.writes.as_ref().unwrap();
+        let writer = &daemon.daemon.writes;
         let pause = writer.pause_user_dispatch_for_test(id, phase);
         let parent = Instant::now() + Duration::from_secs(2);
         let request = command_surface::Request {

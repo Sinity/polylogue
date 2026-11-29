@@ -94,19 +94,22 @@ fn a_failed_parse_leaves_reads_ok_and_status_names_it_with_its_origin() {
     let [count, detail] = notes.as_slice() else {
         panic!("the census and source failure must both be reported: {notes:?}");
     };
-    assert_eq!(count, "1 claude-code input failed to parse");
+    assert_eq!(
+        count,
+        "1 claude-code file could not be read: the claude-code reader failed on it; it is read again when the file or the reader changes"
+    );
     assert!(
         detail.contains("generated-broken.jsonl: panicked: injected panic at parse"),
         "{detail}"
     );
-    assert_eq!(
-        value["freshness"]["local"]["failed_parses"],
-        json!([{"reason": "parse_failed", "origin": "claude-code", "count": 1, "waiting_ends": false}])
+    assert!(
+        value["files"]["counts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"origin": "claude-code", "state": "failed", "count": 1})),
+        "{value}"
     );
-    assert_eq!(
-        value["freshness"]["local"]["parsing"],
-        json!({"state": "complete"})
-    );
+    assert!(value.get("missing").is_none(), "{value}");
     drop(d);
     fault::clear();
 }
@@ -133,15 +136,10 @@ fn a_reply_while_the_index_catches_up_is_degraded_with_the_count_and_origin() {
     assert_eq!(
         notes,
         [format!(
-            "{older} claude-code inputs await the current parser; status counts them, and no query lists stored inputs yet"
+            "{older} claude-code files are being read again by the updated claude-code reader; until then they show what the earlier reader found"
         )]
     );
-    assert_eq!(
-        value["reply"]["read_position"]["freshness"]["local"]["parsing"],
-        json!({"state": "incomplete", "reasons": [
-            {"reason": "parse_version_changed", "origin": "claude-code", "count": older, "waiting_ends": true}
-        ]})
-    );
+    let _ = value;
     d.wait_for(|status| status["caught_up"] == true);
     test_answers::ok(listing(&d, ROWS));
     fault::clear();

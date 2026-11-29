@@ -161,7 +161,7 @@ struct StoredStep(
     ParsePart,
     Vec<PreparedMessage>,
     Vec<PreparedDocument>,
-    crate::fragment::PreparedFragments,
+    crate::writer::fragment::PreparedFragments,
     Vec<crate::encoding::PreparedEvent>,
     crate::text_rows::PreparedTexts,
     crate::content::Groups,
@@ -176,7 +176,7 @@ impl Inner {
         mut reading: Replacement,
     ) -> Result<u64> {
         let exists: bool = self.archive.exists(
-            "SELECT EXISTS(SELECT 1 FROM revision WHERE input=?1 AND chain=?2 AND length>=?3)",
+            "SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND chain=?2 AND length>=?3)",
             params![input.id, chain, length as i64],
         )?;
         if !exists {
@@ -247,6 +247,7 @@ impl Inner {
             &[input.id.as_str()],
             Some(&input.id),
             |tx, archive, changes, touched| {
+                changes.observed(super::activity_time(tx, &input.id)?);
                 write_reading(
                     tx,
                     ReadingWrite {
@@ -355,12 +356,8 @@ impl ChainSteps {
         attachments::normalize_known(step, &self.known)?;
         let replacement = self.first && step.delivery.is_none();
         self.first = false;
-        let source_commit = crate::source::Source::reading_commit(
-            tx,
-            &self.batch.input.id,
-            self.chain,
-            step.parsed_upto,
-        )?;
+        let source_commit =
+            crate::source::reading_commit(tx, &self.batch.input.id, self.chain, step.parsed_upto)?;
         rows::write_step(
             tx,
             &self.batch,
@@ -373,10 +370,7 @@ impl ChainSteps {
             },
             touched,
         )
-    }
-
-    pub(crate) fn is_first(&self) -> bool {
-        self.first
+        .map(drop)
     }
 
     pub(crate) fn finish(&self) -> Result<()> {

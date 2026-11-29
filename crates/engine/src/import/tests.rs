@@ -25,7 +25,7 @@ impl Engine {
         report: &mut ImportReport,
     ) -> Result<(), EngineError> {
         if let Some(plan) = self.import_plan(path, origin, captured, facts, report)? {
-            self.execute_plans(vec![plan], &mut report.pass, false)?;
+            self.execute_plans(vec![plan], &mut report.pass)?;
         }
         Ok(())
     }

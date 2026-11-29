@@ -51,7 +51,7 @@ impl Reader<'_> {
     ) -> Result<AttachmentResolution> {
         let conn = self.conn()?;
         let (version,piece,source_input,source_chain,origin):(Vec<u8>,crate::content::Piece,String,i64,String)=conn.query_row(
-            "SELECT m.version_hash,b.content_group,b.content_start,b.content_length,b.data_length,i.id,m.source_chain,i.origin FROM message m JOIN input_ref i ON i.pk=m.input_pk JOIN block b ON b.message_pk=m.pk WHERE m.id=?1 AND m.version_hash IS NOT NULL AND coalesce(b.source_position,CAST(b.position AS TEXT))=?2",
+            "SELECT m.version_hash,b.content_group,b.content_start,b.content_length,b.data_length,i.id,m.source_chain,i.origin FROM message m JOIN input_key i ON i.pk=m.input_pk JOIN block b ON b.message_pk=m.pk WHERE m.id=?1 AND m.version_hash IS NOT NULL AND coalesce(b.source_position,CAST(b.position AS TEXT))=?2",
             params![message.to_string(),block.to_string()],
             |r| Ok((r.get(0)?, crate::content::Piece::of(r, 1)?, r.get(5)?, r.get(6)?, r.get(7)?))).optional()?
             .ok_or_else(||StoreError::NotFound(format!("attachment block {message}:{block}")))?;
@@ -187,7 +187,7 @@ fn bundle_matches(
          ORDER BY member,observation",
     )?;
     let mut members = stmt.query(params![scope, input, path])?;
-    let Some(current) = asset_source(conn, conn, Source::Cache, &input, None)? else {
+    let Some(current) = asset_source(conn, conn, &input, None)? else {
         return Ok(());
     };
     if current.length != size || current.blob != Some(hash) {
@@ -198,7 +198,6 @@ fn bundle_matches(
             let Some(pin) = super::empty::source(
                 conn,
                 conn,
-                Source::Cache,
                 &input,
                 current.chain,
                 Some(&member.get::<_, String>(1)?),
@@ -234,8 +233,8 @@ fn bundle_matches(
 pub(super) fn import_scopes(conn: &Connection, input: &str, chain: i64) -> Result<Vec<String>> {
     let mut scopes = conn.prepare(
         "SELECT DISTINCT own.import_id FROM import_member own
-        JOIN source_observation o ON o.id=own.observation AND o.input=own.input
-        LEFT JOIN source_revision r ON r.input=o.input AND r.number=o.revision
+        JOIN inputs.observation o ON o.id=own.observation AND o.input=own.input
+        LEFT JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
         WHERE own.input=?1 AND coalesce(o.chain,r.chain)=?2
           AND json_extract(o.details_json,'$.import.import_id')=own.import_id
         ORDER BY own.import_id",
@@ -258,7 +257,7 @@ pub(super) fn scope_matches(
     let mut stmt = conn.prepare(
         "SELECT DISTINCT m.input,m.member,m.observation FROM import_member m
         WHERE m.import_id=?1 AND m.source_id=?2
-          AND EXISTS(SELECT 1 FROM source_revision r WHERE r.input=m.input)
+          AND EXISTS(SELECT 1 FROM inputs.revision r WHERE r.input=m.input)
         ORDER BY m.input,m.member,m.observation",
     )?;
     for row in stmt.query_map(params![scope, source_id], |r| {
@@ -266,24 +265,14 @@ pub(super) fn scope_matches(
     })? {
         let (input, member, observation) = row?;
         if !known.contains_key(&input) {
-            known.insert(
-                input.clone(),
-                asset_source(conn, conn, Source::Cache, &input, None)?,
-            );
+            known.insert(input.clone(), asset_source(conn, conn, &input, None)?);
         }
         let Some(mut current) = known[&input].clone() else {
             continue;
         };
         if current.length == 0 {
-            let Some(bound) = super::empty::source(
-                conn,
-                conn,
-                Source::Cache,
-                &input,
-                current.chain,
-                Some(&observation),
-                None,
-            )?
+            let Some(bound) =
+                super::empty::source(conn, conn, &input, current.chain, Some(&observation), None)?
             else {
                 continue;
             };
@@ -305,7 +294,7 @@ pub(super) fn scope_matches(
             JOIN import_asset_metadata x ON x.input=m.input AND x.sidecar=m.sidecar
             JOIN import_asset_sidecar s ON s.input=x.input AND s.sidecar=x.sidecar AND s.error IS NULL
             WHERE m.import_id=?1 AND x.source_id=?2 AND m.sidecar IS NOT NULL
-              AND EXISTS(SELECT 1 FROM source_revision r WHERE r.input=m.input)
+              AND EXISTS(SELECT 1 FROM inputs.revision r WHERE r.input=m.input)
             ORDER BY m.input,x.position")?;
         for row in meta.query_map(params![scope, source_id], |r| {
             <(
@@ -318,10 +307,7 @@ pub(super) fn scope_matches(
         })? {
             let (name, media, size, input, recorded) = row?;
             if !known.contains_key(&input) {
-                known.insert(
-                    input.clone(),
-                    asset_source(conn, conn, Source::Cache, &input, None)?,
-                );
+                known.insert(input.clone(), asset_source(conn, conn, &input, None)?);
             }
             if known[&input].as_ref().map(|source| source.version.as_str())
                 != Some(recorded.as_str())
@@ -362,7 +348,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut shown = conn.prepare(
             "SELECT i.id,m.source_chain,i.origin FROM message m
-             JOIN input_ref i ON i.pk=m.input_pk
+             JOIN input_key i ON i.pk=m.input_pk
              WHERE m.id=?1 AND m.version_hash=?2 ORDER BY i.id,m.source_chain",
         )?;
         let shown = shown

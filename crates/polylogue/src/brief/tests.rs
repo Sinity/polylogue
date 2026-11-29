@@ -1549,12 +1549,7 @@ fn a_morrow_brief_names_an_unloaded_scope_and_an_unrecorded_directory() {
         assert!(!prepared.text.contains("--deadline none"));
         assert!(!prepared.empty);
     }
-    let mut runtime = crate::test_daemon::start_runtime(
-        &archive.root,
-        archive.config(),
-        crate::daemon::service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     let reply = crate::test_answers::step(crate::test_daemon::call(
         &runtime.daemon,
         "rows",

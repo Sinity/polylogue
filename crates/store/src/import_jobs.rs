@@ -10,7 +10,6 @@
 //! the reported position.
 
 use crate::row::{Rows as _, row};
-use crate::source::Source;
 use crate::{Reader, Result, StoreError};
 use rusqlite::{Connection, params};
 
@@ -24,10 +23,10 @@ row! {
         id: String,
     }
     statements {
-        const ALL = "SELECT id FROM @source.import_job ORDER BY created_at, id";
-        const LIVE_OF_PROVIDER = "SELECT id FROM @source.import_job
+        const ALL = "SELECT id FROM authored.import_job ORDER BY created_at, id";
+        const LIVE_OF_PROVIDER = "SELECT id FROM authored.import_job
             WHERE provider = ?1 AND execution='live' ORDER BY created_at, id";
-        const LIVE = "SELECT id FROM @source.import_job WHERE execution='live' ORDER BY created_at, id";
+        const LIVE = "SELECT id FROM authored.import_job WHERE execution='live' ORDER BY created_at, id";
     }
 }
 
@@ -39,7 +38,7 @@ row! {
         execution: String,
     }
     statements {
-        const OF_ID = "SELECT provider, since, created_at, execution FROM @source.import_job WHERE id = ?1";
+        const OF_ID = "SELECT provider, since, created_at, execution FROM authored.import_job WHERE id = ?1";
     }
 }
 
@@ -58,7 +57,7 @@ row! {
     }
     statements {
         const OF_JOB = "SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
-            FROM @source.import_job_event WHERE job = ?1 ORDER BY position";
+            FROM authored.import_job_event WHERE job = ?1 ORDER BY position";
     }
 }
 
@@ -66,27 +65,27 @@ impl Reader<'_> {
     /// Every import job, oldest first.
     pub fn import_jobs(&self) -> Result<Vec<ImportJob>> {
         let conn = self.conn()?;
-        conn.all(&ImportJobIdRow::ALL.at_source(Source::Cache), [])?
+        conn.all(&ImportJobIdRow::ALL, [])?
             .into_iter()
             .map(|row| {
-                read(conn, Source::Cache, &row.id)?
+                read(conn, &row.id)?
                     .ok_or_else(|| StoreError::NotFound(format!("import job {}", row.id)))
             })
             .collect()
     }
 
     pub fn import_job(&self, id: &str) -> Result<Option<ImportJob>> {
-        read(self.conn()?, Source::Cache, id)
+        read(self.conn()?, id)
     }
 }
 
 /// One import job and its events in order.
-pub(crate) fn read(conn: &Connection, source: Source, id: &str) -> Result<Option<ImportJob>> {
-    let Some(row) = conn.maybe(&ImportJobRow::OF_ID.at_source(source), [id])? else {
+pub(crate) fn read(conn: &Connection, id: &str) -> Result<Option<ImportJob>> {
+    let Some(row) = conn.maybe(&ImportJobRow::OF_ID, [id])? else {
         return Ok(None);
     };
     let events = conn
-        .all(&ImportJobEventRow::OF_JOB.at_source(source), [id])?
+        .all(&ImportJobEventRow::OF_JOB, [id])?
         .into_iter()
         .map(|event| ImportJobEvent {
             request: event.request,
@@ -129,13 +128,9 @@ pub(crate) fn start(
     seq: i64,
     request: &str,
 ) -> Result<String> {
-    let source = Source::of(tx)?;
-    let ids = tx.all(
-        &ImportJobIdRow::LIVE_OF_PROVIDER.at_source(source),
-        [&new.provider],
-    )?;
+    let ids = tx.all(&ImportJobIdRow::LIVE_OF_PROVIDER, [&new.provider])?;
     for ImportJobIdRow { id } in ids {
-        let Some(job) = read(tx, source, &id)? else {
+        let Some(job) = read(tx, &id)? else {
             continue;
         };
         match job.status(at).0 {
@@ -184,11 +179,10 @@ pub(crate) fn start(
 
 /// Hands `by` the job it already holds, or the oldest waiting one.
 pub(crate) fn claim(tx: &Connection, by: &str, at: i64, seq: i64, request: &str) -> Result<String> {
-    let source = Source::of(tx)?;
-    let ids = tx.all(&ImportJobIdRow::LIVE.at_source(source), [])?;
+    let ids = tx.all(&ImportJobIdRow::LIVE, [])?;
     let mut next = None;
     for ImportJobIdRow { id } in ids {
-        let Some(job) = read(tx, source, &id)? else {
+        let Some(job) = read(tx, &id)? else {
             continue;
         };
         match job.status(at) {
@@ -222,8 +216,7 @@ pub(crate) fn report(
     seq: i64,
     request: &str,
 ) -> Result<()> {
-    let source = Source::of(tx)?;
-    let job = read(tx, source, id)?.ok_or_else(|| refused("unknown_import_job"))?;
+    let job = read(tx, id)?.ok_or_else(|| refused("unknown_import_job"))?;
     if import_job_report_status(&report.kind).is_none() {
         return Err(refused("unknown_report"));
     }
@@ -248,8 +241,7 @@ pub(crate) fn report(
 
 /// The operator stops a job.
 pub(crate) fn cancel(tx: &Connection, id: &str, at: i64, seq: i64, request: &str) -> Result<()> {
-    let source = Source::of(tx)?;
-    let job = read(tx, source, id)?.ok_or_else(|| refused("unknown_import_job"))?;
+    let job = read(tx, id)?.ok_or_else(|| refused("unknown_import_job"))?;
     if job.status(at).0.ended() {
         return Err(refused("job_ended"));
     }
@@ -268,12 +260,9 @@ pub(crate) fn cancel(tx: &Connection, id: &str, at: i64, seq: i64, request: &str
 
 /// Stores a job; its events go through [`insert_event`].
 pub(crate) fn insert(conn: &Connection, job: &ImportJob, counter: i64) -> Result<()> {
-    let source = Source::of(conn)?;
     conn.execute(
-        &source.sql(
-            "INSERT INTO @source.import_job(id, provider, since, created_at, execution, commit_seq)
+        "INSERT INTO authored.import_job(id, provider, since, created_at, execution, commit_number)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        ),
         params![
             job.id,
             job.provider,
@@ -293,14 +282,11 @@ pub(crate) fn insert_event(
     e: &ImportJobEvent,
     seq: i64,
 ) -> Result<()> {
-    let source = Source::of(conn)?;
     conn.execute(
-        &source.sql(
-            "INSERT INTO @source.import_job_event(job, position, at, kind, by, provider_position, listed, captured,
-             unchanged, failed, detail, request, commit_seq)
-         VALUES (?1, (SELECT COALESCE(max(position), 0) + 1 FROM @source.import_job_event WHERE job = ?1),
+        "INSERT INTO authored.import_job_event(job, position, at, kind, by, provider_position, listed, captured,
+             unchanged, failed, detail, request, commit_number)
+         VALUES (?1, (SELECT COALESCE(max(position), 0) + 1 FROM authored.import_job_event WHERE job = ?1),
                  ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        ),
         params![
             id,
             e.at,

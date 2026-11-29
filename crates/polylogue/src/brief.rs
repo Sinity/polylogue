@@ -158,7 +158,9 @@ pub struct BriefReply {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ArchiveCoverage {
     pub position: polylogue_model::ChangePosition,
-    pub freshness: polylogue_model::freshness::ReadFreshness,
+    /// What the archive had not caught up on when the brief was made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<polylogue_model::missing::Missing>,
 }
 
 /// Prepared context, not yet delivered.
@@ -1291,16 +1293,17 @@ fn session_start(
     let mut header = format!(
         "[polylogue brief delivery:{delivery_id}: refs in entry map]\nPolylogue brief for {here} (delivery {delivery_id})\n"
     );
-    let gap = brief
-        .coverage
-        .filter(|coverage| {
-            !coverage.freshness.up_to_date() || !coverage.freshness.local.failed_parses.is_empty()
-        })
-        .and_then(|coverage| coverage.freshness.status_notes().into_iter().next());
+    let gap = brief.coverage.and_then(|coverage| {
+        coverage
+            .missing
+            .iter()
+            .find(|item| !item.is_note())
+            .map(polylogue_model::missing::Missing::sentence)
+    });
     if let Some(reason) = gap {
         let _ = writeln!(
             header,
-            "Archive coverage is partial or unmeasured ({reason}). Check `polylogue status`."
+            "The archive has not caught up yet: {reason}. `polylogue status` shows the rest."
         );
     }
     if scope_behind {

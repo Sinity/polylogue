@@ -245,6 +245,10 @@ impl Paths {
             .join("polylogue")
             .join(crate::runtime_dir::archive_key(archive))
     }
+    /// The socket the archive's daemon answers on, in its runtime directory.
+    pub fn socket(&self, archive: &Path) -> PathBuf {
+        self.runtime_dir(archive).join("daemon.sock")
+    }
     /// Rebuildable Git roots, scoped to the working tree whose HEAD was read.
     pub fn git_roots(&self, repository: &Path) -> PathBuf {
         let key = blake3::hash(repository.as_os_str().as_encoded_bytes());
@@ -355,7 +359,8 @@ pub struct Startup {
     pub client: Client,
     pub config: Arc<Config>,
     pub engine: polylogue_engine::Config,
-    pub mode: crate::daemon::service::ArchiveMode,
+    /// Why `sinex.toml` keeps the daemon from starting, if it does.
+    pub mode_refusal: Option<crate::daemon::service::ModeRefused>,
     pub hook: crate::hook::Inputs,
     pub(crate) lifecycle: crate::daemon::lifecycle::Inputs,
 }
@@ -395,6 +400,17 @@ struct DayFile {
     /// When a logical day starts; 04:00 when absent.
     start: Option<jiff::civil::Time>,
 }
+/// Creates `directory` (an archive's runtime directory) readable only by
+/// this user, as the daemon and its clients both may first.
+pub(crate) fn create_private_dir(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+}
+
 fn absolute(path: PathBuf, base: &Path) -> PathBuf {
     use std::path::Component;
     let joined = if path.is_absolute() {
@@ -585,8 +601,8 @@ impl Startup {
         } else {
             client.archive.join("sinex.toml")
         };
-        let mode = archive_mode(&mode_path);
-        let standalone = matches!(mode, crate::daemon::service::ArchiveMode::Standalone);
+        let mode_refusal = mode_refusal(&mode_path);
+        let standalone = mode_refusal.is_none();
         let tool_dirs = polylogue_sources::origin::variable_roots()
             .into_iter()
             .filter_map(|(name, _)| {
@@ -635,7 +651,7 @@ impl Startup {
         Ok(Self {
             config,
             engine,
-            mode,
+            mode_refusal,
             lifecycle: crate::daemon::lifecycle::Inputs::from_environment(
                 &process.environment,
                 std::process::id(),
@@ -658,19 +674,27 @@ impl Startup {
         })
     }
 }
+/// A fixture archive's runtime root, beside the archive and derived from
+/// its path alone, so a test that holds only the archive finds its daemon
+/// ([`crate::client::Address::for_test`]).
+#[cfg(test)]
+pub(crate) fn test_runtime(archive: &Path) -> PathBuf {
+    let mut name = archive.file_name().unwrap_or_default().to_os_string();
+    name.push(".runtime");
+    archive.with_file_name(name)
+}
 #[cfg(test)]
 impl Config {
     /// A fixture configuration from explicit engine inputs. It never captures
     /// environment, opens deployment files or connects a notification bus.
     pub(crate) fn for_test(engine: &polylogue_engine::Config, archive: &Path) -> Arc<Self> {
         assert!(engine.home.is_absolute() && archive.is_absolute());
-        let state = engine.home.join(".local/state");
         let paths = Paths {
             home: engine.home.clone(),
             config: engine.home.join(".config"),
             data: engine.home.join(".local/share"),
             cache: engine.home.join(".cache"),
-            runtime: state.join("runtime"),
+            runtime: test_runtime(archive),
         };
         Arc::new(Self {
             paths,
@@ -733,7 +757,7 @@ impl Startup {
             client: Client::for_test(&config, engine.clock.clone()),
             config,
             engine,
-            mode: crate::daemon::service::ArchiveMode::Standalone,
+            mode_refusal: None,
             lifecycle: crate::daemon::lifecycle::Inputs::from_environment(
                 &EnvSnapshot::from_values([]),
                 0,
@@ -747,32 +771,30 @@ impl Startup {
     }
 }
 
-/// The mode `sinex.toml` asks for. Primary mode is not built in this version
-/// (`docs/primary-mode.md`), so a configuration asking for it is refused at
-/// start. One that cannot be read leaves the archive blocked, readable with
-/// writes paused.
-pub(crate) fn archive_mode(path: &Path) -> crate::daemon::service::ArchiveMode {
-    use crate::daemon::service::ArchiveMode;
+/// Why `sinex.toml` keeps the daemon from starting: it cannot be read, or
+/// it names a mode other than standalone. Primary mode is not built in this
+/// version (`docs/primary-mode.md`); the start refuses rather than run in
+/// another mode. No file is standalone.
+pub(crate) fn mode_refusal(path: &Path) -> Option<crate::daemon::service::ModeRefused> {
     #[derive(Deserialize)]
     struct Header {
         mode: String,
     }
-    let result = optional_file(path).and_then(|text| match text {
-        None => Ok(ArchiveMode::Standalone),
-        Some(text) => {
-            let header: Header =
-                toml::from_str(&text).map_err(|error| Error::Invalid(error.to_string()))?;
-            match header.mode.as_str() {
-                "standalone" => Ok(ArchiveMode::Standalone),
-                "primary" => Ok(ArchiveMode::Primary),
-                mode => Err(Error::Invalid(format!("unknown archive mode {mode:?}"))),
+    let problem = match optional_file(path) {
+        Ok(None) => return None,
+        Ok(Some(text)) => match toml::from_str::<Header>(&text) {
+            Ok(header) if header.mode == "standalone" => return None,
+            Ok(header) if header.mode == "primary" => {
+                "it asks for primary mode, which is not built in this version".to_owned()
             }
-        }
-    });
-    result.unwrap_or_else(|error| ArchiveMode::Blocked {
-        configured: None,
+            Ok(header) => format!("unknown archive mode {:?}", header.mode),
+            Err(error) => error.to_string(),
+        },
+        Err(error) => error.to_string(),
+    };
+    Some(crate::daemon::service::ModeRefused {
         path: path.into(),
-        error: error.to_string(),
+        problem,
     })
 }
 

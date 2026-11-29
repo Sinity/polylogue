@@ -27,11 +27,7 @@ fn checkpoint_value() -> Checkpoint {
     }
 }
 fn cache() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.pragma_update(None, "foreign_keys", true).unwrap();
-    conn.execute_batch(&crate::source::schema().unwrap().ddl)
-        .unwrap();
-    conn
+    crate::authored_records::test_db::archive()
 }
 fn request(id: &str, commit: Commit) -> UserRequest {
     UserRequest {
@@ -50,9 +46,9 @@ fn prepare_pending(
     r: &UserRequest,
     pending: &[polylogue_model::authored::PreparedRequest],
 ) -> Result<polylogue_model::authored::PreparedRequest> {
-    // The request is resolved in a private copy holding the earlier
+    // The request is resolved in a rolled-back savepoint holding the earlier
     // requests, as a saved query's preflight resolves one.
-    crate::authored_records::with_overlay(conn, |tx| {
+    crate::authored_records::trial(conn, |tx| {
         for p in pending {
             apply(tx, p, 0)?;
         }
@@ -87,13 +83,11 @@ fn admit(conn: &mut Connection, p: &polylogue_model::authored::PreparedRequest, 
 fn checkpoint_and_receipts_are_stored_once_across_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("source.db");
-    let mut conn = Connection::open(&path).unwrap();
-    conn.execute_batch(&crate::source::schema().unwrap().ddl)
-        .unwrap();
+    let mut conn = crate::authored_records::test_db::archive_at(&path);
     let first = initial();
     let id = first.pending_delivery[0].metadata.delivery.id().to_owned();
     let p = prepare_pending(&conn, &request("first", first.clone()), &[]).unwrap();
-    assert!(checkpoint(&conn, Source::Cache, "host").unwrap().is_none());
+    assert!(checkpoint(&conn, "host").unwrap().is_none());
     let mut next = first.clone();
     next.prior = Some(first.checkpoint.identity().unwrap());
     next.pending_delivery.clear();
@@ -123,9 +117,9 @@ fn checkpoint_and_receipts_are_stored_once_across_restart() {
     admit(&mut conn, &p, 1);
     admit(&mut conn, &q, 2);
     drop(conn);
-    let conn = Connection::open(&path).unwrap();
+    let conn = crate::authored_records::test_db::archive_at(&path);
     assert_eq!(
-        checkpoint(&conn, Source::Cache, "host")
+        checkpoint(&conn, "host")
             .unwrap()
             .unwrap()
             .identity()
@@ -137,7 +131,7 @@ fn checkpoint_and_receipts_are_stored_once_across_restart() {
     let mut conflict = next;
     conflict.events.clear();
     assert!(prepare_pending(&conn, &request("next", conflict), &[]).is_err());
-    let events = events(&conn, Source::Cache, &id).unwrap();
+    let events = events(&conn, &id).unwrap();
     assert_eq!(events[0].position, 1);
     assert_eq!(
         events[0].event,
@@ -177,20 +171,13 @@ fn historical_snapshots_keep_receipts_but_run_no_effects() {
         restore(&tx, prepared, seq).unwrap();
         tx.commit().unwrap();
     }
-    assert!(
-        checkpoint(&target, Source::Cache, "host")
-            .unwrap()
-            .is_none()
-    );
+    assert!(checkpoint(&target, "host").unwrap().is_none());
     assert_eq!(
-        metadata(&target, Source::Cache, &id)
-            .unwrap()
-            .unwrap()
-            .execution,
+        metadata(&target, &id).unwrap().unwrap().execution,
         RunsHere::Historical
     );
     assert_eq!(
-        events(&target, Source::Cache, &id).unwrap(),
+        events(&target, &id).unwrap(),
         vec![EventRecord {
             position: 1,
             request: "next".into(),
@@ -210,10 +197,7 @@ fn historical_snapshots_keep_receipts_but_run_no_effects() {
     apply(&tx, &p, 4).unwrap();
     tx.commit().unwrap();
     assert_eq!(
-        metadata(&target, Source::Cache, &id)
-            .unwrap()
-            .unwrap()
-            .execution,
+        metadata(&target, &id).unwrap().unwrap().execution,
         RunsHere::Historical
     );
     let mut corrupt = q.clone();
@@ -251,20 +235,16 @@ fn imported_effect_with_receipts_beyond_the_request_is_refused() {
 
 #[test]
 fn signal_source_schema_is_shared_by_archive_and_cache() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(&crate::schema::ARCHIVE).unwrap();
+    let mut conn = crate::authored_records::test_db::archive();
     let r = request("rolled-back", initial());
     {
         let tx = conn.transaction().unwrap();
         crate::user_writes::tests::apply(&tx, &r, 1).unwrap();
     }
-    assert!(
-        checkpoint(&conn, Source::Standalone, "host")
-            .unwrap()
-            .is_none()
-    );
+    assert!(checkpoint(&conn, "host").unwrap().is_none());
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM delivery", [], |r| r.get::<_, i64>(0))
+        conn.query_row("SELECT count(*) FROM authored.delivery", [], |r| r
+            .get::<_, i64>(0))
             .unwrap(),
         0
     );
@@ -292,8 +272,7 @@ fn signal_numeric_host_decision_survives_tagged_request_round_trip() {
 
 #[test]
 fn pending_signal_notice_must_follow_its_route() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(&crate::schema::ARCHIVE).unwrap();
+    let mut conn = crate::authored_records::test_db::archive();
     let mut shown_on_desktop = initial();
     shown_on_desktop.pending_delivery[0]
         .metadata

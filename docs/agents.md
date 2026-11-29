@@ -2,7 +2,7 @@
 
 How Polylogue reaches agents: [context](agent-context.md) (`brief` in its forms, deliveries and advisories), the skill file, the MCP server with its three tools, its resources and waiting, how retries and next calls behave, how an agent gets going, [live sessions](live-sessions.md) (live state and control channels) and [session control](session-control.md) (`send`, `answer`, `interrupt`, `resume`, `start`, roles and notices to sessions).
 
-Neighbouring facts live elsewhere: who wrote a record and how the author is computed is [authorship.md](authorship.md); what hooks record is [capture.md#hooks](capture.md#hooks), and installing them is [installing.md#installing](installing.md#installing); the memory-tool adapter is [annotations.md#memory](annotations.md#memory); chat actions are [extension.md#chat-actions](extension.md#chat-actions); the web Running view and the live-session control panel are [web.md](web.md); the grammar, verbs and commands are [interfaces.md](interfaces.md).
+Neighbouring facts live elsewhere: who wrote a record and how the author is computed is [annotations.md](annotations.md#authorship); what hooks record is [capture.md#hooks](capture.md#hooks), and installing them is [installing.md#installing](installing.md#installing); the memory-tool adapter is [annotations.md#memory](annotations.md#memory); chat actions are [extension.md#chat-actions](extension.md#chat-actions); the web Running view and the live-session control panel are [web.md](web.md); the grammar, verbs and commands are [interfaces.md](interfaces.md).
 
 ## Purpose and principles
 
@@ -16,7 +16,7 @@ Polylogue is the working memory the operator and his agents share: an agent star
 - **Harnesses keep their own model loops.** Polylogue never runs an agent loop and makes no model calls to build context.
 - **`send` is what pokes a session.** It reaches a running session at its next hook event and resumes one ended session named alone through the harness's own resume command ([session-control.md#send](session-control.md#send)).
 - **Polylogue records what happened; it does not coordinate.** It does not lock, assign or schedule work. Sending, answering and interrupting are explicit acts by an author.
-- **What it knows comes from what Polylogue captures:** transcripts, hook lines and process observations. Polylogue recognises no job runner by name: launched commands are seen in transcripts, by the process watcher of a live session and through the `script:<unit>` author ([authorship.md](authorship.md)).
+- **What it knows comes from what Polylogue captures:** transcripts, hook lines and process observations. Polylogue recognises no job runner by name: launched commands are seen in transcripts, by the process watcher of a live session and through the `script:<unit>` author ([annotations.md](annotations.md#authorship)).
 - **No arbitrary limits; hooks fail open.** No fixed look-back, no "first ten tool calls" window, no fixed count of recent sessions. A hook never blocks or fails its harness.
 
 ## Trust rendering
@@ -36,7 +36,7 @@ How the author of a record affects rendering: operator annotations are quoted as
 
 ## The skill file
 
-`polylogue help --all` is the full reference and the agents' skill file. It opens with a short guide (when to use Polylogue; the line and the call shape; recipes: what was decided about X, what the last session here left open, which sessions touched this file, what a past command returned, what failed recently, cost this week; how to leave and edit annotations, including the markup forms for agents without MCP ([markup.md](markup.md)); how to send and answer; the trust rules), then every verb, command, option, unit and field with each row's reason, generated from the operation table.
+`polylogue help --all` is the full reference and the agents' skill file. It opens with a short guide (when to use Polylogue; the line and the call shape; recipes: what was decided about X, what the last session here left open, which sessions touched this file, what a past command returned, what failed recently, cost this week; how to leave and edit annotations, including the markup forms for agents without MCP ([annotations.md](annotations.md#markup)); how to send and answer; the trust rules), then every verb, command, option, unit and field with each row's reason, generated from the operation table.
 
 - **Delivered three ways:** as the brief's first section on `startup`, `clear` and `compact`; as a skill (`SKILL.md`, the same text) that `polylogue install HARNESS` installs with the hooks and the MCP entry; and over MCP as the `help` operation, paged by topic.
 - **The MCP server's instructions are not the skill file.** Every MCP session pays for them, so they are the short card of [The tools as they ship](#the-tools-as-they-ship).
@@ -44,7 +44,7 @@ How the author of a record affects rendering: operator annotations are quoted as
 
 ## MCP server
 
-`polylogue mcp` (stdio) is a thin proxy: each tool call goes to the daemon as the request the CLI sends for the same line, with the caller identity of [authorship.md](authorship.md#how-each-channel-decides). It holds no archive state. `polylogue install HARNESS` registers it with Claude Code, Codex, Gemini CLI and Hermes ([installing.md#installing](installing.md#installing)).
+`polylogue mcp` (stdio) is a thin proxy: each tool call goes to the daemon as the request the CLI sends for the same line, with the caller identity of [annotations.md](annotations.md#how-each-channel-decides). It holds no archive state. `polylogue install HARNESS` registers it with Claude Code, Codex, Gemini CLI and Hermes ([installing.md#installing](installing.md#installing)).
 
 ### Three tools, nested by access
 
@@ -57,7 +57,7 @@ How the author of a record affects rendering: operator annotations are quoted as
 - **Each tool holds everything the one before it holds**, so an agent uses the smallest tool that holds all its verbs. The split exists for the clients' access hints, which clients filter on; the server has no read-only mode. No tool is destructive, because Polylogue deletes nothing. A query executed through any tool records its run and computed authorship ([query runs](saved-queries.md#runs)).
 - **Access belongs to the request**, from its typed arguments: `set` without a value and `import` of paths are not acts. A call's access is its highest step's; a tool refuses a step above its access and names the tool that takes it.
 - **On every call:** `explain: true` says how the call is read and what it would do, running nothing; `dry_run: true` resolves the selection and reports what each step would do, writing and reaching nothing ([interfaces.md#steps](interfaces.md#steps)).
-- **Not over MCP:** `pick` (it needs a person), `edit` without `text` (it opens an editor; the refusal gives the `read --to` and `import` lines of the [working copy](page-working-copy.md#editing-in-your-editor)), `read` with `follow` (a stream; the refusal gives the `read` call with `from` that continues), row numbers, `--to`, `status --verify`, `web`, `install`, `demo`, `daemon`, `mcp`, `dev feed`. Every write is a step or operation of `polylogue_write` or `polylogue_act` ([authorship.md#mcp-completeness](authorship.md#mcp-completeness)).
+- **Not over MCP:** `pick` (it needs a person), `edit` without `text` (it opens an editor; the refusal gives the `read --to` and `import` lines of the [working copy](page-working-copy.md#editing-in-your-editor)), `read` with `follow` (a stream; the refusal gives the `read` call with `from` that continues), row numbers, `--to`, `status --verify`, `web`, `install`, `demo`, `daemon`, `mcp`, `dev feed`. Every write is a step or operation of `polylogue_write` or `polylogue_act` ([authorship](annotations.md#mcp-completeness)).
 
 ### Call shape
 
@@ -159,7 +159,7 @@ Resources cost no tool-list tokens: a client lists them once and reads one when 
 | `polylogue://session/<id>` | a session read as `read` reads it for a model, paged with the same continuation |
 | `polylogue://annotation/<id>` | an annotation with its links, judgments and current revision |
 | `polylogue://page/<root>/contents` | a page's table of contents with its open items, as `read --view contents` ([pages.md](pages.md#reading)): an agent's starting point on any page, from which it reads the sections it needs |
-| `polylogue://result/<id>` | a kept result's rows |
+| `polylogue://result/<id>` | a saved result's rows |
 
 A resource read is a read like any other: the caller identity, trust rendering and budgets are the same as for the `rows` call that reads the same thing.
 
@@ -178,7 +178,7 @@ When a call carries no `request_id`, the shared parser derives one as `blake3(au
 
 ## Next calls
 
-Every reply carries at most three ready calls in `next`, chosen from the verb's declared affordance table (the same table the CLI's `next:` lines and the web's actions use, [terminal.md#footers-and-next-lines](terminal.md#footers-and-next-lines)), in the same tool's call shape, to run unchanged. A budgeted page puts its continuation first. An error carries one corrected call plus its candidates. The `next` array of a reply stays under 150 tokens.
+Every reply carries at most three ready calls in `next`, chosen from the verb's declared next-call table (the same table the CLI's `next:` lines and the web's actions use, [terminal.md#footers-and-next-lines](terminal.md#footers-and-next-lines)), in the same tool's call shape, to run unchanged. A budgeted page puts its continuation first. An error carries one corrected call plus its candidates. The `next` array of a reply stays under 150 tokens.
 
 ## Examples parse
 

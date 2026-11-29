@@ -2,7 +2,7 @@ use crate::ReadPool;
 use polylogue_model::SessionId;
 
 // The original query is the independent result and negative work control.
-const ALL_PREFIXES: &str = r#"SELECT DISTINCT p.child_id,ir.id,s.chain,ps.parser_version,s.position,s.record_position,p.parent_id FROM message m JOIN session parent ON parent.pk=m.session_pk JOIN session_prefix p ON p.parent_id=parent.id AND p.copies_prefix=1 AND p.branch_point IS NULL JOIN message_parse s ON s.message_id=m.id JOIN input_ref ir ON ir.pk=s.input_pk JOIN parse_state ps ON ps.input_pk=s.input_pk AND ps.chain=s.chain WHERE m.id=?1 AND m.duplicate_of IS NULL AND EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=0) AND NOT EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=1)"#;
+const ALL_PREFIXES: &str = r#"SELECT DISTINCT p.child_id,ir.id,s.chain,ps.parser_version,s.position,s.record_position,p.parent_id FROM message m JOIN session parent ON parent.pk=m.session_pk JOIN session_prefix p ON p.parent_id=parent.id AND p.copies_prefix=1 AND p.branch_point IS NULL JOIN message_parse s ON s.message_id=m.id JOIN input_key ir ON ir.pk=s.input_pk JOIN parse_state ps ON ps.input_pk=s.input_pk AND ps.chain=s.chain WHERE m.id=?1 AND m.duplicate_of IS NULL AND EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=0) AND NOT EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=1)"#;
 
 fn copied_archive() -> (
     crate::fixture::writer::WriterArchive,
@@ -207,7 +207,7 @@ fn copied_messages_skip_unrelated_prefix_edges() {
     let (expected, before, old_before) = measure();
     index.execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000)
         INSERT INTO session_link(parent_id,child_id,kind,copies_prefix,evidence,input_pk)
-        SELECT 'claude-code:other-parent-'||x,'claude-code:other-child-'||x,'fork',1,'synthetic',(SELECT min(pk) FROM input_ref) FROM n",[]).unwrap();
+        SELECT 'claude-code:other-parent-'||x,'claude-code:other-child-'||x,'fork',1,'synthetic',(SELECT min(pk) FROM input_key) FROM n",[]).unwrap();
     index
         .execute(
             "INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,explicit_members)

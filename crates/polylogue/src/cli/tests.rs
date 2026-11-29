@@ -10,7 +10,14 @@ fn a_missing_daemon_is_down_to_the_client() {
     let err = crate::client::call(&dir.path().join("daemon.sock"), &status()).unwrap_err();
     assert!(crate::client::is_down(&err));
     assert!(!Archive::at(dir.path()).lock_held());
-    let err = crate::client::call_ready(&Archive::at(dir.path()), &status()).unwrap_err();
+    let err = crate::client::call_ready(
+        &crate::client::Address {
+            archive: Archive::at(dir.path()),
+            socket: dir.path().join("daemon.sock"),
+        },
+        &status(),
+    )
+    .unwrap_err();
     assert!(crate::client::is_down(&err));
 }
 
@@ -21,7 +28,7 @@ fn a_starting_daemon_is_waited_for() {
     // The daemon's order: take the lock, open the archive, then bind.
     let (_, lock) = Archive::open_or_create(dir.path()).unwrap();
     assert!(archive.lock_held());
-    let socket = archive.socket();
+    let socket = dir.path().join("daemon.sock");
     let server = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let listener = crate::socket::bind(&socket).unwrap();
@@ -51,7 +58,11 @@ fn a_starting_daemon_is_waited_for() {
     // A deadline longer than the start; the status class's own is shorter.
     let mut request = status();
     request.deadline = command_surface::Deadline::Milliseconds(30_000);
-    let response = crate::client::call_ready(&archive, &request).unwrap();
+    let daemon = crate::client::Address {
+        archive,
+        socket: dir.path().join("daemon.sock"),
+    };
+    let response = crate::client::call_ready(&daemon, &request).unwrap();
     assert_eq!(
         crate::test_answers::ok(response),
         serde_json::json!({"ready": true})
@@ -142,7 +153,8 @@ fn an_answer_frame_without_its_end_is_the_daemon_gone() {
     use std::io::{BufRead, Write};
     let directory = tempfile::tempdir().unwrap();
     let archive = Archive::at(directory.path());
-    let listener = std::os::unix::net::UnixListener::bind(archive.socket()).unwrap();
+    let listener =
+        std::os::unix::net::UnixListener::bind(directory.path().join("daemon.sock")).unwrap();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -172,7 +184,11 @@ fn an_answer_frame_without_its_end_is_the_daemon_gone() {
         fresh: false,
         format: Default::default(),
     };
-    let answer = crate::client::call_ready(&archive, &call).unwrap();
+    let daemon = crate::client::Address {
+        archive,
+        socket: directory.path().join("daemon.sock"),
+    };
+    let answer = crate::client::call_ready(&daemon, &call).unwrap();
     assert_eq!(
         answer.failure().and_then(|failure| failure.code.as_deref()),
         Some("not_running"),
@@ -186,7 +202,7 @@ fn captured_output_policy_reaches_query_and_error_renderers_per_sink() {
     use crate::config::OutputConfig;
     let daemon = crate::test_daemon::start("match stored \x1b[31m λ");
     let answer = crate::client::call(
-        &daemon.daemon.archive.socket(),
+        &daemon.daemon.address().socket,
         &crate::client::request(
             "rows",
             serde_json::json!({"selection": "messages where match", "fields": ["role"]}),

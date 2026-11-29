@@ -1,19 +1,19 @@
 //! `polylogue status` as text: a headline saying what the daemon is doing
-//! and what most needs attention, a line of daemon facts, then sections with
+//! or what most needs attention, a line of daemon facts, then sections with
 //! their labels in a left column, each left out when it has nothing to say.
+//! The order is what to act on first: the work running now, the problems,
+//! what can be read, what happened to every stored file, the sources.
 //! Color marks the state (green current, yellow working or worth a look, red
-//! failed), puts the step running in bold and dims what is context. The
+//! failed), puts the stage running in bold and dims what is context. The
 //! plain style has the same layout without color, with ASCII bars.
-use crate::protocol::status::{Answer, Mode, Notices, Running};
+use crate::protocol::status::{Answer, Notices, Running};
 use command_surface::TextStyle;
-use polylogue_model::chain::ChainStatusName;
-use polylogue_model::freshness::{
-    CompletenessDimension, CompletenessReason, CountedReason, IndexFreshness,
-};
+use polylogue_model::missing::{Missing, MissingKind, stages, time_left};
 use polylogue_render::short_duration;
 use polylogue_render::terminal::escape as clean;
-use polylogue_store::archive::build_progress::CountUnit;
+use polylogue_store::activity::{EstimateFrom, Stage, Unit};
 use polylogue_store::log::Priority;
+use polylogue_store::read::FileState;
 
 /// The label column's width.
 const LABEL: usize = 11;
@@ -21,11 +21,14 @@ const LABEL: usize = 11;
 const BAR: usize = 30;
 /// Log records the view shows; `--log` prints every kept one.
 const RECENT: usize = 5;
-/// Seconds without progress after which a busy thread says so.
+/// Seconds without progress after which a busy thread or stage says so.
 const PROGRESS_SHOWN_AFTER: f64 = 10.;
+/// Seconds without progress after which a stage's estimate gives way to
+/// "no progress for": ten samples' worth.
+const ESTIMATE_DROPPED_AFTER: f64 = 100.;
 /// Seconds without progress after which a busy thread is stalled
 /// (docs/operations.md, the halt state).
-const STALLED_AFTER: f64 = 600.;
+const STALLED_AFTER: f64 = polylogue_store::activity::STALLED_AFTER;
 
 /// How the view is drawn.
 pub(crate) struct View<'a> {
@@ -36,17 +39,15 @@ pub(crate) struct View<'a> {
     pub zone: &'a jiff::tz::TimeZone,
     /// Print every log record whole instead of cutting them to the width.
     pub whole_log: bool,
+    /// `--details`: parser versions, every thread, the pass's stages.
+    pub details: bool,
 }
 
-/// The view of `status` with `problems`, the answer's degraded reasons and
-/// notes.
+/// The view of `status` with `problems`, the answer's degraded reasons.
 pub(crate) fn render(status: &Answer, problems: &[String], view: &View<'_>) -> String {
-    let building = status.index_build.is_some();
-    // While an index is built, its section says what that means for reads,
-    // and the last check of the sources is from before it.
-    let notes = notes(status, problems);
+    let problems = problems_only(status, problems);
     let mut out = String::new();
-    for (n, line) in header(status, &notes, view).iter().enumerate() {
+    for (n, line) in header(status, &problems, view).iter().enumerate() {
         let label = if n == 0 {
             view.label(&format!("{:<LABEL$}", "polylogue"))
         } else {
@@ -57,25 +58,17 @@ pub(crate) fn render(status: &Answer, problems: &[String], view: &View<'_>) -> S
         out.push('\n');
     }
     let sections = [
+        ("NOW", now(status, view)),
+        (
+            "PROBLEMS",
+            problems
+                .iter()
+                .map(|problem| view.warning(problem))
+                .collect(),
+        ),
         ("ARCHIVE", archive(status, view)),
-        (
-            "READING",
-            if building {
-                Vec::new()
-            } else {
-                reading(status)
-            },
-        ),
-        ("INDEX", index(status, view)),
-        ("PRIMARY", primary(status, view)),
-        (
-            "LAST CHECK",
-            if building {
-                Vec::new()
-            } else {
-                last_check(status, view)
-            },
-        ),
+        ("FILES", files(status, view)),
+        ("SOURCES", sources(status, view)),
         ("RUNNING", running(status, view)),
         ("NOTICES", notices(status, view)),
         ("RULES", rules(status, view)),
@@ -100,9 +93,23 @@ pub(crate) fn render(status: &Answer, problems: &[String], view: &View<'_>) -> S
                 })
                 .unwrap_or_default(),
         ),
-        ("SOURCES", sources(status, view)),
         ("FAULTS", capture_faults(status)),
-        ("UNUSED", unused(status)),
+        (
+            "READERS",
+            if view.details {
+                readers(status)
+            } else {
+                Vec::new()
+            },
+        ),
+        (
+            "UNREAD",
+            if view.details {
+                unused(status)
+            } else {
+                Vec::new()
+            },
+        ),
         ("THREADS", threads(status, view)),
         ("RECENT", recent(status, view)),
         (
@@ -123,10 +130,6 @@ pub(crate) fn render(status: &Answer, problems: &[String], view: &View<'_>) -> S
                     )
                 })
                 .collect(),
-        ),
-        (
-            "NOTES",
-            notes.iter().map(|note| view.warning(note)).collect(),
         ),
     ];
     for (label, lines) in sections {
@@ -153,114 +156,333 @@ pub(crate) fn render(status: &Answer, problems: &[String], view: &View<'_>) -> S
     out
 }
 
-/// The reasons a reply is degraded and its notes, less the one the
-/// `INDEX` section says in full while an index is built.
-fn notes<'a>(status: &Answer, problems: &'a [String]) -> Vec<&'a String> {
-    let index_building = CountedReason::new(CompletenessReason::IndexBuilding).text();
+/// The degraded reasons less the missing work, which `NOW` says with its
+/// progress, and less the words of a reply without figures, which the
+/// headline says.
+fn problems_only<'a>(status: &Answer, problems: &'a [String]) -> Vec<&'a String> {
+    let said: Vec<String> = status.missing.iter().map(Missing::sentence).collect();
+    let figures = status.figures_from.words();
     problems
         .iter()
-        .filter(|note| !(status.index_build.is_some() && **note == index_building))
+        .filter(|problem| !said.contains(problem) && Some(problem.as_str()) != figures)
         .collect()
 }
 
 /// What the daemon is doing or what most needs attention, in the words the
 /// view's headline and `--line` share.
 enum Headline {
-    Blocked(String),
-    /// An index is being built; the words name its step.
-    Building(String),
     /// No figures yet ([`crate::protocol::status::AnswersFrom::words`]).
     NotReadYet(&'static str),
-    /// The first note, and how many more follow.
-    Note(String, usize),
-    UpToDate,
+    /// The first problem, and how many more follow.
+    Problem(String, usize),
+    /// Work that ends by itself: what, and the time left.
+    Working(String),
+    UpToDate(String),
 }
 
 impl Headline {
-    fn of(status: &Answer, notes: &[&String]) -> Self {
-        if let Mode::Blocked { path, error, .. } = &status.mode {
-            return Self::Blocked(format!(
-                "blocked: {}: {}",
-                clean(&path.display().to_string()),
-                clean(error)
-            ));
-        }
-        if status.index_build.is_some() {
-            let progress = status.build_progress.as_ref();
-            let mut words = "building the index".to_owned();
-            if let Some(progress) = progress
-                && progress.current.is_some()
-            {
-                words.push_str(&format!(
-                    ", step {} of {}",
-                    progress.finished.len() + 1,
-                    progress.finished.len() + 1 + progress.to_come.len()
-                ));
-            }
-            if progress.is_some_and(|progress| progress.failed_attempt.is_some()) {
-                words.push_str(", again after a failed attempt");
-            }
-            return Self::Building(words);
-        }
-        if let Some(words) = status.answers_from.words() {
+    fn of(status: &Answer, problems: &[&String], view: &View<'_>) -> Self {
+        if let Some(words) = status.figures_from.words() {
             return Self::NotReadYet(words);
         }
-        match notes.first() {
-            Some(first) => Self::Note(clean(first), notes.len() - 1),
-            None => Self::UpToDate,
+        if let Some(first) = problems.first() {
+            return Self::Problem(clean(first), problems.len() - 1);
         }
+        let gaps: Vec<&Missing> = status.missing.iter().filter(|m| !m.is_note()).collect();
+        if !gaps.is_empty() {
+            let mut words = working_words(status, &gaps);
+            // The stages run at once: the longest decides.
+            if let Some(latest) = gaps
+                .iter()
+                .filter_map(|m| m.left_seconds)
+                .max_by_key(|[_, latest]| *latest)
+            {
+                words.push_str(&format!(" · {}", time_left(latest)));
+            }
+            return Self::Working(words);
+        }
+        if !status.caught_up {
+            return Self::Working("checking for new files".into());
+        }
+        let looped = &status.loop_status;
+        let checked = looped.last_pass_at.map(|at| {
+            let nothing = if looped.last_pass.inputs_changed == 0 {
+                ", nothing new"
+            } else {
+                ""
+            };
+            format!(" · checked {}{nothing}", view.minute(at.unix_ms()))
+        });
+        Self::UpToDate(format!("up to date{}", checked.unwrap_or_default()))
     }
 
-    /// The headline as `--line` prints it.
-    fn words(&self) -> String {
+    /// The headline as `--line` prints it; `up to date` without the time of
+    /// the last check when `checked` is false.
+    fn words(&self, checked: bool) -> String {
         match self {
-            Self::Blocked(words) | Self::Building(words) | Self::Note(words, 0) => words.clone(),
+            Self::UpToDate(_) if !checked => "up to date".into(),
+            Self::Problem(words, 0) | Self::Working(words) | Self::UpToDate(words) => words.clone(),
             Self::NotReadYet(words) => (*words).to_owned(),
-            Self::Note(words, more) => format!("{words} (+{more} more)"),
-            Self::UpToDate => "up to date".into(),
+            Self::Problem(words, more) => format!("{words} (+{more} more)"),
         }
     }
 }
 
-/// The headline, then the daemon's facts dimmed: what it is doing (blocked,
-/// building the index, without figures yet) or whether the reply is current,
-/// and otherwise the first note.
-fn header(status: &Answer, notes: &[&String], view: &View<'_>) -> Vec<String> {
-    let headline = match Headline::of(status, notes) {
-        Headline::Blocked(words) => view.paint("1;31", &format!("✖ {words}")),
-        Headline::Building(words) => view.paint("1;33", &format!("◐ {words}")),
+/// What the missing work is, as the headline says it.
+fn working_words(status: &Answer, gaps: &[&Missing]) -> String {
+    let only = |kind| gaps.iter().all(|m| m.kind == kind);
+    if gaps.iter().any(|m| m.kind == MissingKind::IndexBuilding) {
+        return "filling a new index from the stored files".into();
+    }
+    if only(MissingKind::SearchText) {
+        let count = gaps.iter().filter_map(|m| m.count).sum::<u64>();
+        let more = if gaps.iter().any(|m| m.at_least) {
+            "more than "
+        } else {
+            ""
+        };
+        return format!(
+            "search is filling: {more}{} texts not searchable yet",
+            count_words(count)
+        );
+    }
+    // A recompute after an upgrade carries its reason on its stage.
+    if let Some(stage) = status
+        .work
+        .iter()
+        .find(|stage| stage.reason.is_some() && stage.ended.is_none())
+    {
+        return format!("{} after the upgrade", stage.name);
+    }
+    "catching up".into()
+}
+
+/// The headline, then the daemon's facts dimmed: its pid, uptime, version
+/// and archive.
+fn header(status: &Answer, problems: &[&String], view: &View<'_>) -> Vec<String> {
+    let headline = match Headline::of(status, problems, view) {
         Headline::NotReadYet(words) => view.paint("1;33", &format!("◐ {words}")),
-        Headline::Note(first, more) => {
+        Headline::Working(words) => view.paint("1;33", &format!("◐ {words}")),
+        Headline::Problem(first, more) => {
             let more = match more {
                 0 => String::new(),
-                n => format!("  (+{n} more under NOTES)"),
+                n => format!("  (+{n} more under PROBLEMS)"),
             };
             view.paint("1;33", &format!("⚠ {first}{more}"))
         }
-        Headline::UpToDate => view.paint("1;32", "✓ up to date"),
+        Headline::UpToDate(words) => view.paint("1;32", &format!("✓ {words}")),
     };
-    let mode = match &status.mode {
-        Mode::Standalone => "standalone",
-        Mode::Blocked { .. } => "blocked",
-    };
+    let mut version = format!("polylogue {}", status.version.polylogue);
+    if let Some(revision) = &status.version.revision {
+        version.push_str(&format!(" ({})", clean(revision)));
+    }
     let mut parts = vec![
-        mode.to_owned(),
         format!("daemon {}", status.pid),
         format!(
             "up {}",
             short_duration(i64::try_from(status.uptime_seconds).unwrap_or(i64::MAX) * 1000)
         ),
-        if status.loop_status.busy {
-            "busy"
-        } else {
-            "idle"
-        }
-        .to_owned(),
+        version,
     ];
     if let Some(archive) = &status.archive {
         parts.push(clean(&archive.display().to_string()));
     }
     vec![headline, view.dim(&parts.join(" · "))]
+}
+
+/// Each running stage, and those that ended in the last minute: its name and
+/// why it runs, a bar with its count, rate and time left, how far back
+/// newest-first work has reached, and the stages inside it.
+fn now(status: &Answer, view: &View<'_>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for stage in &status.work {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        if stage.ended.is_some() {
+            lines.push(view.dim(&format!("✓ {} {}", clean(&stage.name), finished(stage))));
+            continue;
+        }
+        let mut title = clean(&stage.name);
+        if stage.reached.is_some() {
+            title.push_str(", newest first");
+        }
+        if let Some(reason) = &stage.reason {
+            title.push_str(&format!(": {}", clean(reason)));
+        }
+        lines.push(view.bold(&title));
+        if let Some(line) = progress_line(stage, view, true) {
+            lines.push(line);
+        }
+        if let Some(reached) = stage.reached {
+            let date = view.date(reached.unix_ms());
+            lines.push(view.dim(&match stage.name.as_str() {
+                stages::READING => format!(
+                    "read back to {date}: sessions since then are complete; older ones appear as they are read"
+                ),
+                stages::SEARCH => format!("searchable back to {date}; a search says when it may miss older matches"),
+                _ => format!("done back to {date}"),
+            }));
+        }
+        if let Some(seconds) = stage.seconds_without_progress(view.now_ms)
+            && seconds >= ESTIMATE_DROPPED_AFTER
+            && let Some(subject) = &stage.subject
+        {
+            lines.push(view.dim(&format!("last: {}", clean(subject))));
+        }
+        lines.extend(children(stage, view));
+    }
+    if status.work.is_empty() {
+        // Missing work with no stage record yet still says what is missing.
+        lines.extend(
+            status
+                .missing
+                .iter()
+                .filter(|m| !m.is_note())
+                .map(|m| view.dim(&clean(&m.sentence()))),
+        );
+    }
+    lines.extend(
+        status
+            .missing
+            .iter()
+            .filter(|m| m.is_note())
+            .map(|m| view.dim(&clean(&m.sentence()))),
+    );
+    lines
+}
+
+/// A finished stage's time and count: `in 31 min: 18,204 sessions`.
+fn finished(stage: &Stage) -> String {
+    let seconds = match (stage.started, stage.ended) {
+        (Some(started), Some(ended)) => ended.unix_ms().saturating_sub(started.unix_ms()),
+        _ => 0,
+    };
+    let mut words = format!("in {}", short_duration(seconds));
+    if let Some(unit) = stage.unit
+        && stage.done > 0
+    {
+        words.push_str(&format!(": {}", amount(stage.done, unit)));
+    }
+    words
+}
+
+/// The count of a stage with its rate and time left, as a bar when its
+/// total is known: `███░░ 76%  112,592 of 147,392 files · 61 files/s ·
+/// about 10 min left`. None for a stage that counts nothing.
+fn progress_line(stage: &Stage, view: &View<'_>, bar: bool) -> Option<String> {
+    let unit = stage.unit?;
+    let mut parts = vec![match stage.total {
+        Some(total) => format!(
+            "{} of {}",
+            amount_number(stage.done, unit),
+            amount(total, unit)
+        ),
+        None => format!("{} so far", amount(stage.done, unit)),
+    }];
+    let stalled = stage
+        .seconds_without_progress(view.now_ms)
+        .filter(|seconds| *seconds >= ESTIMATE_DROPPED_AFTER);
+    if let Some(seconds) = stalled {
+        parts.push(view.warning_text(&format!(
+            "no progress for {}",
+            short_duration((seconds * 1000.) as i64)
+        )));
+    } else {
+        if let Some(rate) = stage.per_second.filter(|rate| *rate > 0.) {
+            parts.push(rate_words(rate, unit));
+        }
+        parts.push(match (stage.left_seconds, stage.estimate_from) {
+            (Some(left), Some(EstimateFrom::EarlierRuns)) => {
+                format!("{}, judging by earlier runs", time_left(left))
+            }
+            (Some(left), _) => view.bold(&time_left(left)),
+            (None, _) if stage.total.is_none() => "total not known yet".into(),
+            (None, _) if stage.rate_seconds.is_none_or(|seconds| seconds < 60.) => {
+                let started = stage
+                    .started
+                    .map_or(0, |at| view.now_ms.saturating_sub(at.unix_ms()));
+                format!("no estimate yet (started {} ago)", short_duration(started))
+            }
+            (None, _) => "rate varying, no estimate".into(),
+        });
+    }
+    let counts = parts.join(" · ");
+    Some(match stage.total.filter(|total| bar && *total > 0) {
+        Some(total) => format!(
+            "{}  {}  {counts}",
+            view.bar(stage.done, total),
+            view.bold(&percent(stage.done, total))
+        ),
+        None => counts,
+    })
+}
+
+/// The stages inside one: finished with their time and count, the running
+/// one with its count and time left, those to come with an estimate from
+/// earlier runs; then the whole when every part has an estimate.
+fn children(stage: &Stage, view: &View<'_>) -> Vec<String> {
+    if stage.children.is_empty() {
+        return Vec::new();
+    }
+    let width = stage
+        .children
+        .iter()
+        .map(|child| child.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    let mut whole = Some([0_u64, 0]);
+    for child in &stage.children {
+        let name = format!("{:<width$}", clean(&child.name));
+        if child.ended.is_some() {
+            lines.push(format!(
+                "{} {}",
+                view.paint("32", "✓"),
+                view.dim(&format!("{name}  {}", finished(child)))
+            ));
+            continue;
+        }
+        match (whole, child.left_seconds) {
+            (Some([soonest, latest]), Some([s, l])) => whole = Some([soonest + s, latest + l]),
+            _ => whole = None,
+        }
+        if child.started.is_none() {
+            let estimate = child
+                .left_seconds
+                .map(|left| format!("  {}, judging by earlier runs", about(left)))
+                .unwrap_or_default();
+            lines.push(view.dim(&format!("· {name}{estimate}")));
+        } else {
+            let since = child
+                .started
+                .map_or(0, |at| view.now_ms.saturating_sub(at.unix_ms()));
+            let progress = progress_line(child, view, false).unwrap_or_default();
+            lines.push(format!(
+                "{} {}",
+                view.paint("1;36", "▸"),
+                view.bold(format!("{name}  {:>6}  {progress}", short_duration(since)).trim_end())
+            ));
+        }
+    }
+    if let Some(left) = whole.filter(|[_, latest]| *latest > 0) {
+        lines.push(format!("whole: {}", time_left(left)));
+    }
+    lines
+}
+
+/// A duration as an estimate without "left": `about 6 min`, `5 to 9 min`.
+fn about(left: [u64; 2]) -> String {
+    time_left(left).trim_end_matches(" left").to_owned()
+}
+
+fn rate_words(rate: f64, unit: Unit) -> String {
+    match unit {
+        Unit::Bytes => format!("{:.1} MB/s", rate / 1e6),
+        unit if rate >= 1000. => format!("{} {}/s", count_words(rate as u64), unit.word()),
+        unit if rate >= 10. => format!("{rate:.0} {}/s", unit.word()),
+        unit => format!("{} {}/s", decimal(rate), unit.word()),
+    }
 }
 
 fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
@@ -271,29 +493,24 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
         // them) are named beside them when they add some.
         let sessions = if store.sessions_physical > store.sessions {
             format!(
-                "{} sessions ({} physical)",
-                count(store.sessions),
-                count(store.sessions_physical)
+                "{} sessions ({} counting subagents and resumes on their own)",
+                count_words(store.sessions),
+                count_words(store.sessions_physical)
             )
         } else {
-            format!("{} sessions", count(store.sessions))
+            format!("{} sessions", count_words(store.sessions))
+        };
+        let so_far = if status.missing.iter().any(|m| !m.is_note()) {
+            " so far"
+        } else {
+            ""
         };
         lines.push(format!(
-            "{sessions}   {} messages   {} tool calls   {} documents",
-            count(store.messages),
-            count(store.tool_calls),
-            count(store.documents)
+            "{sessions}{so_far} · {} messages · {} tool calls · {} documents",
+            count_words(store.messages),
+            count_words(store.tool_calls),
+            count_words(store.documents)
         ));
-        lines.push(format!(
-            "{} inputs ({} decoded) · {} revisions",
-            count(store.inputs),
-            bytes(store.stored_bytes),
-            count(store.revisions)
-        ));
-        // A build beside a readable index: these are the installed index's.
-        if status.index_build.is_some() {
-            lines.push(view.dim("from the installed index, until the build replaces it"));
-        }
     } else if let Some(error) = &status.totals_error {
         lines.push(view.error(&format!("totals unavailable: {error}")));
     }
@@ -303,459 +520,162 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
                 Some(dims) => format!(
                     "vectors {}: {} for {} texts, {dims} dimensions",
                     clean(&key.key),
-                    count(key.vectors),
-                    count(key.texts),
+                    count_words(key.vectors),
+                    count_words(key.texts),
                 ),
                 None => format!("vectors {}: none stored", clean(&key.key)),
             };
             if key.failures > 0 {
-                line.push_str(&format!(" · {} failed", count(key.failures)));
+                line.push_str(&format!(" · {} failed", count_words(key.failures)));
             }
             lines.push(line);
         }
     }
-    if status.index_build.is_none()
-        && let Some(error) = &status.vectors_error
-    {
+    if let Some(error) = &status.vectors_error {
         lines.push(view.error(&format!("vector counts unavailable: {error}")));
     }
     lines
 }
 
-/// The chain states other than `done`, in the order the view lists them.
-const PARSE_STATES: [ChainStatusName; 5] = [
-    ChainStatusName::Parsing,
-    ChainStatusName::Waiting,
-    ChainStatusName::Refused,
-    ChainStatusName::Failed,
-    ChainStatusName::Repeated,
-];
-
-/// How the view words a count of chains in `state`.
-fn parse_state_words(state: ChainStatusName) -> &'static str {
-    match state {
-        ChainStatusName::Parsing => "parsing",
-        ChainStatusName::Waiting => "waiting to grow",
-        ChainStatusName::Refused => "refused",
-        ChainStatusName::Failed => "failed",
-        ChainStatusName::NoParser => "stored without a parser",
-        ChainStatusName::Repeated => "repeated",
-        ChainStatusName::Done => "read",
-    }
-}
-
-fn reading(status: &Answer) -> Vec<String> {
-    let Some(store) = &status.store else {
+/// What happened to every stored file: read into sessions, being read, the
+/// side files tools write beside their sessions by origin and kind, files
+/// of tools with no reader yet, and those that could not be read.
+fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
+    let Some(files) = &status.files else {
         return Vec::new();
     };
+    let total = |state| files.total(state);
+    let stored: u64 = files.counts.iter().map(|count| count.count).sum();
+    if stored == 0 {
+        return Vec::new();
+    }
     let mut lines = Vec::new();
-    let local = &status.freshness.local;
-    let parsed = store.parse_states.get("done").copied().unwrap_or(0);
-    if parsed > 0 {
-        lines.push(format!(
-            "{} saved file {} parsed",
-            count(parsed),
-            if parsed == 1 { "copy" } else { "copies" },
-        ));
+    let mut first = format!("{} stored", count_words(stored));
+    if let Some(store) = &status.store {
+        first.push_str(&format!(" ({})", bytes(store.stored_bytes)));
     }
-    let mut others: Vec<String> = PARSE_STATES
-        .iter()
-        .filter_map(|state| {
-            store
-                .parse_states
-                .get(state.as_str())
-                .filter(|n| **n > 0)
-                .map(|n| format!("{} {}", count(*n), parse_state_words(*state)))
-        })
-        .collect();
-    others.extend(
-        store
-            .parse_states
-            .iter()
-            .filter(|(state, n)| {
-                **n > 0
-                    && *state != "done"
-                    && *state != "no_parser"
-                    && !PARSE_STATES.iter().any(|known| known.as_str() == *state)
-            })
-            .map(|(state, n)| format!("{} {}", count(*n), clean(state))),
-    );
-    if !others.is_empty() {
-        lines.push(others.join(" · "));
+    if files.from_previous_run {
+        first.push_str(&view.dim(" · counted before the restart"));
     }
-    let unparsed = store.parse_states.get("no_parser").copied().unwrap_or(0);
-    match (local.kept_chains, local.raw_only_chains) {
-        (Some(kept), Some(raw)) if kept.saturating_add(raw) == unparsed => {
-            let mut stored = Vec::new();
-            if kept > 0 {
-                stored.push(format!("{} kept as supporting data", count(kept)));
-            }
-            if raw > 0 {
-                stored.push(format!("{} stored as bytes only", count(raw)));
-            }
-            if !stored.is_empty() {
-                lines.push(stored.join(" · "));
-            }
-        }
-        _ if unparsed > 0 => lines.push(format!(
-            "{} {}",
-            count(unparsed),
-            parse_state_words(ChainStatusName::NoParser)
-        )),
-        _ => {}
+    lines.push(first);
+    let read = total(FileState::Read) + total(FileState::Growing) + total(FileState::Repeated);
+    let reading =
+        total(FileState::NotRead) + total(FileState::ReadAgain) + total(FileState::NewLines);
+    let mut parts = vec![format!("{} read into sessions", count_words(read))];
+    if reading > 0 {
+        parts.push(format!("{} being read", count_words(reading)));
     }
-    let mut words = Vec::new();
-    for (name, dimension) in [
-        ("parsing", &local.parsing),
-        ("session figures", &local.derivation),
-        ("search", &local.search),
-        ("Sinex stream", &local.confirmed_stream),
-    ] {
-        let reasons = |reasons: &[CountedReason]| {
-            reasons
-                .iter()
-                .map(CountedReason::text)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        match dimension {
-            CompletenessDimension::Complete => words.push(format!("{name} current")),
-            CompletenessDimension::Incomplete(found) => {
-                // The reasons say what is behind.
-                words.push(reasons(found));
-            }
-            CompletenessDimension::Unknown(found) => {
-                words.push(format!("{name} unknown: {}", reasons(found)));
-            }
-            CompletenessDimension::NotApplicable => {}
-        }
-    }
-    if store.search_pending > 0 {
-        words.push(format!(
-            "{} texts awaiting search",
-            count(store.search_pending)
-        ));
-    }
-    lines.push(words.join(" · "));
-    // A failed or refused parse is a standing problem, never lag.
-    if !local.failed_parses.is_empty() {
-        let failed: Vec<String> = local
-            .failed_parses
-            .iter()
-            .map(CountedReason::text)
-            .collect();
-        lines.push(failed.join(" · "));
-    }
-    lines
-}
-
-/// An index build: what it does and why, what it means for reads, the
-/// running step's bar, then the steps (finished with their time and count,
-/// the running one in bold with its count, rate and estimate, those to come)
-/// and the time left.
-fn index(status: &Answer, view: &View<'_>) -> Vec<String> {
-    let failed = status
-        .index
-        .as_ref()
-        .and_then(|index| index.install_failure.as_ref())
-        .map(|failure| {
+    lines.push(parts.join(" · "));
+    // Side files by origin and kind, from the links made when they were
+    // stored; without links yet, by origin from the counts.
+    let side = total(FileState::Side);
+    if side > 0 {
+        let linked: u64 = status.side_files.iter().map(|side| side.in_sessions).sum();
+        lines.push(if linked > 0 {
             format!(
-                "the rebuilt index could not be installed: {}; it is tried again at the next commit",
-                failure.message
+                "{} side files, kept beside their sessions ({} linked to one):",
+                count_words(side),
+                count_words(linked)
+            )
+        } else {
+            format!(
+                "{} side files, kept beside their sessions:",
+                count_words(side)
             )
         });
-    let Some(build) = &status.index_build else {
-        return failed.into_iter().collect();
-    };
-    let progress = status.build_progress.as_ref();
-    let why = &build.reason;
-    let mut lines = vec![if build.bytes > 0 {
-        format!(
-            "building the index from {} of stored files: {why}",
-            bytes(build.bytes)
-        )
-    } else {
-        format!("building the index: {why}")
-    }];
-    let serving = matches!(
-        status.answers_from,
-        crate::protocol::status::AnswersFrom::Snapshot { .. }
-    );
-    lines.push(view.dim(if serving {
-        "reads and searches use the installed index until the rebuilt one replaces it"
-    } else {
-        "reads and searches answer \"index building\" until it is installed"
-    }));
-    lines.extend(failed);
-    let Some(progress) = progress else {
-        return lines;
-    };
-    if let Some(failed) = &progress.failed_attempt {
-        let during = failed
-            .step
-            .as_ref()
-            .map(|step| format!(" while {}", clean(step)))
-            .unwrap_or_default();
-        lines.push(view.error(&format!(
-            "an earlier attempt failed{during}: {}; started over",
-            failed.error
-        )));
-    }
-    if let Some(current) = &progress.current
-        && let Some(count) = &current.count
-        && let Some(total) = count.total.filter(|total| *total > 0)
-    {
-        let mut line = format!(
-            "{}  {} of {}",
-            view.bar(count.done, total),
-            view.bold(&percent(count.done, total)),
-            clean(&current.name)
-        );
-        if let Some(eta) = current.eta_seconds {
-            line.push_str(&format!(" · {}", view.bold(&left(eta))));
-        }
-        lines.push(line);
-    }
-    lines.extend(build_steps(build, progress, view));
-    while lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-    lines
-}
-
-/// The build's steps (finished, current with its rate, to come), then the
-/// whole build's estimate and the writer's and workers' load.
-fn build_steps(
-    build: &polylogue_store::archive::index_build::IndexBuild,
-    progress: &polylogue_store::archive::build_progress::BuildProgress,
-    view: &View<'_>,
-) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    let width = progress
-        .finished
-        .iter()
-        .map(|step| step.name.chars().count())
-        .chain(
-            progress
-                .current
-                .iter()
-                .map(|step| step.name.chars().count()),
-        )
-        .chain(progress.to_come.iter().map(|step| step.chars().count()))
-        .max()
-        .unwrap_or(0);
-    for step in &progress.finished {
-        let mut line = format!(
-            "{:<width$} {:>6}",
-            clean(&step.name),
-            short_duration((step.seconds * 1000.) as i64)
-        );
-        if let Some(count) = &step.count {
-            line.push_str(&format!("  {}", amount(count.done, count.unit)));
-        }
-        lines.push(format!("{} {}", view.paint("32", "✓"), view.dim(&line)));
-    }
-    if let Some(current) = &progress.current {
-        let mut parts = Vec::new();
-        if let Some(count) = &current.count {
-            parts.push(match count.total {
-                Some(total) => format!(
-                    "{} of {}",
-                    amount_number(count.done, count.unit),
-                    amount(total, count.unit)
-                ),
-                None => format!("{} so far", amount(count.done, count.unit)),
-            });
-        }
-        // Reading counts bytes; the files read go beside them.
-        if current
-            .count
-            .as_ref()
-            .is_some_and(|count| count.unit == CountUnit::Bytes)
-            && build.chains > 0
-        {
-            parts.push(format!(
-                "{} of {} files",
-                count(build.chains_read),
-                count(build.chains)
-            ));
-        }
-        let line = format!(
-            "{:<width$} {:>6}  {}",
-            clean(&current.name),
-            short_duration(view.now_ms.saturating_sub(current.since.unix_ms())),
-            parts.join(" · ")
-        );
-        lines.push(format!(
-            "{} {}",
-            view.paint("1;36", "▸"),
-            view.bold(line.trim_end())
-        ));
-        // The rate and estimate on a line of their own, so a narrow
-        // terminal does not cut them.
-        let mut parts = Vec::new();
-        if let (Some(rate), Some(counted)) = (current.per_second, &current.count) {
-            parts.push(if rate > 0. {
-                match counted.unit {
-                    CountUnit::Bytes => format!("{:.1} MB/s", rate / 1e6),
-                    unit if rate >= 1000. => format!("{} {}/s", count(rate as u64), unit.word()),
-                    unit => format!("{} {}/s", decimal(rate), unit.word()),
+        let mut origins: Vec<(&str, u64, Vec<String>)> = Vec::new();
+        for kind in &status.side_files {
+            let part = format!("{} {}", clean(&kind.kind), count_words(kind.count));
+            match origins
+                .iter_mut()
+                .find(|(origin, _, _)| *origin == kind.origin)
+            {
+                Some((_, n, parts)) => {
+                    *n += kind.count;
+                    parts.push(part);
                 }
-            } else {
-                let over = short_duration((current.rate_seconds.unwrap_or(0.) * 1000.) as i64);
-                view.warning_text(&match counted.unit {
-                    CountUnit::Bytes => format!("nothing read in the last {over}"),
-                    unit => format!("no {} done in the last {over}", unit.word()),
-                })
-            });
-        }
-        // An estimate is on the bar's line; without one, this says why.
-        if current.eta_seconds.is_none() {
-            if current.rate_varying {
-                parts.push("rate varying, no estimate".into());
-            } else if let Some(count) = &current.count {
-                if count.total.is_none() {
-                    parts.push("total known when the step ends".into());
-                } else if current.rate_seconds.is_none_or(|seconds| seconds < 60.) {
-                    parts.push("estimate after a minute of progress".into());
-                }
+                None => origins.push((&kind.origin, kind.count, vec![part])),
             }
         }
-        if !parts.is_empty() {
-            lines.push(format!("  {:<width$} {:>6}  {}", "", "", parts.join(" · ")));
+        if origins.is_empty() {
+            for count in files
+                .counts
+                .iter()
+                .filter(|c| c.state == FileState::Side && c.count > 0)
+            {
+                origins.push((&count.origin, count.count, Vec::new()));
+            }
+        }
+        for (origin, n, kinds) in origins {
+            let first = format!("  {} {}", clean(origin), count_words(n));
+            if kinds.is_empty() {
+                lines.push(first);
+            } else {
+                lines.extend(wrap(
+                    &format!("{first}: "),
+                    "    · ",
+                    &kinds,
+                    view.columns(),
+                ));
+            }
         }
     }
-    for step in &progress.to_come {
-        lines.push(view.dim(&format!("· {}", clean(step))));
-    }
-    lines.push(String::new());
-    if let Some(eta) = progress.eta_seconds {
-        lines.push(format!("whole build: {}", view.bold(&left(eta))));
-    } else if !progress.to_come.is_empty() {
-        let n = progress.to_come.len();
+    let no_reader: Vec<String> = files
+        .counts
+        .iter()
+        .filter(|count| count.state == FileState::NoReader && count.count > 0)
+        .map(|count| format!("{} {}", clean(&count.origin), count_words(count.count)))
+        .collect();
+    if !no_reader.is_empty() {
         lines.push(format!(
-            "whole build: no estimate yet ({n} {} to come)",
-            if n == 1 { "step" } else { "steps" },
+            "{} stored, no reader yet: {}; kept until a reader exists",
+            count_words(total(FileState::NoReader)),
+            no_reader.join(" · ")
         ));
     }
-    let mut parts = Vec::new();
-    if let Some(busy) = progress.writer_busy {
-        parts.push(format!(
-            "database writer busy {:.0}% of the last minute",
-            busy * 100.
-        ));
-    }
-    if !progress.worker_cpu_seconds.is_empty() {
-        let workers = progress.worker_cpu_seconds.len();
-        let each = progress.worker_cpu_seconds.iter().sum::<f64>() / workers as f64;
-        parts.push(format!(
-            "{workers} parse {}, {each:.1} s CPU/min each",
-            if workers == 1 { "worker" } else { "workers" }
-        ));
-    }
-    if !parts.is_empty() {
-        lines.push(view.dim(&parts.join(" · ")));
-    }
-    while lines.last().is_some_and(String::is_empty) {
-        lines.pop();
+    let failed =
+        total(FileState::Failed) + total(FileState::Refused) + total(FileState::UnknownOrigin);
+    if failed > 0 {
+        lines.push(view.warning_text(&format!(
+            "{} could not be read (PROBLEMS says which)",
+            count_words(failed)
+        )));
     }
     lines
 }
 
-/// An amount of `unit`: a size for bytes, a count and the unit's word
-/// otherwise.
-fn amount(n: u64, unit: CountUnit) -> String {
-    match unit {
-        CountUnit::Bytes => bytes(n),
-        unit => format!("{} {}", count(n), unit.word()),
-    }
-}
-
-/// [`amount`] without the unit's word, which the total after it carries.
-fn amount_number(n: u64, unit: CountUnit) -> String {
-    match unit {
-        CountUnit::Bytes => bytes(n),
-        _ => count(n),
-    }
-}
-
-fn primary(status: &Answer, view: &View<'_>) -> Vec<String> {
+/// `parts` joined by ` · ` after `first`, starting a line with `more`
+/// before a part would pass `columns`.
+fn wrap(first: &str, more: &str, parts: &[String], columns: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    if let IndexFreshness::Primary {
-        applied_position,
-        lag_positions,
-        state,
-        error,
-        ..
-    } = &status.freshness.sinex
-    {
-        let mut parts = vec![format!("Sinex {}", state.as_str())];
-        if let Some(applied) = applied_position {
-            parts.push(format!("applied position {applied}"));
+    let mut line = first.to_owned();
+    let mut empty = true;
+    for part in parts {
+        let joined = if empty {
+            part.clone()
+        } else {
+            format!(" · {part}")
+        };
+        if !empty && line.chars().count() + joined.chars().count() > columns {
+            lines.push(line);
+            line = format!("{more}{part}");
+        } else {
+            line.push_str(&joined);
         }
-        if let Some(lag) = lag_positions {
-            parts.push(format!(
-                "{} positions behind",
-                count(u64::try_from(*lag).unwrap_or(0))
-            ));
-        }
-        lines.push(parts.join(" · "));
-        if let Some(error) = error {
-            lines.push(view.error(error));
-        }
+        empty = false;
     }
+    lines.push(line);
     lines
 }
 
-/// The daemon's last check of its sources for new and changed files.
-fn last_check(status: &Answer, view: &View<'_>) -> Vec<String> {
-    let looped = &status.loop_status;
-    if looped.passes == 0 {
-        return Vec::new();
-    }
-    let pass = &looped.last_pass;
-    let mut parts = Vec::new();
-    if let Some(at) = looped.last_pass_at {
-        parts.push(view.time(at.unix_ms()));
-    }
-    parts.push(format!("{} s", decimal(pass.seconds)));
-    parts.push(format!(
-        "{} of {} files changed",
-        count(pass.inputs_changed),
-        count(pass.inputs_seen)
-    ));
-    let mut work = vec![
-        format!("{} read", bytes(pass.bytes_read)),
-        format!("{} messages written", count(pass.messages_written)),
-    ];
-    if pass.sessions_derived > 0 {
-        work.push(format!(
-            "figures computed for {} sessions",
-            count(pass.sessions_derived)
-        ));
-    }
-    let mut lines = vec![parts.join(" · "), work.join(" · ")];
-    lines.extend(
-        pass.phases
-            .iter()
-            .map(|(phase, seconds)| format!("{} s {}", decimal(*seconds), phase)),
-    );
-    if let Some(first) = pass.errors.first() {
-        let more = match pass.errors.len() {
-            1 => String::new(),
-            n => format!(" (and {} more)", n - 1),
-        };
-        lines.push(view.error(&format!("{first}{more}")));
-    }
-    if !pass.unreadable_roots.is_empty() {
-        let roots: Vec<String> = pass
-            .unreadable_roots
-            .iter()
-            .map(|root| root.display().to_string())
-            .collect();
-        lines.push(view.warning(&format!("unreadable: {}", roots.join(", "))));
-    }
-    lines
+/// The parser version of each origin with a reader.
+fn readers(status: &Answer) -> Vec<String> {
+    status
+        .version
+        .parsers
+        .iter()
+        .map(|(origin, version)| format!("{} {}", clean(origin), clean(version)))
+        .collect()
 }
 
 fn running(status: &Answer, view: &View<'_>) -> Vec<String> {
@@ -885,13 +805,13 @@ fn pending(status: &Answer, view: &View<'_>) -> Vec<String> {
     if pending.delivery_outcomes > 0 {
         parts.push(format!(
             "{} delivery outcomes",
-            count(pending.delivery_outcomes)
+            count_words(pending.delivery_outcomes)
         ));
     }
     if pending.live_event_lines > 0 {
         parts.push(format!(
             "{} live event lines",
-            count(pending.live_event_lines)
+            count_words(pending.live_event_lines)
         ));
     }
     let mut lines = Vec::new();
@@ -906,7 +826,7 @@ fn pending(status: &Answer, view: &View<'_>) -> Vec<String> {
         if failures > 0 {
             lines.push(view.error(&format!(
                 "{} failed {scope} since daemon start",
-                count(failures)
+                count_words(failures)
             )));
         }
     }
@@ -926,6 +846,27 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
         return Vec::new();
     };
     let mut lines = Vec::new();
+    let looped = &status.loop_status;
+    if looped.passes > 0 {
+        let pass = &looped.last_pass;
+        let mut parts = Vec::new();
+        if let Some(at) = looped.last_pass_at {
+            parts.push(format!("checked {}", view.time(at.unix_ms())));
+        }
+        parts.push(format!(
+            "{} of {} files changed",
+            count_words(pass.inputs_changed),
+            count_words(pass.inputs_seen)
+        ));
+        lines.push(parts.join(" · "));
+        if view.details {
+            lines.extend(
+                pass.stages.iter().map(|(stage, seconds)| {
+                    view.dim(&format!("  {} s {stage}", decimal(*seconds)))
+                }),
+            );
+        }
+    }
     for coverage in &store.capture_coverage {
         // The machine is named only where the archive holds several walks.
         let walked = format!("walked {}", view.time(coverage.observed_at.unix_ms()));
@@ -969,7 +910,7 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                 Accessibility::Unavailable => view.warning_text("unavailable"),
                 Accessibility::Incomplete => view.warning_text(&format!(
                     "incomplete, {} {} unreadable",
-                    count(root.unreadable as u64),
+                    count_words(root.unreadable as u64),
                     if root.unreadable == 1 {
                         "path"
                     } else {
@@ -981,15 +922,17 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                 parts.push(view.error(error));
             }
             if collected > 0 {
-                parts.push(format!("{} collected", count(collected)));
+                parts.push(format!("{} collected", count_words(collected)));
             }
             let mut reasons: Vec<(&str, u64)> = ignored.into_iter().collect();
             reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
             if root.ignored > 0 {
-                parts.push(format!("{} ignored", count(root.ignored)));
+                parts.push(format!("{} ignored", count_words(root.ignored)));
             }
             if unrecognized > 0 {
-                parts.push(view.warning_text(&format!("{} unrecognized", count(unrecognized))));
+                parts.push(
+                    view.warning_text(&format!("{} unrecognized", count_words(unrecognized))),
+                );
             }
             lines.push(parts.join(" · "));
             // The reasons on a line of their own, so a narrow terminal does
@@ -997,7 +940,7 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
             if !reasons.is_empty() {
                 let each: Vec<String> = reasons
                     .iter()
-                    .map(|(reason, files)| format!("{} {}", count(*files), clean(reason)))
+                    .map(|(reason, files)| format!("{} {}", count_words(*files), clean(reason)))
                     .collect();
                 lines.push(view.dim(&format!("  ignored: {}", each.join(", "))));
             }
@@ -1049,7 +992,7 @@ fn capture_faults(status: &Answer) -> Vec<String> {
             format!(
                 "{} · {} {} · most often: {}",
                 clean(&fault.kind),
-                count(fault.count),
+                count_words(fault.count),
                 category,
                 clean(&fault.most_common_reason),
             )
@@ -1067,18 +1010,18 @@ fn unused(status: &Answer) -> Vec<String> {
         } else {
             vec![format!(
                 "{} unread source fields · `polylogue status --details --json` lists the most frequent",
-                count(store.unused_fields)
+                count_words(store.unused_fields)
             )]
         };
     };
-    let mut line = format!("{} ×{} not yet read", clean(field), count(*n));
+    let mut line = format!("{} ×{} not yet read", clean(field), count_words(*n));
     // `unused` is cut; `unused_fields` counts them all.
     let more = store.unused_fields.saturating_sub(1);
     let listed = store.unused.len() as u64 - 1;
     if more > listed {
         line.push_str(&format!(
             " · {} more, {listed} of them in --json",
-            count(more)
+            count_words(more)
         ));
     } else if more > 0 {
         line.push_str(&format!(" · {more} more in --json"));
@@ -1093,7 +1036,16 @@ fn unused(status: &Answer) -> Vec<String> {
 fn threads(status: &Answer, view: &View<'_>) -> Vec<String> {
     let seconds = |seconds: f64| short_duration((seconds * 1000.) as i64);
     let mut lines = Vec::new();
-    for thread in &status.threads {
+    // By default only the threads worth a look: no progress for a while, or
+    // a long statement; `--details` lists every busy thread.
+    let shown = status.threads.iter().filter(|thread| {
+        view.details
+            || !thread.statements.is_empty()
+            || thread
+                .seconds_since_progress
+                .is_some_and(|since| since >= PROGRESS_SHOWN_AFTER)
+    });
+    for thread in shown {
         // Every daemon thread's name starts with the program's.
         let name = clean(
             thread
@@ -1140,16 +1092,14 @@ fn threads(status: &Answer, view: &View<'_>) -> Vec<String> {
     lines
 }
 
-/// The newest log records, warnings and errors marked. While an index is
-/// built only warnings and errors are shown: its steps, their times and what
-/// waits for it are in `INDEX`. Without `--log` the newest [`RECENT`] are
-/// shown, with a pointer to the rest.
+/// The newest warnings and errors from the log; every record with `--log`
+/// or `--details`. The stages' own lines are in `NOW`. Without `--log` the
+/// newest [`RECENT`] are shown, with a pointer to the rest.
 fn recent(status: &Answer, view: &View<'_>) -> Vec<String> {
-    let building = status.index_build.is_some();
     let shown: Vec<_> = status
         .recent_log
         .iter()
-        .filter(|record| view.whole_log || !building || record.priority != Priority::Info)
+        .filter(|record| view.whole_log || view.details || record.priority != Priority::Info)
         .collect();
     let skipped = if view.whole_log {
         0
@@ -1182,8 +1132,16 @@ fn recent(status: &Answer, view: &View<'_>) -> Vec<String> {
 /// A window not measured is left out; `--json` says why.
 pub(crate) fn line(status: &Answer, problems: &[String], now_ms: i64) -> String {
     use polylogue_store::measure::quota::CurrentUse;
-    let notes = notes(status, problems);
-    let mut parts = vec![Headline::of(status, &notes).words()];
+    let problems = problems_only(status, problems);
+    let view = View {
+        style: TextStyle::Plain,
+        width: usize::MAX,
+        now_ms,
+        zone: &jiff::tz::TimeZone::UTC,
+        whole_log: false,
+        details: false,
+    };
+    let mut parts = vec![Headline::of(status, &problems, &view).words(false)];
     if let Some(running) = &status.running {
         parts.push(running.line(now_ms));
     }
@@ -1297,6 +1255,36 @@ impl View<'_> {
         }
     }
 
+    /// The columns a section's value has beside the label.
+    fn columns(&self) -> usize {
+        self.width.saturating_sub(LABEL)
+    }
+
+    /// The time of day to the minute for today, the date and time before.
+    fn minute(&self, ms: i64) -> String {
+        let time = self.time(ms);
+        match time.len() {
+            8 => time[..5].to_owned(),
+            _ => time,
+        }
+    }
+
+    /// A day as `3 Oct`, with the year when it is not this year's.
+    fn date(&self, ms: i64) -> String {
+        let (Ok(at), Ok(now)) = (
+            jiff::Timestamp::from_millisecond(ms),
+            jiff::Timestamp::from_millisecond(self.now_ms),
+        ) else {
+            return "an unknown day".into();
+        };
+        let at = at.to_zoned(self.zone.clone());
+        if at.year() == now.to_zoned(self.zone.clone()).year() {
+            at.strftime("%-d %b").to_string()
+        } else {
+            at.strftime("%-d %b %Y").to_string()
+        }
+    }
+
     /// `line` cut to `columns` visible characters, color sequences kept;
     /// the last column of a cut line holds `…`.
     fn cut_to(&self, line: &str, columns: usize) -> String {
@@ -1350,7 +1338,7 @@ fn strip(text: &str) -> String {
 
 /// Counts with thousands separators below a million, then in millions
 /// and billions with two decimals.
-fn count(n: u64) -> String {
+fn count_words(n: u64) -> String {
     match n {
         0..1_000_000 => {
             let digits = n.to_string();
@@ -1406,13 +1394,20 @@ fn percent(done: u64, total: u64) -> String {
     }
 }
 
-/// The estimate in words: `about 26 min left`.
-fn left(seconds: u64) -> String {
-    let minutes = seconds.div_ceil(60);
-    if minutes < 60 {
-        format!("about {minutes} min left")
-    } else {
-        format!("about {} h {} min left", minutes / 60, minutes % 60)
+/// An amount of `unit`: a size for bytes, a count and the unit's word
+/// otherwise.
+fn amount(n: u64, unit: Unit) -> String {
+    match unit {
+        Unit::Bytes => bytes(n),
+        unit => format!("{} {}", count_words(n), unit.word()),
+    }
+}
+
+/// [`amount`] without the unit's word, which the total after it carries.
+fn amount_number(n: u64, unit: Unit) -> String {
+    match unit {
+        Unit::Bytes => bytes(n),
+        _ => count_words(n),
     }
 }
 

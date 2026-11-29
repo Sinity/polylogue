@@ -1,12 +1,15 @@
-//! The only crate that opens SQLite. The archive is a directory of three
-//! database files and the segment log:
+//! The only crate that opens SQLite. An archive home ([`paths::HomePaths`])
+//! holds:
 //!
-//! - `archive.db`: what cannot be recomputed (inputs, revisions, notes,
-//!   deliveries, settings);
-//! - `index.db`: everything parsed and derived, written by an index build;
-//! - `embeddings.db`: purchased vectors, never destroyed by an index build;
-//! - `segments/`: the segment log, every input blob in append-only shared
-//!   frame segments.
+//! - `archive/`: what cannot be recomputed, one writer per file:
+//!   `inputs.db` (inputs, revisions, observations), `authored.db` (requests,
+//!   notes, deliveries, settings), `queries.db` (query objects and runs),
+//!   `vectors.db` (purchased vectors), and `segments/`, every input blob in
+//!   append-only shared frame segments; attached elsewhere under the schema
+//!   names `inputs`, `authored`, `queries` and `vectors`;
+//! - `index/`: everything parsed and derived, brought to the archive by the
+//!   writer catching up, and replaceable by deleting it;
+//! - `scratch/`: work files, cleared at open.
 
 mod helpers;
 pub(crate) use helpers::write_counter;
@@ -34,7 +37,6 @@ pub mod export_items;
 pub mod fault;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
-mod fragment;
 pub(crate) mod import_jobs;
 pub mod index;
 pub mod input_rows;
@@ -51,12 +53,11 @@ pub mod activity;
 pub(crate) mod alternates;
 pub mod authored_records;
 pub mod capture_read;
-pub mod follow;
 pub mod measure;
 mod ordered_blocks;
 pub mod parse;
 mod parse_state;
-pub(crate) mod peak_memory;
+pub mod paths;
 pub mod python_polylogue;
 pub mod query;
 pub mod query_objects;
@@ -73,8 +74,7 @@ pub(crate) mod session_bundle;
 mod session_row;
 pub(crate) mod session_sql;
 pub mod signals;
-pub(crate) mod sorted_runs;
-pub(crate) mod source;
+pub mod source;
 pub(crate) mod sql_functions;
 pub(crate) mod sql_views;
 pub mod staging;
@@ -94,8 +94,8 @@ pub use archive::{Archive, ArchiveLock};
 pub use blobs::{Change, Chunk, FileFacts, NewBlob};
 pub use context::{DeliveryRow, OpenItems, Prompt, SessionSummary};
 pub use read::{
-    BehindChain, CaptureFault, CaptureFaultCategory, CapturedSession, ChainCensus, KnownInput,
-    Lane, LatestChain, ReadPool, Reader, ReadingContract, RevisionChains, SqlValue, Status,
+    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCensus, KnownInput, Lane,
+    LatestChain, OrderKey, Page, PendingChain, ReadPool, Reader, ReadingContract, SqlValue, Status,
     StoredSource, scope::ReadScopeToken,
 };
 pub use scope_index::{
@@ -140,26 +140,30 @@ pub enum StoreError {
          it is left as it was"
     )]
     OtherFormat { database: &'static str, found: u32 },
-    /// `embeddings.db` holds paid vectors, so it is never set aside: a schema
-    /// that adding tables cannot bring to this build's is refused.
+    /// An archive file holds what cannot be rebuilt, so it is never set
+    /// aside: a schema that its additions cannot bring to this build's is refused.
     #[error(
-        "embeddings.db has a schema this Polylogue build cannot reach by adding tables \
-         ({difference}); it holds paid vectors and is left as it was"
+        "{database}.db has a schema this Polylogue build cannot reach by adding tables \
+         ({difference}); it is left as it was"
     )]
-    EmbeddingsSchemaDiffers { difference: String },
-    /// A database written before the baseline (no Polylogue format identity).
-    /// Its history comes back by importing its original files.
+    SchemaDiffers {
+        database: &'static str,
+        difference: String,
+    },
+    /// An archive file of another archive than `archive.json` names.
     #[error(
-        "{database}.db was written before this format's baseline and is left as it was; \
-         import the original files it was built from with `polylogue import`"
+        "{database}.db belongs to another archive than archive.json names; it is left as it was"
     )]
-    OlderFormat { database: &'static str },
-    /// The archive's open builds a new index to replace it.
+    OtherArchive { database: &'static str },
+    /// A home in the layout before `archive/`, `index/` and `scratch/`.
     #[error(
-        "index.db at version {found} is not this build's version {wanted}; \
-         a new index is built from the archive to replace it"
+        "{path} is an archive in an earlier layout, which this build does not read; \
+         it is left as it was; start a new home and let it capture the source files"
     )]
-    IndexVersion { found: u32, wanted: u32 },
+    EarlierLayout { path: String },
+    /// The index's base group differs from this build's: it starts empty.
+    #[error("the index's base tables changed in this version; it starts empty and catches up")]
+    IndexBaseChanged,
     #[error("blob {0} failed its check")]
     BlobCorrupt(polylogue_model::BlobHash),
     #[error("parse step refused: {0}")]
@@ -185,10 +189,10 @@ pub enum StoreError {
     ReadPoolNested,
     #[error("the access scope changed while this read was in progress")]
     ScopeChanged,
-    /// No index can be read until the rebuild in progress is installed
+    /// No index can be read: the holder's open has not yet installed one
     /// ([`archive::index_build`]).
-    #[error("{0}")]
-    IndexBuilding(Box<archive::index_build::IndexBuild>),
+    #[error("there is no index to read yet: {0}")]
+    IndexBuilding(index::file::IndexStart),
     #[error("request {0} was already used for different content")]
     Conflict(String),
     #[error("{reference} is stale; current revisions: {current:?}")]
@@ -338,9 +342,10 @@ impl StoreError {
             Self::Locked { .. } => Code::Conflict,
             Self::NewerSchema { .. } => Code::Refused,
             Self::OtherFormat { .. } => Code::Refused,
-            Self::EmbeddingsSchemaDiffers { .. } => Code::Refused,
-            Self::OlderFormat { .. } => Code::Refused,
-            Self::IndexVersion { .. } => Code::IndexBuilding,
+            Self::SchemaDiffers { .. } => Code::Refused,
+            Self::OtherArchive { .. } => Code::Refused,
+            Self::EarlierLayout { .. } => Code::Refused,
+            Self::IndexBaseChanged => Code::IndexBuilding,
             Self::BlobCorrupt(_) => Code::BlobCorrupt,
             Self::Counts(_) => Code::Internal,
             Self::WriterGone => Code::NotRunning,
@@ -385,9 +390,10 @@ impl polylogue_model::Caused for StoreError {
             Self::Locked { .. } => Cause::Transient,
             Self::NewerSchema { .. } => Cause::StoredData,
             Self::OtherFormat { .. } => Cause::StoredData,
-            Self::EmbeddingsSchemaDiffers { .. } => Cause::StoredData,
-            Self::OlderFormat { .. } => Cause::StoredData,
-            Self::IndexVersion { .. } => Cause::Transient,
+            Self::SchemaDiffers { .. } => Cause::StoredData,
+            Self::OtherArchive { .. } => Cause::StoredData,
+            Self::EarlierLayout { .. } => Cause::StoredData,
+            Self::IndexBaseChanged => Cause::Transient,
             Self::BlobCorrupt(_) => Cause::StoredData,
             Self::Counts(_) => Cause::Content,
             Self::WriterGone => Cause::Stopping,

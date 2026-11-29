@@ -1,10 +1,10 @@
 # Terminal interface
 
-What a person sees in a terminal: the orientation screen, the picker, the editor, row numbers, footers and next lines, refusals, output, the cheatsheet and help topics, `--explain`, and the defaults a person would guess. The grammar these present is [interfaces.md](interfaces.md); completion is [completion.md](completion.md).
+What a person sees in a terminal: the start screen, the picker, the editor, row numbers, footers and next lines, refusals, output, the cheatsheet and help topics, `--explain`, and the defaults a person would guess. The grammar these present is [interfaces.md](interfaces.md); completion is [completion.md](completion.md).
 
 Nothing here needs a manual. Every mechanism teaches the same grammar in the same words and shows a runnable line, never a description of one; every line any of them prints is parsed by the real line parser in a test.
 
-## The orientation screen
+## The start screen
 
 Bare `polylogue` on a terminal answers within the status budget, from the daemon's status snapshot:
 
@@ -23,9 +23,9 @@ next: polylogue @1 answer allow · polylogue @2 read --follow · polylogue 'repo
 Tab completes every position · polylogue help is one screen
 ```
 
-- The screen is the shipped page `page:home` rendered for a terminal ([pages.md](pages.md#templates-and-shipped-pages)); revising that page changes the screen. Rows new since the reader's seen mark ([reading.md](reading.md#ranges)) are marked.
-- **Pages changed since you looked** (`edits` with `since:seen`) and **Open items** (`open`) follow `recent here` when they have rows ([page-templates.md](page-templates.md#shipped-pages-and-templates)).
-- Each section is a shipped saved query's listing (`waiting`, `running` and `recent`, the last narrowed to `here`; [saved-queries.md](saved-queries.md#shipped-saved-queries)), so the same rows are one word away; rows are numbered, so row numbers work at once.
+- The screen is the built-in page `page:home` rendered for a terminal ([pages.md](pages.md#templates-and-built-in-pages)); revising that page changes the screen. Rows new since the reader's seen mark ([reading.md](reading.md#ranges)) are marked.
+- **Pages changed since you looked** (`edits` with `since:seen`) and **Open items** (`open`) follow `recent here` when they have rows ([page-templates.md](page-templates.md#built-in-pages-and-templates)).
+- Each section is a built-in saved query's listing (`waiting`, `running` and `recent`, the last narrowed to `here`; [saved-queries.md](saved-queries.md#built-in-saved-queries)), so the same rows are one word away; rows are numbered, so row numbers work at once.
 - The `next:` line is built from what is on screen: answer the first waiting session, follow the first running one, this repository this week. With nothing waiting it offers a recent session's `read` and the `brief` of a recent phrase.
 - The last line shows while the archive has recorded fewer than about twenty runs by the operator, counted from the `runs` unit with no separate state.
 - **Daemon down:** one line naming the service and how to start it, then `polylogue demo DIR`; exit 6.
@@ -37,7 +37,7 @@ Tab completes every position · polylogue help is one screen
 One embedded fuzzy picker, with no external program, in an inline viewport below the prompt that leaves scrollback intact. It opens
 
 - for `pick` in a line, over the selection's rows;
-- for a verb with no selection, over its usual rows ([interfaces.md](interfaces.md#a-verb-with-no-selection));
+- for a verb with no selection, over its default selection ([interfaces.md](interfaces.md#a-verb-with-no-selection));
 - for a one-row verb given several rows on a terminal;
 - for Alt-p in any shell line, inserting the chosen references at the cursor (the key `install zsh` and `install fish` bind, [installing.md](installing.md#installing)).
 
@@ -102,26 +102,26 @@ Row numbers name rows of the last list printed on this terminal. The other refer
 | `@all` | every row shown |
 
 - **Terminal only.** Row numbers resolve when standard input and output are a terminal. Elsewhere (pipes, agents' tool shells) `@3` is refused `row_numbers_off_terminal` with "use the references printed above": parallel subagents share one harness session ID, so a list remembered per session would let one act on another's rows. Every reply carries short references, so agents lose nothing.
-- **The row file**, per terminal and archive, holds the last list's question, the shown rows' references and when they were shown. Only list replies replace it: a listing, a page of picker candidates once it has arrived and `ambiguous` candidates. Reads, writes and acts never do. A list that cannot be written removes the previous one, so a row number never names a row of an older list.
+- **The row file**, per terminal and archive, holds the last list's question, the session rows' references and when they were shown. Only list replies replace it: a listing, a page of picker candidates once it has arrived and `ambiguous` candidates. Reads, writes and acts never do. A list that cannot be written removes the previous one, so a row number never names a row of an older list.
 - A write or act that used row numbers prints `rows of '<question>' shown <n> min ago` before its outcome.
 - Row numbers are rewritten only in the selection position (and in `judge`'s word), never inside text. They travel as resolved references: row numbers never leave the command line, and the daemon refuses a row number with "row numbers are resolved by the command line".
 
 ## Footers and next lines
 
-Every list, read and write ends, on standard error, with what it was and up to three runnable next lines from the verb's affordance table:
+Every list, read and write ends, on standard error, with what it was and up to three runnable next lines from the verb's next-call table:
 
 ```
 20 of 143 sessions · words in prose and tool output · ranked · query:3f9a1c2e
 next: polylogue @1 read · polylogue 'rate limit' pick read · polylogue 'rate limit' save
 ```
 
-- A default that removed rows is named whenever it removed any (`3 subagent sessions folded into their parents`); a plain-word search says it was one.
+- A default that removed rows is named whenever it removed any (`3 subagent sessions merged into their parents`); a plain-word search says it was one.
 - After a write: what was written, the recorded author, and the undo command ([annotations.md](annotations.md#the-write-path)).
 - After an act: who it reached, by which channel, and that it cannot be undone.
 - After an empty reply (exit 1): how many rows each condition kept and the nearest line that returns rows.
 - When the rows are kept, the footer names `result:<id>`.
 
-Standard output stays rows only, so pipes receive rows; `--json` carries `query`, `result` and `next` in the reply. One declared affordance table per verb lists the next actions offered after its output; the CLI prints them as `next:`, MCP returns them as `next` calls ([agents.md](agents.md#next-calls)), and the web shows them as actions. No surface offers an action outside the table.
+Standard output stays rows only, so pipes receive rows; `--json` carries `query`, `result` and `next` in the reply. One declared next-call table per verb lists the next actions offered after its output; the CLI prints them as `next:`, MCP returns them as `next` calls ([agents.md](agents.md#next-calls)), and the web shows them as actions. No surface offers an action outside the table.
 
 ## Refusals
 
@@ -142,8 +142,8 @@ One printer for every failure: what is wrong, a caret under it when there is a p
 | a one-row verb over several rows, off a terminal | the candidates (short ID, time, title) and `polylogue SESSION resume` lines |
 | `@3` off a terminal | `row numbers work on a terminal; use the references printed above` |
 | `polylogue page:flaky-ci edit` off a terminal | `edit needs its text off a terminal` · `try: polylogue page:flaky-ci read --to .page/` · then `polylogue import .page/flaky-ci.md` |
-| `--blind` on a selection that is not a kept result | `blind judging needs kept rows: polylogue '@1,2' save` |
-| a timeout (exit 7) | `narrower:` when a shorter query exists, and `complete: … --deadline none`, both runnable ([latency.md](latency.md#writes-and-deadlines)) |
+| `--blind` on a selection that is not a saved result | `blind judging needs saved rows: polylogue '@1,2' save` |
+| a timeout (exit 7) | `narrower:` when a shorter query exists, and `complete: … --deadline none`, both runnable ([operations.md](operations.md#writes-and-deadlines)) |
 | a stale cursor or a re-parsed session | what changed and the line to run again |
 | an MCP call with a misplaced argument | the corrected call, as a `next` call |
 
@@ -191,8 +191,7 @@ more      polylogue help VERB · help query · help fields · help views · help
 ```
 
 - The `queries`, `saved` and `try` lines show the Morrow values.
-- **`polylogue help VERB`** (and `VERB --help`): the sentence, its words and options with their allowed values, its forms (for `brief`: alone, of a session "take it over", of a search "recall", of other rows), its usual rows if any, and two to four examples with their first output lines on Morrow (hand-written goldens, never regenerated from output and never run at build time: [testing.md](testing.md#goldens)). `help COMMAND` is the same for a command.
-- **A word from the vocabulary's removed list** ([vocabulary.md](vocabulary.md#removed-words)) answers with the one line that does it now: `help takeover` prints `takeover is brief of a session: polylogue SESSION brief`, so a word a person remembers still finds its way.
+- **`polylogue help VERB`** (and `VERB --help`): the sentence, its words and options with their allowed values, its forms (for `brief`: alone, of a session "take it over", of a search "recall", of other rows), its default selection if any, and two to four examples with their first output lines on Morrow (hand-written goldens, never regenerated from output and never run at build time: [testing.md](testing.md#goldens)). `help COMMAND` is the same for a command.
 - **Topics:** `help query` (the grammar and the query language in one screen), `help fields [UNIT]`, `help units`, `help transforms`, `help capabilities` page the generated declarations; `help views`, `help kinds`, `help keys`, `help saved` and `help COMMAND` are designed and not built, and answer `not_built`. Over MCP `help(topic)` pages them at about 1,000 tokens a page.
 - **`help --all`** is the full reference and the agents' skill file: every verb, command, option, unit and field, with each row's reason. `help capabilities` publishes every operation's argument and reply schemas, the arguments the MCP tool list leaves out included ([interfaces.md](interfaces.md#operation-table)). `polylogue help --to browser` (or `--format html|markdown --to FILE`) gives a printable page (designed, not built).
 - `help` lists the first-word rule in one line: a word that is also a command runs the command, and inner quotes search for it.
@@ -235,7 +234,7 @@ step 1:     would tag each matched session needs-tests; needs --all if more than
 
 For a person, on the Morrow archive:
 
-1. `polylogue` shows the orientation screen with numbered rows and a `next:` line of three commands.
+1. `polylogue` shows the start screen with numbered rows and a `next:` line of three commands.
 2. Running the third, `polylogue 'repo:here since:7d'`, gives a numbered table whose footer offers `polylogue @1 read`.
 3. `polylogue @1 read` shows the transcript in the pager; `q` leaves it.
 4. Typing `polylogue 'repo:here since:7d' ` and pressing Tab lists the verbs with one line each; choosing `pick read` opens the picker with its keys in the footer.

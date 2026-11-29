@@ -125,7 +125,7 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
 fn member_scan_fixture(prefix: &str) -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(&format!(
-        "CREATE TABLE {prefix}observation(id TEXT PRIMARY KEY,input TEXT NOT NULL,details_json TEXT,commit_seq INTEGER NOT NULL);
+        "CREATE TABLE {prefix}observation(id TEXT PRIMARY KEY,input TEXT NOT NULL,details_json TEXT,commit_number INTEGER NOT NULL);
          CREATE TABLE {prefix}observation_container(observation_id TEXT,container_input TEXT);"
     )).unwrap();
     for (seq, (id, input, namespace, member)) in [
@@ -252,7 +252,7 @@ fn import_members_move_their_import_counters() {
     crate::schema::ensure_index(&conn).unwrap();
     let counter = |import: &str| -> Option<i64> {
         conn.query_row(
-            "SELECT changed FROM import_change WHERE import_id=?1",
+            "SELECT commit_number FROM import_change WHERE import_id=?1",
             [import],
             |row| row.get(0),
         )
@@ -295,7 +295,7 @@ fn an_identical_reimport_is_not_counted_and_asset_rows_report_only_real_changes(
     crate::schema::ensure_index(&conn).unwrap();
     let counter = || -> Option<i64> {
         conn.query_row(
-            "SELECT changed FROM import_change WHERE import_id='import-a'",
+            "SELECT commit_number FROM import_change WHERE import_id='import-a'",
             [],
             |row| row.get(0),
         )

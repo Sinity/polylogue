@@ -55,7 +55,7 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>
                         e.source_chain DESC, e.position DESC, e.id
                     ) AS newest
              FROM event e LEFT JOIN message m ON m.id = e.after_message_id
-             JOIN input_ref r ON r.pk = e.input_pk
+             JOIN input_key r ON r.pk = e.input_pk
              WHERE e.session_pk = ?1
                AND e.kind IN ('active_leaf','active_path_empty','active_path_unknown')
                AND ((e.kind = 'active_leaf' AND m.pk IS NOT NULL)

@@ -79,8 +79,8 @@ impl Reader<'_> {
         let mut reader = crate::content::Reader::default();
         let stored: Option<StoredEvent> = conn
             .prepare_cached(&format!(
-                "SELECT e.pk,i.id,e.source_chain,e.source_end,{SHOWN_EVENT_COLUMNS}
-                 FROM event e JOIN input_ref i ON i.pk=e.input_pk LEFT JOIN session s ON s.pk=e.session_pk
+                "SELECT e.pk,i.id,e.source_chain,e.source_start+e.source_length,{SHOWN_EVENT_COLUMNS}
+                 FROM event e JOIN input_key i ON i.pk=e.input_pk LEFT JOIN session s ON s.pk=e.session_pk
                  WHERE e.id=?1"
             ))?
             .query_and_then([id], |r| {
@@ -124,7 +124,7 @@ impl Reader<'_> {
         // The commit of the extents under the event's byte range.
         let commit = match through {
             Some(through) => {
-                crate::source::Source::committed_through(self.conn()?, &input, chain, through)?
+                crate::source::committed_through(self.conn()?, &input, chain, through)?
             }
             None => None,
         }

@@ -1,22 +1,8 @@
 //! One typed status constructor over current archive and runtime observations.
 use super::Daemon;
 use polylogue_model::LockExt as _;
-
-/// The daemon's mode as status reports it.
-fn mode(d: &Daemon) -> crate::protocol::status::Mode {
-    match &d.mode {
-        super::ModeState::Standalone => crate::protocol::status::Mode::Standalone,
-        super::ModeState::Blocked {
-            configured,
-            path,
-            error,
-        } => crate::protocol::status::Mode::Blocked {
-            configured: configured.map(str::to_owned),
-            path: path.clone(),
-            error: error.clone(),
-        },
-    }
-}
+use polylogue_model::missing::Missing;
+use polylogue_store::activity::Stage;
 
 /// What the scope worker reads from the index after content or authored
 /// changes. A status request reads only memory and never waits for a reader,
@@ -33,8 +19,12 @@ struct Snapshot {
     running: Result<polylogue_store::RunningCandidates, String>,
     /// Each subscription limit's current window as of `read_at`.
     quota: Result<Vec<polylogue_store::measure::quota::CurrentWindow>, String>,
-    /// The index's completeness.
-    reading: polylogue_store::Result<polylogue_model::freshness::ReadCompleteness>,
+    /// What the index has not caught up on.
+    missing: polylogue_store::Result<Vec<Missing>>,
+    /// Every stored file's state by origin.
+    files: Result<polylogue_store::read::FileCounts, String>,
+    side_files: Result<Vec<polylogue_store::read::SideFiles>, String>,
+    origins: Result<Vec<polylogue_store::read::OriginSessions>, String>,
 }
 
 impl Snapshot {
@@ -42,26 +32,29 @@ impl Snapshot {
         let read_at = d.clock.now();
         let now = read_at.as_millisecond();
         let contracts = polylogue_engine::reading_contracts();
-        let reading = reader.completeness(&contracts);
+        // Measures the census once; the file counts reuse it.
+        let missing = reader.missing(&contracts);
+        let text = |error: polylogue_store::StoreError| error.to_string();
         Self {
             scope: reader.scope_token(),
             read_at: read_at.into(),
             commits_read,
             missing_context: crate::hook::missing_context(reader).ok(),
-            store: reader.status(&contracts).map_err(|error| error.to_string()),
+            store: reader.status(&contracts).map_err(text),
             notices: serde_json::from_value(crate::signals::recent(reader, now))
                 .map_err(|problem| problem.to_string()),
-            running: reader
-                .running_candidates(now)
-                .map_err(|error| error.to_string()),
+            running: reader.running_candidates(now).map_err(text),
             quota: polylogue_store::measure::quota::current_cached(
                 reader,
                 now,
                 &crate::daemon::measure::quota_limits(),
                 &mut d.status_snapshot.quota.locked(),
             )
-            .map_err(|error| error.to_string()),
-            reading,
+            .map_err(text),
+            files: reader.file_counts(&contracts).map_err(text),
+            side_files: reader.side_files().map_err(text),
+            origins: reader.origin_sessions().map_err(text),
+            missing,
         }
     }
 }
@@ -93,7 +86,10 @@ impl Default for StatusSnapshot {
 impl StatusSnapshot {
     /// Reads a new snapshot from `reader`, opened after the writer had made
     /// `commits_read` commits, and publishes it. The lock is held only for
-    /// the swap.
+    /// the swap. The file counts go to the index (`file_census`) when they
+    /// changed, so the next start can show them before its own count; the
+    /// finished stages go to `stage_run`, and the stored runs come back for
+    /// estimates.
     pub(crate) fn refresh(
         &self,
         d: &Daemon,
@@ -101,20 +97,37 @@ impl StatusSnapshot {
         commits_read: u64,
     ) {
         let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read));
+        let previous = match &*self.latest.locked() {
+            Latest::Read(previous) => previous.files.clone().ok(),
+            Latest::NotRead(_) => None,
+        };
+        if let Some(writes) = d.writes.as_ref() {
+            if let Ok(files) = &snapshot.files
+                && previous.as_ref() != Some(files)
+            {
+                writes.record_file_census(files.clone());
+            }
+            let runs = polylogue_store::activity::take_finished_runs();
+            if !runs.is_empty() {
+                writes.record_stage_runs(runs);
+            }
+        }
+        if let Ok(runs) = reader.stage_runs() {
+            polylogue_store::activity::set_earlier_runs(runs);
+        }
         *self.latest.locked() = Latest::Read(snapshot);
         d.status.changed();
     }
 
-    /// No index can be read while one is built: status answers from the
-    /// build's progress, and once it is installed says its figures are not
-    /// read yet until the next snapshot.
+    /// The index was replaced (a new empty index, or a group emptied for
+    /// recompute): its figures are not read yet until the next snapshot.
     pub(crate) fn clear(&self, d: &Daemon) {
         *self.latest.locked() = Latest::NotRead(crate::protocol::status::NotReadSince::Install);
         d.status.changed();
     }
 
     /// Whether a snapshot has been read since the daemon started or the
-    /// last index build began.
+    /// index was last replaced.
     #[cfg(test)]
     pub(crate) fn is_read(&self) -> bool {
         matches!(self.latest(), Latest::Read(_))
@@ -131,15 +144,6 @@ impl StatusSnapshot {
     }
 }
 
-type Build = (
-    polylogue_store::archive::index_build::IndexBuild,
-    polylogue_store::archive::build_progress::BuildProgress,
-);
-
-fn build_serves_no_index(d: &Daemon, build: &Option<Build>) -> bool {
-    build.is_some() && !d.archive.index_files().is_ok_and(|files| files.serves())
-}
-
 /// Status from the latest snapshot and the daemon's own state; degraded
 /// when the index is not current. `vectors` are the counts a deep request
 /// read, or why they could not be read.
@@ -152,65 +156,23 @@ pub(super) fn answer(
     use crate::protocol::status::AnswersFrom;
     // Counted first, so a change while the answer is composed counts after it.
     let changes = d.status.changes();
-    let build = d.archive.build_progress();
     let parts = Parts {
         vectors,
         whole_log,
         details,
         changes,
     };
-    // A snapshot from before a build that serves no index is of an index
-    // that can no longer be read.
-    if build_serves_no_index(d, &build) {
-        return compose(d, AnswersFrom::Build, None, build, parts);
+    match d.status_snapshot.latest() {
+        Latest::Read(snapshot) => compose(
+            d,
+            AnswersFrom::Snapshot {
+                read_at: snapshot.read_at,
+            },
+            Some(snapshot.as_ref()),
+            parts,
+        ),
+        Latest::NotRead(since) => compose(d, AnswersFrom::NotReadYet { since }, None, parts),
     }
-    let snapshot = match d.status_snapshot.latest() {
-        Latest::Read(snapshot) => snapshot,
-        Latest::NotRead(since) => {
-            return compose(d, AnswersFrom::NotReadYet { since }, None, build, parts);
-        }
-    };
-    let reply = compose(
-        d,
-        AnswersFrom::Snapshot {
-            read_at: snapshot.read_at,
-        },
-        Some(snapshot.as_ref()),
-        build,
-        parts,
-    );
-    // A plain wait spans index installs, so validate the snapshot it composed
-    // from instead of the scope in use when the request was accepted.
-    if snapshot.scope.check().is_ok() {
-        return reply;
-    }
-    let build = d.archive.build_progress();
-    let source = if build_serves_no_index(d, &build) {
-        AnswersFrom::Build
-    } else {
-        AnswersFrom::NotReadYet {
-            since: crate::protocol::status::NotReadSince::Install,
-        }
-    };
-    let vectors = reply.value().and_then(|status| {
-        status
-            .vectors
-            .clone()
-            .map(Ok)
-            .or_else(|| status.vectors_error.clone().map(Err))
-    });
-    compose(
-        d,
-        source,
-        None,
-        build,
-        Parts {
-            vectors,
-            whole_log,
-            details,
-            changes,
-        },
-    )
 }
 
 /// What a status request asked for beside the daemon's state.
@@ -223,22 +185,69 @@ struct Parts {
     changes: u64,
 }
 
+/// Each missing item's time left, from the running stage that ends it.
+pub(crate) fn with_time_left(missing: &mut [Missing], stages: &[Stage]) {
+    fn find<'a>(stages: &'a [Stage], name: &str) -> Option<&'a Stage> {
+        stages.iter().find_map(|stage| {
+            if stage.name == name && stage.ended.is_none() {
+                Some(stage)
+            } else {
+                find(&stage.children, name)
+            }
+        })
+    }
+    for item in missing {
+        if let Some(stage) = item.stage().and_then(|name| find(stages, name)) {
+            item.left_seconds = stage.left_seconds;
+        }
+    }
+}
+
+/// The problems status names from the file counts: files that could not be
+/// read, of an origin this version does not know, or of a kind an origin's
+/// reader does not read. Files of a tool with no reader yet are counted in
+/// `files`, not here.
+fn file_problems(files: &polylogue_store::read::FileCounts) -> Vec<String> {
+    use polylogue_store::read::FileState;
+    let mut problems = Vec::new();
+    for count in files.counts.iter().filter(|count| count.count > 0) {
+        let (n, origin) = (
+            polylogue_model::missing::thousands(count.count),
+            &count.origin,
+        );
+        let (files, they, their) = if count.count == 1 {
+            ("file", "it is", "its")
+        } else {
+            ("files", "they are", "their")
+        };
+        let them = if count.count == 1 { "it" } else { "them" };
+        let are = if count.count == 1 { "is" } else { "are" };
+        match count.state {
+            FileState::Refused => problems.push(format!(
+                "{n} {origin} {files} could not be read: {their} content does not match the {origin} format; {they} read again when the file or the {origin} reader changes"
+            )),
+            FileState::Failed => problems.push(format!(
+                "{n} {origin} {files} could not be read: the {origin} reader failed on {them}; {they} read again when the file or the reader changes"
+            )),
+            FileState::UnknownOrigin => problems.push(format!(
+                "{n} stored {files} {are} of an origin this version does not know ({origin}); a newer Polylogue stored them"
+            )),
+            _ => {}
+        }
+    }
+    problems
+}
+
 /// One status reply from the daemon's own state, and from `snapshot` when
-/// one is read. Without a snapshot (while `index.db` is built and no index
-/// can be read, or before a snapshot is read since the daemon started or an
-/// index was installed) it holds the daemon's own state and the build's
-/// progress, has no archive figures, and is degraded.
+/// one is read. Without a snapshot (before one is read since the daemon
+/// started or the index was replaced) it holds the daemon's own state and
+/// its work, has no archive figures, and is degraded.
 fn compose(
     d: &Daemon,
-    answers_from: crate::protocol::status::AnswersFrom,
+    figures_from: crate::protocol::status::AnswersFrom,
     snapshot: Option<&Snapshot>,
-    build: Option<Build>,
     parts: Parts,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
-    use polylogue_model::freshness::{
-        CompletenessDimension, CompletenessReason, CountedReason, IndexFreshness, ReadCompleteness,
-        ReadFreshness,
-    };
     let Parts {
         vectors,
         whole_log,
@@ -253,144 +262,158 @@ fn compose(
         Err(problem) => (None, Some(format!("signals: {problem}"))),
     };
     let (vectors, vectors_error) = split(vectors);
-    let freshness = match snapshot.map(|snapshot| &snapshot.reading) {
-        Some(Ok(local)) => d.freshness_at(local.clone(), &loop_status),
-        Some(Err(_)) => {
-            let mut local = ReadCompleteness::empty();
-            local.parsing = CompletenessDimension::Unknown(Vec::new());
-            local.kept_chains = None;
-            local.raw_only_chains = None;
-            local.derivation = CompletenessDimension::Unknown(Vec::new());
-            local.search = CompletenessDimension::Unknown(Vec::new());
-            d.freshness_at(local, &loop_status)
+    let work = polylogue_store::activity::stages();
+    let mut problems = Vec::new();
+    let mut missing = match snapshot.map(|snapshot| &snapshot.missing) {
+        Some(Ok(missing)) => d.missing_at(missing.clone(), &loop_status),
+        Some(Err(problem)) => {
+            problems.push(format!("what the index has not caught up on: {problem}"));
+            Vec::new()
         }
-        // Before a snapshot nothing is known; a build names itself, and its
-        // session figures are one of its steps.
-        None => {
-            let building = answers_from == crate::protocol::status::AnswersFrom::Build;
-            let dimension = || {
-                if building {
-                    CompletenessDimension::Incomplete(vec![CountedReason::new(
-                        CompletenessReason::IndexBuilding,
-                    )])
-                } else {
-                    CompletenessDimension::Unknown(Vec::new())
-                }
-            };
-            ReadFreshness {
-                local: ReadCompleteness {
-                    parsing: dimension(),
-                    derivation: dimension(),
-                    search: dimension(),
-                    ..ReadCompleteness::empty()
-                },
-                sinex: IndexFreshness::Standalone,
-            }
-        }
+        None => d.missing_at(Vec::new(), &loop_status),
     };
-    // A failed or refused parse leaves reads up to date, since waiting does
-    // not end it; status names it until its bytes or its parser change.
-    let mut missing = if snapshot.is_some() {
-        freshness.status_notes()
-    } else {
-        freshness.notes()
-    };
-    missing.extend(loop_status.last_pass.errors.iter().map(ToString::to_string));
-    missing.extend(
+    with_time_left(&mut missing, &work);
+    problems.extend(loop_status.last_pass.errors.iter().map(ToString::to_string));
+    problems.extend(
         loop_status
             .last_pass
             .unreadable_roots
             .iter()
-            .map(|path| format!("{}: unreadable", path.display())),
+            .map(|path| format!("{}: cannot be read", path.display())),
     );
-    if let Some(Err(problem)) = snapshot.map(|snapshot| &snapshot.reading) {
-        missing.push(format!("index completeness: {problem}"));
-    }
-    missing.extend(signals_error);
-    missing.extend(answers_from.words().map(str::to_owned));
-    let blocked = if let super::ModeState::Blocked { path, error, .. } = &d.mode {
-        missing.push(format!("{}: {error}", path.display()));
-        true
-    } else {
-        false
-    };
-    let Some(snapshot) = snapshot else {
-        let index = index_status(d, details);
-        return finish(
-            d,
-            crate::protocol::status::Answer {
-                archive: Some(d.archive.root.clone()),
-                pid: std::process::id(),
-                uptime_seconds: d.started.elapsed().as_secs(),
-                answers_from,
-                changes,
-                caught_up: false,
-                store: None,
-                index_build: None,
-                index,
-                build_progress: None,
-                totals_error: None,
-                quota: Vec::new(),
-                quota_error: None,
-                vectors,
-                vectors_error,
-                verification: None,
-                pending_writes: pending_writes(d),
-                session_starts_without_context: None,
-                loop_status,
-                signals,
-                notices: None,
-                running: None,
-                warm: d.warm.summary(d.scope.is_loaded()),
-                mode: mode(d),
-                freshness,
-                recent_log: recent_log(whole_log),
-                threads: Vec::new(),
-                slow_statements: Vec::new(),
-            },
-            build,
-            whole_log,
-            blocked,
-            missing,
-        );
-    };
-    let (mut store, totals_error) = match &snapshot.store {
-        Ok(store) => (
-            Some(crate::protocol::status::Store::from_snapshot(
-                store.clone(),
-                details,
-                &loop_status.last_pass.errors,
-                &d.config.identity.machine,
-            )),
-            None,
-        ),
-        Err(error) => (None, Some(error.clone())),
-    };
-    if let Some(store) = &mut store {
-        for coverage in &mut store.capture_coverage {
-            if coverage.machine == d.config.identity.machine {
-                coverage.machine.clone_from(&d.config.identity.host);
-            }
+    problems.extend(signals_error);
+    problems.extend(figures_from.words().map(str::to_owned));
+    for stage in &work {
+        if let Some(seconds) = stage.seconds_without_progress(now)
+            && seconds >= polylogue_store::activity::STALLED_AFTER
+        {
+            problems.push(format!(
+                "{}: no progress for {}",
+                stage.name,
+                polylogue_model::missing::minutes(seconds as u64)
+            ));
         }
     }
-    let (quota, quota_error) = match &snapshot.quota {
-        Ok(windows) => (
-            windows
+    let index = d.archive.index_status().ok();
+    if let Some(failure) = index
+        .as_ref()
+        .and_then(|index| index.install_failure.as_ref())
+    {
+        problems.push(format!("{}: {}", failure.subject, failure.message));
+    }
+    if let Some(error) = &vectors_error {
+        problems.push(format!("vector counts: {error}"));
+    }
+    let mut status = crate::protocol::status::Answer {
+        archive: Some(d.archive.root.clone()),
+        pid: std::process::id(),
+        uptime_seconds: d.started.elapsed().as_secs(),
+        version: crate::protocol::status::Version::of_this_binary(),
+        figures_from,
+        changes,
+        caught_up: false,
+        missing: Vec::new(),
+        work,
+        files: None,
+        side_files: Vec::new(),
+        origins: Vec::new(),
+        store: None,
+        index,
+        totals_error: None,
+        quota: Vec::new(),
+        quota_error: None,
+        vectors,
+        vectors_error,
+        verification: None,
+        pending_writes: pending_writes(d),
+        session_starts_without_context: None,
+        loop_status,
+        signals,
+        notices: None,
+        running: None,
+        warm: d.warm.summary(d.scope.is_loaded()),
+        recent_log: recent_log(whole_log),
+        threads: Vec::new(),
+        slow_statements: Vec::new(),
+    };
+    if let Some(snapshot) = snapshot {
+        fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
+        status.caught_up = !status.loop_status.busy
+            && !polylogue_model::missing::degrades(&missing)
+            && snapshot.commits_read >= d.writes.as_ref().map_or(0, |writes| writes.commits_made());
+    }
+    status.missing = missing;
+    capture_note(d, finish(status, whole_log, problems))
+}
+
+/// The archive's figures, files, sessions and notices from the snapshot.
+fn fill_from_snapshot(
+    d: &Daemon,
+    status: &mut crate::protocol::status::Answer,
+    snapshot: &Snapshot,
+    details: bool,
+    now: i64,
+    problems: &mut Vec<String>,
+) {
+    match &snapshot.store {
+        Ok(store) => {
+            let mut store = crate::protocol::status::Store::from_snapshot(
+                store.clone(),
+                details,
+                &status.loop_status.last_pass.errors,
+                &d.config.identity.machine,
+            );
+            for coverage in &mut store.capture_coverage {
+                if coverage.machine == d.config.identity.machine {
+                    coverage.machine.clone_from(&d.config.identity.host);
+                }
+            }
+            status.store = Some(store);
+        }
+        Err(error) => {
+            problems.push(format!("archive totals: {error}"));
+            status.totals_error = Some(error.clone());
+        }
+    }
+    match &snapshot.files {
+        Ok(files) => {
+            problems.extend(file_problems(files));
+            status.files = Some(files.clone());
+        }
+        Err(error) => problems.push(format!("file counts: {error}")),
+    }
+    match &snapshot.side_files {
+        Ok(side) => status.side_files = side.clone(),
+        Err(error) => problems.push(format!("side files: {error}")),
+    }
+    match &snapshot.origins {
+        Ok(origins) => status.origins = origins.clone(),
+        Err(error) => problems.push(format!("sessions by origin: {error}")),
+    }
+    match &snapshot.quota {
+        Ok(windows) => {
+            status.quota = windows
                 .iter()
                 .cloned()
                 .map(|window| window.at(now))
-                .collect(),
-            None,
-        ),
-        Err(error) => (Vec::new(), Some(error.clone())),
-    };
+                .collect();
+        }
+        Err(error) => {
+            problems.push(format!("subscription quota: {error}"));
+            status.quota_error = Some(error.clone());
+        }
+    }
     let notices = match &snapshot.notices {
         Ok(notices) => notices.clone(),
-        Err(problem) => crate::protocol::status::Notices::Unavailable {
-            error: problem.clone(),
-        },
+        Err(problem) => {
+            problems.push(format!("notices: {problem}"));
+            crate::protocol::status::Notices::Unavailable {
+                error: problem.clone(),
+            }
+        }
     };
-    let running = match &snapshot.running {
+    status.notices = Some(notices);
+    status.running = Some(match &snapshot.running {
         Ok(candidates) => {
             let sessions = candidates.at(now);
             crate::protocol::status::Running::Measured {
@@ -401,106 +424,43 @@ fn compose(
                 sessions,
             }
         }
-        Err(error) => crate::protocol::status::Running::Unavailable {
-            error: error.clone(),
-        },
-    };
-    let caught_up = build.is_none()
-        && !loop_status.busy
-        && !freshness.local.background_work_pending()
-        && snapshot.commits_read >= d.writes.as_ref().map_or(0, |writes| writes.commits_made());
-    if let Some(error) = &totals_error {
-        missing.push(format!("archive totals: {error}"));
-    }
-    let index = index_status(d, details);
-    if let Some(failure) = index
-        .as_ref()
-        .and_then(|index| index.install_failure.as_ref())
-    {
-        missing.push(format!("{}: {}", failure.subject, failure.message));
-    }
-    if let Some(error) = &quota_error {
-        missing.push(format!("subscription quota: {error}"));
-    }
-    if let Some(error) = &vectors_error {
-        missing.push(format!("vector counts: {error}"));
-    }
-    if let crate::protocol::status::Running::Unavailable { error } = &running {
-        missing.push(format!("running sessions: {error}"));
-    }
-    if let crate::protocol::status::Notices::Unavailable { error } = &notices {
-        missing.push(format!("notices: {error}"));
-    }
-    finish(
-        d,
-        crate::protocol::status::Answer {
-            archive: Some(d.archive.root.clone()),
-            pid: std::process::id(),
-            uptime_seconds: d.started.elapsed().as_secs(),
-            answers_from,
-            changes,
-            caught_up,
-            store,
-            index_build: None,
-            index,
-            build_progress: None,
-            totals_error,
-            quota,
-            quota_error,
-            vectors,
-            vectors_error,
-            verification: None,
-            pending_writes: pending_writes(d),
-            session_starts_without_context: snapshot.missing_context.clone(),
-            loop_status,
-            signals,
-            notices: Some(notices),
-            running: Some(running),
-            warm: d.warm.summary(d.scope.is_loaded()),
-            mode: mode(d),
-            freshness,
-            recent_log: recent_log(whole_log),
-            threads: Vec::new(),
-            slow_statements: Vec::new(),
-        },
-        build,
-        whole_log,
-        blocked,
-        missing,
-    )
+        Err(error) => {
+            problems.push(format!("running sessions: {error}"));
+            crate::protocol::status::Running::Unavailable {
+                error: error.clone(),
+            }
+        }
+    });
+    status.session_starts_without_context = snapshot.missing_context.clone();
 }
 
-/// Adds the build's progress, the threads and the slow statements to
-/// `status`, with each worker's problem among what is `missing`, and gives
-/// the reply its outcome.
+/// Adds the threads and slow statements to `status`, with each worker's
+/// problem among the problems, and gives the reply its outcome: degraded by
+/// a problem or by missing work, with the missing work's notes as notes.
 fn finish(
-    d: &Daemon,
     mut status: crate::protocol::status::Answer,
-    build: Option<Build>,
     whole_log: bool,
-    blocked: bool,
-    mut missing: Vec<String>,
+    mut problems: Vec<String>,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
-    (status.index_build, status.build_progress) = build.unzip();
     status.threads = polylogue_store::activity::threads(crate::protocol::status::STATEMENTS_AFTER);
     if whole_log {
         status.slow_statements = polylogue_store::activity::slow_statements();
     }
-    missing.extend(
+    problems.extend(
         status
             .threads
             .iter()
             .filter_map(|thread| thread.worker.as_ref()?.problem(&thread.name)),
     );
-    let up_to_date = !blocked && status.freshness.up_to_date() && missing.is_empty();
-    capture_note(
-        d,
-        if up_to_date {
-            command_surface::Answer::ok(status)
-        } else {
-            command_surface::Answer::degraded(status, missing)
-        },
-    )
+    let (gaps, notes) = polylogue_model::missing::sentences(&status.missing);
+    problems.extend(gaps);
+    let mut answer = if problems.is_empty() {
+        command_surface::Answer::ok(status)
+    } else {
+        command_surface::Answer::degraded(status, problems)
+    };
+    answer.envelope.notes.extend(notes);
+    answer
 }
 
 /// Answers with `answer` once the status it composes has caught up after
@@ -570,26 +530,6 @@ fn capture_note(
         answer.envelope.notes.push("AI Studio through Drive is not authorized; run `polylogue install drive` to collect it".into());
     }
     answer
-}
-
-fn index_status(
-    d: &Daemon,
-    details: bool,
-) -> Option<polylogue_store::archive::index_build::IndexStatus> {
-    let mut index = d.archive.index_status().ok()?;
-    if !details {
-        // Ordinary status reports an active build. Its retained measurements
-        // can outlive it, and belong to the explicit detailed reply.
-        if matches!(
-            index.files.rebuilding,
-            polylogue_store::index::file::Rebuilding::No
-        ) {
-            index.stages.clear();
-        }
-        index.rebuild_reuse = None;
-        index.rebuild_search = None;
-    }
-    Some(index)
 }
 
 fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {

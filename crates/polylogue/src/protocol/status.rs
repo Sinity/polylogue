@@ -46,31 +46,45 @@ pub struct Answer {
     pub archive: Option<PathBuf>,
     pub pid: u32,
     pub uptime_seconds: u64,
+    /// This binary's version and the parser version of every origin.
+    pub version: Version,
     /// What the archive's figures in this reply come from.
-    pub answers_from: AnswersFrom,
+    pub figures_from: AnswersFrom,
     /// Changes to what status reports since the daemon started: the loop's
     /// work, and the snapshot read after a commit.
     pub changes: u64,
-    /// The daemon has finished the work it has: no index being built, no
-    /// pass running or due, derived figures and search text current, and
-    /// this answer read after the latest commit.
+    /// Converged for everything found so far: the first check of the
+    /// watched folders is done, no import or other work is running, every
+    /// stored file is read, session details and search are filled (`missing`
+    /// is empty), and this answer was read after the latest commit.
     pub caught_up: bool,
+    /// The work the daemon has not finished, each item with its count and
+    /// time left; empty when caught up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<polylogue_model::missing::Missing>,
+    /// The long work running now and what ended in the last minute: name,
+    /// unit, done of total, rate, time left, and the stages inside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work: Vec<polylogue_store::activity::Stage>,
+    /// Every stored file's state by origin, from the latest count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<polylogue_store::read::FileCounts>,
+    /// Side files tools write beside their sessions, by origin and kind,
+    /// with how many are linked to their session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_files: Vec<polylogue_store::read::SideFiles>,
+    /// Each origin's sessions and newest activity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<polylogue_store::read::OriginSessions>,
     /// The archive totals, from the snapshot; absent when none is read
-    /// (`answers_from`) or it could not be read (`totals_error`).
+    /// (`figures_from`) or it could not be read (`totals_error`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<Store>,
-    /// The rebuild of `index.db` in progress, with its reason and counts.
-    /// Read with `build_progress`, so both are present or neither.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_build: Option<polylogue_store::archive::index_build::IndexBuild>,
     /// Which index files exist and what they mean: the installed index
     /// (`none`, `current` or `unusable` with why) and the rebuild (`no`,
     /// `writing` with its reason, or `ready`), with a failed install's error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<polylogue_store::archive::index_build::IndexStatus>,
-    /// The build's steps, rates and estimate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_progress: Option<polylogue_store::archive::build_progress::BuildProgress>,
     /// Why the snapshot holds no archive totals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totals_error: Option<String>,
@@ -101,8 +115,6 @@ pub struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<Running>,
     pub warm: Warm,
-    pub mode: Mode,
-    pub freshness: polylogue_model::freshness::ReadFreshness,
     /// The daemon's latest log records, oldest first: the last
     /// [`RECENT_LOG`], or every kept one with `--log`.
     #[serde(default)]
@@ -116,17 +128,44 @@ pub struct Answer {
     pub slow_statements: Vec<polylogue_store::activity::SlowStatement>,
 }
 
+/// This binary and the readers it carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Version {
+    /// The crate version (`0.41.0`).
+    pub polylogue: String,
+    /// The source revision it was built from, when the build recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Each origin with a reader and its parser version.
+    pub parsers: BTreeMap<String, String>,
+}
+
+impl Version {
+    pub fn of_this_binary() -> Self {
+        Self {
+            polylogue: env!("CARGO_PKG_VERSION").to_owned(),
+            revision: option_env!("POLYLOGUE_REVISION")
+                .filter(|revision| *revision != "unavailable")
+                .map(str::to_owned),
+            parsers: polylogue_engine::reading_contracts()
+                .into_iter()
+                .filter_map(|contract| match contract {
+                    polylogue_store::ReadingContract::Expected { origin, version } => {
+                        Some((origin, version))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// What a status reply's archive figures come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AnswersFrom {
-    /// The status snapshot read at `read_at`. An index build beside a
-    /// readable index is shown with it; the figures are the installed
-    /// index's.
+    /// The status snapshot read at `read_at`.
     Snapshot { read_at: polylogue_model::Timestamp },
-    /// No index can be read while one is built: `build_progress` is the
-    /// content.
-    Build,
     /// No snapshot has been read since `since`.
     NotReadYet { since: NotReadSince },
 }
@@ -143,11 +182,10 @@ polylogue_model::stored_names! {
 
 impl AnswersFrom {
     /// The one wording of a reply without figures, used by the reply's note,
-    /// the view's headline and `--line`; none for a snapshot, and none for a
-    /// build, which the build's progress describes.
+    /// the view's headline and `--line`; none for a snapshot.
     pub fn words(&self) -> Option<&'static str> {
         match self {
-            Self::Snapshot { .. } | Self::Build => None,
+            Self::Snapshot { .. } => None,
             Self::NotReadYet {
                 since: NotReadSince::Start,
             } => Some("figures not read yet since the daemon started"),
@@ -172,17 +210,6 @@ pub struct PendingWrites {
     pub host_reattachment_failures: u64,
     pub live_event_lines: u64,
     pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Mode {
-    Standalone,
-    Blocked {
-        configured: Option<String>,
-        path: PathBuf,
-        error: String,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -321,8 +348,9 @@ pub struct Store {
     /// Bytes of input content stored, decoded: what the inputs hold, not
     /// what the segment log takes on disk.
     pub stored_bytes: u64,
-    /// Input chains by how they are shown: `parsing`, `repeated`, `no_parser`,
-    /// `done`, `waiting`, `refused`, or `failed`.
+    /// Stored files by the state of their parse: `parsing`, `repeated`,
+    /// `no_parser`, `done`, `waiting`, `refused`, or `failed` (`files` says
+    /// the same by origin in plain states).
     pub parse_states: BTreeMap<String, u64>,
     /// The 20 most frequent unread fields, with --details only.
     pub unused: Vec<(String, u64)>,
@@ -336,7 +364,7 @@ pub struct Store {
     pub search_pending: u64,
     /// The count stopped at its bound. More texts are waiting when this is true.
     pub search_pending_is_minimum: bool,
-    /// Sessions waiting for their summaries to be folded.
+    /// Sessions whose titles, counts and transcript lines are not computed yet.
     pub summaries_due: u64,
     /// The latest confirmed full discovery walk from each source machine.
     pub capture_coverage: Vec<Coverage>,

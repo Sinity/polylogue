@@ -23,7 +23,7 @@ fn seen_mark_written_only_when_it_advances() {
     archive.write("reader", vec![first, last]);
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let target = Reference::parse("session:claude-code:reader").unwrap();
-    let position = pool.reader().unwrap().change_position().unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
     let mark = SeenMark {
         target: target.to_string(),
         item: Some(first_item),
@@ -41,7 +41,7 @@ fn seen_mark_written_only_when_it_advances() {
         receipt.written.is_empty(),
         "reading marks supply no undo targets"
     );
-    let after_first = pool.reader().unwrap().change_position().unwrap();
+    let after_first = pool.reader().unwrap().read_position().unwrap();
     assert!(
         archive
             .writer
@@ -50,10 +50,7 @@ fn seen_mark_written_only_when_it_advances() {
             .unwrap()
             .repeat
     );
-    assert_eq!(
-        pool.reader().unwrap().change_position().unwrap(),
-        after_first
-    );
+    assert_eq!(pool.reader().unwrap().read_position().unwrap(), after_first);
     assert!(
         pool.reader()
             .unwrap()
@@ -129,7 +126,7 @@ fn seen_mark_on_a_session_refuses_an_item_that_is_not_a_message_or_block() {
     );
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let target = Reference::parse("session:claude-code:reader").unwrap();
-    let position = pool.reader().unwrap().change_position().unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
     let mark = SeenMark {
         target: target.to_string(),
         item: Some(target.to_string()),
@@ -161,20 +158,23 @@ fn seen_marks_can_move_to_the_current_generation_without_changing_archive_positi
     let old = SeenMark {
         target: target.to_string(),
         item: None,
-        at: pool.reader().unwrap().change_position().unwrap(),
+        at: pool.reader().unwrap().read_position().unwrap(),
     };
     archive
         .writer
         .archive()
         .user(request("seen-before", old.clone()))
         .unwrap();
-    let before_reset = pool.reader().unwrap().change_position().unwrap();
+    let before_reset = pool.reader().unwrap().read_position().unwrap();
     drop(pool);
     archive.archive.advance_generation_for_test().unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let new_position = pool.reader().unwrap().change_position().unwrap();
+    let new_position = pool.reader().unwrap().read_position().unwrap();
     assert_ne!(new_position.index_instance, before_reset.index_instance);
-    assert_eq!(new_position.archive, before_reset.archive);
+    assert_eq!(
+        (new_position.inputs, new_position.authored),
+        (before_reset.inputs, before_reset.authored)
+    );
     let new = SeenMark {
         at: new_position,
         ..old.clone()
@@ -242,7 +242,7 @@ fn seen_session_items_follow_the_readers_branch_prefix_before_own_messages() {
     archive.write("unrelated", vec![unrelated.clone()]);
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let target = Reference::Session(crate::fixture::writer::sid("child"));
-    let position = pool.reader().unwrap().change_position().unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
     let mark = |message: &polylogue_model::Message| SeenMark {
         target: target.to_string(),
         item: Some(Reference::Message(message.id.clone()).to_string()),
@@ -326,7 +326,7 @@ fn seen_session_items_use_recorded_copy_membership_and_share_readers_ambiguity()
     );
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let target = Reference::Session(crate::fixture::writer::sid("child"));
-    let position = pool.reader().unwrap().change_position().unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
     let mark = |message: &polylogue_model::Message| SeenMark {
         target: target.to_string(),
         item: Some(Reference::Message(message.id.clone()).to_string()),
@@ -411,7 +411,7 @@ fn seen_session_items_use_recorded_copy_membership_and_share_readers_ambiguity()
     let mark = SeenMark {
         target: "session:claude-code:conflict".into(),
         item: Some(Reference::Message(copied.id).to_string()),
-        at: reader.change_position().unwrap(),
+        at: reader.read_position().unwrap(),
     };
     drop(selection);
     drop(reader);

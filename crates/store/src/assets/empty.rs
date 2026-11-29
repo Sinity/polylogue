@@ -7,7 +7,6 @@ use polylogue_model::BlobHash;
 pub(crate) fn source(
     index: &Connection,
     conn: &Connection,
-    source: Source,
     input: &str,
     chain: i64,
     observation: Option<&str>,
@@ -16,15 +15,15 @@ pub(crate) fn source(
     if input.is_empty() || chain <= 0 {
         return Ok(None);
     }
-    let mut query = conn.prepare(&source.sql(
+    let mut query = conn.prepare(
         "SELECT o.id,o.machine,o.path_bytes,o.details_json,i.origin
-         FROM @source.observation o JOIN @source.input i ON i.id=o.input
-         LEFT JOIN @source.revision r ON r.input=o.input AND r.number=o.revision
-         WHERE o.input=?1 AND o.commit_seq>0 AND coalesce(o.chain,r.chain)=?2 AND coalesce(o.length,r.length)=0
+         FROM inputs.observation o JOIN inputs.input i ON i.id=o.input
+         LEFT JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
+         WHERE o.input=?1 AND o.commit_number>0 AND coalesce(o.chain,r.chain)=?2 AND coalesce(o.length,r.length)=0
            AND (?3 IS NULL OR o.id=?3)
-           AND EXISTS(SELECT 1 FROM @source.revision v WHERE v.input=o.input AND v.chain=?2 AND v.length=0 AND v.commit_seq>0)
+           AND EXISTS(SELECT 1 FROM inputs.revision v WHERE v.input=o.input AND v.chain=?2 AND v.length=0 AND v.commit_number>0)
          ORDER BY o.id DESC",
-    ))?;
+    )?;
     let mut rows = query.query(params![input, chain, observation])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
@@ -75,7 +74,7 @@ pub(crate) fn source(
         }
         read_record.validate_for(&key)?;
         let descriptor: Option<Vec<u8>> = conn.scalar_optional(
-            &source.sql("SELECT storage FROM @source.blob WHERE hash=?1 AND size=0"),
+            "SELECT location FROM inputs.blob WHERE hash=?1 AND length=0",
             [&read_record.hash.0[..]],
         )?;
         let Some(descriptor) = descriptor else {
@@ -120,7 +119,7 @@ pub(crate) fn read(reader: &Reader<'_>, source: &AssetSource) -> Result<Vec<u8>>
         .blob
         .filter(|hash| source.length == 0 && *hash == BlobHash::of(b""))
         .or_internal("empty attachment has no bound body")?;
-    let extent = crate::blobs::load_extent(reader.conn()?, "source_", &hashed_blobs::Hash(hash.0))?
+    let extent = crate::blobs::load_extent(reader.conn()?, &hashed_blobs::Hash(hash.0))?
         .ok_or_else(|| StoreError::NotFound("empty attachment body".into()))?;
     if extent.decoded_len != 0
         || extent.hash.0 != hash.0

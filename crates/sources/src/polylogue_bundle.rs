@@ -1,5 +1,5 @@
 //! Current bundle records, framed one record at a time.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 pub const ORIGIN: &str = "polylogue-bundle";

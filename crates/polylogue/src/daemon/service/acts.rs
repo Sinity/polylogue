@@ -8,7 +8,7 @@
 //! [`polylogue_model::live::channel::channel`] chooses; a new session
 //! starts on the protocol [`polylogue_model::live::channel::host_protocol`]
 //! names.
-use super::{Daemon, Failure, authored_preparation, error, writer};
+use super::{Daemon, Failure, authored_preparation, error};
 use crate::commands::ToolAccess;
 use crate::daemon::handler::{Call, Operation, Policy};
 use crate::hosting::SendFailure;
@@ -119,7 +119,7 @@ pub(super) fn author(
     request_id: String,
     write: UserWrite,
 ) -> Result<UserOutcome, Failure> {
-    let writes = writer(d)?;
+    let writes = &d.writes;
     invocation.check_parent_lifetime()?;
     let request = invocation.request(request_id, write);
     if matches!(
@@ -153,7 +153,7 @@ fn outcome_event(
     detail: String,
 ) -> Result<(), Failure> {
     let request = outcome_request(invocation, delivery, outcome, detail);
-    let written = writer(d)?.archive().accept_delivery(request)?;
+    let written = d.writes.archive().accept_delivery(request)?;
     d.acts.watch_delivery(delivery, written);
     Ok(())
 }
@@ -379,7 +379,7 @@ fn protocol_send(
         ),
     };
     if let Some((outcome, detail)) = event {
-        writer(d)?
+        d.writes
             .archive()
             .accept_delivery(outcome_request(invocation, delivery, outcome, detail))?
             .recv()
@@ -414,7 +414,7 @@ fn recover_host_submission(
     session: &SessionId,
     delivery: &str,
 ) -> Result<(), Failure> {
-    let archive = writer(d)?.archive();
+    let archive = d.writes.archive();
     let Some(receipt) = archive.committed_for(delivery)? else {
         return Ok(());
     };
@@ -447,7 +447,7 @@ fn previous_send(
     delivery: &str,
     session: &SessionId,
 ) -> Result<Option<Delivered>, Failure> {
-    let writer = writer(d)?;
+    let writer = &d.writes;
     let Some(request) = writer.archive().committed_for(delivery)? else {
         return Ok(None);
     };
@@ -1707,7 +1707,7 @@ pub(crate) fn resume_in(
             ),
         ));
     };
-    let previous = writer(d)?.archive().committed_for(c.request_id)?;
+    let previous = d.writes.archive().committed_for(c.request_id)?;
     let session = if let Some(previous) = previous {
         let request = previous.request;
         let UserWrite::Deliver(first_turn) = request.write else {

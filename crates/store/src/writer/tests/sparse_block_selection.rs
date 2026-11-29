@@ -255,7 +255,7 @@ fn sparse_union_keeps_the_later_required_bytes() {
         .conn()
         .unwrap()
         .query_row(
-            "SELECT i.id FROM message m JOIN input_ref i ON i.pk=m.input_pk",
+            "SELECT i.id FROM message m JOIN input_key i ON i.pk=m.input_pk",
             [],
             |row| row.get(0),
         )

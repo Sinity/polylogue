@@ -3,7 +3,7 @@ use polylogue_model::{Output, RecordCounts};
 fn database() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     crate::schema::create_index(&conn).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON; INSERT INTO input_ref(pk,id,origin) VALUES(1,'first','fixture'),(2,'second','fixture'),(3,'third','other');").unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON; INSERT INTO input_key(pk,id,origin) VALUES(1,'first','fixture'),(2,'second','fixture'),(3,'third','other');").unwrap();
     conn
 }
 fn source(input_pk: i64, chain: i64, length: u64, occurrence: i64) -> Source<'static> {
@@ -520,7 +520,7 @@ fn wire_shape_unknown_kinds_and_tables_are_counted() {
 fn wire_shape_failed_and_refused_coverage_are_visible() {
     let conn = database();
     conn.execute_batch(
-        "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_to,waiting,failure_kind) VALUES(2,1,'v1','failed',0,0,'malformed'),(3,1,'v1','failed',0,0,'refused');",
+        "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind) VALUES(2,1,'v1','failed',0,0,'malformed'),(3,1,'v1','failed',0,0,'refused');",
     )
     .unwrap();
     let report = read(&conn, Scope::current(None)).unwrap();
@@ -630,7 +630,7 @@ fn wire_shape_sql_aggregation_returns_schema_rows_and_exact_counts() {
     for index in 10..210 {
         let input = format!("input-{index}");
         conn.execute(
-            "INSERT INTO input_ref(pk,id,origin) VALUES(?1,?2,'fixture')",
+            "INSERT INTO input_key(pk,id,origin) VALUES(?1,?2,'fixture')",
             params![index, input],
         )
         .unwrap();
@@ -748,10 +748,16 @@ fn writer_stores_occurrences_and_reparse_versions() {
     assert!(observed.last.id.is_none());
     assert!(observed.last.observation.is_some());
     assert_eq!(observed.last.observed_at, Some(1));
-    let source = Connection::open(archive.archive.archive_db()).unwrap();
+    let source = Connection::open_in_memory().unwrap();
+    crate::source::attach(
+        &source,
+        &archive.archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
+    )
+    .unwrap();
     let commit_seq: i64 = source
         .query_row(
-            "SELECT commit_seq FROM revision WHERE input='wire-input'",
+            "SELECT commit_number FROM inputs.revision WHERE input='wire-input'",
             [],
             |row| row.get(0),
         )
@@ -922,7 +928,7 @@ fn wire_coverage_survives_parser_status_changes() {
         }
         store(&mut conn, source(1, 1, 10, 1), &reading);
         let original: String = conn
-            .query_row("SELECT state FROM wire_parse", [], |row| row.get(0))
+            .query_row("SELECT state FROM field_shape_parse", [], |row| row.get(0))
             .unwrap();
         for (status, state, waiting, failure) in [
             ("waiting", "parsed", 5, None),
@@ -932,7 +938,7 @@ fn wire_coverage_survives_parser_status_changes() {
         ] {
             conn.execute("DELETE FROM parse_state", []).unwrap();
             conn.execute(
-                "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_to,waiting,failure_kind) VALUES(1,1,?1,?2,?3,?4,?5)",
+                "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind) VALUES(1,1,?1,?2,?3,?4,?5)",
                 params![
                     version,
                     state,
@@ -958,7 +964,7 @@ fn wire_coverage_survives_parser_status_changes() {
             assert_eq!(report.coverage[0].parsed_bytes, end);
             assert_eq!(report.coverage[0].known_source_bytes, 10);
             assert_eq!(
-                conn.query_row("SELECT state FROM wire_parse", [], |row| row
+                conn.query_row("SELECT state FROM field_shape_parse", [], |row| row
                     .get::<_, String>(0))
                     .unwrap(),
                 original
@@ -990,7 +996,7 @@ fn occurrences_are_stored_once_and_read_back_whole() {
         &step("v1", 10..20, true, shapes()),
     );
     let occurrences: Vec<String> = conn
-        .prepare("SELECT occurrence FROM wire_occurrence ORDER BY position")
+        .prepare("SELECT occurrence FROM field_shape_occurrence ORDER BY position")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -1006,7 +1012,7 @@ fn occurrences_are_stored_once_and_read_back_whole() {
     };
     assert_eq!(occurrences, [range(1, 0, 10), range(2, 10, 20)]);
     let stored: i64 = conn
-        .query_row("SELECT count(*) FROM wire_shape", [], |row| row.get(0))
+        .query_row("SELECT count(*) FROM field_shape", [], |row| row.get(0))
         .unwrap();
     assert_eq!(stored, 5);
     let report = read(&conn, Scope::current(Some("fixture"))).unwrap();
@@ -1046,12 +1052,12 @@ fn live_append_writes_only_observed_paths() {
     );
     conn.execute_batch(
         "CREATE TEMP TABLE written(path TEXT NOT NULL);
-         CREATE TEMP TRIGGER shape_insert AFTER INSERT ON main.wire_shape BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER shape_update AFTER UPDATE ON main.wire_shape BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER shape_delete AFTER DELETE ON main.wire_shape BEGIN INSERT INTO written VALUES (old.path); END;
-         CREATE TEMP TRIGGER type_insert AFTER INSERT ON main.wire_type BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER type_update AFTER UPDATE ON main.wire_type BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER type_delete AFTER DELETE ON main.wire_type BEGIN INSERT INTO written VALUES (old.path); END;",
+         CREATE TEMP TRIGGER shape_insert AFTER INSERT ON main.field_shape BEGIN INSERT INTO written VALUES (new.path); END;
+         CREATE TEMP TRIGGER shape_update AFTER UPDATE ON main.field_shape BEGIN INSERT INTO written VALUES (new.path); END;
+         CREATE TEMP TRIGGER shape_delete AFTER DELETE ON main.field_shape BEGIN INSERT INTO written VALUES (old.path); END;
+         CREATE TEMP TRIGGER type_insert AFTER INSERT ON main.field_shape_type BEGIN INSERT INTO written VALUES (new.path); END;
+         CREATE TEMP TRIGGER type_update AFTER UPDATE ON main.field_shape_type BEGIN INSERT INTO written VALUES (new.path); END;
+         CREATE TEMP TRIGGER type_delete AFTER DELETE ON main.field_shape_type BEGIN INSERT INTO written VALUES (old.path); END;",
     )
     .unwrap();
     store(

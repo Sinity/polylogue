@@ -46,13 +46,14 @@ pub(crate) enum Installation {
 impl Drive {
     pub fn install(
         &self,
-        archive: &Path,
+        state: &Path,
         client_id: Option<&str>,
         remove: bool,
         dry_run: bool,
         wait: Option<Duration>,
     ) -> io::Result<Installation> {
-        let path = token_path(archive);
+        let path = token_path(state);
+        let directory = path.parent().unwrap_or(state).to_path_buf();
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 // The deadline bounds the consent wait; each HTTP call has its own bound.
@@ -122,7 +123,7 @@ impl Drive {
             }
             fs::remove_file(&path)?;
             // Make the unlink itself durable, not only the file contents.
-            fs::File::open(archive)?.sync_all()?;
+            fs::File::open(&directory)?.sync_all()?;
             return Ok(Installation::Removed { path });
         }
         if remove {
@@ -186,7 +187,7 @@ impl Drive {
             })?;
         let user = AuthorizedUser::new(client_id.into(), refresh.into());
         let bytes = serde_json::to_vec_pretty(&user).map_err(io::Error::other)?;
-        fs::create_dir_all(archive)?;
+        fs::create_dir_all(&directory)?;
         polylogue_model::atomic_write::write_atomic_if_absent(&path, &bytes)?;
         Ok(Installation::Authorized { path })
     }

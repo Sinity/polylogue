@@ -489,7 +489,7 @@ fn write_at(d: &Daemon, id: &str, annotation: NewAnnotation, at: Timestamp) {
         },
     );
     request.at = at;
-    d.writes.as_ref().unwrap().archive().user(request).unwrap();
+    d.writes.archive().user(request).unwrap();
 }
 
 #[test]

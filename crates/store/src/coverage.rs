@@ -5,15 +5,13 @@ use crate::{Reader, Result, StoreError};
 use polylogue_model::capture::Coverage;
 use rusqlite::{Connection, params};
 
-pub const SCHEMA: &str = "CREATE TABLE capture_coverage (machine TEXT PRIMARY KEY, observed_at INTEGER NOT NULL, payload_json TEXT NOT NULL) STRICT, WITHOUT ROWID;";
-
 pub fn apply(tx: &Connection, coverage: &Coverage) -> Result<()> {
     coverage
         .validate()
         .map_err(|error| polylogue_model::Reason::BadCoverage {
             problem: error.to_string(),
         })?;
-    tx.execute("INSERT INTO capture_coverage(machine,observed_at,payload_json) VALUES (?1,?2,?3) ON CONFLICT(machine) DO UPDATE SET observed_at=excluded.observed_at,payload_json=excluded.payload_json",
+    tx.execute("INSERT INTO file_walk(machine,observed_at,payload_json) VALUES (?1,?2,?3) ON CONFLICT(machine) DO UPDATE SET observed_at=excluded.observed_at,payload_json=excluded.payload_json",
         params![coverage.machine,coverage.observed_at.unix_ms(),serde_json::to_string(coverage)?])?;
     Ok(())
 }
@@ -21,7 +19,7 @@ pub fn apply(tx: &Connection, coverage: &Coverage) -> Result<()> {
 impl Reader<'_> {
     pub fn capture_coverage(&self, machine: &str) -> Result<Option<Coverage>> {
         let payload: Option<String> = self.conn()?.scalar_optional(
-            "SELECT payload_json FROM capture_coverage WHERE machine=?1",
+            "SELECT payload_json FROM file_walk WHERE machine=?1",
             [machine],
         )?;
         payload
@@ -30,8 +28,7 @@ impl Reader<'_> {
     }
     pub fn all_capture_coverage(&self) -> Result<Vec<Coverage>> {
         let conn = self.conn()?;
-        let mut statement =
-            conn.prepare("SELECT payload_json FROM capture_coverage ORDER BY machine")?;
+        let mut statement = conn.prepare("SELECT payload_json FROM file_walk ORDER BY machine")?;
         let payloads = statement.query_map([], |row| row.get::<_, String>(0))?;
         payloads
             .map(|payload| serde_json::from_str(&payload?).map_err(StoreError::from))

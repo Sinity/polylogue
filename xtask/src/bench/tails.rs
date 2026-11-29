@@ -182,25 +182,18 @@ fn tail_cursors(reader: &Reader, session: &str) -> Result<(Vec<Option<String>>, 
 }
 
 pub(super) fn run(
-    drawn: &Drawn,
+    root: &Path,
+    archive: &Path,
     largest: usize,
     named: &[String],
-    binary: Option<PathBuf>,
+    binary: PathBuf,
 ) -> Result<(), String> {
-    let _lock = lock(&drawn.root)?;
-    let archive = drawn.dir().join("out").join("archive");
+    let _lock = lock(root)?;
     if !archive.join("index.db").exists() {
-        return Err(format!(
-            "{} holds no archive; run `xtask bench run --name {}` first",
-            archive.display(),
-            drawn.name
-        ));
+        return Err(format!("{} holds no archive", archive.display()));
     }
-    let binary = match binary {
-        Some(binary) => binary,
-        None => polylogue_binary()?,
-    };
-    let scratch = drawn.dir().join("tails");
+    let archive = std::path::absolute(archive).map_err(|e| e.to_string())?;
+    let scratch = root.join("tails");
     if scratch.exists() {
         fs::remove_dir_all(&scratch).map_err(|e| e.to_string())?;
     }
@@ -263,7 +256,7 @@ pub(super) fn run(
         &checkout,
         "polylogue",
         "tails",
-        &drawn.name,
+        &reader.archive.display().to_string(),
         &reader.archive,
         &json!({"result": metrics, "load": load.to_json()}),
     )
@@ -277,19 +270,4 @@ pub(super) fn run(
         .unwrap_or_default()
     );
     Ok(())
-}
-
-fn polylogue_binary() -> Result<PathBuf, String> {
-    let ok = devkit::cargo_command()
-        .args(["build", "--locked", "--release", "--bin", "polylogue"])
-        .status()
-        .map_err(|e| e.to_string())?
-        .success();
-    if !ok {
-        return Err("building polylogue failed".into());
-    }
-    let target = env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target"));
-    Ok(target.join("release/polylogue"))
 }

@@ -11,7 +11,7 @@ pub use fragments::{
 };
 
 pub const FORMAT: &str = "polylogue-bundle";
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 1;
 
 /// One reader's immutable context. Streaming batches share this snapshot;
 /// delivery computes record counts without collecting the complete selection.
@@ -22,7 +22,9 @@ pub struct ReadSnapshot {
     pub query_text: String,
     pub ran_at: Timestamp,
     pub read_position: ChangePosition,
-    pub freshness: crate::freshness::ReadFreshness,
+    /// The work the daemon had not finished when this was written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<crate::missing::Missing>,
     pub enabled_alternates: Vec<String>,
     pub author: Author,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -42,7 +44,9 @@ pub struct Manifest {
     pub query_text: String,
     pub ran_at: Timestamp,
     pub read_position: ChangePosition,
-    pub freshness: crate::freshness::ReadFreshness,
+    /// The work the daemon had not finished when this was written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<crate::missing::Missing>,
     pub counts: Counts,
     pub flags: Flags,
     pub enabled_alternates: Vec<String>,
@@ -146,7 +150,7 @@ pub struct MessageRecord {
     #[serde(rename = "ref")]
     pub reference: String,
     /// Immutable admission of the selected source body; metadata sidecars
-    /// are covered by the enclosing read snapshot's freshness.
+    /// are covered by the enclosing read snapshot's `missing` list.
     pub commit: u64,
     /// Snapshot ordinal over the canonical, unfiltered physical session's full
     /// display order, including native ordering ties. Subsets never renumber it;
@@ -491,7 +495,7 @@ impl Manifest {
             query_text: snapshot.query_text,
             ran_at: snapshot.ran_at,
             read_position: snapshot.read_position,
-            freshness: snapshot.freshness,
+            missing: snapshot.missing,
             enabled_alternates: snapshot.enabled_alternates,
             author: snapshot.author,
             notes: snapshot.notes,

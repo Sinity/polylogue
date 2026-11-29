@@ -83,7 +83,7 @@ fn streamed(d: &test_daemon::TestDaemon, id: &str) -> (ReadHeader, ReadRecord, R
     let request = crate::client::request("rows", read(id).arguments, format!("stream-{id}"));
     let mut frames = Vec::new();
     let answer = crate::client::call_streaming(
-        &d.daemon.archive,
+        &d.daemon.address(),
         &request,
         Some(std::time::Duration::from_secs(10)),
         |frame| {

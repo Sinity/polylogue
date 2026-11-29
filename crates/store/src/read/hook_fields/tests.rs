@@ -184,7 +184,7 @@ fn forged_imported_observation_stays_outside_local_membership() {
         .conn()
         .unwrap()
         .query_row(
-            "SELECT i.id FROM message_injection_field f JOIN input_ref i ON i.pk=f.input_pk",
+            "SELECT i.id FROM message_hook_field f JOIN input_key i ON i.pk=f.input_pk",
             [],
             |row| row.get(0),
         )

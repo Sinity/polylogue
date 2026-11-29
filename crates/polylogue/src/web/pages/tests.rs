@@ -89,7 +89,7 @@ fn the_overview_names_an_index_rebuild_and_unreadable_totals() {
             "Totals could not be read: index is unavailable",
         ),
         (
-            json!({"store":null,"answers_from":{"kind":"not_read_yet","since":"start"}}),
+            json!({"store":null,"figures_from":{"kind":"not_read_yet","since":"start"}}),
             "Figures not read yet since the daemon started.",
         ),
     ] {

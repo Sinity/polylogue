@@ -3,7 +3,6 @@
 use crate::ConnExt as _;
 use crate::archive::writer::Position;
 use crate::row::{Rows as _, row};
-use crate::source::Source;
 use crate::{ImportMember, Reader, Result, StoreError, export_items::ExportItems};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -34,7 +33,7 @@ row! {
         length: i64,
     }
     statements {
-        const LATEST = "SELECT chain,length FROM @source.revision WHERE input=?1 AND (?2 IS NULL OR commit_seq<=?2) ORDER BY number DESC LIMIT 1";
+        const LATEST = "SELECT chain,length FROM inputs.revision WHERE input=?1 AND (?2 IS NULL OR commit_number<=?2) ORDER BY number DESC LIMIT 1";
     }
 }
 
@@ -47,9 +46,9 @@ row! {
         size: Option<i64>,
     }
     statements {
-        const OF_CHAIN = "SELECT e.offset,e.length,e.blob,e.blob_offset,b.size
-            FROM @source.extent e LEFT JOIN @source.blob b ON b.hash=e.blob
-            WHERE e.input=?1 AND e.chain=?2 AND (?3 IS NULL OR e.commit_seq<=?3) ORDER BY e.offset";
+        const OF_CHAIN = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size
+            FROM inputs.extent e LEFT JOIN inputs.blob b ON b.hash=e.blob
+            WHERE e.input=?1 AND e.chain=?2 AND (?3 IS NULL OR e.commit_number<=?3) ORDER BY e.chain_offset";
     }
 }
 
@@ -64,7 +63,7 @@ row! {
         const WITH_REVISION = "SELECT DISTINCT m.input,m.sidecar,s.version,s.source_version FROM import_member m
             LEFT JOIN import_asset_sidecar s ON s.input=m.input AND s.sidecar=m.sidecar
             WHERE m.sidecar IS NOT NULL
-              AND EXISTS(SELECT 1 FROM source_revision r WHERE r.input=m.input)
+              AND EXISTS(SELECT 1 FROM inputs.revision r WHERE r.input=m.input)
             ORDER BY m.input,m.sidecar";
     }
 }
@@ -81,12 +80,12 @@ row! {
 row! {
     struct ImportChange {
         import_id: String,
-        changed: i64,
+        commit_number: i64,
     }
     statements {
-        const OF_SESSION = "SELECT DISTINCT im.import_id, coalesce(c.changed,0) AS changed
+        const OF_SESSION = "SELECT DISTINCT im.import_id, coalesce(c.commit_number,0) AS commit_number
              FROM session s JOIN message m ON m.session_pk=s.pk
-             JOIN input_ref i ON i.pk=m.input_pk
+             JOIN input_key i ON i.pk=m.input_pk
              JOIN import_member im ON im.input=i.id
              LEFT JOIN import_change c ON c.import_id=im.import_id
              WHERE s.id=?1 ORDER BY im.import_id";
@@ -100,8 +99,8 @@ row! {
     }
     statements {
         const BETWEEN = "SELECT DISTINCT c.container_input,json_extract(o.details_json,'$.import.import_id') AS import_id
-            FROM @source.observation o JOIN @source.observation_container c ON c.observation_id=o.id
-            WHERE o.commit_seq>?1 AND o.commit_seq<=?2 AND (?3 IS NULL OR c.container_input=?3)
+            FROM inputs.observation o JOIN inputs.container_member c ON c.observation=o.id
+            WHERE o.commit_number>?1 AND o.commit_number<=?2 AND (?3 IS NULL OR c.container_input=?3)
               AND json_type(o.details_json,'$.import.import_id')='text'";
     }
 }
@@ -113,9 +112,9 @@ row! {
         details_json: String,
     }
     statements {
-        const BETWEEN = "SELECT o.id,o.input,o.details_json FROM @source.observation o
-            WHERE o.commit_seq>?1 AND o.commit_seq<=?2 AND (?3 IS NULL OR o.input=?3)
-              AND o.details_json IS NOT NULL ORDER BY o.commit_seq, o.id";
+        const BETWEEN = "SELECT o.id,o.input,o.details_json FROM inputs.observation o
+            WHERE o.commit_number>?1 AND o.commit_number<=?2 AND (?3 IS NULL OR o.input=?3)
+              AND o.details_json IS NOT NULL ORDER BY o.commit_number, o.id";
     }
 }
 
@@ -124,23 +123,20 @@ row! {
 fn asset_source(
     index: &Connection,
     conn: &Connection,
-    source: Source,
     input: &str,
     cut: Option<Position>,
 ) -> Result<Option<AssetSource>> {
-    let through = cut.map(|position| position.0);
-    let extents = AssetExtent::OF_CHAIN.at_source(source);
-    let Some(AssetRevision { chain, length }) = conn.maybe(
-        &AssetRevision::LATEST.at_source(source),
-        params![input, through],
-    )?
+    let through = cut.map(|position| position.inputs);
+    let extents = &AssetExtent::OF_CHAIN;
+    let Some(AssetRevision { chain, length }) =
+        conn.maybe(&AssetRevision::LATEST, params![input, through])?
     else {
         return Ok(None);
     };
     let length =
         u64::try_from(length).map_err(|_| crate::StoreError::stored(0, "negative asset length"))?;
     if length == 0 {
-        return empty::source(index, conn, source, input, chain, None, None);
+        return empty::source(index, conn, input, chain, None, None);
     }
     let mut hash = blake3::Hasher::new();
     hash.update(&chain.to_le_bytes());
@@ -148,7 +144,7 @@ fn asset_source(
     let mut end = 0u64;
     let mut count = 0;
     let mut blob = None;
-    let _ = conn.each(&extents, params![input, chain, through], |row| {
+    let _ = conn.each(extents, params![input, chain, through], |row| {
         let AssetExtent {
             offset,
             length: size,
@@ -250,7 +246,7 @@ pub enum AssetRow {
 
 impl Reader<'_> {
     pub fn asset_source(&self, input: &str) -> Result<Option<AssetSource>> {
-        asset_source(self.conn()?, self.conn()?, Source::Cache, input, None)
+        asset_source(self.conn()?, self.conn()?, input, None)
     }
     /// Only unseen import metadata is decoded. Content and observations
     /// remain separate: equal bytes can belong to several import members.
@@ -263,7 +259,7 @@ impl Reader<'_> {
             )?
             .unwrap_or(0);
         let mut out = Vec::new();
-        let through = visit_import_members(conn, Source::Cache, after, None, None, |member| {
+        let through = visit_import_members(conn, after, None, None, |member| {
             out.push(member);
             Ok(())
         })?;
@@ -278,7 +274,7 @@ impl Reader<'_> {
     ) -> Result<(Vec<ObservedMember>, Option<i64>)> {
         let conn = self.conn()?;
         let mut out = Vec::new();
-        let through = visit_import_members(conn, Source::Cache, 0, None, Some(cut), |member| {
+        let through = visit_import_members(conn, 0, None, Some(cut), |member| {
             out.push(member);
             Ok(())
         })?;
@@ -304,7 +300,7 @@ pub(crate) fn pending_sidecars(
             version,
             source_version: recorded,
         } = row;
-        let Some(source) = asset_source(conn, conn, Source::Cache, &input, cut)? else {
+        let Some(source) = asset_source(conn, conn, &input, cut)? else {
             if cut.is_none() {
                 return Err(StoreError::internal(
                     "a stored sidecar has no current revision",
@@ -340,7 +336,7 @@ impl Reader<'_> {
             any = true;
             digest.update(&(row.import_id.len() as u64).to_le_bytes());
             digest.update(row.import_id.as_bytes());
-            digest.update(&row.changed.to_le_bytes());
+            digest.update(&row.commit_number.to_le_bytes());
             Ok(ControlFlow::Continue(()))
         })?;
         self.check()?;
@@ -352,7 +348,6 @@ impl Reader<'_> {
 /// (all when `None`), inside the caller's source snapshot.
 fn visit_import_members(
     conn: &Connection,
-    source: Source,
     after: i64,
     input: Option<&str>,
     cut: Option<Position>,
@@ -360,29 +355,27 @@ fn visit_import_members(
 ) -> Result<Option<i64>> {
     let through: i64 = match cut {
         Some(position) => conn.scalar(
-            &source.sql(
-                "SELECT COALESCE(max(commit_seq),0) FROM @source.observation WHERE commit_seq<=?1",
-            ),
-            [position.0],
+            "SELECT COALESCE(max(commit_number),0) FROM inputs.observation WHERE commit_number<=?1",
+            [position.inputs],
         )?,
         None => conn.scalar(
-            &source.sql("SELECT COALESCE(max(commit_seq),0) FROM @source.observation"),
+            "SELECT COALESCE(max(commit_number),0) FROM inputs.observation",
             [],
         )?,
     };
     // A ZIP is the source of its members, not one of the attachments among them.
     let mut originals =
         std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
-    let containers = ImportContainer::BETWEEN.at_source(source);
-    let observations = ImportObservation::BETWEEN.at_source(source);
-    let _ = conn.each(&containers, params![after, through, input], |row| {
+    let containers = &ImportContainer::BETWEEN;
+    let observations = &ImportObservation::BETWEEN;
+    let _ = conn.each(containers, params![after, through, input], |row| {
         originals
             .entry(row.container_input)
             .or_default()
             .insert(row.import_id);
         Ok(ControlFlow::Continue(()))
     })?;
-    let _ = conn.each(&observations, params![after, through, input], |row| {
+    let _ = conn.each(observations, params![after, through, input], |row| {
         let ImportObservation {
             id: observation,
             input,
@@ -491,8 +484,8 @@ pub(crate) fn project_member(
 
 fn count_import_change(conn: &Connection, import_id: &str) -> Result<()> {
     conn.prepare_cached(
-        "INSERT INTO import_change(import_id,changed) VALUES (?1,1)
-         ON CONFLICT(import_id) DO UPDATE SET changed=changed+1",
+        "INSERT INTO import_change(import_id,commit_number) VALUES (?1,1)
+         ON CONFLICT(import_id) DO UPDATE SET commit_number=commit_number+1",
     )?
     .execute([import_id])?;
     Ok(())
@@ -502,9 +495,9 @@ fn count_import_change(conn: &Connection, import_id: &str) -> Result<()> {
 /// input sees the change.
 fn count_input_change(conn: &Connection, input: &str) -> Result<()> {
     conn.prepare_cached(
-        "INSERT INTO import_change(import_id,changed)
+        "INSERT INTO import_change(import_id,commit_number)
          SELECT DISTINCT import_id,1 FROM import_member WHERE input=?1
-         ON CONFLICT(import_id) DO UPDATE SET changed=changed+1",
+         ON CONFLICT(import_id) DO UPDATE SET commit_number=commit_number+1",
     )?
     .execute([input])?;
     Ok(())
@@ -580,7 +573,6 @@ pub(crate) fn install(
     cut: Option<Position>,
 ) -> Result<()> {
     crate::fault::check("assets.install", "")?;
-    let catalog = Source::of(archive)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     while let Some(item) = staged.next_item()? {
         match serde_json::from_reader(item.reader)? {
@@ -621,7 +613,7 @@ pub(crate) fn install(
                 source_version: recorded,
                 error,
             } => {
-                if asset_source(&tx, archive, catalog, &input, cut)?
+                if asset_source(&tx, archive, &input, cut)?
                     .as_ref()
                     .map(|source| source.version.as_str())
                     != Some(recorded.as_str())

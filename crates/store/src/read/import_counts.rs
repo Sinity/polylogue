@@ -37,7 +37,7 @@ impl Reader<'_> {
             return Ok(outcomes);
         }
         let mut statement = self.conn()?.prepare_cached(
-            "SELECT u.item, u.count FROM input_ref i JOIN unused u ON u.input_pk=i.pk
+            "SELECT u.item, u.count FROM input_key i JOIN parse_unused u ON u.input_pk=i.pk
              WHERE i.id=?1 AND u.chain=?2 AND (u.item GLOB 'skipped:*' OR u.item GLOB 'unreadable:*')",
         )?;
         for row in statement.query_map(params![input, chain], |row| {
@@ -60,14 +60,14 @@ impl Reader<'_> {
         };
         let origin = self
             .conn()?
-            .scalar("SELECT origin FROM source_input WHERE id=?1", [input])?;
+            .scalar("SELECT origin FROM inputs.input WHERE id=?1", [input])?;
         Ok(Some((origin, chain)))
     }
 
     pub fn import_counts(&self, inputs: &[String]) -> Result<ImportCounts> {
         let ids = serde_json::to_string(inputs)?;
-        let sessions: u64 = self.conn()?.scalar("SELECT COUNT(DISTINCT x.session_pk) FROM session_parse s JOIN session_stated x ON x.stated_id=s.session_id JOIN input_ref i ON i.pk=s.input_pk WHERE i.id IN (SELECT value FROM json_each(?1))",[&ids])?;
-        let documents: u64 = self.conn()?.scalar("SELECT COUNT(DISTINCT s.document_id) FROM document_parse s JOIN input_ref i ON i.pk=s.input_pk WHERE i.id IN (SELECT value FROM json_each(?1))",[&ids])?;
+        let sessions: u64 = self.conn()?.scalar("SELECT COUNT(DISTINCT x.session_pk) FROM session_parse s JOIN session_name x ON x.stated_id=s.session_id JOIN input_key i ON i.pk=s.input_pk WHERE i.id IN (SELECT value FROM json_each(?1))",[&ids])?;
+        let documents: u64 = self.conn()?.scalar("SELECT COUNT(DISTINCT s.document_id) FROM document_parse s JOIN input_key i ON i.pk=s.input_pk WHERE i.id IN (SELECT value FROM json_each(?1))",[&ids])?;
         Ok(ImportCounts {
             sessions,
             documents,
@@ -117,7 +117,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(
             "WITH selected AS (
-                SELECT DISTINCT i.pk, i.id FROM json_each(?1) j JOIN input_ref i ON i.id=j.value
+                SELECT DISTINCT i.pk, i.id FROM json_each(?1) j JOIN input_key i ON i.id=j.value
             ), related(input, session_id) AS (
                 SELECT i.id, s.session_id FROM selected i JOIN session_parse s ON s.input_pk=i.pk
                 UNION
@@ -133,11 +133,11 @@ impl Reader<'_> {
                 UNION
                 SELECT i.id, a.alias FROM selected i JOIN session_alias a ON a.input_pk=i.pk
                 UNION
-                SELECT i.id, o.session_id FROM selected i JOIN call_outcome o ON o.input_pk=i.pk
+                SELECT i.id, o.session_id FROM selected i JOIN background_outcome o ON o.input_pk=i.pk
             )
             SELECT DISTINCT r.input, s.id FROM related r
-            JOIN session_stated x ON x.stated_id=r.session_id
-            JOIN summary_due d ON d.session_pk=x.session_pk
+            JOIN session_name x ON x.stated_id=r.session_id
+            JOIN summary_pending d ON d.session_pk=x.session_pk
             JOIN session s ON s.pk=x.session_pk WHERE s.has_transcript=1",
         )?;
         Ok(statement

@@ -148,17 +148,14 @@ impl ScopeWorker {
             );
             let archive_stop = daemon.archive.stop();
             let expected = polylogue_store::cancellation::under(archive_stop, || {
-                polylogue_store::follow::follow(
+                polylogue_store::activity::follow::follow(
                     "scope index",
                     subscription.as_ref(),
                     &stopped,
                     || daemon.config.requests.now(),
                     || daemon.status.changed(),
                     || {
-                        let commits_read = daemon
-                            .writes
-                            .as_ref()
-                            .map_or(0, polylogue_store::WriterSender::commits_made);
+                        let commits_read = daemon.writes.commits_made();
                         let result = daemon.reads.reader().and_then(|reader| {
                             daemon.scope.refresh(&reader)?;
                             daemon

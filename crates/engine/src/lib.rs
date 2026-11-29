@@ -34,9 +34,8 @@ use std::sync::mpsc::{Receiver, SyncSender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod build;
-mod build_log;
 mod capture_read;
+mod catch_up;
 mod chain_names;
 mod collectors;
 mod databases;
@@ -53,7 +52,7 @@ fn has_reading(origin: &OriginSpec) -> bool {
         || (origin.support == Support::NoParser && origin.capture.is_row_dump())
 }
 
-/// One view of the built-in registry is shared by reparse planning and read freshness.
+/// One view of the built-in registry is shared by reparse planning and what a reply is missing.
 pub fn reading_contracts() -> Vec<polylogue_store::ReadingContract> {
     ORIGINS
         .iter()
@@ -666,9 +665,6 @@ pub struct ImportRecordOutcome {
 pub enum Readable {
     #[default]
     Now,
-    AfterBuild {
-        build: polylogue_store::archive::index_build::IndexBuild,
-    },
     Incomplete {
         pending: Vec<PathBuf>,
         failed: Vec<polylogue_model::Failure>,
@@ -726,8 +722,6 @@ struct Requests {
 
 pub struct Engine {
     requests: Option<Requests>,
-    /// Imports answered by a build while it ran, for the loop's summary.
-    imports_during_build: u64,
     /// What is failing, logged when it starts and when it clears.
     failure_log: failure_log::FailureLog,
     /// The files the current pass planned to read.
@@ -749,21 +743,14 @@ pub struct Engine {
     reparsing: HashMap<PathBuf, usize>,
     /// `inputs` holds the watched inputs the index knows, for this scope.
     watched_loaded: bool,
-    readings_pending: bool,
-    stored_planning: Option<pass::StoredPlanning>,
-    recent_replay_pending: bool,
+    /// Where the catch-up sweep of pending stored chains stands.
+    catch_up: catch_up::CatchUp,
     captures: Databases,
     /// Rollout captures waiting for a parse worker, the live ones first
     /// ([`compressed::RolloutCapture`]).
     rollout_captures: std::collections::VecDeque<compressed::RolloutCapture>,
     /// Sources that moved during a read and need their next observation.
     source_retries: std::collections::BTreeSet<PathBuf>,
-    /// The index build's current step and when it began ([`build_log`]).
-    build_step: Option<(&'static str, Instant)>,
-    /// What a build's storing turn found, and whether it walked the sources
-    /// to find it: the turn after the build looks at these again rather than
-    /// walking a second time.
-    found_before_build: Option<(bool, Vec<collect::Found>)>,
     wake: Option<crossbeam_channel::Sender<LoopMsg>>,
     watcher: Option<watch::Roots>,
     databases: BTreeMap<PathBuf, &'static OriginSpec>,
@@ -811,7 +798,7 @@ impl Engine {
     fn with_writer(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
         let reader_memory = config.reader_memory_per_connection()?;
         let reads = ReadPool::with_budget(&archive, 1, reader_memory)?;
-        let import_reads = ReadPool::serving(&archive, 1, reader_memory)?;
+        let import_reads = ReadPool::with_budget(&archive, 1, reader_memory)?;
         let blobs = Arc::new(archive.blobs()?);
         Ok(Self {
             config,
@@ -824,14 +811,10 @@ impl Engine {
             inputs: BTreeMap::new(),
             reparsing: HashMap::new(),
             watched_loaded: false,
-            readings_pending: false,
-            stored_planning: None,
-            recent_replay_pending: true,
+            catch_up: Default::default(),
             captures: Databases::default(),
             rollout_captures: Default::default(),
             source_retries: Default::default(),
-            build_step: None,
-            found_before_build: None,
             wake: None,
             watcher: None,
             databases: BTreeMap::new(),
@@ -843,21 +826,10 @@ impl Engine {
             lookups_at: None,
             collectors: collectors::Collectors::default(),
             requests: None,
-            imports_during_build: 0,
             failure_log: Default::default(),
             planned: HashSet::new(),
             archive_write: Default::default(),
         })
-    }
-
-    /// Derives changed sessions.
-    fn derive(&self) -> Result<u64, EngineError> {
-        match self.writer.derive_summaries() {
-            Err(polylogue_store::StoreError::WriterGone) if self.archive.stop().is_cancelled() => {
-                Err(EngineError::Stopped)
-            }
-            result => Ok(result?),
-        }
     }
 
     fn location_id(&self, path: &Path) -> String {

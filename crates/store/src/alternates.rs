@@ -3,14 +3,12 @@
 mod rows;
 mod search;
 mod sql;
-pub use search::SCHEMA;
 pub(crate) use search::project;
 pub(crate) use sql::{current_sql, withdrawn_sql};
 #[cfg(test)]
 mod tests;
 
 use crate::ResultExt as _;
-use crate::source::Source;
 use crate::{Reader, Result, StoreError};
 use polylogue_model::user::{UserOutcome, UserRequest};
 use polylogue_model::{
@@ -147,7 +145,7 @@ pub(crate) fn write(
         via: r.authorship.via.as_str().to_owned(),
         method: new.method.clone(),
         machine: r.machine.clone(),
-        created_at: r.at,
+        created_at: rows::millis(r.at)?,
         commit_seq: counter.try_into().or_stored("negative alternate counter")?,
     };
     rows::insert(conn, &v, counter)?;
@@ -173,7 +171,7 @@ pub(crate) fn write(
 
 pub fn capture(conn: &Connection, _request: &UserRequest, counter: i64) -> Result<AlternateEffect> {
     let mut effect = AlternateEffect::default();
-    rows::visit(conn, "WHERE commit_seq=?1", Some(counter), |v| {
+    rows::visit(conn, "WHERE commit_number=?1", Some(counter), |v| {
         rows::parts(conn, &v.id, |p| {
             effect.alternate_parts.push(p);
             Ok(())
@@ -193,13 +191,6 @@ pub fn apply(conn: &Connection, effect: &AlternateEffect, counter: i64) -> Resul
     }
     Ok(())
 }
-pub fn copy(from: &Connection, to: &Connection) -> Result<()> {
-    rows::visit(from, "", None, |v| {
-        rows::insert(to, &v, 0)?;
-        rows::parts(from, &v.id, |p| rows::insert_part(to, &p))
-    })
-}
-
 impl Reader<'_> {
     pub fn alternate(&self, id: &str) -> Result<Option<Alternate>> {
         rows::get(self.conn()?, id)
@@ -215,12 +206,9 @@ impl Reader<'_> {
         allow_stale: bool,
     ) -> Result<Option<Alternate>> {
         let conn = self.conn()?;
-        let namespace = Source::reading(conn)?;
         let roots: Vec<String> = conn
             .prepare_cached(
-                &namespace.sql(
-                    "SELECT DISTINCT root FROM @source.alternate WHERE source=?1 ORDER BY root",
-                ),
+                "SELECT DISTINCT root FROM authored.alternate WHERE source=?1 ORDER BY root",
             )?
             .query_map([source], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;

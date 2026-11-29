@@ -26,10 +26,7 @@ fn begin() -> ReadHeader {
                 index: 1,
                 archive: 1,
             },
-            freshness: polylogue_model::freshness::ReadFreshness {
-                local: polylogue_model::freshness::ReadCompleteness::empty(),
-                sinex: polylogue_model::freshness::IndexFreshness::Standalone,
-            },
+            missing: Vec::new(),
             enabled_alternates: vec![],
             author: Author::Operator,
             notes: vec![],

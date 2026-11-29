@@ -241,7 +241,7 @@ pub(super) fn page(
             crate::deadline(operation),
         )
     };
-    let positions = reader.change_position()?;
+    let positions = reader.read_position()?;
     let marks = seen_marks(
         reader,
         composed,
@@ -297,7 +297,7 @@ pub(super) fn page(
         query: target.clone(),
         ran_at: operation.ran_at,
         read_position: positions,
-        freshness: services.freshness(reader)?,
+        missing: services.missing(reader)?,
         incomplete: Vec::new(),
     };
     Ok((

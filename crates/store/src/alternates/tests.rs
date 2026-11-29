@@ -35,9 +35,7 @@ fn write_request(conn: &mut Connection, r: &UserRequest, counter: i64) {
     tx.commit().unwrap();
 }
 fn archive() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    crate::schema::ensure_archive(&conn).unwrap();
-    conn
+    crate::authored_records::test_db::archive()
 }
 #[test]
 fn alternate_revisions_follow_the_graph_and_keep_parts() {
@@ -91,12 +89,9 @@ fn alternate_application_keeps_forks_and_restores_base() {
     apply(&to, &first_effect, 10).unwrap();
     apply(&to, &effect, 4).unwrap();
     let sql_heads = |root: &str| {
-        let predicate = current_sql("v")
-            .replace("source_alternate", "alternate")
-            .replace("source_annotation_link", "annotation_link")
-            .replace("source_revision_state", "revision_state");
+        let predicate = current_sql("v");
         to.prepare(&format!(
-            "SELECT v.id FROM alternate v WHERE v.root=?1 AND {predicate} ORDER BY v.id"
+            "SELECT v.id FROM authored.alternate v WHERE v.root=?1 AND {predicate} ORDER BY v.id"
         ))
         .unwrap()
         .query_map([root], |row| row.get::<_, String>(0))
@@ -214,12 +209,10 @@ fn alternate_text_is_derived_and_tracks_source_lifecycle() {
     let effect = capture(&standalone, &request, 1).unwrap();
     let index = Connection::open_in_memory().unwrap();
     crate::schema::create_index(&index).unwrap();
-    index
-        .execute_batch(&crate::source::schema().unwrap().ddl)
-        .unwrap();
+    crate::authored_records::test_db::attach(&index, "authored", crate::schema::AUTHORED.base);
     apply(&index, &effect, 7).unwrap();
-    project(&index, None).unwrap();
-    project(&index, None).unwrap();
+    project(&index).unwrap();
+    project(&index).unwrap();
     let count: i64 = index
         .query_row(
             "SELECT count(*) FROM alternate_fts WHERE alternate_fts MATCH 'uniquely'",
@@ -236,10 +229,10 @@ fn alternate_text_is_derived_and_tracks_source_lifecycle() {
         1
     );
     index
-        .execute("DELETE FROM source_alternate_part", [])
+        .execute("DELETE FROM authored.alternate_part", [])
         .unwrap();
-    index.execute("DELETE FROM source_alternate", []).unwrap();
-    project(&index, None).unwrap();
+    index.execute("DELETE FROM authored.alternate", []).unwrap();
+    project(&index).unwrap();
     assert_eq!(
         index
             .query_row(

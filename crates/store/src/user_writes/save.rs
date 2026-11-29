@@ -266,6 +266,7 @@ pub(super) fn apply(
             read_position: save.read_position.clone(),
             rows_json: save.rows_json.clone(),
         },
+        context.counter,
     )?;
     Ok(SaveReport {
         request: request.id.clone(),

@@ -11,7 +11,7 @@ row! {
         root: String,
     }
     statements {
-        const MATCHING_NAMES = "SELECT DISTINCT root FROM @source.annotation
+        const MATCHING_NAMES = "SELECT DISTINCT root FROM authored.annotation
             WHERE kind='saved_query' AND key IN (SELECT value FROM json_each(?1)) ORDER BY root";
     }
 }
@@ -21,12 +21,12 @@ row! {
         id: String,
     }
     statements {
-        const CURRENT_OF_NAME = "SELECT a.id FROM @source.annotation a JOIN @source.revision_state r ON r.id=a.id
+        const CURRENT_OF_NAME = "SELECT a.id FROM authored.annotation a JOIN authored.annotation_current r ON r.id=a.id
             WHERE a.kind=?1 AND a.key=?2 AND r.current=1 AND r.withdrawn=0 ORDER BY a.id";
-        const CURRENT_OF_ROOT = "SELECT a.id FROM @source.annotation a JOIN @source.revision_state r ON r.id=a.id
+        const CURRENT_OF_ROOT = "SELECT a.id FROM authored.annotation a JOIN authored.annotation_current r ON r.id=a.id
             WHERE a.kind='saved_query' AND a.root=?1 AND r.current=1 AND r.withdrawn=0 ORDER BY a.id";
-        const HISTORY_OF_NAME = "SELECT id FROM @source.annotation WHERE kind='saved_query' AND root IN
-            (SELECT root FROM @source.annotation WHERE kind='saved_query' AND key=?1) ORDER BY id";
+        const HISTORY_OF_NAME = "SELECT id FROM authored.annotation WHERE kind='saved_query' AND root IN
+            (SELECT root FROM authored.annotation WHERE kind='saved_query' AND key=?1) ORDER BY id";
     }
 }
 
@@ -35,7 +35,7 @@ row! {
         key: String,
     }
     statements {
-        const MATCHING_HASHES = "SELECT DISTINCT a.key FROM @source.annotation a JOIN @source.revision_state r ON r.id=a.id
+        const MATCHING_HASHES = "SELECT DISTINCT a.key FROM authored.annotation a JOIN authored.annotation_current r ON r.id=a.id
             WHERE a.kind='saved_query' AND r.current=1 AND r.withdrawn=0
             AND json_extract(a.value,'$.hash') IN (SELECT value FROM json_each(?1)) ORDER BY a.key";
     }
@@ -49,7 +49,7 @@ row! {
     }
     statements {
         const OF_NAME = "SELECT id,json_array_length(rows_json,'$.rows') AS rows,ran_at
-            FROM @source.saved_rows WHERE name=?1 ORDER BY ran_at DESC,id DESC";
+            FROM authored.saved_result WHERE name=?1 ORDER BY ran_at DESC,id DESC";
     }
 }
 
@@ -58,8 +58,8 @@ row! {
         query: String,
     }
     statements {
-        const OF_QUERIES = "SELECT DISTINCT query FROM @source.query_edge
-            WHERE uses IN (SELECT value FROM json_each(?1)) ORDER BY query";
+        const OF_QUERIES = "SELECT DISTINCT query FROM queries.query_dependency
+            WHERE depends_on IN (SELECT value FROM json_each(?1)) ORDER BY query";
     }
 }
 
@@ -173,9 +173,8 @@ pub(crate) fn saved_query_snapshot<'a>(
     if names.is_empty() {
         return Ok(definitions);
     }
-    let source = Source::reading(conn)?;
     let roots = conn.all(
-        &SavedRootRow::MATCHING_NAMES.at_source(source),
+        &SavedRootRow::MATCHING_NAMES,
         [serde_json::to_string(&names)?],
     )?;
     for SavedRootRow { root } in roots {
@@ -199,9 +198,8 @@ pub(crate) fn named_current(
     kind: AnnotationKind,
     name: &str,
 ) -> Result<Vec<Annotation>> {
-    let source = Source::reading(conn)?;
     let ids = conn.all(
-        &NamedRevisionRow::CURRENT_OF_NAME.at_source(source),
+        &NamedRevisionRow::CURRENT_OF_NAME,
         params![kind.as_str(), name],
     )?;
     rows_by_id(conn, ids)
@@ -340,8 +338,7 @@ fn numbered_revisions(
 }
 
 fn numbered_named_revisions(conn: &Connection, name: &str) -> Result<Vec<(u32, Annotation)>> {
-    let source = Source::reading(conn)?;
-    let ids = conn.all(&NamedRevisionRow::HISTORY_OF_NAME.at_source(source), [name])?;
+    let ids = conn.all(&NamedRevisionRow::HISTORY_OF_NAME, [name])?;
     numbered_revisions(conn, rows_by_id(conn, ids)?)
 }
 
@@ -389,8 +386,7 @@ pub(crate) fn named_revision(
     let revisions = match root {
         None => numbered_named_revisions(conn, name)?,
         Some(root) => {
-            let source = Source::reading(conn)?;
-            let ids = conn.all(&NamedRevisionRow::CURRENT_OF_ROOT.at_source(source), [root])?;
+            let ids = conn.all(&NamedRevisionRow::CURRENT_OF_ROOT, [root])?;
             numbered_revisions(conn, rows_by_id(conn, ids)?)?
         }
     };
@@ -449,9 +445,8 @@ impl crate::Reader<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let conn = self.conn()?;
-        let source = Source::reading(conn)?;
         let names = conn.all(
-            &SavedNameRow::MATCHING_HASHES.at_source(source),
+            &SavedNameRow::MATCHING_HASHES,
             [serde_json::to_string(&hashes)?],
         )?;
         let mut definitions = Vec::new();
@@ -498,9 +493,8 @@ impl crate::Reader<'_> {
                 author: row.fact.author.to_string(),
             });
         }
-        let source = Source::reading(conn)?;
         let mut kept = Vec::new();
-        let _ = conn.each(&KeptSummaryRow::OF_NAME.at_source(source), [name], |row| {
+        let _ = conn.each(&KeptSummaryRow::OF_NAME, [name], |row| {
             kept.push(KeptSummary {
                 result: format!("result:{}", row.id),
                 rows: row
@@ -527,7 +521,7 @@ impl crate::Reader<'_> {
         };
         let dependents = conn
             .all(
-                &DependentQueryRow::OF_QUERIES.at_source(source),
+                &DependentQueryRow::OF_QUERIES,
                 [serde_json::to_string(&hashes)?],
             )?
             .into_iter()

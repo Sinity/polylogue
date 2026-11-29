@@ -33,6 +33,12 @@ pub struct Context {
     /// Where this terminal's last list is kept, for `@` completion.
     pub paths: Option<crate::config::Paths>,
 }
+impl Context {
+    /// The socket of the archive's daemon, when the configuration loaded.
+    fn socket(&self) -> Option<PathBuf> {
+        Some(self.paths.as_ref()?.socket(self.archive.as_deref()?))
+    }
+}
 static INVOCATION: OnceLock<Context> = OnceLock::new();
 /// Main supplies its one captured process/configuration boundary.
 pub fn capture(context: Context) {
@@ -72,10 +78,10 @@ impl clap_complete::engine::ValueCompleter for Query {
             })
             .unwrap_or_else(|| (current.to_owned(), current.len(), 0, current.len()));
         let candidates = invocation
-            .and_then(|call| call.archive.as_deref())
-            .and_then(|archive| {
+            .and_then(Context::socket)
+            .and_then(|socket| {
                 ask(
-                    archive,
+                    &socket,
                     crate::protocol::complete::Arguments {
                         text: text.clone(),
                         position: Some(position as u64),
@@ -109,7 +115,7 @@ pub(crate) const KEYSTROKE_WAIT: Duration = Duration::from_millis(250);
 /// The daemon's candidates, or `None` when no daemon answered within the
 /// budget or it refused; the caller then offers what needs no archive.
 pub(crate) fn ask(
-    archive: &std::path::Path,
+    socket: &std::path::Path,
     arguments: crate::protocol::complete::Arguments,
     wait: Option<Duration>,
 ) -> Option<Vec<Completion>> {
@@ -118,10 +124,9 @@ pub(crate) fn ask(
         serde_json::to_value(&arguments).ok()?,
         polylogue_store::user_writes::new_request_id(),
     );
-    let socket = polylogue_store::Archive::at(archive).socket();
     let answer = match wait {
-        Some(wait) => crate::client::call_with_budget(&socket, &request, wait),
-        None => crate::client::Exchange::new(&request).call(&socket),
+        Some(wait) => crate::client::call_with_budget(socket, &request, wait),
+        None => crate::client::Exchange::new(&request).call(socket),
     }
     .ok()?;
     let value = crate::protocol::into_value(answer).ok()?;
@@ -139,10 +144,10 @@ pub(super) fn candidate(value: String, help: String) -> Option<CompletionCandida
 /// Whether a saved query is named `word`: completing `query:WORD` offers
 /// the word itself. The answer decides how the line is read, so it waits
 /// for the daemon as any request does; `false` when no daemon runs.
-pub(crate) fn is_saved_name(archive: &std::path::Path, word: &str) -> bool {
+pub(crate) fn is_saved_name(socket: &std::path::Path, word: &str) -> bool {
     let text = format!("query:{word}");
     ask(
-        archive,
+        socket,
         crate::protocol::complete::Arguments {
             position: Some(text.len() as u64),
             text,
@@ -288,10 +293,10 @@ impl clap_complete::engine::ValueCompleter for Setting {
         };
         INVOCATION
             .get()
-            .and_then(|call| call.archive.as_deref())
-            .and_then(|archive| {
+            .and_then(Context::socket)
+            .and_then(|socket| {
                 ask(
-                    archive,
+                    &socket,
                     crate::protocol::complete::Arguments {
                         text: prefix.to_owned(),
                         setting: true,

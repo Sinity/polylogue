@@ -190,7 +190,6 @@ pub struct StoredInput {
 /// while constructing a stored chain; no blob can be partly installed.
 pub(crate) fn require_range(
     conn: &Connection,
-    schema: &str,
     input: &str,
     chain: i64,
     range: std::ops::Range<u64>,
@@ -200,7 +199,7 @@ pub(crate) fn require_range(
     }
     let length: Option<i64> = conn
         .scalar_optional(
-            &format!("SELECT max(length) FROM {schema}revision WHERE input=?1 AND chain=?2"),
+            "SELECT max(length) FROM inputs.revision WHERE input=?1 AND chain=?2",
             rusqlite::params![input, chain],
         )?
         .flatten();

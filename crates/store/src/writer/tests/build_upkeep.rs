@@ -43,7 +43,7 @@ fn event_reference(event: &Event) -> String {
     )
 }
 
-fn move_events(restart_after_install: bool) -> SessionEvents {
+fn move_events(restart: bool) -> SessionEvents {
     let mut w = test_archive();
     let copy = SessionId::parse("ai-studio:content-copy").unwrap();
     let known = SessionId::parse("ai-studio:drive-file").unwrap();
@@ -56,7 +56,7 @@ fn move_events(restart_after_install: bool) -> SessionEvents {
     input.parse[0].output.events.push(copied_event(&copy));
     w.store_reading(input, Some(&SOURCE_RECORD)).unwrap();
     w.writer.derive().unwrap();
-    if restart_after_install {
+    if restart {
         w.writer.stop();
         w.archive = w.archive.reopened();
         w.writer = Writer::start(&w.archive).unwrap();
@@ -89,12 +89,12 @@ fn move_events(restart_after_install: bool) -> SessionEvents {
 }
 
 #[test]
-fn installed_build_moves_copy_events_like_a_restarted_writer() {
+fn a_restarted_writer_moves_copy_events_as_one_that_kept_running() {
     assert_eq!(move_events(false), move_events(true));
 }
 
 #[test]
-fn rebuilding_an_aliased_session_keeps_unchanged_and_rewritten_event_ids() {
+fn reading_an_aliased_session_again_keeps_unchanged_and_rewritten_event_ids() {
     let w = test_archive();
     let copy = SessionId::parse("ai-studio:content-copy").unwrap();
     let known = SessionId::parse("ai-studio:drive-file").unwrap();
@@ -159,19 +159,21 @@ fn rebuilding_an_aliased_session_keeps_unchanged_and_rewritten_event_ids() {
             .collect()
     );
 
-    // Aliases require both sessions to be assembled from the loaded index.
+    // From an empty index the ordinary writer reads each chain whole again.
     let w = w.reopened_without_index();
-    let writer = w.writer.sender();
-    let mut run = crate::index::rebuild::RebuildWorker::create(&w.archive, 0, 32 << 20).unwrap();
-    for (mut input, chain) in inputs {
-        let mut reading = run
-            .begin(&writer, &input.input, chain, input.length)
-            .unwrap();
-        for part in std::mem::take(&mut input.parse) {
-            crate::parse::ParseSink::part(&mut reading, part).unwrap();
-        }
-        crate::parse::ParseSink::end(Box::new(reading)).unwrap();
-    }
-    crate::fixture::rebuild_from_runs(&w.archive, &writer, run.finish().unwrap()).unwrap();
+    let group = inputs
+        .into_iter()
+        .map(|(mut batch, chain)| {
+            batch.change = Change::Reparse { chain };
+            batch.observation = None;
+            crate::staging::PreparedBatch {
+                batch,
+                files: Vec::new(),
+            }
+        })
+        .collect();
+    let results = w.writer.store_group(group).unwrap();
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    w.writer.derive().unwrap();
     assert_eq!(selected(&w, &sessions), before);
 }

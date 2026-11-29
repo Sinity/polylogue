@@ -1,13 +1,15 @@
-//! SQL over the stored current-revision index (`revision_state`), which the writer
+//! SQL over the stored current-revision index (`annotation_current`), which the writer
 //! keeps equal to the descendant rule for every root it touches.
 
 pub fn current_annotation(row: &str) -> String {
-    format!("EXISTS (SELECT 1 FROM source_revision_state rs WHERE rs.id={row}.id AND rs.current=1)")
+    format!(
+        "EXISTS (SELECT 1 FROM authored.annotation_current rs WHERE rs.id={row}.id AND rs.current=1)"
+    )
 }
 
 pub fn withdrawn_annotation(row: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM source_revision_state rs WHERE rs.id={row}.id AND rs.withdrawn=1)"
+        "EXISTS (SELECT 1 FROM authored.annotation_current rs WHERE rs.id={row}.id AND rs.withdrawn=1)"
     )
 }
 
@@ -26,12 +28,12 @@ pub fn in_conflict(row: &str) -> String {
         .map(|kind| format!("'{}'", kind.as_str()))
         .collect();
     format!(
-        "((SELECT count(*) FROM source_revision_state ac WHERE ac.root={row}.root AND ac.current=1)>1 \
-         OR ({row}.kind IN ({kinds}) AND EXISTS (SELECT 1 FROM source_revision_state oh \
-           JOIN source_annotation_unique_key os ON os.id = oh.id \
-           JOIN source_annotation_unique_key ts ON ts.key_hash = os.key_hash \
-           JOIN source_annotation ta ON ta.id = ts.id AND ta.root <> {row}.root \
-           JOIN source_revision_state th ON th.id = ts.id AND th.current = 1 \
+        "((SELECT count(*) FROM authored.annotation_current ac WHERE ac.root={row}.root AND ac.current=1)>1 \
+         OR ({row}.kind IN ({kinds}) AND EXISTS (SELECT 1 FROM authored.annotation_current oh \
+           JOIN authored.annotation_key os ON os.id = oh.id \
+           JOIN authored.annotation_key ts ON ts.key_hash = os.key_hash \
+           JOIN authored.annotation ta ON ta.id = ts.id AND ta.root <> {row}.root \
+           JOIN authored.annotation_current th ON th.id = ts.id AND th.current = 1 \
            WHERE oh.root = {row}.root AND oh.current = 1)))",
         kinds = single_valued.join(",")
     )

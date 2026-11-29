@@ -5,7 +5,6 @@ pub(crate) mod bundle;
 #[cfg(test)]
 mod tests;
 
-use super::Archive;
 use base64::Engine as _;
 use polylogue_model::{bundle::Counts, read::*};
 use polylogue_store::export_items::ExportItems;
@@ -85,7 +84,7 @@ pub(crate) fn line_page(
     let answer = command_surface::Answer::ok(
         serde_json::to_value(line).expect("a typed reading serializes"),
     );
-    let archive = Archive::at(&client.archive);
+    let daemon = crate::client::Address::of(&client.paths, &client.archive);
     let format = format
         .map(polylogue_render::Format::parse)
         .unwrap_or(Some(polylogue_render::Format::Terminal))
@@ -99,9 +98,9 @@ pub(crate) fn line_page(
                 "file destination requires a streamed reading",
             ));
         }
-        Some(Destination::Pager) => through_pager(&archive, client, answer, format),
+        Some(Destination::Pager) => through_pager(&daemon, client, answer, format),
         None if last_step && client.output.stdout_terminal => {
-            through_pager(&archive, client, answer, format)
+            through_pager(&daemon, client, answer, format)
         }
         _ => one_page(client, answer, format),
     };
@@ -169,10 +168,10 @@ pub(crate) fn line_stream(
             }
         }
     }
-    let archive = Archive::at(&client.archive);
+    let daemon = crate::client::Address::of(&client.paths, &client.archive);
     let result = write_read_stream(client, parsed, state, |callback| {
         crate::client::call_streaming(
-            &archive,
+            &daemon,
             &call,
             crate::client::connection_deadline(&call, None),
             callback,
@@ -250,7 +249,7 @@ fn one_page(
 /// encoded as one document into the pager as the pages arrive, so the
 /// whole read is shown once, under one header.
 fn through_pager(
-    archive: &Archive,
+    daemon: &crate::client::Address,
     client: &crate::config::Client,
     mut answer: command_surface::Answer<serde_json::Value>,
     format: polylogue_render::Format,
@@ -308,7 +307,7 @@ fn through_pager(
                 }
             }
             call.arguments = serde_json::to_value(rows).map_err(|e| e.to_string())?;
-            answer = crate::client::call_ready(archive, &call).map_err(|e| e.to_string())?;
+            answer = crate::client::call_ready(daemon, &call).map_err(|e| e.to_string())?;
             code = code.max(answer.exit_code());
             page_notes(client, &answer);
             page = page_of(&answer)?;
@@ -509,8 +508,7 @@ fn write_read_stream(
                 };
                 options.validate().map_err(|error| invalid(error))?;
                 if !snapshot.incomplete.is_empty()
-                    || (!snapshot.freshness.up_to_date()
-                        && !snapshot.freshness.only_parsing_coverage_pending())
+                    || polylogue_model::missing::degrades(&snapshot.missing)
                 {
                     code = 5;
                 }

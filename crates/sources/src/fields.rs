@@ -1,7 +1,7 @@
 //! Each leaf is read at its path, kept in row attributes, or reported unused.
 
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 

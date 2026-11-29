@@ -1,0 +1,74 @@
+//! Test connections laid out as the authored and query writers' are: main
+//! `:memory:`, with in-memory archive files attached under their schema names
+//! (`inputs`, `authored`, `queries`) and created from the shipped schema.
+use rusqlite::Connection;
+
+/// The schema's statements with each created table and index named in
+/// `schema`, as a file attached under that name needs them.
+fn qualified(sql: &str, schema: &str) -> String {
+    sql.lines()
+        .map(|line| {
+            for prefix in ["CREATE TABLE ", "CREATE UNIQUE INDEX ", "CREATE INDEX "] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    return format!("{prefix}{schema}.{rest}");
+                }
+            }
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Attaches an empty in-memory file as `schema` and creates `sql` in it.
+pub(crate) fn attach(conn: &Connection, schema: &str, sql: &str) {
+    conn.execute_batch(&format!("ATTACH DATABASE ':memory:' AS {schema}"))
+        .unwrap();
+    conn.execute_batch(&qualified(sql, schema)).unwrap();
+}
+
+/// A connection with empty `inputs`, `authored` and `queries` files attached.
+pub(crate) fn archive() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    attach(&conn, "inputs", crate::schema::INPUTS.base);
+    attach(&conn, "authored", crate::schema::AUTHORED.base);
+    attach(&conn, "queries", crate::schema::QUERIES.base);
+    conn
+}
+
+/// A connection with `authored` attached from the file at `path`, created
+/// from the schema when new, and empty in-memory `inputs` and `queries`.
+pub(crate) fn archive_at(path: &std::path::Path) -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    attach(&conn, "inputs", crate::schema::INPUTS.base);
+    let new = !path.exists();
+    conn.execute("ATTACH DATABASE ?1 AS authored", [path.to_str().unwrap()])
+        .unwrap();
+    if new {
+        conn.execute_batch(&qualified(crate::schema::AUTHORED.base, "authored"))
+            .unwrap();
+    }
+    attach(&conn, "queries", crate::schema::QUERIES.base);
+    conn
+}
+
+/// A writing connection on an archive home's files, laid out as the
+/// authored and query writers' connections are: main `:memory:`, with
+/// inputs.db, authored.db and queries.db attached under their schema names.
+pub(crate) fn writer(paths: &crate::paths::HomePaths) -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    for (schema, path) in [
+        ("inputs", paths.inputs_db()),
+        ("authored", paths.authored_db()),
+        ("queries", paths.queries_db()),
+    ] {
+        conn.execute(
+            &format!("ATTACH DATABASE ?1 AS {schema}"),
+            [path.to_str().unwrap()],
+        )
+        .unwrap();
+    }
+    conn
+}

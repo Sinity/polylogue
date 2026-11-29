@@ -9,7 +9,7 @@ fn completed_history_acknowledges_one_committed_record() {
         &object,
         "acknowledged-history",
         123,
-        pool.reader().unwrap().change_position().unwrap(),
+        pool.reader().unwrap().read_position().unwrap(),
     );
     let completed = outcome(&expected, 3);
     let sender = archive.writer.sender();
@@ -74,7 +74,7 @@ fn conflicting_history_rolls_back_its_question_and_run() {
         &object,
         "conflicting-history",
         123,
-        pool.reader().unwrap().change_position().unwrap(),
+        pool.reader().unwrap().read_position().unwrap(),
     );
     let completed = outcome(&expected, 3);
     let mut previous = completed.clone();

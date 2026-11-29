@@ -250,7 +250,7 @@ pub(super) fn seen_marks(
     request: &ReadRequest,
     kept: &[PageEntry],
     unfinished: Option<&EntryKey>,
-    positions: &polylogue_model::ChangePosition,
+    positions: &polylogue_model::ReadPosition,
 ) -> Result<Vec<polylogue_model::user::SeenMark>, Error> {
     let options = &request.options;
     let mut marks = Vec::new();

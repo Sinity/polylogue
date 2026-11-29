@@ -592,7 +592,7 @@ fn socket_events(d: &TestDaemon, id: &str, arguments: Value) -> Vec<(String, Val
     let request = crate::client::request("rows", arguments, id.into());
     let mut events = Vec::new();
     let answer = crate::client::call_streaming(
-        &d.daemon.archive,
+        &d.daemon.address(),
         &request,
         Some(std::time::Duration::from_secs(10)),
         |frame| {

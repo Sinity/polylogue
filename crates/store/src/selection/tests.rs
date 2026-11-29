@@ -141,6 +141,46 @@ fn self_without_a_calling_session_is_not_found() {
     let refused = reader.prepare_selection("self", &options()).err().unwrap();
     assert_eq!(refused.code(), polylogue_model::Code::NotFound);
 }
+/// A saved query's `self` is the session that runs it, not the one that
+/// saved it, and the saved definition is the same for every caller.
+#[test]
+fn a_saved_self_is_each_callers_own_session() {
+    let (_dir, f) = fixture();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut saver = options();
+    saver.self_session = Some("test:three".into());
+    let plan = reader.prepare_query_plan("self", &saver).unwrap();
+    assert!(plan.text().contains("self"), "{}", plan.text());
+    let mut bindings = polylogue_query::Bindings::default();
+    bindings
+        .add_saved("mine", &plan, "rev-1", "root-1")
+        .unwrap();
+    let caller = |session: Option<&str>| {
+        let mut caller = options();
+        caller.self_session = session.map(str::to_owned);
+        caller.saved = bindings.saved.clone();
+        caller
+    };
+    let ids = |session: Option<&str>| {
+        let program = crate::query::compile("query:mine", &caller(session))?;
+        Ok::<_, crate::query::QueryError>(
+            reader
+                .query_page(&program, None)
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(ids(Some("test:two")).unwrap(), ["test:two"]);
+    assert_eq!(ids(Some("test:three")).unwrap(), ["test:three"]);
+    assert_eq!(
+        ids(None).unwrap_err().kind(),
+        polylogue_model::Code::NotFound
+    );
+}
 #[test]
 fn latest_respects_scope() {
     let (_dir, f) = fixture();
@@ -458,9 +498,15 @@ fn annotation_reference_keeps_its_family_and_revision() {
         .unwrap();
     // A fork with no revises link: both revisions of `first`'s family stay
     // current. The stored current-revision index is recomputed as a writer would.
-    let conn = crate::archive::open_write(&fixture.archive.archive_db(), 1).unwrap();
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::source::attach_writable(
+        &conn,
+        &fixture.archive.paths,
+        crate::source::ArchiveSchema::Authored,
+    )
+    .unwrap();
     conn.execute(
-        "UPDATE annotation SET root=?1 WHERE id=?2",
+        "UPDATE authored.annotation SET root=?1 WHERE id=?2",
         rusqlite::params![first, second],
     )
     .unwrap();
@@ -882,7 +928,7 @@ fn cwd_searches_recorded_directories_and_never_scans_sessions() {
             .collect();
         assert!(
             plan.iter()
-                .any(|step| step.starts_with("SEARCH session_cwd_member")),
+                .any(|step| step.starts_with("SEARCH session_directory")),
             "{text}: {plan:#?}"
         );
         assert!(

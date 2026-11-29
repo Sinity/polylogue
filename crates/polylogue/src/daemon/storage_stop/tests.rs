@@ -84,7 +84,7 @@ fn a_failed_register_sync_stops_the_daemon_and_names_the_log() {
             links: vec![],
         }],
     };
-    let writes = daemon.daemon.writes.as_ref().unwrap();
+    let writes = &daemon.daemon.writes;
     // The write commits, its sync fails, and the writer stops before answering.
     let answer = writes
         .archive()

@@ -4,6 +4,36 @@ use polylogue_testkit::ClaudeHome;
 use serde_json::json;
 use std::fs;
 
+impl Engine {
+    /// Stores an export's new bytes and delivers its items on this thread,
+    /// as an export task does on a worker.
+    pub(crate) fn execute_export(
+        &mut self,
+        plan: &mut Plan,
+        parser: &mut dyn ExportParser,
+        pass: &mut Pass,
+    ) -> Result<(), EngineError> {
+        if matches!(plan.source, pool::Bytes::File) {
+            self.store_plan(plan, pass)?;
+        }
+        let read = deliver_export(
+            plan,
+            parser,
+            &self.archive,
+            &self.blobs,
+            &self.writer.sender(),
+        )?;
+        pass.bytes_read += read.bytes_read;
+        if read.complete {
+            plan.parse_pos = plan.size;
+        } else {
+            plan.failed = true;
+            plan.failure_recorded = true;
+        }
+        Ok(())
+    }
+}
+
 fn conversation(id: &str, time: u64, messages: &[(&str, &str)]) -> serde_json::Value {
     let mapping: serde_json::Map<String,serde_json::Value> = messages.iter().enumerate().map(|(i,(id,text))| {
         (id.to_string(),json!({"id":id,"parent":if i==0 {None}else{Some(messages[i-1].0)},"children":[],
@@ -395,7 +425,7 @@ fn pending_live_input_commits_before_bulk_array_delivery() {
     )
     .unwrap();
     let mut pass = Pass::default();
-    e.execute_plans(plans, &mut pass, false).unwrap();
+    e.execute_plans(plans, &mut pass).unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let rows = e
         .reads

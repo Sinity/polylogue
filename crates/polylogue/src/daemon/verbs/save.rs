@@ -54,7 +54,6 @@ impl Verb for Save {
                 let mut report = result
                     .save
                     .expect("Save transaction returns its resolved outcomes");
-                report.pending = result.outcome.pending;
                 report.repeat |= result.outcome.repeat;
                 StepAnswer::Saved(report)
             },

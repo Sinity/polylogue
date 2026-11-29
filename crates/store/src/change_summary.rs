@@ -12,6 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct ChangeSummary {
     changed: RefCell<Changed>,
+    /// The activity time of the newest chain the transaction parsed
+    /// (`catch_up_order.observed_at`): the sessions it marks are summarized
+    /// in that order.
+    observed_at: std::cell::Cell<Option<i64>>,
 }
 
 /// A message as it was before the transaction changed it.
@@ -67,6 +71,7 @@ impl ChangeSummary {
     pub(crate) fn start(_conn: &Connection) -> Result<Self> {
         Ok(Self {
             changed: RefCell::default(),
+            observed_at: std::cell::Cell::new(None),
         })
     }
 
@@ -95,6 +100,14 @@ impl ChangeSummary {
         }
         self.changed.borrow_mut().messages.insert(pk, before);
         Ok(())
+    }
+
+    /// Records the activity time of a chain the transaction parsed.
+    pub(crate) fn observed(&self, at: Option<i64>) {
+        if let Some(at) = at {
+            self.observed_at
+                .set(Some(self.observed_at.get().map_or(at, |held| held.max(at))));
+        }
     }
 
     /// Records a message new in this transaction.
@@ -301,7 +314,8 @@ impl ChangeSummary {
         }
         let mut exists =
             conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM session WHERE pk = ?1)")?;
-        let mut stamp = conn.prepare_cached("UPDATE session SET changed = ?2 WHERE pk = ?1")?;
+        let mut stamp =
+            conn.prepare_cached("UPDATE session SET commit_number = ?2 WHERE pk = ?1")?;
         for (session, from) in reach {
             if !exists.query_row([session], |row| row.get::<_, bool>(0))? {
                 continue;
@@ -312,7 +326,7 @@ impl ChangeSummary {
             if !from.is_start() && (duplicates || active_path) {
                 crate::summary::invalidate_marks(conn, session, duplicates, active_path)?;
             }
-            crate::summary::mark(conn, session, &from)?;
+            crate::summary::mark(conn, session, &from, self.observed_at.get())?;
         }
         Ok(())
     }

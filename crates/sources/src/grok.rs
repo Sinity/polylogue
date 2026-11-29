@@ -5,7 +5,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 1;
 
 parser_modules! {
     mod identity;

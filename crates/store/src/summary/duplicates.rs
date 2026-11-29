@@ -103,8 +103,8 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
     // readings name the copy.
     let has_capture: bool = conn
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM session_stated x CROSS JOIN session_parse p ON p.session_id = x.stated_id
-                            CROSS JOIN input_ref r ON r.pk = p.input_pk
+            "SELECT EXISTS (SELECT 1 FROM session_name x CROSS JOIN session_parse p ON p.session_id = x.stated_id
+                            CROSS JOIN input_key r ON r.pk = p.input_pk
                             WHERE x.session_pk = ?1 AND r.origin = ?2)",
         )?
         .query_row(params![session_pk, CAPTURE], |r| r.get(0))?;
@@ -121,7 +121,7 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
     let mut ids = crate::writer::identity::Identities::new(conn);
     let mut readings = conn.prepare_cached(
         "SELECT count(*), coalesce(sum(r.origin = ?2), 0)
-         FROM message_parse s JOIN input_ref r ON r.pk = s.input_pk WHERE s.message_id = ?1",
+         FROM message_parse s JOIN input_key r ON r.pk = s.input_pk WHERE s.message_id = ?1",
     )?;
     let mut captured = Vec::new();
     let mut exported = Vec::new();

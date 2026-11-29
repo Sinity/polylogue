@@ -11,7 +11,6 @@ use std::sync::mpsc::{Sender, channel};
 pub(super) type SearchReply = SyncSender<Result<()>>;
 
 struct Fence {
-    generation: String,
     through: SearchKey,
     reply: SearchReply,
 }
@@ -21,7 +20,6 @@ pub(super) struct Search {
     wake: Option<SyncSender<()>>,
     fences: Sender<Fence>,
     stop: crate::cancellation::Cancellation,
-    ready: Arc<std::sync::atomic::AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -29,17 +27,14 @@ impl Search {
     pub(super) fn start(
         index_db: std::path::PathBuf,
         queue: WriterQueue,
-        ready: bool,
         stop: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(ready));
         let (wake, rx) = sync_channel::<()>(1);
         let (fences, requests) = channel();
         let worker = Worker {
             index_db,
             queue,
-            ready: flag.clone(),
             stop: stop.clone(),
             cache_mib,
             opened: None,
@@ -50,7 +45,6 @@ impl Search {
             wake: Some(wake),
             fences,
             stop,
-            ready: flag,
             handle: Some(handle),
         })
     }
@@ -61,25 +55,10 @@ impl Search {
         }
     }
 
-    pub(super) fn finish_through(
-        &self,
-        generation: String,
-        through: SearchKey,
-        reply: SearchReply,
-    ) {
-        if let Err(refused) = self.fences.send(Fence {
-            generation,
-            through,
-            reply,
-        }) {
+    pub(super) fn finish_through(&self, through: SearchKey, reply: SearchReply) {
+        if let Err(refused) = self.fences.send(Fence { through, reply }) {
             let _ = refused.0.reply.send(Err(StoreError::WriterGone));
         }
-        self.wake();
-    }
-
-    /// The index has left its first build: the thread may open it.
-    pub(super) fn ready(&self) {
-        self.ready.store(true, std::sync::atomic::Ordering::Release);
         self.wake();
     }
 
@@ -106,15 +85,13 @@ impl Drop for Search {
     }
 }
 
-/// The worker reads the installed WAL index. A private build completes
-/// its own full-text files before installing them.
+/// The worker reads the index the writer writes, on its own connection.
 struct Worker {
     index_db: std::path::PathBuf,
     queue: WriterQueue,
-    ready: Arc<std::sync::atomic::AtomicBool>,
     stop: crate::cancellation::Cancellation,
     cache_mib: i64,
-    opened: Option<(Connection, String)>,
+    opened: Option<Connection>,
 }
 
 impl Worker {
@@ -129,9 +106,6 @@ impl Worker {
             }
             if self.stop.is_cancelled() {
                 return;
-            }
-            if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
-                continue;
             }
             let fences: Vec<_> = requests.try_iter().collect();
             if fences.is_empty() {
@@ -168,30 +142,18 @@ impl Worker {
     }
 
     fn open(&mut self) -> Result<()> {
-        if self
-            .opened
-            .as_ref()
-            .is_some_and(|(_, generation)| self.queue.published.is_generation(generation))
-        {
+        if self.opened.is_some() {
             return Ok(());
         }
-        self.opened.take();
-        let conn = self
-            .queue
-            .location
-            .open_index_connection(&self.index_db, crate::archive::index_build::Reads::Serving)?;
+        let conn = self.queue.location.open_index_connection(&self.index_db)?;
         conn.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
         let stop = self.stop.clone();
         crate::cancellation::interrupt_on(&conn, move || stop.check())?;
-        let generation = index_generation(&conn)?;
-        self.opened = Some((conn, generation));
+        self.opened = Some(conn);
         Ok(())
     }
 
     fn finish(&self, fence: &Fence) -> Result<()> {
-        if !self.queue.published.is_generation(&fence.generation) {
-            return Err(StoreError::ScopeChanged);
-        }
         // Walk the prefix present at the writer's boundary. New work above
         // `through`, or requeued behind this cursor, belongs to later upkeep.
         let mut after = FIRST_SEARCH_KEY;
@@ -203,10 +165,7 @@ impl Worker {
 
     fn batch(&self, after: SearchKey, through: SearchKey) -> Result<Option<SearchKey>> {
         self.stop.check()?;
-        let (conn, generation) = self.opened.as_ref().expect("search index was opened");
-        if !self.queue.published.is_generation(generation) {
-            return Err(StoreError::ScopeChanged);
-        }
+        let conn = self.opened.as_ref().expect("search index was opened");
         let kind = if through == LAST_SEARCH_KEY {
             "background"
         } else {
@@ -220,15 +179,12 @@ impl Worker {
             through,
         )?;
         let Some(last) = entries.last_key() else {
-            if !self.queue.published.is_generation(generation) {
-                return Err(StoreError::ScopeChanged);
-            }
             return Ok(None);
         };
         crate::fault::check("search.before_apply", kind)?;
         self.stop.check()?;
         self.queue
-            .ask(|reply| Msg::SearchWrite(generation.clone(), Box::new(entries), reply))?;
+            .ask(|reply| Msg::SearchWrite(Box::new(entries), reply))?;
         // A later commit that overtook this read leaves its queue entry
         // for ordinary upkeep. It cannot keep the older request here.
         Ok(Some(last))

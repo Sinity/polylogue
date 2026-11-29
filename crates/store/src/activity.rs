@@ -5,9 +5,9 @@
 //! Each thread has one record, made on its first use and registered in a
 //! process-wide list; `status` reads every record ([`threads`]). A thread
 //! says what it is doing with [`doing`] (or [`doing_on`] with a subject such
-//! as an operation or a build step); the returned guard takes the entry away
-//! when dropped. Entries nest: a writer building the index shows the build
-//! and the step inside it. [`progressed`] marks progress inside long work; a
+//! as an operation or an input); the returned guard takes the entry away
+//! when dropped. Entries nest: a writer catching up shows the catch-up and
+//! the step inside it. [`progressed`] marks progress inside long work; a
 //! new entry counts as progress too.
 //!
 //! The statements come from SQLite's own trace hook, installed on the
@@ -117,7 +117,7 @@ pub struct Thread {
     /// The SQL statements it is running, longest first.
     pub statements: Vec<Statement>,
     /// State of commit-following work, including failures while idle.
-    pub worker: Option<crate::follow::Worker>,
+    pub worker: Option<follow::Worker>,
 }
 
 /// One thing a thread is doing.
@@ -164,7 +164,7 @@ struct Record {
 }
 
 struct State {
-    worker: Option<crate::follow::Worker>,
+    worker: Option<follow::Worker>,
     doing: Vec<Entry>,
     next_entry: u64,
     last_progress: Instant,
@@ -354,7 +354,7 @@ pub fn threads(statements_over: Duration) -> Vec<Thread> {
                 && state
                     .worker
                     .as_ref()
-                    .is_none_or(|worker| matches!(worker, crate::follow::Worker::Running))
+                    .is_none_or(|worker| matches!(worker, follow::Worker::Running))
             {
                 return None;
             }
@@ -523,10 +523,17 @@ fn report_slow_statement(
     );
 }
 
+pub mod follow;
+mod stages;
+pub use stages::{
+    EstimateFrom, STALLED_AFTER, Stage, StageHandle, StageRun, Unit, names, set_earlier_runs,
+    stages, take_finished_runs,
+};
+
 #[cfg(test)]
 mod tests;
 
 /// Sets the commit-following worker state on the current thread.
-pub(crate) fn worker(worker: crate::follow::Worker) {
+pub(crate) fn worker(worker: follow::Worker) {
     RECORD.with(|record| record.state.locked().worker = Some(worker));
 }

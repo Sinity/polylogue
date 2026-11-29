@@ -42,7 +42,7 @@ fn assert_deadline_refusal(answer: &command_surface::Answer<serde_json::Value>) 
 fn a_deadline_stops_a_read_on_the_socket() {
     let daemon = test_daemon::start("socket deadline stop");
     let answer = crate::client::call(
-        &daemon.daemon.archive.socket(),
+        &daemon.daemon.address().socket,
         &sql(
             "socket-deadline",
             command_surface::Deadline::Milliseconds(200),
@@ -57,7 +57,7 @@ fn a_deadline_stops_a_read_on_the_socket() {
 fn a_hang_up_stops_a_read_on_the_socket() {
     let daemon = test_daemon::start("socket hang-up stop");
     let mut socket =
-        std::os::unix::net::UnixStream::connect(daemon.daemon.archive.socket()).unwrap();
+        std::os::unix::net::UnixStream::connect(daemon.daemon.address().socket).unwrap();
     writeln!(
         socket,
         "{}",
@@ -126,7 +126,7 @@ fn a_stream_cut_by_the_daemon_stopping_ends_with_shutting_down() {
         serde_json::json!({"selection":"session:claude-code:s1","steps":[{"verb":"read","follow":true}]}),
         "cut-by-stop".into(),
     );
-    let archive = daemon.daemon.archive.clone();
+    let archive = daemon.daemon.address();
     let (first, began) = std::sync::mpsc::channel();
     let reply = std::thread::spawn(move || {
         let mut first = Some(first);

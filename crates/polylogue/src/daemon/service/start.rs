@@ -1,8 +1,8 @@
 //! Opening the archive and owning application workers.
-use super::{Daemon, ModeState, acts};
+use super::{Daemon, acts};
 use crate::daemon::lifecycle::{Phase, Progress};
 use polylogue_engine::{Config, Engine, Lifetime, LoopStatus, RunSummary, SharedLoopStatus};
-use polylogue_store::{Archive, ReadPool, WriterSender};
+use polylogue_store::{Archive, ReadPool};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -52,12 +52,6 @@ impl Runtime {
         self.signals_stop = Some(stop);
         self.signals = Some(worker);
         Ok(())
-    }
-
-    /// Whether this runtime runs the ingest loop (writes are not paused).
-    #[cfg(test)]
-    pub(crate) fn runs_loop(&self) -> bool {
-        self.engine.is_some()
     }
 
     #[cfg(test)]
@@ -206,28 +200,15 @@ impl Drop for Runtime {
     }
 }
 
-/// Standalone, primary, or blocked: a Sinex configuration that cannot be
-/// read; never a fallback to another mode. Primary mode is not built in this
-/// version (`docs/primary-mode.md`), so start refuses it.
-#[derive(Clone)]
-pub enum ArchiveMode {
-    Standalone,
-    Primary,
-    Blocked {
-        /// The mode the configuration asked for, when it could be read.
-        configured: Option<&'static str>,
-        path: std::path::PathBuf,
-        error: String,
-    },
-}
-
-/// Primary mode is not built in this version (`docs/primary-mode.md`).
-fn primary_not_built() -> std::io::Error {
-    std::io::Error::other(polylogue_store::StoreError::from(
-        polylogue_model::Reason::ModeNotBuilt {
-            mode: "primary".into(),
-        },
-    ))
+/// Why `sinex.toml` keeps the daemon from starting: it cannot be read, or it
+/// asks for a mode other than standalone. Primary mode is not built in this
+/// version (`docs/primary-mode.md`); the start refuses (exit 78) and never
+/// falls back to another mode.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{}: {problem}; this version runs only in standalone mode (docs/primary-mode.md)", path.display())]
+pub struct ModeRefused {
+    pub path: std::path::PathBuf,
+    pub problem: String,
 }
 
 /// Opens the archive and starts owned application workers. Startup errors
@@ -236,7 +217,6 @@ fn primary_not_built() -> std::io::Error {
 pub fn start(
     deployment: Arc<crate::config::Config>,
     config: Config,
-    mode: ArchiveMode,
     lifetime: Lifetime,
     progress: &Progress,
 ) -> std::io::Result<Runtime> {
@@ -250,56 +230,30 @@ pub fn start(
     let budget = config.memory_budget;
     let config = config.with_memory_budget(budget);
     let settings = config.clone();
-    // An archive recorded as primary is refused before anything opens it,
-    // so it is left as it was.
-    if Archive::recorded_mode(root).map_err(std::io::Error::other)?
-        == Some(polylogue_store::archive::Mode::Primary)
-    {
-        return Err(primary_not_built());
-    }
-    let (archive, lock, mode, engine) = match mode {
-        ArchiveMode::Standalone => {
-            let (archive, lock) =
-                Archive::open_for_serving_with_progress(root, |what| steps.next(what))
-                    .map_err(std::io::Error::other)?;
-            let archive = archive.with_memory_budget(settings.memory_budget);
-            steps.next("starting the writer");
-            let engine = Engine::new(config, archive.clone()).map_err(|e| to_io(&e))?;
-            (archive, lock, ModeState::Standalone, Some(engine))
-        }
-        ArchiveMode::Blocked {
-            configured,
-            path,
-            error,
-        } => {
-            steps.next("opening the archive with writes blocked");
-            let (archive, lock) = Archive::open_blocked(root).map_err(std::io::Error::other)?;
-            let archive = archive.with_memory_budget(settings.memory_budget);
-            let state = ModeState::Blocked {
-                configured,
-                path,
-                error,
-            };
-            (archive, lock, state, None)
-        }
-        ArchiveMode::Primary => return Err(primary_not_built()),
-    };
-    let mut engine = engine;
+    // The open refuses an archive recorded in another mode, so it is left
+    // as it was.
+    let (archive, lock) = Archive::open_for_serving_with_progress(root, |what| steps.next(what))
+        .map_err(std::io::Error::other)?;
+    let archive = archive.with_memory_budget(settings.memory_budget);
+    // The engine starts the archive's writers (one per archive file) and the
+    // index writer.
+    steps.next("starting the writers");
+    let mut engine = Engine::new(config, archive.clone()).map_err(|e| to_io(&e))?;
     steps.next("opening the readers");
-    let writes = engine.as_ref().map(Engine::writer);
+    let writes = engine.writer();
     let per_reader = settings
         .reader_memory_per_connection()
         .map_err(|e| to_io(&e))?;
     // Readers bound how many requests read at once: one per worker and one
     // for idle-priority work; the pool keeps one more for interactive answers.
     let readers = settings.workers + 1;
-    let reads =
-        ReadPool::serving(&archive, readers, per_reader * readers as u64).map_err(|e| to_io(&e))?;
+    let reads = ReadPool::with_budget(&archive, readers, per_reader * readers as u64)
+        .map_err(|e| to_io(&e))?;
     let (tx, rx) = crossbeam_channel::unbounded();
     let (act_reports, act_reports_received) = channel();
     // The loop's first pass starts as soon as it runs.
     let status = Arc::new(SharedLoopStatus::new(LoopStatus {
-        busy: engine.is_some(),
+        busy: true,
         ..LoopStatus::default()
     }));
     let mail = crate::mailbox::dir(&deployment.paths, &archive.root);
@@ -334,11 +288,11 @@ pub fn start(
             act_reports,
         ),
         writes,
-        mode,
         loop_tx: Mutex::new(tx.clone()),
         status: Arc::clone(&status),
-        captures_sources: settings.reads_sources && engine.is_some(),
+        captures_sources: settings.reads_sources,
         started: Instant::now(),
+        state_dir: settings.state_dir(),
         signals: Mutex::new(serde_json::Value::Null),
         idle_gate: crate::daemon::idle::IdleGate::default(),
     });
@@ -380,20 +334,9 @@ pub fn start(
     steps.next("starting the scope worker");
     runtime.scope = Some(crate::daemon::scope::ScopeWorker::start(
         Arc::clone(&runtime.daemon),
-        runtime
-            .daemon
-            .writes
-            .as_ref()
-            .map(WriterSender::content_and_authored_commits),
+        Some(runtime.daemon.writes.content_and_authored_commits()),
         runtime.worker_events.clone(),
     )?);
-    let Some(mut engine) = engine.take() else {
-        // Without a loop (writes paused) there is no work to wait for.
-        if lifetime == Lifetime::UntilIdle {
-            runtime.idle.send_replace(Some(RunSummary::default()));
-        }
-        return Ok(runtime);
-    };
     // A failed register sync stops the writer; the daemon then stops too,
     // with its storage exit code.
     let storage_events = runtime.worker_events.clone();

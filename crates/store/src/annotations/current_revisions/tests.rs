@@ -113,13 +113,15 @@ impl World {
             .unwrap_or_default()
     }
     fn archive_db(&self) -> Connection {
-        crate::archive::open_archive_writer(&self.archive.archive).unwrap()
+        crate::authored_records::test_db::writer(&self.archive.archive.paths)
     }
     fn count(&self, table: &str) -> i64 {
         self.archive_db()
-            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                &format!("SELECT count(*) FROM authored.{table}"),
+                [],
+                |row| row.get(0),
+            )
             .unwrap()
     }
 }
@@ -206,7 +208,7 @@ fn a_second_write_into_a_held_slot_revises_and_an_equal_tag_is_already_there() {
     let root: String = world
         .archive_db()
         .query_row(
-            "SELECT root FROM annotation WHERE id=?1",
+            "SELECT root FROM authored.annotation WHERE id=?1",
             [&second.id],
             |row| row.get(0),
         )
@@ -310,7 +312,7 @@ fn a_request_commits_all_of_its_writes_or_none_and_numbers_them_from_one() {
     assert_eq!(outcome.id, format!("{id}.1"));
     let written: Vec<String> = world
         .archive_db()
-        .prepare("SELECT id FROM annotation WHERE id LIKE ?1 ORDER BY id")
+        .prepare("SELECT id FROM authored.annotation WHERE id LIKE ?1 ORDER BY id")
         .unwrap()
         .query_map([format!("{id}.%")], |row| row.get(0))
         .unwrap()
@@ -343,7 +345,7 @@ fn a_relation_also_points_about_the_same_revision() {
         .id;
     let roles: Vec<(String, String)> = world
         .archive_db()
-        .prepare("SELECT role,ref FROM annotation_link WHERE annotation=?1 ORDER BY role")
+        .prepare("SELECT role,ref FROM authored.annotation_link WHERE annotation=?1 ORDER BY role")
         .unwrap()
         .query_map([&challenge], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
@@ -371,7 +373,7 @@ fn every_stored_annotation_has_author_channel_and_machine() {
     ] {
         let refused = db.execute(
             &format!(
-                "INSERT INTO annotation(id,root,kind,author,via,machine,created_at,commit_seq) VALUES('x','x','note',{row},1)"
+                "INSERT INTO authored.annotation(id,root,kind,author,via,machine,created_at,commit_number) VALUES('x','x','note',{row},1)"
             ),
             [],
         );
@@ -381,15 +383,9 @@ fn every_stored_annotation_has_author_channel_and_machine() {
 
 #[test]
 fn reading_current_annotations_about_a_target_uses_indexes_only() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("archive.db");
-    crate::schema::ensure_archive(&Connection::open(&path).unwrap()).unwrap();
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute("ATTACH DATABASE ?1 AS a", [path.to_str().unwrap()])
-        .unwrap();
-    crate::source::views(&conn).unwrap();
+    let conn = crate::authored_records::test_db::archive();
     let sql = format!(
-        "EXPLAIN QUERY PLAN SELECT n.id FROM source_annotation_link l JOIN source_annotation n ON n.id=l.annotation \
+        "EXPLAIN QUERY PLAN SELECT n.id FROM authored.annotation_link l JOIN authored.annotation n ON n.id=l.annotation \
          WHERE l.ref='session:codex:s' AND l.role='about' AND n.kind='note' AND {}",
         crate::annotations::sql::current_annotation("n")
     );
@@ -459,14 +455,16 @@ fn fact(header: &Header) -> AnnotationFact {
 }
 
 fn stored(conn: &Connection) -> Vec<(String, String, bool, bool)> {
-    conn.prepare("SELECT root,id,current,withdrawn FROM revision_state ORDER BY root,id")
-        .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+    conn.prepare(
+        "SELECT root,id,current,withdrawn FROM authored.annotation_current ORDER BY root,id",
+    )
+    .unwrap()
+    .query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
 }
 
 fn expected(history: &mut History) -> Vec<(String, String, bool, bool)> {
@@ -484,9 +482,7 @@ fn expected(history: &mut History) -> Vec<(String, String, bool, bool)> {
 }
 
 fn archive() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    crate::schema::ensure_archive(&conn).unwrap();
-    conn
+    crate::authored_records::test_db::archive()
 }
 
 #[test]

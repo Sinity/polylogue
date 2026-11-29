@@ -242,9 +242,11 @@ row! {
         details_json: Option<String>,
     }
     statements {
-        const LATEST = "SELECT device,inode,size,mtime_ns,ctime_ns,details_json FROM source_observation
+        const LATEST = "SELECT file_device AS device, file_inode AS inode, file_length AS size,
+                 file_mtime_ns AS mtime_ns, file_ctime_ns AS ctime_ns, details_json
+             FROM inputs.observation
              WHERE input=?1 AND machine=?2 AND path_bytes=?3
-             ORDER BY commit_seq DESC, id DESC LIMIT 1";
+             ORDER BY commit_number DESC, id DESC LIMIT 1";
     }
 }
 
@@ -291,13 +293,13 @@ fn recorded(
     input: &InputKey,
     observation: &Observation,
 ) -> crate::Result<Option<DbFacts>> {
-    let conn = archive.open_index_connection(
-        &archive.index_db(),
-        crate::archive::index_build::Reads::Pipeline,
+    // Only inputs.db holds observations; no index is read.
+    let conn = Connection::open_in_memory()?;
+    crate::source::attach(
+        &conn,
+        &archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
     )?;
-    let uri = format!("file:{}?mode=ro", archive.archive_db().display());
-    conn.execute("ATTACH DATABASE ?1 AS a", [uri])?;
-    crate::source::views(&conn)?;
     let Some(DatabaseObservation {
         device: Some(device),
         inode: Some(inode),

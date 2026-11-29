@@ -1,8 +1,9 @@
-//! The daemon's services to the reading library: ranking, freshness and the
+//! The daemon's services to the reading library: ranking, what a reply is
+//! missing, and the
 //! ready calls of continuations and attachments.
 use super::Daemon;
 use command_surface::{Deadline, RunnableRequest};
-use polylogue_model::{freshness::ReadFreshness, read::*};
+use polylogue_model::read::*;
 use polylogue_reading::{
     AttachmentPlace, Compile, Error, ReadRequest, ReadServices, operation::Context,
 };
@@ -13,8 +14,11 @@ impl ReadServices for Daemon {
     fn requests(&self) -> &polylogue_model::user::RequestMetadata {
         &self.config.requests
     }
-    fn freshness(&self, reader: &Reader<'_>) -> polylogue_store::Result<ReadFreshness> {
-        self.freshness(reader)
+    fn missing(
+        &self,
+        reader: &Reader<'_>,
+    ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
+        Daemon::missing(self, reader)
     }
     fn compiled<T>(
         &self,
@@ -87,6 +91,6 @@ impl ReadServices for Daemon {
         .map_err(Error::Operation)
     }
     fn writer(&self) -> Option<&WriterSender> {
-        self.writes.as_ref()
+        Some(&self.writes)
     }
 }

@@ -170,7 +170,7 @@ const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// extending the start timeout, and a process that stops reporting fails it.
 const OPEN_EXTENSION: Duration = Duration::from_secs(60);
 
-/// Opening or stopping, the two phases whose steps are reported.
+/// Opening or stopping, the two stages whose inner stages are reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     Opening,
@@ -179,8 +179,8 @@ pub(crate) enum Phase {
 impl Phase {
     fn name(self) -> &'static str {
         match self {
-            Self::Opening => "opening",
-            Self::Stopping => "stopping",
+            Self::Opening => polylogue_store::activity::names::OPENING,
+            Self::Stopping => polylogue_store::activity::names::STOPPING,
         }
     }
     fn title(self) -> &'static str {
@@ -213,6 +213,7 @@ impl Progress {
         Steps {
             progress: self.clone(),
             phase,
+            stage: polylogue_store::activity::StageHandle::start(phase.name()),
             current: None,
         }
     }
@@ -221,12 +222,18 @@ impl Progress {
     }
 }
 
-/// One phase's steps on the thread running them. Each step's end is logged
-/// with its duration; the step is also what `status` shows the thread doing.
+/// One stage's inner stages on the thread running them, in the stage
+/// record (`status.work`; each one's end is logged with its duration as
+/// `opening: starting the writer took 0.412 s`); the inner stage is also
+/// what `status` shows the thread doing.
 pub(crate) struct Steps {
     progress: Progress,
     phase: Phase,
-    current: Option<(Step, polylogue_store::activity::Doing)>,
+    stage: polylogue_store::activity::StageHandle,
+    current: Option<(
+        polylogue_store::activity::StageHandle,
+        polylogue_store::activity::Doing,
+    )>,
 }
 impl Steps {
     /// Ends the step in progress and starts `what`.
@@ -238,18 +245,15 @@ impl Steps {
             since: Instant::now(),
         };
         self.progress.0.send_replace(Some(step));
-        self.current = Some((step, polylogue_store::activity::doing(what)));
+        self.current = Some((
+            self.stage.child(what),
+            polylogue_store::activity::doing(what),
+        ));
     }
-    /// Ends the step in progress.
+    /// Ends the step in progress; its stage logs its time.
     pub(crate) fn finish(&mut self) {
-        if let Some((step, _doing)) = self.current.take() {
-            polylogue_store::log!(
-                info,
-                "{}: {} took {}",
-                step.phase.name(),
-                step.what,
-                seconds(step.since.elapsed().as_secs_f64())
-            );
+        if let Some((stage, _doing)) = self.current.take() {
+            stage.finish();
         }
     }
 }
@@ -328,10 +332,11 @@ fn step_status(step: &Step) -> String {
     format!("STATUS={}: {}", step.phase.title(), step.what)
 }
 
-/// What the service manager shows while the daemon serves.
-fn serving_status(archive: &polylogue_store::Archive) -> String {
-    match archive.index_build() {
-        Some(build) => format!("STATUS=Serving; {build}"),
+/// What the service manager shows while the daemon serves: `Serving`, and
+/// the headline of `status` while work runs (docs/operations.md, Stages).
+fn serving_status(daemon: &super::service::Daemon) -> String {
+    match super::service::headline(daemon) {
+        Some(headline) => format!("STATUS=Serving; {headline}"),
         None => "STATUS=Serving".into(),
     }
 }
@@ -640,6 +645,7 @@ async fn monitor(
 ) -> Stop {
     let mut workers = app.runtime.worker_events();
     let mut idle = app.runtime.idle();
+    let address = app.runtime.daemon.address();
     if let Some(failure) = *workers.borrow_and_update() {
         return Stop::Failed(io::Error::other(failure));
     }
@@ -653,7 +659,7 @@ async fn monitor(
             _ = &mut *listener_ended => return Stop::Listener,
             changed = workers.changed() => return worker_stop(changed, &mut workers),
             _ = idle.changed() => return Stop::Idle,
-            responsive = probe(&app.runtime.daemon.archive, READINESS_BUDGET) => responsive,
+            responsive = probe(&address, READINESS_BUDGET) => responsive,
         };
         if !responsive {
             return Stop::Failed(io::Error::new(
@@ -668,7 +674,7 @@ async fn monitor(
             return Stop::Failed(error);
         }
     }
-    // The status line follows the index build while the daemon serves.
+    // The status line follows the daemon's work while it serves.
     let mut status = notifications.map(|notifications| {
         let mut ticker = tokio::time::interval(REPORT_EVERY);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -685,7 +691,7 @@ async fn monitor(
                 return pending::<bool>().await;
             };
             ticker.tick().await;
-            probe(&app.runtime.daemon.archive, *budget).await
+            probe(&address, *budget).await
         };
         tokio::select! { biased;
             signal = signals.next() => return signal.map_or_else(Stop::Failed, Stop::Signal),
@@ -695,7 +701,7 @@ async fn monitor(
             responsive = pulse => {
                 if responsive && let Some(notifications) = notifications && let Err(error) = notifications.send(b"WATCHDOG=1") { return Stop::Failed(error); }
             }
-            () = report_serving(&mut status, &app.runtime.daemon.archive) => {}
+            () = report_serving(&mut status, &app.runtime.daemon) => {}
         }
     }
 }
@@ -704,13 +710,13 @@ async fn monitor(
 /// forever without a service manager.
 async fn report_serving(
     status: &mut Option<(&Notifications, tokio::time::Interval, String)>,
-    archive: &polylogue_store::Archive,
+    daemon: &super::service::Daemon,
 ) {
     let Some((notifications, ticker, sent)) = status else {
         return pending().await;
     };
     ticker.tick().await;
-    let line = serving_status(archive);
+    let line = serving_status(daemon);
     if *sent != line {
         notifications.report(&line);
         *sent = line;
@@ -732,8 +738,8 @@ fn worker_stop(
 /// How long readiness waits for the socket to answer `ping`.
 const READINESS_BUDGET: Duration = Duration::from_secs(2);
 
-async fn probe(archive: &polylogue_store::Archive, budget: Duration) -> bool {
-    let archive = archive.clone();
+async fn probe(daemon: &crate::client::Address, budget: Duration) -> bool {
+    let daemon = daemon.clone();
     tokio::task::spawn_blocking(move || {
         let request = command_surface::Request {
             operation: super::server::PING.into(),
@@ -750,7 +756,7 @@ async fn probe(archive: &polylogue_store::Archive, budget: Duration) -> bool {
             budget: Some(budget),
             ..crate::client::Exchange::new(&request)
         }
-        .call_ready(&archive)
+        .call_ready(&daemon)
         .is_ok_and(|answer| !answer.is_error())
     })
     .await

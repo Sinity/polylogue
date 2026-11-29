@@ -1,5 +1,5 @@
 use super::*;
-use polylogue_model::freshness::{CompletenessDimension, CompletenessReason, CountedReason};
+use polylogue_model::missing::MissingKind;
 use polylogue_model::{Session, SessionId, SessionKind};
 use polylogue_sources::Output;
 use polylogue_testkit::{ClaudeHome, claude_user};
@@ -65,8 +65,11 @@ fn held_derivation(engine: &Engine) -> (Sender<()>, std::thread::JoinHandle<bool
     (returned, held)
 }
 
-fn derivation(home: &ClaudeHome) -> CompletenessDimension {
-    home.read(|reader| reader.completeness(&[])).derivation
+/// Whether some session's details are still to be computed.
+fn details_pending(home: &ClaudeHome) -> bool {
+    home.read(|reader| reader.missing(&[]))
+        .iter()
+        .any(|item| item.kind == MissingKind::SessionDetails)
 }
 
 #[test]
@@ -78,7 +81,7 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     let (mut engine, _lock) = engine(&home, 4096);
     let initial = import(&mut engine, &path);
     assert!(initial.pass.errors.is_empty(), "{initial:?}");
-    assert_eq!(derivation(&home), CompletenessDimension::Complete);
+    assert!(!details_pending(&home));
     unrelated_reading(&engine, &home);
     let revisions = home.count("SELECT COUNT(*) AS n FROM a.revision");
     let blobs = home.count("SELECT COUNT(*) AS n FROM a.blob");
@@ -87,7 +90,7 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
 
     let repeat = import(&mut engine, &path);
     // The wave remains held while the caller sees the durable pending state.
-    let pending = derivation(&home);
+    let pending = details_pending(&home);
     let _ = returned.send(());
     assert!(
         held.join().unwrap(),
@@ -101,12 +104,7 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     assert_eq!(repeat.pass.bytes_read, 0, "{repeat:?}");
     assert_eq!(repeat.pass.bytes_stored, 0, "{repeat:?}");
     assert_eq!(repeat.pass.sessions_derived, 0, "{repeat:?}");
-    assert_eq!(
-        pending,
-        CompletenessDimension::Incomplete(vec![CountedReason::new(
-            CompletenessReason::DerivationBehind
-        )])
-    );
+    assert!(pending);
     assert_eq!(
         home.count("SELECT COUNT(*) AS n FROM a.revision"),
         revisions
@@ -117,7 +115,7 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     // No further import, flush or derive request: the import's ordinary wake
     // must finish the queued work and clear its durable marks.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while derivation(&home) != CompletenessDimension::Complete {
+    while details_pending(&home) {
         commits
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("background derivation committed");

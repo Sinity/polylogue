@@ -168,10 +168,7 @@ pub fn step_reply(reply: &protocol::line::StepAnswer, verb: &str, style: TextSty
 fn wrote_each(report: &polylogue_model::user::AssertQueryOutcome, verb: &str) -> String {
     let mut out = String::new();
     let written_suffix = if report.written == 1 { "" } else { "s" };
-    if report.pending {
-        let suffix = if report.targets == 1 { "" } else { "s" };
-        let _ = writeln!(out, "{verb} pending for {} row{suffix}", report.targets);
-    } else if verb == "tag" {
+    if verb == "tag" {
         let _ = writeln!(out, "tagged {} row{written_suffix}", report.written);
     } else {
         let _ = writeln!(out, "wrote {} annotation{written_suffix}", report.written);
@@ -227,9 +224,6 @@ pub fn saved(report: &protocol::line::SaveReport, _style: TextStyle) -> String {
         } else {
             let _ = writeln!(text, "watch   unchanged for query:{}", watch.name);
         }
-    }
-    if report.pending {
-        text.push_str("pending Sinex confirmation\n");
     }
     polylogue_render::terminal::escape(&text)
 }
@@ -526,15 +520,12 @@ pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
     }
 }
 
-/// `import PROVIDER`: the job's line, or a write still awaiting
-/// confirmation as JSON.
-pub fn import_job_answer(answer: &protocol::browser::ImportJobAnswer, style: TextStyle) -> String {
-    match answer {
-        protocol::browser::ImportJobAnswer::Current(current) => polylogue_render::terminal::escape(
-            &import_jobs_text(current.job.as_deref().map_or(&[], std::slice::from_ref)),
-        ),
-        protocol::browser::ImportJobAnswer::Outcome(_) => json(answer, style),
-    }
+/// `import PROVIDER`: the job's line.
+pub fn import_job_answer(answer: &protocol::browser::ImportJobAnswer, _: TextStyle) -> String {
+    let protocol::browser::ImportJobAnswer::Current(current) = answer;
+    polylogue_render::terminal::escape(&import_jobs_text(
+        current.job.as_deref().map_or(&[], std::slice::from_ref),
+    ))
 }
 
 fn import_jobs_text(jobs: &[crate::browser::import_job::JobSummary]) -> String {

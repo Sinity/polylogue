@@ -26,7 +26,7 @@ fn extension_id_matches_the_manifest_key() {
 }
 
 fn host(w: &TestDaemon) -> Arc<BrowserHost> {
-    Arc::new(BrowserHost::at(&w.config, &w.daemon.archive).unwrap())
+    Arc::new(BrowserHost::at(&w.config, w.daemon.address().socket).unwrap())
 }
 
 struct Answer {
@@ -182,9 +182,9 @@ fn config_at(dir: &std::path::Path) -> polylogue_engine::Config {
 }
 
 fn host_without_daemon(dir: &std::path::Path) -> Arc<BrowserHost> {
-    let archive = polylogue_store::Archive::at(&dir.join("archive"));
     let config = config_at(dir);
-    Arc::new(BrowserHost::at(&config, &archive).unwrap())
+    // No daemon answers on this socket.
+    Arc::new(BrowserHost::at(&config, dir.join("daemon.sock")).unwrap())
 }
 
 #[test]

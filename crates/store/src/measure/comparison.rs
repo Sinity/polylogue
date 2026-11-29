@@ -217,7 +217,7 @@ fn field_sql(name: &str) -> Result<String> {
         "tool_untimed" => session_sql::span("s", "tool_untimed"),
         "ends_with" | "last_stop_reason" => session_sql::span("s", name),
         "waiting_model" | "waiting_human" => format!(
-            "(SELECT ms FROM session_time st WHERE st.session_pk=s.pk AND st.party='{}' AND st.key='' AND {})",
+            "(SELECT ms FROM session_party_time st WHERE st.session_pk=s.pk AND st.party='{}' AND st.key='' AND {})",
             party(name).as_str(),
             session_sql::current("s", "session_span")
         ),

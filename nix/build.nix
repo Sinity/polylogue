@@ -165,6 +165,10 @@ in
       pkgs.jq
       pkgs.mold
       pkgs.perf
+      # CPU profiles for `cargo xtask bench profile`.
+      pkgs.samply
+      # Table and index sizes of an archive's databases.
+      pkgs.sqlite-analyzer
     ];
     RUST_SRC_PATH = "${toolchain}/lib/rustlib/src/rust/library";
     LLVM_COV = "${toolchain}/lib/rustlib/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/bin/llvm-cov";

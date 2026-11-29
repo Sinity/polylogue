@@ -13,7 +13,7 @@ use rusqlite::Connection;
 /// that makes the change calls it in the change's transaction.
 pub(crate) fn mark_due(conn: &Connection, id: &str) -> Result<()> {
     conn.prepare_cached(&format!(
-        "INSERT INTO summary_due(session_pk,from_order,lineage)
+        "INSERT INTO summary_pending(session_pk,from_order,lineage)
          WITH RECURSIVE affected(id) AS (
            SELECT ?1
            UNION SELECT l.child_id FROM session_link l JOIN affected a ON l.parent_id=a.id
@@ -320,7 +320,7 @@ fn observed_lineage_sql(session: &str) -> String {
 pub(crate) fn lineage_column_sql(session: &str, column: &str) -> String {
     let valid = format!("v.session_pk={session} AND EXISTS(
       SELECT 1 FROM summary_state ds WHERE ds.session_pk=v.session_pk AND ds.name='lineage' AND pl_summary_current(ds.name,ds.version))
-      AND NOT EXISTS(SELECT 1 FROM summary_due dd WHERE dd.session_pk=v.session_pk AND dd.lineage=1)");
+      AND NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk=v.session_pk AND dd.lineage=1)");
     format!(
         "(CASE WHEN EXISTS(SELECT 1 FROM session_lineage v WHERE {valid})
       THEN (SELECT v.{column} FROM session_lineage v WHERE v.session_pk={session})
@@ -353,7 +353,7 @@ row! {
     statements {
         const CURRENT = "SELECT v.root, v.depth, v.root_pending, v.issue FROM session_lineage v
             JOIN summary_state ds ON ds.session_pk=v.session_pk AND ds.name='lineage' AND pl_summary_current(ds.name,ds.version)
-            WHERE v.session_pk=?1 AND NOT EXISTS(SELECT 1 FROM summary_due dd WHERE dd.session_pk=v.session_pk AND dd.lineage=1)";
+            WHERE v.session_pk=?1 AND NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk=v.session_pk AND dd.lineage=1)";
     }
 }
 

@@ -1,7 +1,7 @@
 //! ATOF runtime records: each becomes one event, with its run and scope IDs
 //! in the event data. An event names a session only when the record does.
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 

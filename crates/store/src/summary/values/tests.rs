@@ -21,7 +21,7 @@ fn modelled(session: &str, n: u32, tool: &str, model: &str) -> Vec<Message> {
 /// computed from all the session's rows.
 fn stored_and_recounted(archive: &WriterArchive) -> (Vec<Json>, Vec<Json>) {
     let stored = archive.rows(
-        "SELECT s.id, v.field, v.value, v.count FROM session_value v JOIN session s ON s.pk = v.session_pk
+        "SELECT s.id, v.field, v.value, v.count FROM session_field_count v JOIN session s ON s.pk = v.session_pk
          WHERE v.count > 0
          UNION ALL SELECT s.id, 'first prompt', f.message_pk, NULL FROM session_first_prompt f
          JOIN session s ON s.pk = f.session_pk
@@ -62,7 +62,7 @@ fn stored_values_equal_a_recount_at_each_checkpoint() {
     assert_eq!(
         index
             .execute(
-                "DELETE FROM session_value WHERE field='model' AND value='model-a'",
+                "DELETE FROM session_field_count WHERE field='model' AND value='model-a'",
                 []
             )
             .unwrap(),
@@ -79,7 +79,7 @@ fn stored_values_equal_a_recount_at_each_checkpoint() {
     archive.write_snapshot("s", rewritten);
     check(&archive, "a rewrite");
     let counts = archive.rows(
-        "SELECT v.field, v.value, v.count FROM session_value v JOIN session s ON s.pk = v.session_pk
+        "SELECT v.field, v.value, v.count FROM session_field_count v JOIN session s ON s.pk = v.session_pk
          WHERE s.id LIKE '%:s' AND v.count > 0 ORDER BY 1, 2",
     );
     assert_eq!(
@@ -92,7 +92,7 @@ fn stored_values_equal_a_recount_at_each_checkpoint() {
         ]
     );
     let gone = archive.rows(
-        "SELECT v.value, v.count FROM session_value v WHERE v.value IN ('Bash', 'model-b') ORDER BY 1",
+        "SELECT v.value, v.count FROM session_field_count v WHERE v.value IN ('Bash', 'model-b') ORDER BY 1",
     );
     assert_eq!(
         gone,

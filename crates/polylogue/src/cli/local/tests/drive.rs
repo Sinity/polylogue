@@ -249,7 +249,7 @@ fn install_drive_dry_run_has_scope_pkce_and_no_requests_or_files() {
     assert_eq!(query["scope"], DRIVE_READONLY);
     assert_eq!(query["code_challenge_method"], "S256");
     assert_eq!(query["access_type"], "offline");
-    assert!(!token_path(&fixture.archive.root).exists());
+    assert!(!token_path(&startup.engine.state_dir()).exists());
     assert!(server.finish().is_empty());
 }
 
@@ -260,7 +260,7 @@ fn install_drive_authorizes_reopens_collects_and_removes_through_one_token() {
     let server = Provider::good();
     let driver = server.driver();
     assert_eq!(install(&startup, &driver, &[]).0, ExitCode::SUCCESS);
-    let path = token_path(&fixture.archive.root);
+    let path = token_path(&startup.engine.state_dir());
     let bytes = std::fs::read(&path).unwrap();
     let user: AuthorizedUser = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(user.client_id, "synthetic-client");
@@ -367,7 +367,7 @@ fn install_drive_refused_callback_and_exchange_keep_credentials_absent() {
             install(&startup, &server.driver(), &[]).0,
             ExitCode::from(4)
         );
-        assert!(!token_path(&fixture.archive.root).exists());
+        assert!(!token_path(&startup.engine.state_dir()).exists());
         let seen = server.finish();
         assert_eq!(
             seen.iter()
@@ -381,7 +381,7 @@ fn install_drive_refused_callback_and_exchange_keep_credentials_absent() {
 #[test]
 fn install_drive_failed_revocation_keeps_exact_credentials() {
     let (_dir, fixture, startup) = setup(None);
-    let path = token_path(&fixture.archive.root);
+    let path = token_path(&startup.engine.state_dir());
     valid(&path);
     let original = std::fs::read(&path).unwrap();
     let server = Provider::new(Consent::Allow, 200, json!({}), 503);
@@ -401,7 +401,7 @@ fn install_drive_timeout_releases_listener_and_preserves_no_token() {
         install(&startup, &server.driver(), &["--deadline", "10"]).0,
         ExitCode::from(4)
     );
-    assert!(!token_path(&fixture.archive.root).exists());
+    assert!(!token_path(&startup.engine.state_dir()).exists());
     let seen = server.finish();
     let address = reqwest::Url::parse(&seen[0].query["redirect_uri"]).unwrap();
     let listener =
@@ -420,7 +420,7 @@ fn install_drive_refuses_managed_credentials_and_missing_client_id_without_netwo
     let source = dir.path().join("managed.json");
     valid(&source);
     let original = std::fs::read(&source).unwrap();
-    let path = token_path(&fixture.archive.root);
+    let path = token_path(&startup.engine.state_dir());
     std::os::unix::fs::symlink(&source, &path).unwrap();
     assert_eq!(
         install(&startup, &server.driver(), &["--remove"]).0,
@@ -434,7 +434,7 @@ fn install_drive_refuses_managed_credentials_and_missing_client_id_without_netwo
 #[test]
 fn install_drive_already_revoked_token_can_be_removed() {
     let (_dir, fixture, startup) = setup(None);
-    let path = token_path(&fixture.archive.root);
+    let path = token_path(&startup.engine.state_dir());
     valid(&path);
     let server = Provider::new(Consent::Allow, 200, json!({}), 400);
     assert_eq!(
@@ -447,8 +447,8 @@ fn install_drive_already_revoked_token_can_be_removed() {
 
 #[test]
 fn collector_keeps_legacy_client_secret_refresh_semantics() {
-    let (_dir, fixture, _startup) = setup(None);
-    let path = token_path(&fixture.archive.root);
+    let (_dir, fixture, startup) = setup(None);
+    let path = token_path(&startup.engine.state_dir());
     std::fs::write(&path, br#"{"type":"authorized_user","client_id":"old-client","client_secret":"old-secret","refresh_token":"old-refresh"}"#).unwrap();
     let original = std::fs::read(&path).unwrap();
     let server = Provider::good();
@@ -473,7 +473,7 @@ fn collector_keeps_legacy_client_secret_refresh_semantics() {
 
 #[test]
 fn historical_drive_intent_survives_normal_reader_reopen_without_becoming_a_control() {
-    let (dir, mut fixture, _) = setup(None);
+    let (dir, mut fixture, startup) = setup(None);
     fixture.setting("drive.ai-studio", "off").unwrap();
     let archive = fixture.archive.clone();
     drop(fixture);
@@ -494,13 +494,13 @@ fn historical_drive_intent_survives_normal_reader_reopen_without_becoming_a_cont
                 .all(|current| current.key != "drive.ai-studio")
         );
     }
-    assert!(!token_path(&dir.path().join("archive")).exists());
+    assert!(!token_path(&startup.engine.state_dir()).exists());
 }
 
 #[test]
 fn install_drive_keeps_token_published_during_consent() {
     let (_dir, fixture, startup) = setup(Some("synthetic-client"));
-    let path = token_path(&fixture.archive.root);
+    let path = token_path(&startup.engine.state_dir());
     let server = Provider::good();
     *server.publish.lock().unwrap() = Some(path.clone());
     assert_eq!(

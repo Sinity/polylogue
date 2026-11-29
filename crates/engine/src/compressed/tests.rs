@@ -885,7 +885,7 @@ fn a_moving_rollout_retries_after_other_queued_rollouts() {
     assert!(pass.capture_pending);
     // Change the file before retrying so the next pass must sample it again.
     std::fs::write(&moving.path, &moving_bytes).unwrap();
-    engine.execute_plans(vec![], &mut pass, false).unwrap();
+    engine.execute_plans(vec![], &mut pass).unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
         captured(&engine, "codex:rollout:other@test-machine"),

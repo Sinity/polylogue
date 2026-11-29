@@ -10,7 +10,7 @@ use crate::{Record, RecordOutcome, Records};
 use polylogue_model::Json;
 use polylogue_model::JsonExt;
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 

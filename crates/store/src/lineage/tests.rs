@@ -60,7 +60,7 @@ fn arrival_order_permutation_oracle() {
         }
         f.link("test:root", "test:reference", "reference", Some("mention"))
             .unwrap();
-        db(&f).execute("INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,explicit_members) SELECT pk,0,'test:root','test:copy',0 FROM input_ref LIMIT 1",[]).unwrap();
+        db(&f).execute("INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,explicit_members) SELECT pk,0,'test:root','test:copy',0 FROM input_key LIMIT 1",[]).unwrap();
         for (id, depth) in [
             ("root", 0),
             ("spawn", 1),
@@ -217,22 +217,25 @@ fn lineage_has_no_silent_depth_limit_and_unrelated_components_are_not_dirtied() 
     let conn = db(&f);
     conn.execute_batch("BEGIN;
       WITH RECURSIVE n(value) AS (SELECT 0 UNION ALL SELECT value+1 FROM n WHERE value<1005)
-      INSERT INTO session(id,origin,native_id,kind,changed) SELECT 'test:'||value,'test',cast(value AS TEXT),'main',1 FROM n;
+      INSERT INTO session(id,origin,native_id,kind,commit_number) SELECT 'test:'||value,'test',cast(value AS TEXT),'main',1 FROM n;
       INSERT INTO session_link(parent_id,child_id,kind,evidence,input_pk)
-      SELECT 'test:'||(cast(native_id AS INTEGER)-1),id,'continuation','fixture',(SELECT pk FROM input_ref LIMIT 1)
+      SELECT 'test:'||(cast(native_id AS INTEGER)-1),id,'continuation','fixture',(SELECT pk FROM input_key LIMIT 1)
       FROM session WHERE origin='test' AND native_id<>'unrelated' AND cast(native_id AS INTEGER)>0;
       COMMIT;").unwrap();
     mark_due(&conn, "test:0").unwrap();
     assert_eq!(read(&f, "test:1005"), rooted("test:0", 1005));
     let conn = db(&f);
-    conn.execute("DELETE FROM summary_due WHERE session_pk=?1", [unrelated])
-        .unwrap();
+    conn.execute(
+        "DELETE FROM summary_pending WHERE session_pk=?1",
+        [unrelated],
+    )
+    .unwrap();
     conn.execute("DELETE FROM session_link WHERE child_id='test:1'", [])
         .unwrap();
     mark_due(&conn, "test:1").unwrap();
     assert_eq!(
         conn.query_row(
-            "SELECT count(*) FROM summary_due WHERE session_pk=?1",
+            "SELECT count(*) FROM summary_pending WHERE session_pk=?1",
             params![unrelated],
             |r| r.get::<_, i64>(0)
         )
@@ -445,7 +448,7 @@ fn link_statements_resolve_to_relations() {
             conn.execute(
                 "INSERT INTO session_link(parent_id, child_id, kind, reason, copies_prefix, branch_point,
                      spawning_call, evidence, source_chain, input_pk)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT min(pk) FROM input_ref))",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT min(pk) FROM input_key))",
                 params![
                     parent,
                     child,
@@ -472,14 +475,14 @@ fn link_statements_resolve_to_relations() {
     }
     conn.execute(
         "INSERT INTO shared_prefix(input_pk, chain, parent_id, child_id, committed, explicit_members)
-         VALUES ((SELECT min(pk) FROM input_ref), 1, 'test:q', 'test:b', 1, 0)",
+         VALUES ((SELECT min(pk) FROM input_key), 1, 'test:q', 'test:b', 1, 0)",
         [],
     )
     .unwrap();
     // A copied prefix no link records.
     conn.execute(
         "INSERT INTO shared_prefix(input_pk, chain, parent_id, child_id, committed, explicit_members)
-         VALUES ((SELECT min(pk) FROM input_ref), 1, 'test:c', 'test:a', 1, 0)",
+         VALUES ((SELECT min(pk) FROM input_key), 1, 'test:c', 'test:a', 1, 0)",
         [],
     )
     .unwrap();

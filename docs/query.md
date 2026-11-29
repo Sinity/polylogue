@@ -1,8 +1,8 @@
 # Query
 
-Polylogue asks every question through one query language: listings, reports, the searches inside briefs, watches and facets are all queries, and every surface replies to the same query the same way. This page owns selections, Polylogue's catalog and compiler (units, fields, defaults, times, transforms), paging, deadlines, replies, facets and read-only SQL.
+Polylogue asks every query through one query language: listings, reports, the searches inside briefs, watches and facets are all queries, and every surface replies to the same query the same way. This page owns selections, Polylogue's catalog and compiler (units, fields, defaults, times, transforms), paging, deadlines, replies, facets and read-only SQL.
 
-The grammar, its spelling, the AST's three-valued semantics, time expressions, the logical day and the cursor type are shared with Sinex and owned by the common [`query-language`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/query-language/README.md) crate, whose tests run against Polylogue's catalog. How a line is read, verbs, chains and exit codes are [interfaces.md](interfaces.md); questions, runs, saved queries, kept results and watches are [saved-queries.md](saved-queries.md); text and semantic search are [search.md](search.md); references are [references.md](references.md); measures are [measures.md](measures.md); queries that mix Polylogue and Sinex data are [primary-mode.md](primary-mode.md#cross-system-queries).
+The grammar, its spelling, the AST's three-valued semantics, time expressions, the logical day and the cursor type are shared with Sinex and owned by the common [`query-language`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/query-language/README.md) crate, whose tests run against Polylogue's catalog. How a line is read, verbs, chains and exit codes are [interfaces.md](interfaces.md); queries, runs, saved queries, saved results and watches are [saved-queries.md](saved-queries.md); text and semantic search are [search.md](search.md); references are [references.md](references.md); measures are [measures.md](measures.md); queries that mix Polylogue and Sinex data are [primary-mode.md](primary-mode.md#cross-system-queries).
 
 ## Selections
 
@@ -12,7 +12,7 @@ A selection is the first argument of a line and says which rows the verbs after 
 - **a reference** ([references.md](references.md#forms)): `polylogue codex:019d0f2a read`, a bare ID prefix, a pasted provider URL, `annotation:<id>`, `query:NAME`, `result:<id>`, `run:<id>`, `role:NAME`;
 - **a reserved word**: `latest`, `self` or `here` ([references.md](references.md#reserved-words));
 - **a row number or range** on a terminal, such as `@3`, `@2-5` or `@all` ([terminal.md](terminal.md#row-numbers));
-- **a saved query name** as the first word, your own first, then the shipped ones: `polylogue waiting` runs `query:waiting` ([saved-queries.md](saved-queries.md#shipped-saved-queries));
+- **a saved query name** as the first word, your own first, then the built-in ones: `polylogue waiting` runs `query:waiting` ([saved-queries.md](saved-queries.md#built-in-saved-queries));
 - **a unit name** as the first word: `polylogue tool_calls` lists every tool call, with the unit's defaults;
 - **a single plain word**, which searches for that word in prose and tool input and output, ranked: `polylogue chrono` is the search for "chrono", and its footer says `searched the word "chrono"` ([search.md](search.md#the-plain-word));
 - **`-`**: references read from standard input, one per line, so `grep`, `fzf` and `xargs` compose (`polylogue 'tool_calls where outcome:error' --fields id`, cut with `head`, then piped into `polylogue - read`).
@@ -62,11 +62,11 @@ Each unit declares, once, its rows, key and identity, default filters, default o
 | `attachments` | not built: the files attached to messages, as parsed ([sessions.md](sessions.md)) |
 | `pastes` | not built: paste spans: content hash, source of the span, state, message and session; `group by hash` gives repeats |
 | `annotations` | annotations ([annotations.md](annotations.md)) |
-| `alternates` | alternates and their parts ([alternates.md](alternates.md)) |
+| `alternates` | alternates and their parts ([annotations.md](annotations.md#alternates)) |
 | `deliveries` | deliveries ([agent-context.md](agent-context.md#deliveries)) |
 | `feed` | the change feed as rows ([operations.md](operations.md#the-change-feed)) |
 | `pages`, `slots` | not built: pages and the items placed on them ([pages.md](pages.md)) |
-| `queries`, `runs`, `results` | questions and saved queries, runs and kept results ([saved-queries.md](saved-queries.md#query-objects)) |
+| `queries`, `runs`, `results` | queries and saved queries, runs and saved results ([saved-queries.md](saved-queries.md#query-objects)) |
 | `import_jobs`, `chat_actions` | what the browser extension was asked to do: provider imports and turns drafted or sent in web chats ([extension.md](extension.md)) |
 | `prices` | not built: the price catalog's rows: model, effective date, rates and source ([measures.md](measures.md#the-price-catalog)) |
 | `live_intervals` | the intervals of each session's activity, wait and stall, with the event that closed each ([live-sessions.md](live-sessions.md)) |
@@ -83,10 +83,10 @@ Field rules:
 
 - **Session-field shorthand.** In a row query, a session field without `session.` means `session.<field>` when the row unit has no field of that name; `--explain` shows the full form.
 - **String matching** is case-insensitive. `title`, `path`, `command` and `input` match substrings; `output` and `thinking` match words; `cwd` and `checkout` match subtrees (whole path components, case-sensitive, `_` and `%` literal, a trailing slash ignored, `/` matching every absolute path); everything else matches whole values.
-- **Session tree fields** on `sessions`: `parent:X` (the sessions X links to as children), `root:X` and `depth` (the explicit lineage), `link:` (the kind or reason of an incoming link), `connected:X` (every session linked to X, in any direction) and `family:X` (X's parent and the parent's other children, never X; a mention is not a child). Each is a structure field and lifts the logical-session fold. From a subagent, `polylogue 'family:self'` lists its parent and its siblings.
+- **Session tree fields** on `sessions`: `parent:X` (the sessions X links to as children), `root:X` and `depth` (the explicit lineage), `link:` (the kind or reason of an incoming link), `connected:X` (every session linked to X, in any direction) and `family:X` (X's parent and the parent's other children, never X; a mention is not a child). Each is a structure field and lifts the merging into logical sessions. From a subagent, `polylogue 'family:self'` lists its parent and its siblings.
 - **Two models in one session** match either; `group by model` counts the session under each.
 - **Counts and content fields** include `project`, `has:code` and `code_lang`, per-role counts (`human_words`, `model_words`, `thinking_messages`), `since_session:<ref>`, and `time_quality` and `precision` on every time.
-- **Live and open fields on sessions:** `running`, `waiting`, `live_rank`, `live_since` and `last_event_at` ([session-control.md](session-control.md)); `ends_open` (an unanswered prompt, an unfinished tool call, an open todo or handoff, a partial outcome); `triage_score` ([saved-queries.md](saved-queries.md#shipped-saved-queries)).
+- **Live and open fields on sessions:** `running`, `waiting`, `live_rank`, `live_since` and `last_event_at` ([session-control.md](session-control.md)); `ends_open` (an unanswered prompt, an unfinished tool call, an open todo or handoff, a partial outcome); `triage_score` ([saved-queries.md](saved-queries.md#built-in-saved-queries)).
 - **Triage contributions:** `unrecovered_failures`, `failure_streak`, `outlier`, `corrections` and `open_items` expose the facts summed by `triage_score`; `unrecovered_failures` counts commands whose latest run failed, a command being recovered only by a later run of it that passed. `corrections` and `open_items` count annotations about the session or anything inside it: a message, a block, a tool call, or a span of a message or block. The outlier comparison uses the same repository's preceding 30 days, excluding future sessions. A `triaged` tag suppresses the score only while it is newer than the session's activity.
 - **Cost fields:** every assistant message carries its cost and its tokens per token kind; sessions carry `cost` (their own responses) and `cost_with_parents` (what the session shows, inherited responses included) ([measures.md](measures.md#cost-and-usage)). A day's usage or one model's responses are queries over these: `polylogue 'messages where role:assistant model:gpt-5 since:today'`.
 - **`month_day`** on every timed unit (`11-09`) selects one logical day of the year across years, using the request's day zone and day start: `polylogue 'sessions where month_day:11-09'`. A sequence number in `feed` is a position, not a date.
@@ -107,7 +107,7 @@ Each unit binds its default filters once, when its source is bound (a unit, `que
 
 | Unit | Default |
 |---|---|
-| `sessions` | logical sessions: continuations, subagents and forks fold into their root, and measures include the whole logical session; not stubs. A top-level `physical:true`, `kind:`, `id:` or structure field, or a reference, lifts it |
+| `sessions` | logical sessions: continuations, subagents and forks merge into their root, and measures include the whole logical session; not stubs. A top-level `physical:true`, `kind:`, `id:` or structure field, or a reference, lifts it |
 | listings and search over every unit with a session | not `hidden`; measures and population counts include hidden sessions and say how many |
 | `messages`, `blocks`, `tool_calls` | not duplicate copies; on the active path, or path unknown |
 | `tool_calls` | wrapper calls whose children are counted are excluded |
@@ -115,11 +115,11 @@ Each unit binds its default filters once, when its source is bound (a unit, `que
 | `alternates` | current and not withdrawn; `current:`, `root:` or `withdrawn:` selects revision history |
 | `feed` | read marks stay out unless `annotation_kind:` explicitly selects them |
 
-`queries where name:*` selects named questions; unnamed questions remain available in `queries` without that condition.
+`queries where name:*` selects named queries; unnamed queries remain available in `queries` without that condition.
 
 A reference drops the reachability defaults for its own match. A group or sort key naming a field leaves its default in place. Rows included because their path is unknown are counted in `notes`. No default concerns deletion, because Polylogue has none ([architecture.md](architecture.md#deletion)). A footer names every default that removed rows ([terminal.md](terminal.md#footers-and-next-lines)).
 
-Session conditions match physical sessions before their matches fold into logical roots. `why` counts each condition on that physical population; the logical-session default separately shows the logical count against the physical count. A root with unresolved ancestry stands on its own until its original relationship evidence resolves it.
+Session conditions match physical sessions before their matches merge into logical roots. `why` counts each condition on that physical population; the logical-session default separately shows the logical count against the physical count. A root with unresolved ancestry stands on its own until its original relationship evidence resolves it.
 Different physical sessions can make one logical session match both `cwd:/a` and `NOT cwd:/a`. Use `physical:true` when comparing complementary populations of physical rows.
 
 ## Times
@@ -127,7 +127,7 @@ Different physical sessions can make one logical session match both `cwd:/a` and
 Time expressions (relative, calendar, natural-language dates, bounds, daylight-saving rules) and the logical day are the shared language's. Polylogue's use of them:
 
 - Session-window bounds passed to measurement reads are rounded as time conditions round them (to the first whole millisecond at or after the bound), so a measure reads the messages inside the sessions it selects.
-- A query resolves its times once, against one `now` and zone, recorded in `resolved`. A cursor carries them and a kept result records them; a saved query and a watch resolve them again on each run.
+- A query resolves its times once, against one `now` and zone, recorded in `resolved`. A cursor carries them and a saved result records them; a saved query and a watch resolve them again on each run.
 - Every time Polylogue reads carries `time_quality` and `precision` ([sessions.md](sessions.md#times)), in the closed sets shared with Sinex.
 - A tool call's `result_at` is the time of its result or completion notice. `reported_duration` is the harness's own duration in milliseconds, unknown when absent; it is separate from the elapsed `duration` of [measures](measures.md), which needs both times on one clock.
 - **Coarse times.** A coarse or bounded time satisfies a time condition only when its whole period does, fails when none of its period does, and is otherwise `unknown`. A row whose time is unknown never matches a time condition, is counted in `notes`, and `group by day` puts it in an `unknown` group.
@@ -138,39 +138,74 @@ Time expressions (relative, calendar, natural-language dates, bounds, daylight-s
 - An order relation's `at when` and `at start` anchor the outer row at its start; `at end` anchors it at its end. The inner row retains its source period and start. `match.distance` is the signed time from that outer point to the inner start, in seconds. Coarse periods still have to satisfy the whole-period relation and window.
 - An order condition chooses its nearest satisfying matching row by default. `pick first by E [asc|desc], …` chooses by explicit inner-row sort keys instead, with unknown values last and identity as the final tie-breaker; the outer row appears once, in its existing order. `abs(match.distance)` compares exact nanosecond distances between source times when choosing a time matching row; the public signed distance remains seconds. All operands of a condition read the relation entering it. After the complete predicate filters those rows, exactly one positive order condition in its top-level AND exposes its matching row; OR, NOT, and multiple positive order conditions preserve the input matching row namespace.
 
-## Related rows, transforms, attached rows, combining
+## Related rows and transforms
 
-Conditions over related rows, transforms after `|`, attached rows and combining queries are [transforms.md](transforms.md).
+What a query can say beyond conditions on one unit: conditions over related rows, transforms after `|`, attached rows and combining queries. The query language itself is the shared one; Polylogue's units, fields and defaults are above.
+
+### Conditions over related rows
+
+- `exists child(C)`: one child satisfies all of C; three-valued. `exists child()` is true when any related child exists, and false when there is none.
+- `count(UNIT [where C]) OP N`: a count is always known, so it and its `NOT` partition the rows.
+- `FIELD in (QUERY | group by F)`: the value is one of the other query's grouped values of the same type.
+- `seq(A -> [next] B -> [within 5m] C)`: tool calls in session order. Matches are the earliest non-overlapping; a step's own conditions narrow before matches are chosen; `within` needs both times, the later strictly after; `| matches` returns each match as rows. `seq all(…)` (every, overlapping match) and `gap_steps`/`gap_time` on match rows are part of the language.
+
+### Transforms
+
+A transform is a step after `|` inside a query. Transforms apply in the order written; `help transforms` lists them:
+
+- `sort by F [asc|desc], …`: unknowns last in either direction; row identity is the final tie-break. `sort by random[(seed)]` carries its seed in the cursor.
+- `group by K1, K2 | count` or `| agg …`: keys are fields and `day()`, `week()`, `month()`. Group keys and `min` or `max` of a reference retain that field's reference metadata. The group or summary has its own row identity and no entity target. Computed aggregate values carry no entity reference.
+- `agg count(), sum(E), avg(E), min(E), max(E), pNN(E), count_distinct(E), histogram(E), corr(E, F), covered(start, end)`: expressions are evaluated at the input row's grain; unknown and partial values are reported as `unknown_F` and `partial_F`, values not yet derived as `pending_F`, and tool time over calls without a timestamp as `unmeasured_calls_F`; a `sum` over no rows is 0, and a `sum` whose members are all unknown stays unknown; percentiles are nearest-rank. `covered` measures the union of intervals, so overlap is counted once. `histogram` returns ordered JSON bins with `value` and `count`; `corr` is Pearson correlation over complete known pairs and stays unknown for fewer than two pairs or constant input. A numeric total or average is unknown only when it has no known inputs; a nonfinite total over known inputs fails rather than returning unknown. Money is integer nano-USD through every condition, expression and aggregate: an amount scaled by a fraction and an average amount round once to the nano-USD, and a total outside the 64-bit range fails. Replies carry an amount as its exact decimal dollars (`0.000123456`), and a saved result reads them back exactly. Default and explicit field selections carry the same kinds, including turn cost, latency and booleans. Arithmetic preserves dimensions; division by zero and operations on unknown inputs stay unknown.
+- `text(E)` treats a string value as plain text and clears entity-reference metadata. It propagates unknown values and refuses numbers, times, booleans, lists and objects; a JSON string is decoded as a string. Natural `FIELD:value` matching follows the bound field kind after field selection: plain text uses Unicode lowercase substring matching with accents preserved, references and exact fields use equality, and paths respect whole-component boundaries. Explicit `=` remains equality.
+- `| where C` straight after the source narrows its selection as one conjunction with it: `A | where B` selects, ranks and marks snippets as `A B` does, and never drops a default the source bound. It stays a separate step where the conjunction would mean something else: beside an order condition or `latest`, or with a later `| matches`. `| where C` after grouping filters groups. Field selection, filtering, sorting, row selection, grouping and aggregation execute at their written relation boundaries. An output alias may use any accepted name, including `_pk`; internal row keys and ordering slots occupy a separate namespace.
+- `| group by K | first N` returns the first N input rows of each stored group, in the input order. It and `| group by K | agg …` read the grouping's input rows once. A key join returns every matching pair, with the right-hand columns under `match.`. An order condition returns an outer row once and exposes its nearest satisfying matching row under `match.` when it is the one positive order condition in the predicate's top-level AND; `OR`, `NOT` and several order conditions preserve the input `match.` namespace ([query.md](query.md#times)).
+- `limit N`, `offset N` are selections and change the query; there is no maximum. They are not the page size (`--page-size`, [Paging](query.md#paging)).
+- `sample N [seed S]` keeps a seeded, reproducible sample of N of the input's rows, in the same unit, with the same seed giving the same rows at the same read position; without `seed` it draws one and the reply records it, so the line can be run again exactly. It is part of the shared language: `polylogue 'sessions where repo:sinex | sample 20 seed 7' save` keeps a sample for blind comparison and judging ([judging.md](judging.md)).
+- `distinct` removes repeated row identities. A field selection changes visible fields while preserving row identity, so equal selected values from different rows remain separate.
+- `matches` carries the entering row's visible columns under `parent.` with their types and reference metadata; projected aliases retain their names. Its matched child fields are under `step.`. Parent rows stay in their entering order, followed by each parent's match and step order.
+- `| UNIT [where C]` returns rows of another unit within the matched sessions; `fields a,b` projects columns (`--fields` on the command line).
+- `| measure WHAT` hands the selection to a measure ([measures.md](measures.md)); it is the last transform.
+- Further transforms are part of the language and are refused `not_built` until built: derived keys (`program(command)`, `fingerprint(text)`), `| series`, `| extract number before "MB/s" as rate`, `| cluster by similar [k:20]`, and `let` names within one query.
+
+### Attached rows
+
+`QUERY with messages(id, role, text)[role:assistant, last:2], tool_calls(…)` returns each parent row with one list per child spec. Inside the brackets, conditions filter first, then `first:` and `last:` take that many per parent in the child's order. An empty field list, `with messages()`, attaches the child unit's own columns. A page's attached rows are read in one statement per child spec over that page's parents. Attaching never changes which parents are returned. A parent row repeated by a join carries the same list on each copy, and a column named like an attached list (`fields title as messages`) is refused. There is no page-wide ceiling, and attached text is never cut.
+
+### Combining queries
+
+- `Q | union (R)`, `| intersect (R)` and `| except (R)` combine two queries of the same unit; `| fuse (R)` adds R's order as one more ranking without adding rows.
+- A chain containing `| fuse` or a ranked operand is one reciprocal-rank fusion over all original operands ([search.md](search.md#fusion)); an unranked operand contributes its captured order. A fuse operand's ranks are taken over its full input before membership restriction. Values come from the first membership operand that supplies a row; compatible stored representations are converted to the output column's units. A member without an optional matching row has unknown matching row values and coordinates. `found_in` names the membership lists that ranked it. Unranked unions remove duplicate identities and order by identity. `intersect` and `except` follow the left order.
+- Grains must match; a mismatch is `invalid_query` suggesting the explicit lift (`| sessions`). Set operands with selected fields require compatible field declarations, including reference targets; a reference and `text(reference)` need the same explicit field selection on both sides. Combining applies before a terminal aggregate.
 
 ## Reading a query back
 
 - `--explain` on a line ([terminal.md](terminal.md#explain)) compiles the selection without reading rows and returns the parsed query with spans; the defaults applied and which conditions dropped them; units; definitions; resolved times; the ranking in effect (none, relevance, similarity, fused, and which lists); `query:<hash>`; and `read_as`, the query read back in plain language from each field's, operator's and transform's declared phrase. With `--json` the reply also carries the compiled plan.
-- `--why`, a listing option, also counts within the aggregate deadline: first each default the unit applied, as `{clause, matches, of}` where `clause` names the conditions that lift it and `matches of of` is the rows it retains of the rows without it; then per condition `{clause, group, matches, of, hint}`, nested by OR, NOT and parenthesis group, with no limit on entries; for a ranked reply, each shown row's rank in each list and its contribution. For an empty reply it adds the nearest relaxation: the time bound that would admit rows, the closed-set values present, the closest field values.
+- `--why`, a listing option, also counts within the aggregate deadline: first each default the unit applied, as `{clause, matches, of}` where `clause` names the conditions that lift it and `matches of of` is the rows it retains of the rows without it; then per condition `{clause, group, matches, of, hint}`, nested by OR, NOT and parenthesis group, with no limit on entries; for a ranked reply, each session row's rank in each list and its contribution. For an empty reply it adds the nearest relaxation: the time bound that would admit rows, the closed-set values present, the closest field values.
 - Every reply carries `read_as`.
 - `--explain` and completion never write, build, embed or call a model.
 
 ## Paging
 
-- **Four bounds stay apart.** Selection (`limit`, `[last:k]`) is in the question. The page size (`--page-size`) is how much travels now (default 20 sessions or 50 other rows, the same on every surface). A presentation budget (`--budget`) cuts display, never a figure's population. The deadline bounds execution.
+- **Four bounds stay apart.** Selection (`limit`, `[last:k]`) is in the query. The page size (`--page-size`) is how much travels now (default 20 sessions or 50 other rows, the same on every surface). A presentation budget (`--budget`) cuts display, never a figure's population. The deadline bounds execution.
 - **Default order.** A unit's default order puts rows without a time after the dated ones. A page reads the dated rows and then the undated ones as two ordered parts, so one index on the time and the order's later terms serves both, in either direction, for sessions, messages and events; their first page and every continuation read only their own rows. Tool calls at the same time are ordered by their message ID and block position, which the time index does not hold, so a page sorts only the calls that share a time. `sort by at desc` is the default order read backwards, ties included.
 - **Links between sessions have no time of their own**, so `session_links` reads in the order of their identity: parent, child, kind, `reason`, branch point, spawning call. A parent's links are listed together, and an index holds that order. To see recent lineage first, sort by the parent's activity, which sorts the links it reads.
 - **Key first.** A page of a unit's rows is read in two steps: the selection's keys and order values are ordered and paged, then only the page's rows are read. Sorting and paging touch keys, never the columns of rows off the page.
 - For tool-call queries, a named session resolves to one indexed session key.
-- **Cursors** (`--cursor`) hold the last row's total order key, the index instance, and the identity of the recorded run. The run holds the original question, a resolved clock, a random seed, the definitions and options, and the first page's read position. A continuation uses those recorded definitions and options. It checks that the index, read authority, and ranking context still agree, and skips the optional population count. Cursors are opaque and integrity-checked.
+- **Cursors** (`--cursor`) hold the last row's total order key, the index instance, and the identity of the recorded run. The run holds the original query, a resolved clock, a random seed, the definitions and options, and the first page's read position. A continuation uses those recorded definitions and options. It checks that the index, read authority, and ranking context still agree, and skips the optional population count. Cursors are opaque and integrity-checked.
 - **Continuation is by key,** never by offset, and no read transaction is held between pages. When the archive changes between pages, no row whose key did not change is skipped or repeated, and `notes` say "the archive changed since the first page", listing rows that moved before the cursor's position.
 - **Refusals:** a cursor from another query is `invalid_query`; one from an earlier index instance, a ranked cursor after a vector write, or a cursor whose semantic ranking became available or unavailable since its first page, is `stale_cursor`, never restarted silently. Only the page size may change between pages.
-- A page may be empty and still carry a cursor; only a page without `next` is the end. An enumeration that must not change is saved first ([saved-queries.md](saved-queries.md#kept-results)), then paged.
+- A page may be empty and still carry a cursor; only a page without `next` is the end. An enumeration that must not change is saved first ([saved-queries.md](saved-queries.md#saved-results)), then paged.
 - The optional count is computed on the first page. Later pages reuse that run’s observed count, even if new rows arrive.
 - A listing that should wait for rows takes the line option `--wait D` ([interfaces.md](interfaces.md#steps)).
 - On a terminal the pager requests each page as it consumes the last; elsewhere every page ends with the line or call that continues it ([terminal.md](terminal.md#output)).
 
 ## Deadlines
 
-- Every request carries a deadline from its latency class ([latency.md](latency.md#latency-classes)). Deadlines are defaults for interactive display, not limits on what may be asked.
+- Every request carries a deadline from its latency class ([operations.md](operations.md#latency-classes)). Deadlines are defaults for interactive display, not limits on what may be asked.
 - **Any caller can lift the deadline,** agents included: `--deadline MS` or `--deadline none` on the command line, `deadline: null` over MCP and HTTP. No valid query is refused for time.
-- A read past its deadline ends `timeout`, never `ok` with a partial page. The reply names the running transform and rows scanned, a narrower query when one exists ([latency.md](latency.md#writes-and-deadlines)), and the same query with the deadline lifted.
+- A read past its deadline ends `timeout`, never `ok` with a partial page. The reply names the running transform and rows scanned, a narrower query when one exists ([operations.md](operations.md#writes-and-deadlines)), and the same query with the deadline lifted.
 - A read stops within 100 ms when its deadline passes or its caller cancels or disconnects (MCP cancellation, a closed HTTP connection or socket, Ctrl-C); no abandoned read goes on running in the daemon.
-- Waiting for vectors is part of the request's read, bounded by its deadline and cancellation ([warm state](latency.md#warm-state)).
+- Waiting for vectors is part of the request's read, bounded by its deadline and cancellation ([the daemon's cache](operations.md#the-daemons-cache)).
 - A read's deadline covers the whole read, from waiting for a read connection and opening it through the last statement. A deadline that passes before any statement runs ends the read the same way, past its deadline.
 - Background work never blocks an interactive read; one read connection is reserved for latency-bound requests (hook briefs, `status`, completion) ([operations.md](operations.md#idle-and-steady-state-work)).
 
@@ -185,10 +220,9 @@ Every surface returns the shared typed reply: `outcome`, a `value` on success or
   "rows": [], "count": 3, "next": null, "ranked": true,
   "query": "query:9f2c…", "run": "run:…", "result": null, "pre_registered": false,
   "definitions": [], "read_as": "…", "why": null,
-  "notes": [], "incomplete": [],
+  "notes": [], "missing": [],
   "unknown": {"similar": 0, "cost": 2, "unparsed_inputs": 0},
-  "up_to_date": true,
-  "read_position": {"index_instance": "…", "index": 1234, "archive": 87, "cursor": "…"},
+  "read_position": {"index_instance": "…", "index": 1234, "inputs": 87, "authored": 12, "queries": 40, "cursor": "…"},
   "resolved": {"now": "…Z", "zone": "Europe/Lisbon", "day_start_minutes": 240},
   "positions": null
 }
@@ -198,8 +232,8 @@ Every surface returns the shared typed reply: `outcome`, a `value` on success or
 - `origin:` takes the daemon's declared origins. An unknown value is refused with the known origins nearest first. The diagnostic for `near:` points to `similar:`; an unknown measurement is refused with the available measurements.
 - `empty` comes only from a read that succeeded and matched nothing; a failure never produces `empty`. A paged reading with no matching rows says "no rows matched" and exits 1, as a streaming reading does.
 - A reply assembled from parts (the two sides of a hybrid search, the lists fused in the brief of a search, cross-system parts) is `incomplete` if any part failed, naming each.
-- `up_to_date` is false while files have unparsed growth, inputs wait, derived products are behind, or the index is held; `notes` say which.
-- `unknown.unparsed_inputs` counts stored inputs the query's origins cannot read yet; a reply that would be `empty` is then `incomplete`.
+- `missing` lists, in plain sentences, the work the daemon has not finished that this reply depends on: files stored but not read yet, files being read again by an updated reader, sessions whose summaries are still being computed, texts not yet searchable, groups being recomputed after an upgrade. Each sentence names its count and, when known, the time left ("21 codex files are stored but not read yet; they are being read now, newest first (about 9 min left)"). A reply with a non-empty list is `degraded`; a reply over current data has no list. What waiting does not end (a file that failed to read, an origin this build does not know) is a problem `status` lists, and does not degrade a reply ([operations](operations.md#status)).
+- `unknown.unparsed_inputs` counts stored files the query's origins have no reader for yet; a reply that would be `empty` says so in `notes`.
 
 ## Facets
 
@@ -211,4 +245,4 @@ Verbs after the selection act on the rows it resolved, once, in order: reading, 
 
 ## Read-only SQL
 
-`polylogue dev sql STATEMENT` runs one read-only statement against `index.db` with `archive.db` attached, through versioned views (`v1_sessions`, `v1_messages`, `v1_tool_calls`, `v1_links`, `v1_annotations`): `polylogue dev sql 'select count(*) from v1_sessions'`. It is an escape hatch outside the language: a need met repeatedly only through `dev sql` is a gap in the language. Over MCP it is the `dev sql` operation of every tool ([agents.md](agents.md#mcp-server)).
+`polylogue dev sql STATEMENT` runs one read-only statement against the index with the archive files attached (`inputs`, `authored`, `queries`), through versioned views (`v1_sessions`, `v1_messages`, `v1_tool_calls`, `v1_links`, `v1_annotations`): `polylogue dev sql 'select count(*) from v1_sessions'`. It is an escape hatch outside the language: a need met repeatedly only through `dev sql` is a gap in the language. Over MCP it is the `dev sql` operation of every tool ([agents.md](agents.md#mcp-server)).

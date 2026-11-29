@@ -1,20 +1,16 @@
 //! The archive writer's commits: positions, read-back after a position, the
 //! request ID rule, and user writes beside the index writer.
 use super::*;
-use crate::bytes::{Bytes, Directory, Segments};
+use crate::bytes::{Bytes, Segments};
 use crate::{InputKey, Observation};
 
 type Start = fn(&Archive) -> crate::Result<Arc<dyn Bytes>>;
 
-fn homes() -> [(&'static str, Start); 2] {
-    [
-        ("segments", |archive| {
-            Ok(Arc::new(Segments::start(archive)?))
-        }),
-        ("directory", |archive| {
-            Ok(Arc::new(Directory::start(archive)?))
-        }),
-    ]
+/// The byte home, started on an archive.
+fn homes() -> [(&'static str, Start); 1] {
+    [("segments", |archive| {
+        Ok(Arc::new(Segments::start(archive)?))
+    })]
 }
 
 /// The writers of the archive at `root`, its empty first index installed.

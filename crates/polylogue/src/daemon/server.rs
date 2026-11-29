@@ -389,6 +389,11 @@ pub fn serve(
     startup: &crate::config::Startup,
     run: Run,
 ) -> Result<Option<polylogue_engine::RunSummary>, Failed> {
+    // A `sinex.toml` that cannot be read or asks for primary mode refuses
+    // the start before anything opens the archive.
+    if let Some(refused) = &startup.mode_refusal {
+        return Err(Failed::Start(std::io::Error::other(refused.clone())));
+    }
     raise_open_file_limit();
     let supervisor =
         super::lifecycle::Supervisor::start(&startup.lifecycle).map_err(Failed::Start)?;
@@ -398,7 +403,6 @@ pub fn serve(
     let runtime = service::start(
         Arc::clone(&startup.config),
         engine,
-        startup.mode.clone(),
         run.lifetime,
         supervisor.progress(),
     )
@@ -409,15 +413,15 @@ pub fn serve(
         .steps(super::lifecycle::Phase::Opening);
     steps.next("binding the socket");
     let server = Server::start(Arc::clone(&runtime.daemon)).map_err(Failed::Start)?;
+    let socket = runtime.daemon.address().socket;
     if let Some(path) = &startup.client.mcp_socket {
-        crate::socket::publish_mcp_link(path, &runtime.daemon.archive.socket())
-            .map_err(Failed::Start)?;
+        crate::socket::publish_mcp_link(path, &socket).map_err(Failed::Start)?;
     }
     polylogue_store::log!(
         info,
         "serving {} on {}{}",
         root.display(),
-        runtime.daemon.archive.socket().display(),
+        socket.display(),
         if run.reads_sources {
             ""
         } else {
@@ -451,9 +455,14 @@ pub struct Server {
 
 impl Server {
     pub fn start(daemon: Arc<Daemon>) -> std::io::Result<Self> {
-        // A socket file nobody answers on is left from a stopped daemon; the
-        // archive lock `daemon` holds proves no other daemon owns this archive.
-        let listener = crate::socket::bind(&daemon.archive.socket())?;
+        // The socket is in the archive's runtime directory. A socket file
+        // nobody answers on is left from a stopped daemon; the archive lock
+        // `daemon` holds proves no other daemon owns this archive.
+        let socket = daemon.address().socket;
+        if let Some(directory) = socket.parent() {
+            crate::config::create_private_dir(directory)?;
+        }
+        let listener = crate::socket::bind(&socket)?;
         let (stop, stopped) = UnixStream::pair()?;
         let (stopped_sender, listener_stopped) = tokio::sync::oneshot::channel();
         let shared = Arc::new(Shared {
@@ -464,7 +473,7 @@ impl Server {
         let mut server = Self {
             stop: Some(stop),
             thread: None,
-            socket: Some(daemon.archive.socket()),
+            socket: Some(socket),
             listener_stopped: Some(listener_stopped),
         };
         let accept = Accept { listener, stopped };

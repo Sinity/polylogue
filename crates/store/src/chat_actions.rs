@@ -18,7 +18,6 @@ pub(crate) struct ChatEventReport<'a> {
     pub seq: i64,
 }
 
-use crate::source::Source;
 use crate::{Reader, Result, StoreError};
 use polylogue_model::BlobHash;
 use polylogue_model::JsonExt;
@@ -34,21 +33,18 @@ impl Reader<'_> {
     pub fn chat_actions(&self) -> Result<Vec<ChatAction>> {
         let conn = self.conn()?;
         let ids: Vec<String> = conn
-            .prepare_cached(
-                &Source::Cache.sql("SELECT id FROM @source.chat_action ORDER BY created_at, id"),
-            )?
+            .prepare_cached("SELECT id FROM authored.chat_action ORDER BY created_at, id")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         ids.iter()
             .map(|id| {
-                read(conn, Source::Cache, id)?
-                    .ok_or_else(|| StoreError::NotFound(format!("chat action {id}")))
+                read(conn, id)?.ok_or_else(|| StoreError::NotFound(format!("chat action {id}")))
             })
             .collect()
     }
 
     pub fn chat_action(&self, id: &str) -> Result<Option<ChatAction>> {
-        read(self.conn()?, Source::Cache, id)
+        read(self.conn()?, id)
     }
 
     /// A chat action attachment's bytes, checked against their hash.
@@ -78,12 +74,10 @@ impl Reader<'_> {
 }
 
 /// One chat action with its attachments and events.
-pub(crate) fn read(conn: &Connection, source: Source, id: &str) -> Result<Option<ChatAction>> {
+pub(crate) fn read(conn: &Connection, id: &str) -> Result<Option<ChatAction>> {
     let row = conn
-        .prepare_cached(&source.sql(
-            "SELECT request_key, request_hash, request_json, stage_only, needs_approval, created_at, execution
-             FROM @source.chat_action WHERE id = ?1",
-        ))?
+        .prepare_cached("SELECT request_key, request_hash, request_json, stage_only, needs_approval, created_at, execution
+             FROM authored.chat_action WHERE id = ?1")?
         .query_row([id], |r| <(String, Vec<u8>, String, bool, bool, i64, String)>::try_from(r))
         .optional()?;
     let Some((request_key, hash, request, stage_only, needs_approval, created_at, execution)) = row
@@ -91,10 +85,10 @@ pub(crate) fn read(conn: &Connection, source: Source, id: &str) -> Result<Option
         return Ok(None);
     };
     let attachments = conn
-        .prepare_cached(&source.sql(
-            "SELECT id, blob, name, media_type, size FROM @source.chat_action_attachment
+        .prepare_cached(
+            "SELECT id, blob, name, media_type, size FROM authored.chat_action_attachment
              WHERE action = ?1 ORDER BY id",
-        ))?
+        )?
         .query_map([id], |r| {
             <(String, Vec<u8>, String, String, u64)>::try_from(r)
         })?
@@ -113,10 +107,8 @@ pub(crate) fn read(conn: &Connection, source: Source, id: &str) -> Result<Option
         })
         .collect::<Result<_>>()?;
     let events = conn
-        .prepare_cached(&source.sql(
-            "SELECT at, kind, phase, detail, by, receipt_json, request FROM @source.chat_action_event
-             WHERE action = ?1 ORDER BY position",
-        ))?
+        .prepare_cached("SELECT at, kind, phase, detail, by, receipt_json, request FROM authored.chat_action_event
+             WHERE action = ?1 ORDER BY position")?
         .query_map([id], |r| <(i64, String, String, Option<String>, Option<String>, Option<String>, String)>::try_from(r))?
         .map(|row| {
             let (at, kind, phase, detail, by, receipt, request) = row?;
@@ -155,17 +147,19 @@ fn refused(code: &'static str) -> StoreError {
 }
 
 /// Stores a new action, or finds the one a resent request made.
+/// `inputs` is a connection with inputs.db attached, where the attachments'
+/// blobs must already be stored.
 pub(crate) fn enqueue(
     tx: &Connection,
+    inputs: &Connection,
     new: &NewChatAction,
     at: i64,
     seq: i64,
     request: &str,
 ) -> Result<String> {
-    let source = Source::of(tx)?;
     let known: Option<(String, Vec<u8>)> = tx
         .query_row(
-            &source.sql("SELECT id, request_hash FROM @source.chat_action WHERE request_key = ?1"),
+            "SELECT id, request_hash FROM authored.chat_action WHERE request_key = ?1",
             [&new.request_key],
             |r| <(_, _)>::try_from(r),
         )
@@ -178,8 +172,8 @@ pub(crate) fn enqueue(
         };
     }
     for a in &new.attachments {
-        let stored = tx
-            .prepare_cached(&source.sql("SELECT 1 FROM @source.blob WHERE hash=?1 AND size=?2"))?
+        let stored = inputs
+            .prepare_cached("SELECT 1 FROM inputs.blob WHERE hash=?1 AND length=?2")?
             .exists(params![
                 &a.blob.0[..],
                 crate::to_i64(a.size, "attachment size is out of range")?
@@ -220,11 +214,10 @@ pub(crate) fn enqueue(
 
 /// Stores an action and its attachments; its events go through [`insert_event`].
 pub(crate) fn insert(conn: &Connection, action: &ChatAction, counter: i64) -> Result<()> {
-    let source = Source::of(conn)?;
     conn.execute(
-        &source.sql("INSERT INTO @source.chat_action(id, request_key, request_hash, request_json, stage_only,
-             needs_approval, created_at, execution, commit_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        "INSERT INTO authored.chat_action(id, request_key, request_hash, request_json, stage_only,
+             needs_approval, created_at, execution, commit_number)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             action.id,
             action.request_key,
@@ -239,8 +232,8 @@ pub(crate) fn insert(conn: &Connection, action: &ChatAction, counter: i64) -> Re
     )?;
     for a in &action.attachments {
         conn.execute(
-            &source.sql("INSERT INTO @source.chat_action_attachment(action, id, blob, name, media_type, size)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"),
+            "INSERT INTO authored.chat_action_attachment(action, id, blob, name, media_type, size)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 action.id,
                 a.id,
@@ -276,17 +269,16 @@ fn event(
 
 /// Hands the oldest queued action to `by`, unless another action is out.
 pub(crate) fn claim(tx: &Connection, by: &str, at: i64, seq: i64, request: &str) -> Result<String> {
-    let source = Source::of(tx)?;
     let ids: Vec<String> = tx
-        .prepare_cached(&source.sql(
-            "SELECT id FROM @source.chat_action WHERE execution='live' ORDER BY created_at, id",
-        ))?
+        .prepare_cached(
+            "SELECT id FROM authored.chat_action WHERE execution='live' ORDER BY created_at, id",
+        )?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut next = None;
     for id in ids {
-        let action = read(tx, source, &id)?
-            .ok_or_else(|| StoreError::NotFound(format!("chat action {id}")))?;
+        let action =
+            read(tx, &id)?.ok_or_else(|| StoreError::NotFound(format!("chat action {id}")))?;
         match action.status(at).0 {
             ChatStatus::Claimed => return Err(StoreError::NotFound("a queued chat action".into())),
             ChatStatus::Queued if next.is_none() => next = Some(id),
@@ -317,8 +309,7 @@ pub(crate) fn report(tx: &Connection, report: ChatEventReport<'_>) -> Result<()>
         seq,
     } = report;
     let by = by.ok_or_else(|| refused("not_the_claimant"))?;
-    let source = Source::of(tx)?;
-    let action = read(tx, source, id)?.ok_or_else(|| refused("unknown_chat_action"))?;
+    let action = read(tx, id)?.ok_or_else(|| refused("unknown_chat_action"))?;
     let next = chat_outcome(kind).ok_or_else(|| refused("unknown_outcome"))?;
     let (status, holder) = action.status(at);
     if status.finished() {
@@ -371,8 +362,7 @@ pub(crate) fn decide(
     request: &polylogue_model::user::UserRequest,
 ) -> Result<()> {
     let at = request.at.unix_ms();
-    let source = Source::of(tx)?;
-    let action = read(tx, source, id)?.ok_or_else(|| refused("unknown_chat_action"))?;
+    let action = read(tx, id)?.ok_or_else(|| refused("unknown_chat_action"))?;
     if action.status(at).0 != ChatStatus::AwaitingApproval {
         return Err(refused("not_awaiting_approval"));
     }
@@ -396,11 +386,10 @@ pub(crate) fn insert_event(
     event: &ChatEvent,
     counter: i64,
 ) -> Result<()> {
-    let source = Source::of(conn)?;
     conn.execute(
-        &source.sql("INSERT INTO @source.chat_action_event(action, position, at, kind, phase, detail, by, receipt_json, request, commit_seq)
-         VALUES (?1, (SELECT COALESCE(max(position), 0) + 1 FROM @source.chat_action_event WHERE action = ?1),
-                 ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        "INSERT INTO authored.chat_action_event(action, position, at, kind, phase, detail, by, receipt_json, request, commit_number)
+         VALUES (?1, (SELECT COALESCE(max(position), 0) + 1 FROM authored.chat_action_event WHERE action = ?1),
+                 ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             action,
             event.at,

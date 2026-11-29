@@ -1,10 +1,11 @@
-//! Annotation records, their links and the stored current-revision index. Write policy
-//! resolves selectors before this layer receives immutable records; every
-//! record written here updates `revision_state` for exactly the roots it can
-//! affect, in the same transaction.
+//! Annotation records in authored.db, their links and the stored
+//! current-revision index. Write policy resolves selectors before this layer
+//! receives immutable records; every record written here updates
+//! `annotation_current` for exactly the roots it can affect, in the same
+//! transaction.
 use crate::row::{Rows as _, row};
 use crate::row::{decode_hash, decode_id, decode_name, decode_time};
-use crate::{Result, StoreError, source::Source};
+use crate::{Result, StoreError};
 use authored::{Currency, CurrencyError, Holders, Links, Revision, Target, UniqueSlot};
 use polylogue_model::{
     Author, BlobHash, Reference, RevisionReference, Timestamp,
@@ -43,15 +44,15 @@ row! {
         machine: String,
         created_at: Option<i64>,
         valid_until: Option<i64>,
-        commit_seq: u64,
+        commit_number: u64,
     }
     statements {
-        const OF_ID = "SELECT id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_seq
-            FROM @source.annotation WHERE id=?1";
-        const AFTER = "SELECT id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_seq
-            FROM @source.annotation WHERE commit_seq>?1 ORDER BY commit_seq,id";
-        const ALL = "SELECT id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_seq
-            FROM @source.annotation ORDER BY commit_seq,id";
+        const OF_ID = "SELECT id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_number
+            FROM authored.annotation WHERE id=?1";
+        const AFTER = "SELECT id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_number
+            FROM authored.annotation WHERE commit_number>?1 ORDER BY commit_number,id";
+        const ALL = "SELECT id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_number
+            FROM authored.annotation ORDER BY commit_number,id";
     }
 }
 
@@ -64,7 +65,7 @@ row! {
     }
     statements {
         const OF_ANNOTATION = "SELECT role,ref AS reference,seen_hash,quote
-            FROM @source.annotation_link WHERE annotation=?1 ORDER BY role,ref";
+            FROM authored.annotation_link WHERE annotation=?1 ORDER BY role,ref";
     }
 }
 
@@ -73,11 +74,11 @@ row! {
         root: String,
         id: String,
         created_at: Option<i64>,
-        commit_seq: i64,
+        commit_number: i64,
     }
     statements {
-        const OF_REFERENCE = "SELECT a.root,a.id,a.created_at,a.commit_seq
-            FROM @source.annotation_link l JOIN @source.annotation a ON a.id=l.annotation
+        const OF_REFERENCE = "SELECT a.root,a.id,a.created_at,a.commit_number
+            FROM authored.annotation_link l JOIN authored.annotation a ON a.id=l.annotation
             WHERE l.ref=?1 AND l.role=?2 ORDER BY a.root,a.id";
     }
 }
@@ -86,10 +87,10 @@ row! {
     struct RevisionRow {
         id: String,
         created_at: Option<i64>,
-        commit_seq: i64,
+        commit_number: i64,
     }
     statements {
-        const OF_ROOT = "SELECT id,created_at,commit_seq FROM @source.annotation WHERE root=?1 ORDER BY id";
+        const OF_ROOT = "SELECT id,created_at,commit_number FROM authored.annotation WHERE root=?1 ORDER BY id";
     }
 }
 
@@ -98,7 +99,7 @@ row! {
         reference: String,
     }
     statements {
-        const OF_ANNOTATION = "SELECT ref AS reference FROM @source.annotation_link
+        const OF_ANNOTATION = "SELECT ref AS reference FROM authored.annotation_link
             WHERE annotation=?1 AND role='withdraws' ORDER BY ref";
     }
 }
@@ -109,8 +110,8 @@ row! {
         id: String,
     }
     statements {
-        const OF_KEY = "SELECT a.root,a.id FROM @source.annotation_unique_key s
-            JOIN @source.annotation a ON a.id=s.id WHERE s.key_hash=?1 ORDER BY a.root,a.id";
+        const OF_KEY = "SELECT a.root,a.id FROM authored.annotation_key s
+            JOIN authored.annotation a ON a.id=s.id WHERE s.key_hash=?1 ORDER BY a.root,a.id";
     }
 }
 
@@ -119,8 +120,8 @@ row! {
         id: String,
     }
     statements {
-        const OF_ROOT = "SELECT id FROM @source.alternate WHERE root=?1 ORDER BY id";
-        const OF_BASE = "SELECT id FROM @source.alternate WHERE root=?1 AND base=?2 ORDER BY id";
+        const OF_ROOT = "SELECT id FROM authored.alternate WHERE root=?1 ORDER BY id";
+        const OF_BASE = "SELECT id FROM authored.alternate WHERE root=?1 AND base=?2 ORDER BY id";
     }
 }
 
@@ -142,41 +143,35 @@ fn record(row: AnnotationRow) -> Result<Annotation> {
             valid_until: row.valid_until.map(|at| decode_time(9, at)).transpose()?,
             links: Vec::new(),
         },
-        commit_seq: row.commit_seq,
+        commit_seq: row.commit_number,
     })
 }
 fn links(conn: &Connection, id: &str) -> Result<Vec<AnnotationLink>> {
-    let source = Source::reading(conn)?;
     let mut result = Vec::new();
-    let _ = conn.each(
-        &AnnotationLinkRow::OF_ANNOTATION.at_source(source),
-        [id],
-        |row| {
-            result.push(AnnotationLink {
-                role: decode_name(0, row.role)?,
-                reference: Reference::parse(&row.reference).map_err(|error| {
-                    StoreError::stored(1, format!("reference {:?}: {error}", row.reference))
-                })?,
-                seen_hash: row
-                    .seen_hash
-                    .map(|hash| decode_hash(2, hash))
-                    .transpose()?
-                    .map(BlobHash),
-                quote: row
-                    .quote
-                    .map(|quote| serde_json::from_str::<Quote>(&quote))
-                    .transpose()?,
-            });
-            Ok(ControlFlow::Continue(()))
-        },
-    )?;
+    let _ = conn.each(&AnnotationLinkRow::OF_ANNOTATION, [id], |row| {
+        result.push(AnnotationLink {
+            role: decode_name(0, row.role)?,
+            reference: Reference::parse(&row.reference).map_err(|error| {
+                StoreError::stored(1, format!("reference {:?}: {error}", row.reference))
+            })?,
+            seen_hash: row
+                .seen_hash
+                .map(|hash| decode_hash(2, hash))
+                .transpose()?
+                .map(BlobHash),
+            quote: row
+                .quote
+                .map(|quote| serde_json::from_str::<Quote>(&quote))
+                .transpose()?,
+        });
+        Ok(ControlFlow::Continue(()))
+    })?;
     Ok(result)
 }
 
 /// One stored revision by its ID, with its links.
 pub(crate) fn get(conn: &Connection, id: &str) -> Result<Option<Annotation>> {
-    let source = Source::reading(conn)?;
-    let Some(row) = conn.maybe(&AnnotationRow::OF_ID.at_source(source), [id])? else {
+    let Some(row) = conn.maybe(&AnnotationRow::OF_ID, [id])? else {
         return Ok(None);
     };
     let mut annotation = record(row)?;
@@ -186,9 +181,8 @@ pub(crate) fn get(conn: &Connection, id: &str) -> Result<Option<Annotation>> {
 
 /// Whether any revision of an annotation family is stored.
 pub(crate) fn family_present(conn: &Connection, root: &str) -> Result<bool> {
-    let source = Source::reading(conn)?;
     Ok(conn
-        .prepare_cached(&source.sql("SELECT 1 FROM @source.annotation WHERE root=?1 LIMIT 1"))?
+        .prepare_cached("SELECT 1 FROM authored.annotation WHERE root=?1 LIMIT 1")?
         .exists([root])?)
 }
 
@@ -201,7 +195,6 @@ pub(crate) fn visit(
     let after = after.map(i64::try_from).transpose().map_err(|_| {
         crate::StoreError::internal("commit position exceeds SQLite's integer range")
     })?;
-    let source = Source::reading(conn)?;
     let mut read = |row| {
         let mut annotation = record(row)?;
         annotation.fact.links = links(conn, &annotation.fact.id)?;
@@ -209,8 +202,8 @@ pub(crate) fn visit(
         Ok(ControlFlow::Continue(()))
     };
     let _ = match after {
-        Some(after) => conn.each(&AnnotationRow::AFTER.at_source(source), [after], &mut read)?,
-        None => conn.each(&AnnotationRow::ALL.at_source(source), [], &mut read)?,
+        Some(after) => conn.each(&AnnotationRow::AFTER, [after], &mut read)?,
+        None => conn.each(&AnnotationRow::ALL, [], &mut read)?,
     };
     Ok(())
 }
@@ -350,7 +343,7 @@ fn target(revision: &RevisionReference) -> Target {
     }
 }
 
-/// Stores facts with their links and slots and brings `revision_state` up to
+/// Stores facts with their links and slots and brings `annotation_current` up to
 /// date for every root they can affect. The caller owns the transaction,
 /// including its write counter. An exact repeat of a stored fact changes
 /// nothing; a different fact under a stored ID is refused.
@@ -358,7 +351,6 @@ pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: 
     if counter < 0 {
         return Err(crate::StoreError::stored_data("negative commit position"));
     }
-    let source = Source::of(conn)?;
     let mut written = Vec::new();
     for annotation in annotations {
         let annotation = canonical_fact(annotation)?;
@@ -372,7 +364,7 @@ pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: 
         }
         check_bases(conn, &annotation)?;
         let slots = slots_of(conn, &annotation)?;
-        insert(conn, source, &annotation, &slots, counter)?;
+        insert(conn, &annotation, &slots, counter)?;
         written.push(header(&annotation));
     }
     let mut stored = StoredLinks::new(conn)?;
@@ -424,12 +416,11 @@ fn check_bases(conn: &Connection, fact: &AnnotationFact) -> Result<()> {
 /// Inserts one fact, its links and its slots; the caller recomputes current revisions.
 pub(crate) fn insert(
     conn: &Connection,
-    source: Source,
     annotation: &AnnotationFact,
     slots: &[UniqueSlot],
     counter: i64,
 ) -> Result<()> {
-    conn.execute(&source.sql("INSERT INTO @source.annotation(id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_seq) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"), params![
+    conn.execute("INSERT INTO authored.annotation(id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![
         annotation.id, annotation.root, annotation.kind.as_str(), annotation.key,
         annotation.value.as_ref().map(serde_json::to_string).transpose()?,
         annotation.author.to_string(), annotation.via.as_str(), annotation.machine,
@@ -437,9 +428,7 @@ pub(crate) fn insert(
     ])?;
     for link in &annotation.links {
         conn.execute(
-            &source.sql(
-                "INSERT INTO @source.annotation_link(annotation,role,ref,seen_hash,quote) VALUES(?1,?2,?3,?4,?5)",
-            ),
+            "INSERT INTO authored.annotation_link(annotation,role,ref,seen_hash,quote) VALUES(?1,?2,?3,?4,?5)",
             params![
                 annotation.id,
                 link.role.as_str(),
@@ -451,21 +440,11 @@ pub(crate) fn insert(
     }
     for slot in slots {
         conn.execute(
-            &source.sql(
-                "INSERT OR IGNORE INTO @source.annotation_unique_key(key_hash,id) VALUES(?1,?2)",
-            ),
+            "INSERT OR IGNORE INTO authored.annotation_key(key_hash,id) VALUES(?1,?2)",
             params![slot.digest().as_slice(), annotation.id],
         )?;
     }
     Ok(())
-}
-
-/// A private preparation overlay has its own counter; copied annotations keep
-/// their original identities, authorship, timestamps and links.
-pub(crate) fn copy(from: &Connection, to: &Connection) -> Result<()> {
-    visit(from, None, |annotation| {
-        apply(to, std::slice::from_ref(&annotation.fact), 0)
-    })
 }
 
 fn exact(root: &str, revision: &str) -> Reference {
@@ -497,11 +476,10 @@ fn check_read() -> Result<()> {
 }
 
 /// The links of stored annotations, for the shared current-revision and request rules.
-/// Reads go through the connection's source tables; an as-of view keeps only
+/// Reads go through the connection's `authored` schema; an as-of view keeps only
 /// records written by a time.
 pub(crate) struct StoredLinks<'a> {
     conn: &'a Connection,
-    source: Source,
     until: Option<Until>,
     through: Option<i64>,
 }
@@ -516,7 +494,6 @@ impl<'a> StoredLinks<'a> {
     pub(crate) fn new(conn: &'a Connection) -> Result<Self> {
         Ok(Self {
             conn,
-            source: Source::reading(conn)?,
             until: None,
             through: None,
         })
@@ -579,11 +556,11 @@ impl<'a> StoredLinks<'a> {
         check_read()?;
         let mut incoming = Vec::new();
         let _ = self.conn.each(
-            &IncomingLinkRow::OF_REFERENCE.at_source(self.source),
+            &IncomingLinkRow::OF_REFERENCE,
             params![reference.to_string(), role.as_str()],
             |row| {
                 check_read()?;
-                if self.in_view(row.created_at) && self.committed(row.commit_seq) {
+                if self.in_view(row.created_at) && self.committed(row.commit_number) {
                     incoming.push(Revision::new(row.root, row.id));
                 }
                 Ok(ControlFlow::Continue(()))
@@ -598,16 +575,12 @@ impl Links for StoredLinks<'_> {
     fn revisions(&mut self, root: &str) -> Result<Vec<Revision>> {
         check_read()?;
         let mut result = Vec::new();
-        let _ = self.conn.each(
-            &RevisionRow::OF_ROOT.at_source(self.source),
-            [root],
-            |row| {
-                if self.in_view(row.created_at) && self.committed(row.commit_seq) {
-                    result.push(Revision::new(root, row.id));
-                }
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
+        let _ = self.conn.each(&RevisionRow::OF_ROOT, [root], |row| {
+            if self.in_view(row.created_at) && self.committed(row.commit_number) {
+                result.push(Revision::new(root, row.id));
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
         Ok(result)
     }
     fn revisers(&mut self, revision: &Revision) -> Result<Vec<Revision>> {
@@ -619,10 +592,9 @@ impl Links for StoredLinks<'_> {
     fn withdraws(&mut self, record: &Revision) -> Result<Vec<Target>> {
         check_read()?;
         let mut targets = Vec::new();
-        let _ = self.conn.each(
-            &WithdrawalRow::OF_ANNOTATION.at_source(self.source),
-            [&record.rev],
-            |row| {
+        let _ = self
+            .conn
+            .each(&WithdrawalRow::OF_ANNOTATION, [&record.rev], |row| {
                 let text = row.reference;
                 if let Reference::Annotation(revision) =
                     Reference::parse(&text).map_err(|error| {
@@ -632,8 +604,7 @@ impl Links for StoredLinks<'_> {
                     targets.push(target(&revision));
                 }
                 Ok(ControlFlow::Continue(()))
-            },
-        )?;
+            })?;
         Ok(targets)
     }
 }
@@ -643,10 +614,7 @@ impl Holders for StoredLinks<'_> {
         check_read()?;
         Ok(self
             .conn
-            .all(
-                &SlotHolderRow::OF_KEY.at_source(self.source),
-                [slot.digest().as_slice()],
-            )?
+            .all(&SlotHolderRow::OF_KEY, [slot.digest().as_slice()])?
             .into_iter()
             .map(|row| Revision::new(row.root, row.id))
             .collect())
@@ -671,12 +639,7 @@ impl<'a> AlternateLinks<'a> {
         Ok(self
             .annotations
             .conn
-            .prepare_cached(
-                &self
-                    .annotations
-                    .source
-                    .sql("SELECT 1 FROM @source.alternate WHERE root=?1 LIMIT 1"),
-            )?
+            .prepare_cached("SELECT 1 FROM authored.alternate WHERE root=?1 LIMIT 1")?
             .exists([root])?)
     }
     fn alternate_reference(target: &Target) -> Reference {
@@ -701,10 +664,7 @@ impl Links for AlternateLinks<'_> {
         Ok(self
             .annotations
             .conn
-            .all(
-                &AlternateIdRow::OF_ROOT.at_source(self.annotations.source),
-                [root],
-            )?
+            .all(&AlternateIdRow::OF_ROOT, [root])?
             .into_iter()
             .map(|row| Revision::new(root, row.id))
             .collect())
@@ -718,7 +678,7 @@ impl Links for AlternateLinks<'_> {
             .annotations
             .conn
             .all(
-                &AlternateIdRow::OF_BASE.at_source(self.annotations.source),
+                &AlternateIdRow::OF_BASE,
                 params![revision.root, revision.rev],
             )?
             .into_iter()

@@ -1,0 +1,126 @@
+//! The catch-up sweep: stored chains whose parse state is pending, parsed
+//! newest first by each input's activity time (`catch_up_order`), an
+//! input's older chains right after its current one. One sweep walks the
+//! order once, bounded by the inputs commit the index had taken in when it
+//! began; a new sweep starts only when that commit or a parser version has
+//! moved since, or when a sweep that met a failure not of a chain's own
+//! bytes is due to be tried again. Nothing else starts one: errors of
+//! other work never make the archive be planned again.
+
+use crate::*;
+use polylogue_store::read::OrderKey;
+
+/// Inputs whose pending chains one page plans.
+const PAGE_INPUTS: usize = 256;
+/// How long a sweep that met a failure of something other than a chain's
+/// bytes waits before the next one.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Where the sweep stands. Kept in memory only: a restarted daemon begins a
+/// new sweep at the newest input, and the index's parse states make every
+/// chain parsed already cost one read.
+#[derive(Debug, Default)]
+pub(crate) struct CatchUp {
+    /// The sweep in progress: its bound, the parser versions it plans for,
+    /// and the key of the last input it planned.
+    running: Option<Sweep>,
+    /// The bound and parser versions of the last sweep that reached the
+    /// end of the order.
+    finished: Option<(u64, Vec<(String, String)>)>,
+    /// When a sweep that met a failure not of a chain's bytes may run again.
+    retry_at: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct Sweep {
+    through: u64,
+    versions: Vec<(String, String)>,
+    after: Option<OrderKey>,
+    failed: bool,
+}
+
+impl CatchUp {
+    /// Forget the sweep: the next one starts at the newest input.
+    pub(crate) fn restart(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A sweep is under way and has not reached the end of the order.
+    pub(crate) fn running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    fn due(&self, through: u64, versions: &[(String, String)]) -> bool {
+        self.running.is_some()
+            || self.retry_at.is_some_and(|at| Instant::now() >= at)
+            || self
+                .finished
+                .as_ref()
+                .is_none_or(|(bound, done)| *bound != through || done.as_slice() != versions)
+    }
+}
+
+impl Engine {
+    /// Whether the catch-up sweep has work to look at.
+    pub(crate) fn catch_up_due(&self) -> Result<bool, EngineError> {
+        let through = self.reads.reader()?.inputs_commit()?;
+        Ok(self.catch_up.due(through, &crate::parser_versions()))
+    }
+
+    /// Parses pending stored chains, a page of inputs at a time, newest
+    /// first. True when it stopped because a watched source changed: the
+    /// pass ends so the change is captured first, and the sweep goes on
+    /// after the last page it finished.
+    pub(crate) fn catch_up(&mut self, pass: &mut Pass) -> Result<bool, EngineError> {
+        let versions = crate::parser_versions();
+        let through = self.reads.reader()?.inputs_commit()?;
+        if !self.catch_up.due(through, &versions) {
+            return Ok(false);
+        }
+        if self.catch_up.running.is_none() {
+            self.catch_up.retry_at = None;
+            self.catch_up.running = Some(Sweep {
+                through,
+                versions: versions.clone(),
+                after: None,
+                failed: false,
+            });
+        }
+        loop {
+            if self.archive.stop().is_cancelled() || self.poll_request() {
+                return Ok(false);
+            }
+            let sweep = self.catch_up.running.as_ref().expect("a sweep runs");
+            let page = self.reads.reader()?.pending_chains(
+                &sweep.versions,
+                sweep.after.as_ref(),
+                sweep.through,
+                PAGE_INPUTS,
+            )?;
+            let errors_before = pass.errors.len();
+            self.reparse_chains(page.chains, pass)?;
+            let failed = pass.errors[errors_before..]
+                .iter()
+                .any(|failure| failure.cause != polylogue_model::Cause::Content);
+            let sweep = self.catch_up.running.as_mut().expect("a sweep runs");
+            sweep.failed |= failed;
+            if self.yielding() || self.archive.stop().is_cancelled() {
+                return Ok(false);
+            }
+            match page.next {
+                Some(next) => sweep.after = Some(next),
+                None => {
+                    let sweep = self.catch_up.running.take().expect("a sweep runs");
+                    if sweep.failed {
+                        self.catch_up.retry_at = Some(Instant::now() + RETRY_AFTER);
+                    }
+                    self.catch_up.finished = Some((sweep.through, sweep.versions));
+                    return Ok(false);
+                }
+            }
+            if self.source_changes_waiting() {
+                return Ok(true);
+            }
+        }
+    }
+}

@@ -6,8 +6,7 @@ async fn a_signal_checkpoint_failure_survives_worker_join_and_releases_the_archi
     let root = directory.path().join("archive");
     let mut engine = crate::test_daemon::engine_config(directory.path().join("home"));
     engine.reads_sources = false;
-    let mut runtime =
-        crate::test_daemon::start_runtime(&root, engine, ArchiveMode::Standalone).unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&root, engine).unwrap();
     runtime.pause_signals().unwrap();
     let conn = rusqlite::Connection::open(runtime.daemon.archive.archive_db()).unwrap();
     // Change only the synthetic checkpoint after startup, so setup

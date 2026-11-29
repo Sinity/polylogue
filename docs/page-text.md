@@ -4,21 +4,21 @@ The text of a page is Markdown with references. Inside a paragraph a sentence ca
 
 ## Markdown with references
 
-A note's text, and so a text slot's, is CommonMark with footnotes, in which four existing Markdown forms carry the meanings below, plus the product's markup prefix for kinds (`::decision: …`, [markup.md](markup.md)). The same text is accepted by `note TEXT`, `edit TEXT`, the MCP `note` and `edit` steps, marker bodies, the working copy and the web editor, and it is what `read --format markdown` prints. One grammar and one parser serve every writer and renderer.
+A note's text, and so a text slot's, is CommonMark with footnotes, in which four existing Markdown forms carry the meanings below, plus the product's markup prefix for kinds (`::decision: …`, [annotations.md](annotations.md#markup)). The same text is accepted by `note TEXT`, `edit TEXT`, the MCP `note` and `edit` steps, marker bodies, the working copy and the web editor, and it is what `read --format markdown` prints. One grammar and one parser serve every writer and renderer.
 
 - **References in text become link rows** in the same write: role `mentions` for a link, `cites` for a citation (with its quote and hash), `embeds` for an inline value or an inclusion ([annotations.md](annotations.md#links)). The text stays the source of truth and the rows are written with it, as markers in messages become annotations. A reference that does not resolve yet is a waiting link (for a page, a red link); an ambiguous one refuses that paragraph with the candidates.
 - **Citations travel with their text.** A note's footnote definitions are part of its stored text, so the note carries its sources wherever it is shown or included. Stored labels are local to the note (`[^1]`); a page rendering or working copy numbers them page-wide and maps them back on check-in.
-- **Any reference form** can appear: a session, message, span, block, tool call, kept result or row, annotation, page or section, `file:`, `url:`, `sinex:<kind>/<id>` ([references.md](references.md#forms)).
+- **Any reference form** can appear: a session, message, span, block, tool call, saved result or row, annotation, page or section, `file:`, `url:`, `sinex:<kind>/<id>` ([references.md](references.md#forms)).
 
 ## The four relations
 
 | | Link | Citation | Embed | Inclusion |
 |---|---|---|---|---|
 | **Means** | go there | this sentence rests on that passage | show that thing here, rendered at read | include that text here, in step with its source |
-| **Holds** | any reference | an exact place in a source: a span, message, block, tool call, result row, file lines, an annotation revision, a document, `url:`, `sinex:<kind>/<id>` | captured things, queries, kept results, figures, cards of anything | authored text: an annotation, a page section, a whole page |
+| **Holds** | any reference | an exact place in a source: a span, message, block, tool call, result row, file lines, an annotation revision, a document, `url:`, `sinex:<kind>/<id>` | captured things, queries, saved results, figures, cards of anything | authored text: an annotation, a page section, a whole page |
 | **Markdown** | `[text](REF)` or `<REF>` | `[^1]` in the sentence, `[^1]: "quote" <REF>` below it | `![caption](REF "form")`; a value in a sentence `![…](REF "value")`; a question as a ```` ```query ```` cell | `![](REF "text")` on its own line, REF an annotation or `page:X[#anchor]` |
 | **Stored** | link row `mentions` | link row `cites` with quote, context and hash | a slot (`about` or `query`, a form); inside text, link row `embeds` | a slot whose `about` is the annotation or page, form `text` |
-| **Terminal** | the text underlined, its short reference dimmed after it, a terminal hyperlink to the workbench | `¹` in the text; the slot's footnotes under it: quote, source line, state mark | a boxed card, table or value with its reference line | the text flowing with a `┃` bar and a dimmed `— from page:morrow/architecture#parser` |
+| **Terminal** | the text underlined, its short reference dimmed after it, a terminal hyperlink to the web UI | `¹` in the text; the slot's footnotes under it: quote, source line, state mark | a boxed card, table or value with its reference line | the text flowing with a `┃` bar and a dimmed `— from page:morrow/architecture#parser` |
 | **Web** | underlined, an icon per kind of target, a nested hover popup; a wanted page in red | superscript; a sidenote in the right margin, or at the section's end on narrow screens; quote and source on hover; a click opens the reader at the highlighted span | a framed card, table or chart, its footer with the reference, run and position | text in the column with a tinted margin bar; origin and "also on 2 pages" on hover; a pin glyph when fixed |
 | **When the source changes** | the target's state only | re-anchored, or `source changed` with both texts | live: shows the new; kept: never changes | current: follows; fixed: `source revised` with a diff |
 
@@ -35,7 +35,7 @@ weekday_offset() compared with >= instead of >.[^1] Errors fell to ![34 of 1,210
 
 ## Links
 
-`[text](REF)` or `<REF>` links to anything with a reference. A link to a page that does not exist is a red link: it is stored waiting and attaches when the page is created, and the shipped query `wanted` lists such names with how many link to each ([pages.md](pages.md#finding-pages)). A link to a section (`page:X#anchor`) is stored by the section's slot root, so renaming the heading breaks nothing. Pasting a bare reference or a provider URL into the web editor makes a link, or a card when it is pasted alone on a line ([web-pages.md](web-pages.md#copy-and-paste)).
+`[text](REF)` or `<REF>` links to anything with a reference. A link to a page that does not exist is a red link: it is stored waiting and attaches when the page is created, and the built-in query `wanted` lists such names with how many link to each ([pages.md](pages.md#finding-pages)). A link to a section (`page:X#anchor`) is stored by the section's slot root, so renaming the heading breaks nothing. Pasting a bare reference or a provider URL into the web editor makes a link, or a card when it is pasted alone on a line ([web-views.md](web-views.md#copy-and-paste)).
 
 ## Citations
 
@@ -49,7 +49,7 @@ A footnote or an excerpt may give a container and a quotation instead of a span:
 [^2]: "returns the same day" <codex:01a20000-0005>
 ```
 
-The write finds the quotation in the container's text and stores the exact span. Matching treats any run of whitespace as one space, straight and curly quotes as equal, and `…` (or `...`) as a gap whose pieces must appear in order; nothing else is folded. One match is pinned and the footnote is rewritten with the span reference, the source label and the hash. Several matches are refused with the first candidates as span references; none is refused with `this text is not in codex:01a20000-0005` and the closest passage. The container may be a session, message, message range, tool call, document or kept result row.
+The write finds the quotation in the container's text and stores the exact span. Matching treats any run of whitespace as one space, straight and curly quotes as equal, and `…` (or `...`) as a gap whose pieces must appear in order; nothing else is folded. One match is pinned and the footnote is rewritten with the span reference, the source label and the hash. Several matches are refused with the first candidates as span references; none is refused with `this text is not in codex:01a20000-0005` and the closest passage. The container may be a session, message, message range, tool call, document or saved result row.
 
 Citing by quote needs no ID typed beyond the container. On a terminal it is the way to make a precise citation: quote the words, or embed a whole message in the working copy and trim the quotation to what is needed ([page-working-copy.md](page-working-copy.md#check-in)).
 
@@ -71,7 +71,7 @@ Numbering is page-wide; a source cited several times is one footnote marked `cit
 | `withdrawn` | `withdrawn` | the cited annotation was withdrawn; the quote stays |
 | `○ outside, not checked` | `outside` | a `url:` or other source Polylogue does not hold |
 
-States are computed when the page is read, from the text the page reads anyway to show the quote; nothing about them is stored. In the terminal the footnotes sit under their slot; on the web they are sidenotes ([web-pages.md](web-pages.md#the-page-view)).
+States are computed when the page is read, from the text the page reads anyway to show the quote; nothing about them is stored. In the terminal the footnotes sit under their slot; on the web they are sidenotes ([web-views.md](web-views.md#the-page-view)).
 
 ### What a citation proves
 
@@ -100,7 +100,7 @@ An embed shows a thing in place, rendered from the archive at read.
   ````
 
   A saved query with parameters embeds as `![](query:failing(repo=$repo) "table")`. Forms are [pages.md](pages.md#forms); cells are [pages.md](pages.md#queries-on-pages).
-- **What is live and what is fixed follows the reference.** `query:` is run at read (live); `result:` is the stored rows (fixed); a captured thing renders from the archive and shows `source changed` when re-parsed; a session card shows the session's current state. A query slot can be kept (`save page:X --kept`, or **Keep** on the web) and keeps its question beside the result so it can run again.
+- **What is live and what is fixed follows the reference.** `query:` is run at read (live); `result:` is the stored rows (fixed); a captured thing renders from the archive and shows `source changed` when re-parsed; a session card shows the session's current state. A query slot can be kept (`save page:X --kept`, or **Keep** on the web) and keeps its query beside the result so it can run again.
 - **Budgets.** Each embed renders within its own share of the page budget: a table shows its first page (20 sessions or 50 other rows) and `N more · open as search` with the line; a transcript range pages like any reading. Nothing is cut silently.
 
 ### Values in sentences
@@ -123,7 +123,7 @@ An inclusion shows another annotation's or page section's text as part of this p
 
 ## Backlinks
 
-Every object's reading ends with a **Cited and linked** block, and the workbench has a **Backlinks** panel ([web-pages.md](web-pages.md#the-page-view)): the pages that place it, the notes and pages that link to it, the citations of it or inside it, and its inclusions. Exact rows come first, then rows inside it: a citation of a span in a message is listed on the message and, rolled up, on its session as `2 citations inside this session`. A session's overview lists `cited on page:flaky-ci (2)`.
+Every object's reading ends with a **Cited and linked** block, and the web UI has a **Backlinks** panel ([web-views.md](web-views.md#the-page-view)): the pages that place it, the notes and pages that link to it, the citations of it or inside it, and its inclusions. Exact rows come first, then rows inside it: a citation of a span in a message is listed on the message and, rolled up, on its session as `2 citations inside this session`. A session's overview lists `cited on page:flaky-ci (2)`.
 
 The query form is the unit `links` (record, role, target, target_kind, target_state, page), and every unit has `cited_by` beside `pages` and `referenced_by:` ([query.md](query.md#units-and-fields)):
 
@@ -146,7 +146,7 @@ Polylogue deletes nothing, so a source never disappears: it changes, is revised 
 | a query's rows change | — | — | shows the new rows | unchanged; **compare with now** lists rows added and gone | — | — |
 | a page is renamed or withdrawn | still resolves; the old name redirects; withdrawn is marked | — | — | — | follows; withdrawn dimmed | — |
 
-A citation of a target that is not stored yet gets its hash when the target arrives. Changes reach people through what already exists: the page header's counts, `read --view changes` ([pages.md](pages.md#time-and-checkpoints)), a page watch (a citation whose source changed is one of its events), the shipped query `changed-sources`, and the brief of any session in the page's scope (`1 source changed`, listed under the page).
+A citation of a target that is not stored yet gets its hash when the target arrives. Changes reach people through what already exists: the page header's counts, `read --view changes` ([pages.md](pages.md#time-and-checkpoints)), a page watch (a citation whose source changed is one of its events), the built-in query `changed-sources`, and the brief of any session in the page's scope (`1 source changed`, listed under the page).
 
 ## Grounding
 
@@ -154,7 +154,7 @@ A page cannot judge whether text is true; it shows which text is grounded.
 
 - **`grounding`** is a field on text slots and annotations: `cited` (has citations, all current), `changed` (a cited source changed, went missing or was withdrawn), `uncited` (no citation and no `evidence` link, written by anyone but the operator, of a kind that states something: note, claim, finding, decision, lesson, correction, handoff), or `none` (headings, questions, goals and the operator's own text).
 - **Shown**: an `uncited` paragraph ends with a small `citation needed`; the page header counts `14 citations · 1 source changed · 2 need citations`; anyone may mark a particular paragraph, the operator's included, with `tag citation-needed`.
-- **Queries**: `polylogue uncited` (agent text on pages with no citation) and `polylogue changed-sources` (citations whose source changed, went missing or was withdrawn, grouped by page) are shipped ([saved-queries.md](saved-queries.md#shipped-saved-queries)).
+- **Queries**: `polylogue uncited` (agent text on pages with no citation) and `polylogue changed-sources` (citations whose source changed, went missing or was withdrawn, grouped by page) are built-in ([saved-queries.md](saved-queries.md#built-in-saved-queries)).
 - **Never a gate.** Uncited text is written, shown and briefed, marked. Removing a citation is allowed and the reply reports it ([page-working-copy.md](page-working-copy.md#check-in)).
 
 An agent drafting a page works so that its grounding is visible: `brief` of the topic, read the hits, `read --format citation` on what it relies on, write prose whose every statement carries a footnote, check in. The reply lists the citations pinned, the quotations refused (`not in the source`) and the paragraphs left uncited ([agents.md](agents.md)).
@@ -170,7 +170,7 @@ Each law is a property with a test on the Morrow archive through the real daemon
 | quote-check | a quoted phrase before a citation marker is marked `✓` when it occurs in the cited span and `≠` when it does not |
 | citation-reanchors | a re-parse that shifts offsets leaves the citation `✓ re-anchored`; one that changes the text shows `≠` with both texts |
 | hash-on-arrival | a citation of a not-yet-stored message is `waiting`, and gets its hash and state when the message arrives |
-| value-fixed-in-prose | a `value` embed of a query inside a paragraph is stored as a kept result; `live value` stays live |
+| value-fixed-in-prose | a `value` embed of a query inside a paragraph is stored as a saved result; `live value` stays live |
 | citations-travel | a note with footnotes included on a second page shows the same footnotes there |
 | inclusion-edits-source | editing included text revises its source, which changes on every page including it; a fixed inclusion refuses the edit |
 | withdrawn-inclusion-visible | withdrawing an included note shows its last text dimmed with the withdrawal on every page including it |

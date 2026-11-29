@@ -545,9 +545,9 @@ fn capture(
     (w, chains)
 }
 
-/// Opens the archive again without its index, so a build is due, and
-/// builds it from the stored record: each chain read whole, as the record
-/// holds it, into one of two runs, then loaded, composed and installed.
+/// Opens the archive again without its index, so the index starts empty,
+/// and brings it to the stored record the one way an index is built: the
+/// ordinary writer reading each chain whole, as the record holds it.
 fn build_from_record(
     w: TestArchive,
     inputs: &[Input],
@@ -555,26 +555,21 @@ fn build_from_record(
     stored_records: &std::collections::BTreeMap<(usize, usize), usize>,
 ) -> TestArchive {
     let w = w.reopened_without_index();
-    let sender = w.writer.sender();
-    let mut runs = [
-        crate::index::rebuild::RebuildWorker::create(&w.archive, 0, 32 << 20).unwrap(),
-        crate::index::rebuild::RebuildWorker::create(&w.archive, 1, 32 << 20).unwrap(),
-    ];
-    for (i, (&(n, chain), &stored)) in chains.iter().enumerate() {
-        let records = stored_records[&(n, chain)];
-        let batch = step(n, &inputs[n], chain, 0, records);
-        super::private_build::parse_whole(&mut runs[i % 2], &sender, batch, stored);
-    }
-    let paths = runs
-        .into_iter()
-        .flat_map(|run| run.finish().unwrap())
+    let group = chains
+        .iter()
+        .map(|(&(n, chain), &stored)| {
+            let mut batch = step(n, &inputs[n], chain, 0, stored_records[&(n, chain)]);
+            batch.change = Change::Reparse { chain: stored };
+            batch.observation = None;
+            crate::staging::PreparedBatch {
+                batch,
+                files: Vec::new(),
+            }
+        })
         .collect();
-    let phases = crate::fixture::rebuild_from_runs(&w.archive, &w.writer.sender(), paths).unwrap();
-    assert_eq!(
-        phases.iter().map(|p| p.stage).collect::<Vec<_>>(),
-        crate::index::rebuild::RebuildStage::ALL
-    );
-    assert!(w.archive.index_build().is_none());
+    let results = w.writer.store_group(group).unwrap();
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    w.writer.flush().unwrap();
     w
 }
 
@@ -822,7 +817,7 @@ fn an_absent_parent_reads_unresolved_and_its_arrival_writes_nothing_into_the_chi
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     let row = |conn: &rusqlite::Connection| -> (i64, String, i64) {
         conn.query_row(
-            "SELECT m.pk, m.parent_id, s.changed FROM message m JOIN session s ON s.pk=m.session_pk WHERE m.id='claude-code:m1'",
+            "SELECT m.pk, m.parent_id, s.commit_number FROM message m JOIN session s ON s.pk=m.session_pk WHERE m.id='claude-code:m1'",
             [],
             |r| <(i64, String, i64)>::try_from(r),
         )

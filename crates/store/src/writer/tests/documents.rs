@@ -453,7 +453,7 @@ fn search_completion_leaves_later_rows_to_upkeep() {
         Some(&SOURCE_RECORD),
     )
     .unwrap();
-    assert_eq!(w.writer.derive_summaries().unwrap(), 1);
+    assert_eq!(w.writer.derive().unwrap(), 1);
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(reader.status(&[]).unwrap().sessions, 1);

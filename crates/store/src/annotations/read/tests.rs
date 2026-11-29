@@ -216,7 +216,7 @@ fn unsupported_annotation_metadata_returns_an_error_instead_of_invented_facts() 
             },
         ))
         .unwrap();
-    let conn = rusqlite::Connection::open(archive.archive_db()).unwrap();
+    let conn = rusqlite::Connection::open(archive.paths.authored_db()).unwrap();
     // Times are integer milliseconds; i64::MAX is past the last representable year.
     let recorded: i64 = 1;
     for (kind, author, time, until) in [
@@ -466,7 +466,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
         Some(explicit)
     );
     let (_dir2, archive2, _lock2, _replay, replay_reads) = setup();
-    let mut destination = crate::archive::open_write(&archive2.archive_db(), 1).unwrap();
+    let mut destination = crate::authored_records::test_db::writer(&archive2.paths);
     let tx = destination.transaction().unwrap();
     reads
         .reader()
@@ -521,17 +521,14 @@ fn a_missing_request_is_absent_and_request_content_cannot_be_removed() {
         },
     );
     writer.archive().user(request).unwrap();
-    let refusal = rusqlite::Connection::open(archive.archive_db())
+    let refusal = rusqlite::Connection::open(archive.paths.authored_db())
         .unwrap()
-        .execute(
-            "UPDATE client_request SET request = NULL WHERE id = 'kept'",
-            [],
-        )
+        .execute("UPDATE request SET request = NULL WHERE id = 'kept'", [])
         .unwrap_err();
     assert!(
         refusal
             .to_string()
-            .contains("NOT NULL constraint failed: client_request.request"),
+            .contains("NOT NULL constraint failed: request.request"),
         "unexpected refusal: {refusal}"
     );
     assert!(
@@ -560,7 +557,7 @@ fn expiry_check_does_not_load_the_annotation_body() {
         .unwrap();
     // A body that cannot decode discriminates metadata reads from loading the
     // whole annotation. Expiry and identity remain valid synthetic metadata.
-    let conn = rusqlite::Connection::open(archive.archive_db()).unwrap();
+    let conn = rusqlite::Connection::open(archive.paths.authored_db()).unwrap();
     conn.execute(
         "UPDATE annotation SET value='malformed-json' WHERE id=?1",
         [&created.id],

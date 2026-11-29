@@ -6,7 +6,7 @@ fn set_key_reads_declaration_choices_without_changing_write_or_scope_policy() {
     let (_, _, arguments) =
         crate::cli::request_arguments(&["polylogue", "set", "browser.actions"]).unwrap();
     let answer = crate::client::call_ready(
-        &daemon.daemon.archive,
+        &daemon.daemon.address(),
         &request("set", Value::Object(arguments), "setting-details-cli"),
     )
     .unwrap();

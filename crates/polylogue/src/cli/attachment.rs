@@ -6,7 +6,6 @@ use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
 use base64::Engine as _;
 use command_surface::{Answer, RunnableRequest};
 use polylogue_model::Code;
-use polylogue_store::Archive;
 use serde_json::Value;
 use std::io::Write;
 use std::path::Path;
@@ -64,8 +63,8 @@ impl From<String> for Written {
 }
 
 /// One range: the line answer's attachment page, or the refusal.
-fn range(archive: &Archive, request: &RunnableRequest) -> Result<BytePage, Written> {
-    let answer = crate::client::call_ready(archive, request).map_err(|e| e.to_string())?;
+fn range(daemon: &crate::client::Address, request: &RunnableRequest) -> Result<BytePage, Written> {
+    let answer = crate::client::call_ready(daemon, request).map_err(|e| e.to_string())?;
     let value: &Value = match &answer.outcome {
         command_surface::Outcome::Error(error) => return Err(Written::Refused(error.clone())),
         _ => answer.value().expect("a non-error answer has a value"),
@@ -89,14 +88,14 @@ fn write(
     request: &RunnableRequest,
     path: &Path,
 ) -> Result<std::path::PathBuf, Written> {
-    let archive = Archive::at(&client.archive);
+    let daemon = crate::client::Address::of(&client.paths, &client.archive);
     let mut temporary = super::staged_file::StagedFile::new(path).map_err(|e| e.to_string())?;
     let mut request = request.clone();
     let mut hasher = blake3::Hasher::new();
     let mut offset = 0;
     let mut selected = None;
     loop {
-        let page = range(&archive, &request)?;
+        let page = range(&daemon, &request)?;
         if page.offset != offset {
             return Err("attachment range is not contiguous".to_owned().into());
         }

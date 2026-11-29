@@ -164,12 +164,9 @@ impl Call<'_> {
         let limit = ReadLimit::current()
             .unwrap_or_else(|| ReadLimit::without_deadline(self.limit.cancellation.clone()));
         Ok(match self.after_write {
-            Some(position) => reads.checkout_after(
-                super::service::writer(self.daemon)?,
-                position,
-                self.lane,
-                &limit,
-            )?,
+            Some(position) => {
+                reads.checkout_after(&self.daemon.writes, position, self.lane, &limit)?
+            }
             None => reads.checkout(self.lane, &limit)?,
         })
     }
@@ -608,9 +605,6 @@ fn respond<O: Operation>(
     };
     if let Err(failure) = refused_options(row, &policy, request) {
         return failure.answer();
-    }
-    if policy.changes_archive && daemon.blocked() {
-        return daemon.write_refusal().answer();
     }
     let started = (policy.pages && policy.bound == Bound::Whole && !policy.changes_archive)
         .then(std::time::Instant::now);

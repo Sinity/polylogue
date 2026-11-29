@@ -1,6 +1,6 @@
 # Polylogue
 
-Polylogue is an archive and workbench for AI work. It captures every session
+Polylogue is an archive and web UI for AI work. It captures every session
 its user has with AI tools (Claude Code, Codex, Gemini, ChatGPT, claude.ai, AI
 Studio and others, through their files, exports, hooks and a browser
 extension), keeps the original bytes forever, parses them into one model of
@@ -29,7 +29,8 @@ license leaving a wrong design or a known defect in the code the delivery
 changes. `docs/README.md` indexes
 the pages. Start with `docs/architecture.md` (purpose, principles, modes, stores,
 durability, pipeline, configuration and clocks), then read the page that owns
-the area you are changing; `docs/vocabulary.md` lists every surface word.
+the area you are changing; the Terms section of `docs/architecture.md` defines the
+words with a fixed meaning.
 CLI help, MCP tool schemas and module documentation describe the current
 build.
 
@@ -47,16 +48,19 @@ same change. A change to the design is a change to its page.
 Each concept is owned by the page named; this is orientation, not a second
 copy.
 
-- **The archive keeps the original inputs** (inputs, revisions, chains,
-  extents, content-addressed blobs in an append-only segment log) and holds
-  what cannot be recomputed; `index.db` holds everything parsed and derived
-  and is a function of that record, whatever order inputs arrived in
+- **The archive keeps the original inputs** and holds what cannot be
+  recomputed: `archive/` holds `inputs.db` (inputs, revisions, chains,
+  extents, observations), `authored.db`, `queries.db`, `vectors.db` and the
+  segment files of content-addressed blobs, each file with one writer;
+  `index/index.db` holds everything parsed and derived and is a function of
+  the archive, whatever order inputs arrived in, brought to it one way:
+  catch-up, newest first; `scratch/` holds work files
   (`docs/archive.md`, `docs/architecture.md`).
 - **Sessions and lineage**: a message is stored once; links between sessions
   come only from explicit markers; a compaction is a context boundary; the
   logical work session is the default unit (`docs/sessions.md`).
 - **Authorship is computed, never supplied**: the daemon derives `author` and
-  `via` from the channel and the harness (`docs/authorship.md`).
+  `via` from the channel and the harness (`docs/annotations.md`, Authorship).
 - **Annotations are the one record of everything authored**: notes, tags,
   judgments, comparisons, saved queries, watches and settings; the current
   revision is a function of the revision graph (`docs/annotations.md`).
@@ -64,20 +68,20 @@ copy.
   that hold references, never copies of captured text; page text is Markdown
   whose links, citations, embeds and inclusions become link rows; the same
   verbs build and read pages (`docs/pages.md`, `docs/page-text.md`).
-- **Queries, runs, saved queries and kept results are identified objects**,
+- **Queries, runs, saved queries and saved results are identified objects**,
   and every run is recorded (`docs/query.md`, `docs/saved-queries.md`);
   **references** use natural keys and one parser (`docs/references.md`).
-- **Derived data** is computed at session grain as data arrives, with its
+- **Session summaries** are computed at session grain as data arrives, newest first, with its
   construct and validity evidence declared (`docs/measures.md`).
 - **One operation table drives every surface**: the CLI, the socket, HTTP and
   MCP are generated from it. A line is one selection (a quoted query, a
   reference, a row number or a saved name) followed by verbs, or a command;
   agents use the same grammar through three MCP tools (`docs/interfaces.md`,
   `docs/agents.md`).
-- **Polylogue has no deletion**; re-parse replaces a chain's reading with a
-  new reading of the same bytes (`docs/architecture.md`).
-- **Primary mode** keeps the same record and index, hands its bytes to
-  Sinex's store, ships the record to Sinex, and applies what other hosts and
+- **Polylogue has no deletion**; re-parse replaces a chain's parse with a
+  new parse of the same bytes (`docs/architecture.md`).
+- **Primary mode** (not built) keeps the same archive files and index, hands its bytes to
+  Sinex's store, ships its archive rows to Sinex, and applies what other hosts and
   Sinex's lifecycle decided (`docs/primary-mode.md`).
 
 ## Repository layout
@@ -85,12 +89,12 @@ copy.
 | Path | Holds |
 |---|---|
 | `crates/model` | domain types, replies, `Plan` types, references and their parser, closed sets, `Origin`. No I/O |
-| `crates/sources` | one declaration and one parser per origin, reading versions, markup extraction |
-| `crates/store` | every SQLite connection and all SQL: inputs, chains, versioned rows, row codecs, plan execution, migrations |
+| `crates/sources` | one declaration and one parser per origin, parser versions, markup extraction |
+| `crates/store` | every SQLite connection and all SQL: the archive files and their writers, the index and its table groups, row codecs, plan execution, session summaries |
 | `crates/query` | the catalog and units, compilation to a `Plan`. No SQL |
 | `crates/render` | text, markdown and HTML over typed replies |
 | `crates/reading` | reading stored sessions and records as pages and streams: composition, paging both ways, the links walk, layout facts, the invocation context. No SQL |
-| `crates/engine` | discovery, the overlapped ingest pipeline, tool-database capture, recognition, derivations |
+| `crates/engine` | discovery and capture, the catch-up loop and its worker pool, exports, tool-database capture, recognition |
 | `crates/sinex` | Polylogue's kind declarations and its event encoders and decoders for Sinex, kept for primary mode; no other crate depends on it yet |
 | `crates/polylogue` | daemon, CLI, MCP, web, browser host and brief builder |
 | `crates/testkit` | test archives built through the real loop: the synthetic Morrow archive (`examples/morrow/`), independent goldens |
@@ -334,11 +338,14 @@ and cleanup before raising timeouts or cutting coverage.
   Inputs are read where the outside tools write them and recognised by
   declared structure (`docs/capture.md`).
 
-## Vocabulary
+## Names
 
-`docs/vocabulary.md` lists each concept and its one name. Before naming
-something, look for it there; use the listed word, or add the new concept in
-the same change. Names in the code, the docs and this file agree.
+A name says what the thing is in ordinary words, the same in code, SQL, JSON
+keys, help, errors and docs. The few words with a fixed meaning are in the
+Terms section of `docs/architecture.md`; use them as defined there, and add a
+term only when an ordinary word cannot say it. A Rust type for a table's row
+is named after the table. When a name is found that does not say what its
+thing is, rename it everywhere in one change.
 
 ## Data and privacy
 

@@ -1,3 +1,9 @@
+-- index/search/<id>/N.db (N = 0..3): one full-text file. Unchanged from
+-- crates/store/src/schema/search.sql except this header and the path. Attached
+-- on readers and the search thread as search_0 .. search_3.
+-- One row: this file's set ID and number (search_file); one entry per text
+-- key in text_fts or output_fts; totals: one row per FTS table.
+
 -- One full-text file. The index's texts are split among several of these by
 -- text key (search/files.rs), each written by one connection at a time.
 -- Two contentless indexes keyed by text.id, holding folded text. text_fts:

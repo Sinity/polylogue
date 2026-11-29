@@ -287,15 +287,15 @@ pub(crate) fn write_parts_preparing(
 }
 
 /// Inserts one write of the request being checked, under the ID it will
-/// take, recomputes its family's current revisions and returns the family root. Only
-/// `accept` calls this, and it removes every preview again.
+/// take, and recomputes its family's current revisions. Only `accept` calls
+/// this, inside a savepoint it rolls back.
 fn preview(
     conn: &Connection,
     request: &UserRequest,
     id: &str,
     statement: &NewAnnotation,
     counter: i64,
-) -> Result<String> {
+) -> Result<()> {
     let mut root = id.to_owned();
     for link in &statement.links {
         if let (LinkRole::Revises, Reference::Annotation(base)) = (link.role, &link.reference) {
@@ -314,30 +314,8 @@ fn preview(
         .collect();
     let fact =
         AnnotationFact::from_request(id.into(), root.clone(), statement.clone(), links, request);
-    insert(conn, Source::of(conn)?, &fact, &[], counter)?;
-    current_revisions::recompute(conn, [root.clone()].into())?;
-    Ok(root)
-}
-
-/// Removes previewed writes and restores their families' current revisions.
-fn remove_previews(conn: &Connection, previews: Vec<(String, String)>) -> Result<()> {
-    if previews.is_empty() {
-        return Ok(());
-    }
-    let source = Source::of(conn)?;
-    let mut roots = std::collections::BTreeSet::new();
-    for (id, root) in previews {
-        conn.execute(
-            &source.sql("DELETE FROM @source.annotation_link WHERE annotation=?1"),
-            [&id],
-        )?;
-        conn.execute(
-            &source.sql("DELETE FROM @source.annotation WHERE id=?1"),
-            [&id],
-        )?;
-        roots.insert(root);
-    }
-    current_revisions::recompute(conn, roots)
+    insert(conn, &fact, &[], counter)?;
+    current_revisions::recompute(conn, [root].into())
 }
 
 fn accept(
@@ -361,11 +339,9 @@ fn accept(
     // request's earlier writes, so a later write may name an earlier one (a
     // saved query using one defined before it, an annotation of a rubric
     // written before it). The earlier writes are previewed under their final
-    // IDs and removed again before the plan below places them all against the
-    // archive as it was. The removal is explicit rather than a savepoint
-    // rollback: the preparation scratch runs with `journal_mode=OFF`, where
-    // a rollback does not undo writes.
-    let mut previews = Vec::new();
+    // IDs inside a savepoint that is rolled back before the plan below places
+    // them all against the archive as it was.
+    conn.execute_batch("SAVEPOINT preview")?;
     let previewed = (|| -> Result<Vec<Prepared>> {
         let mut prepared = Vec::with_capacity(statements.len());
         for (index, original) in statements.iter().enumerate() {
@@ -441,14 +417,13 @@ fn accept(
             // Only a write that a later one could name is previewed.
             if index + 1 < statements.len() {
                 let id = authored::write_id(&request.id, index + 1, statements.len());
-                let root = preview(conn, request, &id, &statement, counter)?;
-                previews.push((id, root));
+                preview(conn, request, &id, &statement, counter)?;
             }
             prepared.push(Prepared { statement, unique });
         }
         Ok(prepared)
     })();
-    remove_previews(conn, previews)?;
+    conn.execute_batch("ROLLBACK TO preview; RELEASE preview")?;
     let prepared = previewed?;
     let arrival = Arrival {
         author: request.authorship.author.to_string(),
@@ -521,7 +496,6 @@ fn accept(
     let planned = plan
         .finish()
         .map_err(|refused| refusal(statements.first().expect("a nonempty request"), refused))?;
-    let source = Source::of(conn)?;
     for record in &planned.records {
         let header = &record.header;
         let statement = &record.body;
@@ -557,7 +531,7 @@ fn accept(
             links,
             request,
         ))?;
-        insert(conn, source, &fact, &record.slots, counter)?;
+        insert(conn, &fact, &record.slots, counter)?;
     }
     current_revisions::recompute(conn, planned.affected_roots)?;
     Ok((

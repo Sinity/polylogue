@@ -1,7 +1,7 @@
 //! Stored questions (query objects), their runs and run outcomes.
 
 use crate::ConnExt as _;
-use crate::{Reader, Result, StoreError, source::Source};
+use crate::{Reader, Result, StoreError};
 use polylogue_model::query_objects::{
     ExecutionBinding, QueryEdge, QueryObject, QueryRun, QueryRunOutcome, RunBinding,
 };
@@ -72,11 +72,7 @@ pub(crate) fn validate_integrity(object: &QueryObject) -> Result<()> {
 }
 
 /// Saved result schemas must agree with the column metadata readers bind.
-pub(crate) fn validate_result_bindings(
-    conn: &Connection,
-    source: Source,
-    object: &QueryObject,
-) -> Result<()> {
+pub(crate) fn validate_result_bindings(conn: &Connection, object: &QueryObject) -> Result<()> {
     let outputs = object.source_outputs.iter().chain(
         object
             .definitions
@@ -104,7 +100,7 @@ pub(crate) fn validate_result_bindings(
             _ => None,
         })
         .collect();
-    let kept = crate::selection::kept_results_named(conn, source, ids)?;
+    let kept = crate::selection::kept_results_named(conn, ids)?;
     let bindings = polylogue_query::Bindings {
         kept,
         ..Default::default()
@@ -161,7 +157,9 @@ fn validate_execution(run: &QueryRun, execution: &ExecutionBinding) -> Result<()
     for (key, expected) in [
         ("index_instance", run.read_position.index_instance.clone()),
         ("index", run.read_position.index.to_string()),
-        ("archive", run.read_position.archive.to_string()),
+        ("inputs", run.read_position.inputs.to_string()),
+        ("authored", run.read_position.authored.to_string()),
+        ("queries", run.read_position.queries.to_string()),
     ] {
         if execution
             .replay
@@ -189,9 +187,8 @@ pub(crate) fn equivalent(left: &QueryObject, right: &QueryObject) -> bool {
 }
 
 pub(crate) fn known_object(conn: &Connection, object: &QueryObject) -> Result<bool> {
-    let source = Source::of(conn)?;
     let bytes: Option<Vec<u8>> = conn.scalar_optional(
-        &source.sql("SELECT object FROM @source.query WHERE hash=?1"),
+        "SELECT definition FROM queries.query WHERE hash=?1",
         [object.id.to_string()],
     )?;
     let Some(bytes) = bytes else {
@@ -204,15 +201,13 @@ pub(crate) fn known_object(conn: &Connection, object: &QueryObject) -> Result<bo
     Ok(true)
 }
 
-/// The outcome stored for a run in `source`.
+/// The outcome stored for a run.
 fn stored_run_outcome(
     conn: &Connection,
-    source: Source,
     id: &polylogue_model::RunId,
 ) -> Result<Option<QueryRunOutcome>> {
     let body: Option<Vec<u8>> = conn.scalar_optional(
-        &source
-            .sql("SELECT completion FROM @source.query_run WHERE id=?1 AND completion IS NOT NULL"),
+        "SELECT outcome_record FROM queries.query_run WHERE id=?1 AND outcome_record IS NOT NULL",
         [id.as_str()],
     )?;
     body.map(|body| crate::encoding::unpack_json(&body))
@@ -223,15 +218,18 @@ fn pack(value: &impl serde::Serialize) -> Result<Vec<u8>> {
     Ok(crate::encoding::pack_bytes(&serde_json::to_vec(value)?)?)
 }
 
-fn first_run(conn: &Connection, source: Source, question: &str) -> Result<()> {
-    conn.execute(
-        &source.sql("UPDATE @source.query SET first_run=(SELECT id FROM @source.query_run WHERE query=?1 ORDER BY commit_seq,source_order,id LIMIT 1) WHERE hash=?1"),
+/// The first run of a question: its earliest begin record by queries.db
+/// commit order (the run ID breaks a tie inside one commit). Clocks never
+/// order runs.
+pub(crate) fn first_run(conn: &Connection, question: &str) -> Result<Option<String>> {
+    conn.scalar_optional(
+        "SELECT id FROM queries.query_run WHERE query=?1 AND commit_number IS NOT NULL
+         ORDER BY commit_number, id LIMIT 1",
         [question],
-    )?;
-    Ok(())
+    )
 }
 
-/// The caller's source transaction holds the whole question and its edges.
+/// Stores a question and its dependencies in the caller's queries.db transaction.
 pub(crate) fn apply_object(conn: &Connection, object: &QueryObject, commit_seq: i64) -> Result<()> {
     validate_integrity(object)?;
     if commit_seq <= 0 {
@@ -242,12 +240,9 @@ pub(crate) fn apply_object(conn: &Connection, object: &QueryObject, commit_seq: 
     if known_object(conn, object)? {
         return Ok(());
     }
-    let source = Source::of(conn)?;
     let id = object.id.to_string();
     conn.execute(
-        &source.sql(
-            "INSERT INTO @source.query(hash,normal_form,object,commit_seq) VALUES (?1,?2,?3,?4)",
-        ),
+        "INSERT INTO queries.query(hash,normal_form,definition,commit_number) VALUES (?1,?2,?3,?4)",
         params![
             id,
             serde_json::to_string(&object.normal_form)?,
@@ -256,7 +251,7 @@ pub(crate) fn apply_object(conn: &Connection, object: &QueryObject, commit_seq: 
         ],
     )?;
     for edge in &object.edges {
-        let uses = match edge {
+        let depends_on = match edge {
             QueryEdge::Saved { query } | QueryEdge::Combine { query } | QueryEdge::In { query } => {
                 format!("query:{query}")
             }
@@ -264,12 +259,11 @@ pub(crate) fn apply_object(conn: &Connection, object: &QueryObject, commit_seq: 
         };
         let kind = edge.kind().as_str();
         conn.execute(
-            &source
-                .sql("INSERT OR IGNORE INTO @source.query_edge(query,uses,kind,edge) VALUES (?1,?2,?3,?4)"),
-            params![id, uses, kind, pack(edge)?],
+            "INSERT OR IGNORE INTO queries.query_dependency(query,depends_on,kind,detail) VALUES (?1,?2,?3,?4)",
+            params![id, depends_on, kind, pack(edge)?],
         )?;
     }
-    first_run(conn, source, &id)
+    Ok(())
 }
 
 struct StoredExecution {
@@ -278,20 +272,14 @@ struct StoredExecution {
     body: Option<Vec<u8>>,
 }
 
-/// Source order breaks ties inside one confirmed position; timestamps never order runs.
-pub(crate) fn apply_run(
-    conn: &Connection,
-    run: &QueryRun,
-    commit_seq: i64,
-    source_order: u64,
-) -> Result<()> {
+/// Stores a run's begin record. Either record of a run may be stored first.
+pub(crate) fn apply_run(conn: &Connection, run: &QueryRun, commit_seq: i64) -> Result<()> {
     validate_run(run)?;
-    let source = Source::of(conn)?;
     let binding_hash = run.binding_hash()?.to_string();
     let run_hash = run.record_hash()?.to_string();
     let existing: Option<StoredExecution> = conn
         .query_row(
-            &source.sql("SELECT binding_hash,run_hash,run FROM @source.query_run WHERE id=?1"),
+            "SELECT binding_hash,run_hash,begin_record FROM queries.query_run WHERE id=?1",
             [run.id.as_str()],
             |row| {
                 Ok(StoredExecution {
@@ -322,20 +310,14 @@ pub(crate) fn apply_run(
             };
         }
     }
-    let order = i64::try_from(source_order).map_err(|_| {
-        crate::StoreError::internal("query run order exceeds SQLite's integer range")
-    })?;
-    let object_ref = match &run.binding {
+    let query_reference = match &run.binding {
         RunBinding::OriginalObject { execution } => Some(execution.reference.to_string()),
         _ => None,
     };
     conn.execute(
-        &source.sql("INSERT INTO @source.query_run(id,binding_hash,run_hash,query,at,read_position,author,via,commit_seq,source_order,run,object_ref) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(id) DO UPDATE SET binding_hash=excluded.binding_hash,run_hash=excluded.run_hash,query=excluded.query,object_ref=excluded.object_ref,at=excluded.at,read_position=excluded.read_position,author=excluded.author,via=excluded.via,commit_seq=excluded.commit_seq,source_order=excluded.source_order,run=excluded.run"),
-        params![run.id.as_str(),binding_hash,run_hash,run.query_id.map(|query_id| query_id.to_string()),run.at.unix_ns().to_string(),run.read_position.to_string(),serde_json::to_string(&run.authorship.author)?,run.authorship.via.as_str(),commit_seq,order,pack(run)?,object_ref],
+        "INSERT INTO queries.query_run(id,binding_hash,run_hash,query,started_at,read_position,author,via,commit_number,begin_record,query_reference) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET binding_hash=excluded.binding_hash,run_hash=excluded.run_hash,query=excluded.query,query_reference=excluded.query_reference,started_at=excluded.started_at,read_position=excluded.read_position,author=excluded.author,via=excluded.via,commit_number=excluded.commit_number,begin_record=excluded.begin_record",
+        params![run.id.as_str(),binding_hash,run_hash,run.query_id.map(|query_id| query_id.to_string()),run.at.unix_ms(),run.read_position.to_string(),serde_json::to_string(&run.authorship.author)?,run.authorship.via.as_str(),commit_seq,pack(run)?,query_reference],
     )?;
-    if let Some(question) = run.query_id {
-        first_run(conn, source, &question.to_string())?;
-    }
     Ok(())
 }
 
@@ -357,12 +339,10 @@ pub(crate) fn validate_run_outcome(outcome: &QueryRunOutcome) -> Result<()> {
 
 pub(crate) fn apply_run_outcome(conn: &Connection, outcome: &QueryRunOutcome) -> Result<()> {
     validate_run_outcome(outcome)?;
-    let source = Source::of(conn)?;
     let hash = outcome.binding_hash.to_string();
     let existing: Option<StoredExecution> = conn
         .query_row(
-            &source
-                .sql("SELECT binding_hash,run_hash,completion FROM @source.query_run WHERE id=?1"),
+            "SELECT binding_hash,run_hash,outcome_record FROM queries.query_run WHERE id=?1",
             [outcome.run.as_str()],
             |row| {
                 Ok(StoredExecution {
@@ -396,8 +376,8 @@ pub(crate) fn apply_run_outcome(conn: &Connection, outcome: &QueryRunOutcome) ->
         }
     }
     conn.execute(
-        &source.sql("INSERT INTO @source.query_run(id,binding_hash,run_hash,outcome,count,exact,finished_at,completion) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET binding_hash=coalesce(binding_hash,excluded.binding_hash),run_hash=coalesce(run_hash,excluded.run_hash),outcome=excluded.outcome,count=excluded.count,exact=excluded.exact,finished_at=excluded.finished_at,completion=excluded.completion"),
-        params![outcome.run.as_str(),hash,outcome.run_hash.to_string(),serde_json::to_string(&outcome.outcome)?,outcome.count.map(|count|count.to_string()),outcome.exact,outcome.at.unix_ns().to_string(),pack(outcome)?],
+        "INSERT INTO queries.query_run(id,binding_hash,run_hash,outcome,count,exact,finished_at,outcome_record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET outcome=excluded.outcome,count=excluded.count,exact=excluded.exact,finished_at=excluded.finished_at,outcome_record=excluded.outcome_record",
+        params![outcome.run.as_str(),hash,outcome.run_hash.to_string(),serde_json::to_string(&outcome.outcome)?,outcome.count.map(|count|count.to_string()),outcome.exact,outcome.at.unix_ms(),pack(outcome)?],
     )?;
     Ok(())
 }
@@ -414,11 +394,10 @@ fn prefix(prefix: &str) -> Result<String> {
 
 pub(crate) fn lookup_run(
     conn: &Connection,
-    source: Source,
     id: &polylogue_model::RunId,
 ) -> Result<Option<QueryRun>> {
     let body: Option<Vec<u8>> = conn.scalar_optional(
-        &source.sql("SELECT run FROM @source.query_run WHERE id=?1 AND run IS NOT NULL"),
+        "SELECT begin_record FROM queries.query_run WHERE id=?1 AND begin_record IS NOT NULL",
         [id.as_str()],
     )?;
     body.map(|body| crate::encoding::unpack_json(&body))
@@ -427,16 +406,12 @@ pub(crate) fn lookup_run(
 
 /// The stored query object whose hash starts with `key`, for readers and for
 /// a write that names a saved query. The caller keeps its scope guard.
-pub(crate) fn query_object_on(
-    conn: &Connection,
-    source: Source,
-    key: &str,
-) -> Result<Option<QueryObject>> {
+pub(crate) fn query_object_on(conn: &Connection, key: &str) -> Result<Option<QueryObject>> {
     let key = prefix(key)?;
     let mut found = BTreeMap::<String, QueryObject>::new();
-    let mut statement = conn.prepare(&source.sql(
-        "SELECT hash,object FROM @source.query WHERE hash LIKE ?1 || '%' ORDER BY hash LIMIT 2",
-    ))?;
+    let mut statement = conn.prepare(
+        "SELECT hash,definition FROM queries.query WHERE hash LIKE ?1 || '%' ORDER BY hash LIMIT 2",
+    )?;
     let bodies = statement.query_map([&key], |row| <(String, Vec<u8>)>::try_from(row))?;
     for body in bodies {
         let (stored, body) = body?;
@@ -453,13 +428,20 @@ pub(crate) fn query_object_on(
 
 impl Reader<'_> {
     pub fn query_object(&self, key: &str) -> Result<Option<QueryObject>> {
-        let found = query_object_on(self.conn()?, Source::Cache, key)?;
+        let found = query_object_on(self.conn()?, key)?;
         self.check()?;
         Ok(found)
     }
 
     pub fn query_run(&self, id: &polylogue_model::RunId) -> Result<Option<QueryRun>> {
-        let found = lookup_run(self.conn()?, Source::Cache, id)?;
+        let found = lookup_run(self.conn()?, id)?;
+        self.check()?;
+        Ok(found)
+    }
+
+    /// The ID of a question's first run, if it has run.
+    pub fn query_first_run(&self, question: &str) -> Result<Option<String>> {
+        let found = first_run(self.conn()?, question)?;
         self.check()?;
         Ok(found)
     }
@@ -468,7 +450,7 @@ impl Reader<'_> {
         &self,
         id: &polylogue_model::RunId,
     ) -> Result<Option<QueryRunOutcome>> {
-        let found = stored_run_outcome(self.conn()?, Source::Cache, id)?;
+        let found = stored_run_outcome(self.conn()?, id)?;
         self.check()?;
         Ok(found)
     }

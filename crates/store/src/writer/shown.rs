@@ -18,7 +18,7 @@ use crate::change_summary::ChangeSummary;
 use crate::row::Columns as _;
 use polylogue_model::{Completion, Document, FieldGroup, MessageId, Route};
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What composition writes with.
 pub(crate) struct Context<'a> {
@@ -47,29 +47,10 @@ pub(crate) struct MessageReading {
     pub hash: Vec<u8>,
     /// Where the reading's content is stored.
     pub stored: crate::content::Stretch,
-    /// What the reading brings with it and its session's kind, when they
-    /// come with it (a build's stream); otherwise they are read from the
-    /// index.
-    pub given: Option<Given>,
-}
-
-/// What a reading supplied with it brings: the kind its chain states for
-/// its session, and what composition takes from its value besides its
-/// stored content.
-#[derive(Debug)]
-pub(crate) struct Given {
-    pub kind: Option<polylogue_model::SessionKind>,
-    /// A newer chain of its input was read to its end or waits for more.
-    pub superseded: bool,
-    pub words: i64,
-    /// Each block's text hash and text row.
-    pub texts: Vec<Option<[u8; 32]>>,
-    pub text_ids: Vec<Option<i64>>,
 }
 
 /// What composition takes from a reading's value: its message and where its
-/// blocks' pieces are stored. The message's texts are needed only for its
-/// word count, so a value given it may carry the message without them.
+/// blocks' pieces are stored.
 #[derive(Debug)]
 pub(crate) struct ReadingValue {
     pub message: Message,
@@ -79,9 +60,6 @@ pub(crate) struct ReadingValue {
     pub pieces: Vec<crate::content::Piece>,
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub texts: Vec<Option<[u8; 32]>>,
-    /// Each block's text row, when the reading came with them; otherwise
-    /// each text is found by its hash.
-    pub text_ids: Option<Vec<Option<i64>>>,
 }
 
 impl ReadingValue {
@@ -99,7 +77,6 @@ impl ReadingValue {
             message,
             selection,
             pieces,
-            text_ids: None,
         })
     }
 }
@@ -117,7 +94,7 @@ pub(crate) fn text_words(message: &Message) -> i64 {
 /// Writes the shown rows of everything `touched` names; returns the number
 /// of message rows written, changed or removed.
 pub(crate) fn compose(context: &Context<'_>, touched: Touched) -> Result<u64> {
-    let mut work = Work::new(context, Identities::new(context.tx), None)?;
+    let mut work = Work::new(context, Identities::new(context.tx));
     work.run(touched)?;
     Ok(work.written)
 }
@@ -204,40 +181,6 @@ struct Work<'a, 'c> {
     events: BTreeSet<(Option<String>, String)>,
     written: u64,
     reader: crate::content::Reader,
-    /// Set when the readings come grouped by session from a build's stream.
-    stream: Option<Stream>,
-}
-
-/// Sessions composed from readings supplied grouped by session, as a build
-/// supplies them (docs/architecture.md, one path). Every reading of what a
-/// session shows comes with the session, and nothing is stored for it
-/// before: no stored row is read or compared, and calls are paired from the
-/// session's own blocks before their rows are written.
-#[derive(Default)]
-struct Stream {
-    /// The readings of the message being composed.
-    pending: Vec<MessageReading>,
-    /// The session being composed: whether its readings state its facts or
-    /// a message, and its event readings and background outcomes.
-    own: bool,
-    events: Vec<EventRow>,
-    /// Where each event ID's readings are in `events`, so that composing an
-    /// event finds its readings without passing over the session's others.
-    event_readings: HashMap<String, Vec<usize>>,
-    outcomes: Vec<OutcomeRow>,
-    /// Each composed message's place in its main reading's input, for the
-    /// events that follow it.
-    seqs: HashMap<String, i64>,
-    /// The session's tool calls, written once paired.
-    calls: Vec<Call>,
-    /// The first result of each call ID in session order.
-    results: HashMap<String, CallResult>,
-    /// Events whose place comes from a message another session shows, and
-    /// events several sessions state: composed from the index once every
-    /// session is written.
-    deferred: Vec<(Option<String>, String)>,
-    /// The event IDs several sessions state.
-    shared_events: Arc<std::collections::HashSet<String>>,
 }
 
 /// A tool call row waiting for its pairing.
@@ -254,148 +197,24 @@ struct Call {
     command_norm: Option<String>,
 }
 
-/// A tool result block: (session order, message ID, block index) places it.
-struct CallResult {
-    place: (Vec<u8>, String, i64),
-    outcome: Option<ResultOutcome>,
-    at: Option<i64>,
-}
-
 /// One chain's reading of an event.
 #[derive(Debug, Clone)]
-pub(crate) struct EventRow {
-    pub input: String,
-    pub input_pk: i64,
-    pub chain: i64,
-    pub event_id: String,
-    pub route: Route,
-    pub hash: Vec<u8>,
+struct EventRow {
+    input: String,
+    input_pk: i64,
+    chain: i64,
+    route: Route,
+    hash: Vec<u8>,
     /// Its stored content: its fields, then its data.
-    pub piece: crate::content::Piece,
-    pub seq: i64,
-    pub start: Option<i64>,
-    pub end: Option<i64>,
-}
-
-/// One chain's statement of a call's background outcome.
-#[derive(Debug)]
-pub(crate) struct OutcomeRow {
-    pub input_pk: i64,
-    pub chain: i64,
-    pub position: i64,
-    pub input: String,
-    pub route: Route,
-    pub call_id: String,
-    pub body: String,
-}
-
-/// Composes sessions whose readings a build supplies grouped by session.
-/// A session is begun, given its readings (facts, then each message's
-/// readings, events and outcomes), and ended; the transaction's sessions are
-/// then finished by [`super::rows::finish_summaries`].
-pub(crate) struct Composer<'a, 'c>(Work<'a, 'c>);
-
-impl<'a, 'c> Composer<'a, 'c> {
-    pub(crate) fn new(
-        context: &'a Context<'c>,
-        aliases: Arc<super::identity::Aliases>,
-        shared_events: Arc<std::collections::HashSet<String>>,
-    ) -> Result<Self> {
-        Ok(Self(Work::new(
-            context,
-            Identities::loaded(aliases),
-            Some(Stream {
-                shared_events,
-                ..Stream::default()
-            }),
-        )?))
-    }
-
-    fn stream(&mut self) -> &mut Stream {
-        self.0.stream.as_mut().expect("a composer reads a stream")
-    }
-
-    /// Starts a session.
-    pub(crate) fn begin(&mut self) {
-        let stream = self.stream();
-        stream.own = false;
-        stream.events.clear();
-        stream.event_readings.clear();
-        stream.outcomes.clear();
-        stream.seqs.clear();
-        stream.calls.clear();
-        stream.results.clear();
-    }
-
-    /// The session's readings state its facts.
-    pub(crate) fn facts(&mut self) {
-        self.stream().own = true;
-    }
-
-    /// Composes the message the session's readings name `id`.
-    pub(crate) fn message(&mut self, id: &str, readings: Vec<MessageReading>) -> Result<()> {
-        let stream = self.stream();
-        stream.own = true;
-        stream.pending = readings;
-        self.0.compose_message(id)?;
-        Ok(())
-    }
-
-    pub(crate) fn event(&mut self, event: EventRow) {
-        self.stream().events.push(event);
-    }
-
-    pub(crate) fn outcome(&mut self, outcome: OutcomeRow) {
-        self.stream().outcomes.push(outcome);
-    }
-
-    /// Ends the session `session`: pairs its calls, composes its events and
-    /// settles its row.
-    pub(crate) fn end(&mut self, session: &str) -> Result<()> {
-        let work = &mut self.0;
-        work.pair_stream_calls(session)?;
-        let events = std::mem::take(&mut work.stream().events);
-        let mut shown_events = BTreeMap::<String, BTreeSet<String>>::new();
-        for event in &events {
-            let stream = work.stream();
-            if stream.shared_events.contains(&event.event_id) {
-                // This session holds only some of its readings.
-                stream
-                    .deferred
-                    .push((Some(session.to_owned()), event.event_id.clone()));
-                continue;
-            }
-            let (shown, stated) = work.shown_event_id(&event.event_id)?;
-            shown_events.entry(shown).or_default().extend(stated);
-        }
-        let stream = work.stream();
-        stream.event_readings.clear();
-        for (n, event) in events.iter().enumerate() {
-            stream
-                .event_readings
-                .entry(event.event_id.clone())
-                .or_default()
-                .push(n);
-        }
-        stream.events = events;
-        for (shown, stated) in shown_events {
-            work.compose_event(&shown, &stated)?;
-        }
-        work.settle_session(session)?;
-        Ok(())
-    }
-
-    /// The messages written, and the events left to compose from the
-    /// index.
-    pub(crate) fn finish(mut self) -> (u64, Vec<(Option<String>, String)>) {
-        let deferred = std::mem::take(&mut self.stream().deferred);
-        (self.0.written, deferred)
-    }
+    piece: crate::content::Piece,
+    seq: i64,
+    start: Option<i64>,
+    end: Option<i64>,
 }
 
 impl<'a, 'c> Work<'a, 'c> {
-    fn new(context: &'a Context<'c>, ids: Identities<'c>, stream: Option<Stream>) -> Result<Self> {
-        Ok(Self {
+    fn new(context: &'a Context<'c>, ids: Identities<'c>) -> Self {
+        Self {
             context,
             ids,
             sessions: BTreeMap::new(),
@@ -403,12 +222,7 @@ impl<'a, 'c> Work<'a, 'c> {
             events: BTreeSet::new(),
             written: 0,
             reader: crate::content::Reader::default(),
-            stream,
-        })
-    }
-
-    fn stream(&mut self) -> &mut Stream {
-        self.stream.as_mut().expect("a composer reads a stream")
+        }
     }
 }
 
@@ -593,10 +407,6 @@ impl<'c> Work<'_, 'c> {
         if let Some(pk) = self.sessions.get(session) {
             return Ok(Some(*pk));
         }
-        // A session composed from a stream has a row once this work made it.
-        if self.stream.is_some() {
-            return Ok(None);
-        }
         let pk: Option<i64> = self
             .tx()
             .scalar_optional("SELECT pk FROM session WHERE id=?1", [session])?;
@@ -612,7 +422,7 @@ impl<'c> Work<'_, 'c> {
             return Ok(pk);
         }
         let id = SessionId::parse(session).map_err(StoreError::invalid)?;
-        self.tx().prepare_cached("INSERT INTO session(id,origin,native_id,kind,cwd_json,changed,harness,has_transcript,
+        self.tx().prepare_cached("INSERT INTO session(id,origin,native_id,kind,cwd_json,commit_number,harness,has_transcript,
             message_count,human_prompt_count,human_command_count,word_count,human_word_count,model_word_count,
             thinking_count,compaction_count,tool_call_count,error_count)
             VALUES (?1,?2,?3,'main','[]',?4,?2,0,0,0,0,0,0,0,0,0,0,0)")?
@@ -628,17 +438,6 @@ impl<'c> Work<'_, 'c> {
     /// are computed from its readings' facts by its session summary
     /// (`summary/session.rs`).
     fn settle_session(&mut self, session: &str) -> Result<()> {
-        if let Some(stream) = &self.stream {
-            let own = stream.own;
-            if !own && stream.events.is_empty() {
-                return Ok(());
-            }
-            let pk = self.session_row(session)?;
-            self.context.changes.whole_session(pk);
-            self.context.changes.session(pk);
-            self.set_has_transcript(pk, session, own)?;
-            return Ok(());
-        }
         let stated = self.ids.stated(session)?;
         // A session is a stub while only events name it: no reading states
         // its facts or a message of it.
@@ -709,20 +508,15 @@ impl<'c> Work<'_, 'c> {
 
     /// Each input's reading of a shown message (see [`latest_readings`]).
     fn shown_message_parses(&mut self, shown: &str) -> Result<Vec<MessageReading>> {
-        if let Some(stream) = &mut self.stream {
-            return latest_readings(std::mem::take(&mut stream.pending), |r| {
-                Ok(r.given.as_ref().is_some_and(|given| given.superseded))
-            });
-        }
         let mut all = Vec::new();
         for stated in self.ids.stated_messages(shown)? {
             let rows = self
                 .tx()
                 .prepare_cached(
                     "SELECT r.input_pk,i.id,r.chain,r.message_id,r.session_id,r.source_start,r.source_start+r.source_length,r.position,
-                         r.record_position,r.order_time,r.route,r.state,r.id_kind='content',r.hash,
+                         r.record_position,r.order_time,r.route,r.finish_state,r.id_kind='content',r.hash,
                          r.content_group,r.content_start,r.content_length
-                     FROM message_parse r JOIN input_ref i ON i.pk=r.input_pk WHERE r.message_id=?1",
+                     FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_id=?1",
                 )?
                 .query_map([&stated], |r| {
                     Ok(MessageReading {
@@ -745,7 +539,6 @@ impl<'c> Work<'_, 'c> {
                             start: r.get(15)?,
                             length: r.get(16)?,
                         },
-                        given: None,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -766,13 +559,10 @@ impl<'c> Work<'_, 'c> {
 
     /// The kind its own chain states for a reading's session.
     fn reading_kind(&self, r: &MessageReading) -> Result<Option<polylogue_model::SessionKind>> {
-        if let Some(given) = &r.given {
-            return Ok(given.kind);
-        }
         let kind: Option<Option<String>> = self
             .tx()
             .prepare_cached(
-                "SELECT json_extract(facts,'$.kind') FROM session_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
+                "SELECT json_extract(session_json,'$.kind') FROM session_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
             )?
             .query_row(params![r.input_pk, r.chain, r.session], |row| row.get(0))
             .optional()?;
@@ -786,36 +576,7 @@ impl<'c> Work<'_, 'c> {
 
     /// A reading's value; a reading holding some of its version's blocks
     /// shows every block the readings of that version hold.
-    fn value(&mut self, r: &mut MessageReading) -> Result<ReadingValue> {
-        if let Some(given) = r.given.take() {
-            // The content without texts or structured values: composition
-            // writes neither, and the words came with the reading.
-            let (message, pieces) = crate::encoding::read_message_content(
-                self.reader.bytes(self.context.tx, r.stored)?,
-                false,
-            )?;
-            let selection =
-                crate::encoding::message_block_selection(&r.hash, None, message.blocks.len())?;
-            if given.texts.len() != message.blocks.len()
-                || given
-                    .text_ids
-                    .iter()
-                    .zip(&given.texts)
-                    .any(|(id, text)| id.is_some() != text.is_some())
-            {
-                return Err(StoreError::Invalid(
-                    "a message reading's text rows differ from its blocks".into(),
-                ));
-            }
-            return Ok(ReadingValue {
-                message,
-                words: given.words,
-                selection,
-                pieces: readings::placed(r.stored, &pieces),
-                texts: given.texts,
-                text_ids: Some(given.text_ids),
-            });
-        }
+    fn value(&mut self, r: &MessageReading) -> Result<ReadingValue> {
         let stored = readings::read_reading(
             self.context.tx,
             &mut self.reader,
@@ -842,14 +603,11 @@ impl<'c> Work<'_, 'c> {
     /// returns the session it is shown in, if any.
     fn compose_message(&mut self, shown: &str) -> Result<Option<String>> {
         let mut readings = self.shown_message_parses(shown)?;
-        let stored: Option<(i64, i64)> = if self.stream.is_some() {
-            None
-        } else {
-            self.tx()
-                .prepare_cached("SELECT pk,session_pk FROM message WHERE id=?1")?
-                .query_row([shown], |r| <(i64, i64)>::try_from(r))
-                .optional()?
-        };
+        let stored: Option<(i64, i64)> = self
+            .tx()
+            .prepare_cached("SELECT pk,session_pk FROM message WHERE id=?1")?
+            .query_row([shown], |r| <(i64, i64)>::try_from(r))
+            .optional()?;
         if readings.is_empty() {
             if let Some((pk, session_pk)) = stored {
                 self.remove_message(pk, session_pk, shown)?;
@@ -861,14 +619,14 @@ impl<'c> Work<'_, 'c> {
             return Ok(Some(self.ids.session(&readings[0].session)?));
         }
         let (main, groups, mut value) = if readings.len() == 1 {
-            (0, Vec::new(), self.value(&mut readings[0])?)
+            (0, Vec::new(), self.value(&readings[0])?)
         } else {
             let mut kinds = Vec::with_capacity(readings.len());
             for r in &readings {
                 kinds.push(self.reading_kind(r)?);
             }
             let mut values = Vec::with_capacity(readings.len());
-            for r in &mut readings {
+            for r in &readings {
                 values.push(Some(self.value(r)?));
             }
             let composed = {
@@ -1017,23 +775,18 @@ impl<'c> Work<'_, 'c> {
                     ))?;
                 let pk = self.tx().last_insert_rowid();
                 self.context.changes.new_message(pk);
-                if self.stream.is_none() {
-                    self.events_after(shown, true)?;
-                }
+                self.events_after(shown, true)?;
                 pk
             }
         };
         self.context.changes.session(session_pk);
-        self.insert_blocks(pk, session_pk, &order, &value)?;
+        self.insert_blocks(pk, session_pk, &value)?;
         for (group, input, chain) in &routes {
             self.tx()
                 .prepare_cached(
                     "INSERT INTO message_route(message_pk,field_group,input_pk,chain) VALUES (?1,?2,?3,?4)",
                 )?
                 .execute(params![pk, group.as_str(), input, chain])?;
-        }
-        if let Some(stream) = &mut self.stream {
-            stream.seqs.insert(shown.to_owned(), r.seq);
         }
         self.written += 1;
         Ok(Some(session))
@@ -1066,7 +819,7 @@ impl<'c> Work<'_, 'c> {
         let in_progress = r.completion == Completion::InProgress;
         let same = self.tx().exists(
             "SELECT EXISTS(SELECT 1 FROM message WHERE pk=?1 AND version_hash IS ?2 AND layout IS ?3
-                 AND input_pk=?4 AND source_chain=?5 AND source_start=?6 AND source_end=?7
+                 AND input_pk=?4 AND source_chain=?5 AND source_start=?6 AND source_length=?7
                  AND session_order=?8 AND in_progress=?9)
              AND NOT EXISTS(SELECT 1 FROM message_route WHERE message_pk=?1)
              AND NOT EXISTS(SELECT 1 FROM block WHERE message_pk=?1 AND (content_group IS NOT ?10
@@ -1078,7 +831,7 @@ impl<'c> Work<'_, 'c> {
                 r.input_pk,
                 r.chain,
                 r.start,
-                r.end,
+                r.end - r.start,
                 order,
                 in_progress,
                 r.stored.group,
@@ -1162,10 +915,6 @@ impl<'c> Work<'_, 'c> {
     /// transcript changes, and those that take their place in the input
     /// from the message's reading are composed again.
     fn events_after(&mut self, message: &str, placement: bool) -> Result<()> {
-        // Nothing stored follows a message composed from a stream.
-        if self.stream.is_some() {
-            return Ok(());
-        }
         let rows = self
             .tx()
             .prepare_cached("SELECT pk,id FROM event WHERE after_message_id=?1")?
@@ -1218,7 +967,6 @@ impl<'c> Work<'_, 'c> {
         &mut self,
         message_pk: i64,
         session_pk: i64,
-        order: &[u8],
         value: &ReadingValue,
     ) -> Result<()> {
         let m = &value.message;
@@ -1237,13 +985,10 @@ impl<'c> Work<'_, 'c> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         )?;
         for (idx, (block, piece)) in m.blocks.iter().zip(&value.pieces).enumerate() {
-            let text_id = match (&value.texts[idx], &value.text_ids) {
-                (None, _) => None,
-                (Some(_), Some(ids)) => Some(ids.get(idx).copied().flatten().ok_or_else(|| {
-                    StoreError::Invalid("a message reading's text reference is missing".into())
-                })?),
-                (Some(hash), None) => Some(crate::text_rows::resolve(self.tx(), hash, None)?),
-            };
+            let text_id = value.texts[idx]
+                .as_ref()
+                .map(|hash| crate::text_rows::resolve(self.tx(), hash, None))
+                .transpose()?;
             let (kind, call_id, attachment) = match block {
                 Block::Text { .. } => ("text", None, None),
                 Block::Thinking { .. } => ("thinking", None, None),
@@ -1283,27 +1028,7 @@ impl<'c> Work<'_, 'c> {
                 value.selection.block_ordinals[idx].to_string(),
             ])?;
             let block_pk = self.tx().last_insert_rowid();
-            if let Some(stream) = &mut self.stream {
-                // A session from a stream pairs its calls from its own
-                // blocks once all are written.
-                if let (Block::ToolResult { .. }, Some(call)) = (block, &call_id) {
-                    let place = (order.to_owned(), m.id.to_string(), idx as i64);
-                    if stream
-                        .results
-                        .get(call)
-                        .is_none_or(|first| place < first.place)
-                    {
-                        stream.results.insert(
-                            call.clone(),
-                            CallResult {
-                                place,
-                                outcome: ResultOutcome::of(block),
-                                at,
-                            },
-                        );
-                    }
-                }
-            } else if let Some(call_id) = &call_id {
+            if let Some(call_id) = &call_id {
                 self.calls.insert((session_pk, call_id.clone()));
             }
             if let Block::ToolCall {
@@ -1335,10 +1060,7 @@ impl<'c> Work<'_, 'c> {
                         })
                         .flatten(),
                 };
-                match &mut self.stream {
-                    Some(stream) => stream.calls.push(call),
-                    None => self.insert_call(&call, &Pairing::unpaired())?,
-                }
+                self.insert_call(&call, &Pairing::unpaired())?;
             }
         }
         Ok(())
@@ -1372,30 +1094,6 @@ impl<'c> Work<'_, 'c> {
                 pairing.result_at,
                 pairing.duration,
             ])?;
-        Ok(())
-    }
-
-    /// Pairs the calls of a session composed from a stream with their
-    /// results and writes their rows.
-    fn pair_stream_calls(&mut self, session: &str) -> Result<()> {
-        let stream = self.stream();
-        let calls = std::mem::take(&mut stream.calls);
-        let results = std::mem::take(&mut stream.results);
-        let mut paired = HashMap::<String, Pairing>::new();
-        for call in &calls {
-            let Some(call_id) = &call.call_id else {
-                self.insert_call(call, &Pairing::unpaired())?;
-                continue;
-            };
-            if !paired.contains_key(call_id) {
-                let result = results
-                    .get(call_id)
-                    .map(|r| (r.place.1.clone(), r.place.2, r.outcome.clone(), r.at));
-                let background = self.background_outcome(session, call_id)?;
-                paired.insert(call_id.clone(), Pairing::of(result, background.as_ref()));
-            }
-            self.insert_call(call, &paired[call_id])?;
-        }
         Ok(())
     }
 
@@ -1491,30 +1189,12 @@ impl<'c> Work<'_, 'c> {
         call: &str,
     ) -> Result<Option<polylogue_model::BackgroundUpdate>> {
         let mut found: Vec<(i64, i64, i64, String, Route, String)> = Vec::new();
-        if let Some(stream) = &self.stream {
-            found.extend(
-                stream
-                    .outcomes
-                    .iter()
-                    .filter(|o| o.call_id == call)
-                    .map(|o| {
-                        (
-                            o.input_pk,
-                            o.chain,
-                            o.position,
-                            o.input.clone(),
-                            o.route,
-                            o.body.clone(),
-                        )
-                    }),
-            );
-        } else {
-            for stated in self.ids.stated(session)? {
-                let rows = self
+        for stated in self.ids.stated(session)? {
+            let rows = self
                     .tx()
                     .prepare_cached(
-                        "SELECT o.input_pk,o.chain,o.position,i.id,i.route,o.body FROM call_outcome o
-                         JOIN input_ref i ON i.pk=o.input_pk WHERE o.session_id=?1 AND o.call_id=?2",
+                        "SELECT o.input_pk,o.chain,o.position,i.id,i.route,o.body FROM background_outcome o
+                         JOIN input_key i ON i.pk=o.input_pk WHERE o.session_id=?1 AND o.call_id=?2",
                     )?
                     .query_map(params![stated, call], |r| {
                         Ok((
@@ -1527,8 +1207,7 @@ impl<'c> Work<'_, 'c> {
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                found.extend(rows);
-            }
+            found.extend(rows);
         }
         keep_newest_chains(&mut found, |o| (o.0, o.1));
         let best = found.into_iter().min_by(|a, b| {
@@ -1546,41 +1225,26 @@ impl<'c> Work<'_, 'c> {
     /// show it.
     fn shown_event_id(&mut self, stated: &str) -> Result<(String, BTreeSet<String>)> {
         let mut ids = BTreeSet::from([stated.to_owned()]);
-        let piece = match &self.stream {
-            Some(stream) => stream
-                .events
-                .iter()
-                .find(|r| r.event_id == stated)
-                .map(|r| r.piece),
-            None => {
-                type Stored = (Option<String>, Option<String>, crate::content::Piece);
-                let reading: Option<Stored> = self
-                    .tx()
-                    .prepare_cached(
-                        "SELECT session_id,after_message_id,content_group,content_start,
-                                content_length,data_length FROM event_parse WHERE event_id=?1 LIMIT 1",
-                    )?
-                    .query_row([stated], |r| {
-                        Ok((r.get(0)?, r.get(1)?, crate::content::Piece::of(r, 2)?))
-                    })
-                    .optional()?;
-                let Some((Some(session), after, piece)) = reading else {
-                    return Ok((stated.to_owned(), ids));
-                };
-                // These coordinates are also stored in the body. Only a
-                // rewrite needs the body to determine its shown ID.
-                if self.ids.moved_event(&session, after.as_deref())?.is_none() {
-                    return Ok((stated.to_owned(), ids));
-                }
-                Some(piece)
-            }
-        };
-        let event = piece
-            .map(|piece| readings::read_event(self.tx(), &mut self.reader, piece))
-            .transpose()?;
-        let Some(event) = event else {
+        type Stored = (Option<String>, Option<String>, crate::content::Piece);
+        let reading: Option<Stored> = self
+            .tx()
+            .prepare_cached(
+                "SELECT session_id,after_message_id,content_group,content_start,
+                        content_length,data_length FROM event_parse WHERE event_id=?1 LIMIT 1",
+            )?
+            .query_row([stated], |r| {
+                Ok((r.get(0)?, r.get(1)?, crate::content::Piece::of(r, 2)?))
+            })
+            .optional()?;
+        let Some((Some(session), after, piece)) = reading else {
             return Ok((stated.to_owned(), ids));
         };
+        // These coordinates are also stored in the body. Only a rewrite
+        // needs the body to determine its shown ID.
+        if self.ids.moved_event(&session, after.as_deref())?.is_none() {
+            return Ok((stated.to_owned(), ids));
+        }
+        let event = readings::read_event(self.tx(), &mut self.reader, piece)?;
         let (_, shown) = self.ids.event(&event, stated)?;
         ids.insert(shown.clone());
         Ok((shown, ids))
@@ -1588,21 +1252,12 @@ impl<'c> Work<'_, 'c> {
 
     /// The readings stating an event under `id`.
     fn event_rows(&mut self, id: &str) -> Result<Vec<EventRow>> {
-        if let Some(stream) = &self.stream {
-            return Ok(stream
-                .event_readings
-                .get(id)
-                .into_iter()
-                .flatten()
-                .map(|&n| stream.events[n].clone())
-                .collect());
-        }
         Ok(self
             .tx()
             .prepare_cached(
                 "SELECT i.id,r.chain,r.input_pk,r.route,r.hash,r.position,r.source_start,r.source_start+r.source_length,
                      r.content_group,r.content_start,r.content_length,r.data_length
-                 FROM event_parse r JOIN input_ref i ON i.pk=r.input_pk WHERE r.event_id=?1",
+                 FROM event_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.event_id=?1",
             )?
             .query_map([id], |r| {
                 Ok(EventRow {
@@ -1615,7 +1270,6 @@ impl<'c> Work<'_, 'c> {
                     start: r.get(6)?,
                     end: r.get(7)?,
                     piece: crate::content::Piece::of(r, 8)?,
-                    event_id: id.to_owned(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1660,19 +1314,16 @@ impl<'c> Work<'_, 'c> {
         }
         keep_newest_chains(&mut found, |r| (r.input_pk, r.chain));
         found.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
-        let stored: Option<(i64, Option<i64>, crate::content::Piece)> = if self.stream.is_some() {
-            None
-        } else {
-            self.tx()
-                .prepare_cached(
-                    "SELECT pk,session_pk,content_group,content_start,content_length,data_length
-                     FROM event WHERE id=?1",
-                )?
-                .query_row([shown], |r| {
-                    Ok((r.get(0)?, r.get(1)?, crate::content::Piece::of(r, 2)?))
-                })
-                .optional()?
-        };
+        let stored: Option<(i64, Option<i64>, crate::content::Piece)> = self
+            .tx()
+            .prepare_cached(
+                "SELECT pk,session_pk,content_group,content_start,content_length,data_length
+                 FROM event WHERE id=?1",
+            )?
+            .query_row([shown], |r| {
+                Ok((r.get(0)?, r.get(1)?, crate::content::Piece::of(r, 2)?))
+            })
+            .optional()?;
         let winner = compose::value(
             &found
                 .iter()
@@ -1691,21 +1342,7 @@ impl<'c> Work<'_, 'c> {
             winner.seq
         } else {
             match &after {
-                Some(after) => match &mut self.stream {
-                    Some(stream) => match stream.seqs.get(after) {
-                        Some(seq) => *seq,
-                        // The message it follows is another session's: the
-                        // event is composed once every session is written.
-                        None => {
-                            let session = winner.event.session.as_ref().map(ToString::to_string);
-                            for id in stated {
-                                stream.deferred.push((session.clone(), id.clone()));
-                            }
-                            return Ok(());
-                        }
-                    },
-                    None => self.message_seq(after)?.unwrap_or(0),
-                },
+                Some(after) => self.message_seq(after)?.unwrap_or(0),
                 None => 0,
             }
         };
@@ -1723,6 +1360,8 @@ impl<'c> Work<'_, 'c> {
             )
         });
         let time = crate::encoding::TimeColumns::of(winner.event.at, winner.event.time_accuracy());
+        // A source range is stored as its start and length.
+        let length = winner.end.zip(winner.start).map(|(end, start)| end - start);
         let values = params![
             shown,
             session_pk,
@@ -1733,7 +1372,7 @@ impl<'c> Work<'_, 'c> {
             winner.input_pk,
             winner.chain,
             winner.start,
-            winner.end,
+            length,
             piece.group,
             piece.start,
             piece.length,
@@ -1747,10 +1386,10 @@ impl<'c> Work<'_, 'c> {
                 let same = self.tx().exists(
                     "SELECT EXISTS(SELECT 1 FROM event WHERE id=?1 AND session_pk IS ?2 AND position IS ?3 AND after_message_id IS ?4
                      AND kind IS ?5 AND at IS ?6 AND input_pk IS ?7 AND source_chain IS ?8 AND source_start IS ?9
-                     AND source_end IS ?10)",
+                     AND source_length IS ?10)",
                     params![shown, session_pk, seq, after, winner.event.kind,
                         winner.event.at.map(Timestamp::unix_ms), winner.input_pk, winner.chain,
-                        winner.start, winner.end],
+                        winner.start, length],
                 )?;
                 if same && before == piece {
                     return Ok(());
@@ -1766,7 +1405,7 @@ impl<'c> Work<'_, 'c> {
                 }
                 self.tx().prepare_cached(
                     "UPDATE event SET session_pk=?2,position=?3,after_message_id=?4,kind=?5,at=?6,input_pk=?7,
-                         source_chain=?8,source_start=?9,source_end=?10,content_group=?11,content_start=?12,
+                         source_chain=?8,source_start=?9,source_length=?10,content_group=?11,content_start=?12,
                          content_length=?13,data_length=?14,session_order=?15,at_until=?16,at_precision=?17
                      WHERE id=?1",
                 )?
@@ -1778,7 +1417,7 @@ impl<'c> Work<'_, 'c> {
             None => {
                 self.tx().prepare_cached(
                     "INSERT INTO event(id,session_pk,position,after_message_id,kind,at,input_pk,source_chain,source_start,
-                         source_end,content_group,content_start,content_length,data_length,session_order,
+                         source_length,content_group,content_start,content_length,data_length,session_order,
                          at_until,at_precision)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 )?
@@ -1838,7 +1477,7 @@ impl<'c> Work<'_, 'c> {
 
     fn shown_statement(&mut self, statement: &[u8]) -> Result<Vec<u8>> {
         let body: Option<Vec<u8>> = self.tx().scalar_optional(
-            "SELECT body FROM link_parse WHERE statement=?1 LIMIT 1",
+            "SELECT link_json FROM link_parse WHERE statement=?1 LIMIT 1",
             [statement],
         )?;
         match body {
@@ -1860,8 +1499,8 @@ impl<'c> Work<'_, 'c> {
             let rows = self
                 .tx()
                 .prepare_cached(
-                    "SELECT i.id,r.input_pk,r.chain,r.route,r.hash,r.body FROM link_parse r
-                     JOIN input_ref i ON i.pk=r.input_pk WHERE r.statement=?1",
+                    "SELECT i.id,r.input_pk,r.chain,r.route,r.hash,r.link_json FROM link_parse r
+                     JOIN input_key i ON i.pk=r.input_pk WHERE r.statement=?1",
                 )?
                 .query_map([statement], |r| {
                     Ok((
@@ -1958,7 +1597,7 @@ impl<'c> Work<'_, 'c> {
             .tx()
             .prepare_cached(
                 "SELECT l.branch_point, l.spawning_call, l.copies_prefix, l.evidence, l.source_chain, l.input_pk
-                 FROM link_statement l JOIN input_ref i ON i.pk=l.input_pk
+                 FROM link_statement l JOIN input_key i ON i.pk=l.input_pk
                  WHERE l.parent_id=?1 AND l.child_id=?2 AND l.kind=?3 AND l.reason IS ?4
                  ORDER BY i.id, l.source_chain",
             )?
@@ -2043,7 +1682,7 @@ impl<'c> Work<'_, 'c> {
             .tx()
             .prepare_cached(
                 "SELECT i.id,r.input_pk,r.chain,r.route,r.at,r.hash,r.source_start,r.source_start+r.source_length
-                 FROM document_parse r JOIN input_ref i ON i.pk=r.input_pk WHERE r.document_id=?1",
+                 FROM document_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.document_id=?1",
             )?
             .query_map([id], |r| {
                 Ok((
@@ -2084,16 +1723,16 @@ impl<'c> Work<'_, 'c> {
             }
             return Ok(());
         };
-        let (input_pk, chain, start, end) = (winner.1, winner.2, winner.6, winner.7);
+        let (input_pk, chain, start, length) = (winner.1, winner.2, winner.6, winner.7 - winner.6);
         if let Some((pk, hash)) = &stored
             && *hash == winner.5
         {
             self.tx()
                 .prepare_cached(
-                    "UPDATE document SET input_pk=?2,source_chain=?3,source_start=?4,source_end=?5,changed=?6
-                     WHERE pk=?1 AND NOT (input_pk IS ?2 AND source_chain IS ?3 AND source_start IS ?4 AND source_end IS ?5)",
+                    "UPDATE document SET input_pk=?2,source_chain=?3,source_start=?4,source_length=?5,commit_number=?6
+                     WHERE pk=?1 AND NOT (input_pk IS ?2 AND source_chain IS ?3 AND source_start IS ?4 AND source_length IS ?5)",
                 )?
-                .execute(params![pk, input_pk, chain, start, end, self.context.counter])?;
+                .execute(params![pk, input_pk, chain, start, length, self.context.counter])?;
             return Ok(());
         }
         let document: Document = readings::read_document(self.tx(), input_pk, chain, id)?
@@ -2104,10 +1743,10 @@ impl<'c> Work<'_, 'c> {
             Some((pk, _)) => {
                 self.tx().execute(
                     "UPDATE document SET purpose=?2,title=?3,at=?4,authorship=?5,version_hash=?6,input_pk=?7,
-                         source_chain=?8,source_start=?9,source_end=?10,changed=?11,fields=?12,
+                         source_chain=?8,source_start=?9,source_length=?10,commit_number=?11,fields=?12,
                          at_until=?13,at_precision=?14 WHERE pk=?1",
                     params![pk, document.purpose.as_str(), document.title, time.at,
-                        document.authorship.as_str(), &prepared.hash[..], input_pk, chain, start, end,
+                        document.authorship.as_str(), &prepared.hash[..], input_pk, chain, start, length,
                         self.context.counter, prepared.fields, time.until, time.precision_name()],
                 )?;
                 pk
@@ -2115,11 +1754,11 @@ impl<'c> Work<'_, 'c> {
             None => {
                 self.tx().execute(
                     "INSERT INTO document(id,origin,native_id,purpose,title,at,authorship,version_hash,input_pk,
-                         source_chain,source_start,source_end,fields,changed,at_until,at_precision)
+                         source_chain,source_start,source_length,fields,commit_number,at_until,at_precision)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                     params![id, document.id.origin().as_str(), document.id.native().as_str(), document.purpose.as_str(),
                         document.title, time.at, document.authorship.as_str(),
-                        &prepared.hash[..], input_pk, chain, start, end, prepared.fields, self.context.counter,
+                        &prepared.hash[..], input_pk, chain, start, length, prepared.fields, self.context.counter,
                         time.until, time.precision_name()],
                 )?;
                 self.tx().last_insert_rowid()
@@ -2319,7 +1958,7 @@ const MESSAGE_COLUMNS: &[&str] = &[
     "input_pk",
     "source_chain",
     "source_start",
-    "source_end",
+    "source_length",
     "in_progress",
 ];
 const CONTENT_COLUMNS: usize = 27;
@@ -2401,7 +2040,7 @@ fn message_columns(m: &Message, main: MainReading<'_>) -> Result<Vec<Value>> {
         Value::Integer(main.input_pk),
         Value::Integer(main.chain),
         Value::Integer(main.start),
-        Value::Integer(main.end),
+        Value::Integer(main.end - main.start),
         Value::Integer(i64::from(main.in_progress)),
     ])
 }

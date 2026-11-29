@@ -490,47 +490,26 @@ pub fn into_value<T>(answer: Answer<T>) -> Result<T, Failure> {
     }
 }
 
-/// A write accepted into the local primary spool is degraded until Sinex confirms it.
-pub fn written<T>(value: T, pending: bool) -> Answer<T> {
-    if pending {
+/// A read the daemon has not caught up for keeps its value and says what is
+/// missing; a count from before a restart is a note beside a complete read.
+pub fn read<T>(value: T, missing: &[polylogue_model::missing::Missing]) -> Answer<T> {
+    let (gaps, notes) = polylogue_model::missing::sentences(missing);
+    let mut answer = if gaps.is_empty() {
+        Answer::ok(value)
+    } else {
         command_surface::Answer {
             outcome: command_surface::Outcome::Degraded {
                 value,
-                missing: vec![AWAITING_CONFIRMATION.into()],
+                missing: gaps,
             },
             envelope: command_surface::Envelope {
                 next: vec![],
                 ..Default::default()
             },
         }
-    } else {
-        Answer::ok(value)
-    }
-}
-
-pub const AWAITING_CONFIRMATION: &str = "accepted locally; awaiting Sinex confirmation";
-
-/// A read with a known gap keeps its value and says why. An outstanding
-/// parsing count is a note alongside a completed delivery.
-pub fn read<T>(value: T, freshness: &polylogue_model::freshness::ReadFreshness) -> Answer<T> {
-    if freshness.up_to_date() {
-        Answer::ok(value)
-    } else if freshness.only_parsing_coverage_pending() {
-        let mut answer = Answer::ok(value);
-        answer.envelope.notes = freshness.notes();
-        answer
-    } else {
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Degraded {
-                value,
-                missing: freshness.notes(),
-            },
-            envelope: command_surface::Envelope {
-                next: vec![],
-                ..Default::default()
-            },
-        }
-    }
+    };
+    answer.envelope.notes = notes;
+    answer
 }
 
 #[cfg(test)]

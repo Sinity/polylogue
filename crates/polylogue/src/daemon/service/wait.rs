@@ -24,28 +24,25 @@ pub(super) fn until(wait: Duration, limit: Option<&ReadLimit>) -> Instant {
 /// cancelled request (its client gone, or the daemon stopping) stops
 /// waiting at once.
 pub(super) struct Commits {
-    subscription: Option<CommitSubscription>,
+    subscription: CommitSubscription,
     limit: Option<ReadLimit>,
     _wake: Option<CancellationWake>,
 }
 
 impl Commits {
-    /// Every commit of the daemon's writer, or none without a writer.
+    /// Every commit of the daemon's writers.
     pub(super) fn every(d: &Daemon) -> Self {
-        Self::of(d.writes.as_ref().map(|writer| writer.completion_commits()))
+        Self::of(d.writes.completion_commits())
     }
 
-    pub(super) fn of(subscription: Option<CommitSubscription>) -> Self {
+    pub(super) fn of(subscription: CommitSubscription) -> Self {
         let limit = ReadLimit::current();
-        let _wake = match (&subscription, &limit) {
-            (Some(subscription), Some(limit)) => {
-                let wake = subscription.wake_handle();
-                Some(limit.cancellation.on_cancel(move || {
-                    let _ = wake.try_send(());
-                }))
-            }
-            _ => None,
-        };
+        let _wake = limit.as_ref().map(|limit| {
+            let wake = subscription.wake_handle();
+            limit.cancellation.on_cancel(move || {
+                let _ = wake.try_send(());
+            })
+        });
         Self {
             subscription,
             limit,
@@ -68,12 +65,6 @@ impl Commits {
         Ok(())
     }
 
-    /// Whether anything can end a wait for the next commit: a writer that
-    /// commits, or a deadline.
-    pub(super) fn can_wait(&self) -> bool {
-        self.subscription.is_some() || self.remaining().is_some()
-    }
-
     /// What is left of the request's deadline, if it has one.
     pub(super) fn remaining(&self) -> Option<Duration> {
         self.limit.as_ref().and_then(ReadLimit::remaining)
@@ -81,8 +72,7 @@ impl Commits {
 
     /// Waits for the next commit, until `until` at the latest (and never
     /// past the request's deadline), naming `stage` as what the request is
-    /// doing. A daemon without a writer commits nothing: only the time can
-    /// end its wait.
+    /// doing.
     pub(super) fn next(&self, until: Option<Instant>, stage: &'static str) {
         let left = until.map(|until| until.saturating_duration_since(Instant::now()));
         let left = match (left, self.remaining()) {
@@ -90,15 +80,13 @@ impl Commits {
             (left, remaining) => left.or(remaining),
         };
         ReadLimit::set_stage(stage);
-        match (&self.subscription, left) {
-            (Some(subscription), Some(left)) => {
-                let _ = subscription.recv_timeout(left);
+        match left {
+            Some(left) => {
+                let _ = self.subscription.recv_timeout(left);
             }
-            (Some(subscription), None) => {
-                let _ = subscription.recv();
+            None => {
+                let _ = self.subscription.recv();
             }
-            (None, Some(left)) => std::thread::sleep(left),
-            (None, None) => {}
         }
     }
 }

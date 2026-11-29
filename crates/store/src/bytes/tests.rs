@@ -2,16 +2,11 @@ use super::*;
 
 type Start = fn(&Archive) -> Result<Arc<dyn Bytes>>;
 
-/// Both homes, each started on an archive.
-fn homes() -> [(&'static str, Start); 2] {
-    [
-        ("segments", |archive| {
-            Ok(Arc::new(Segments::start(archive)?))
-        }),
-        ("directory", |archive| {
-            Ok(Arc::new(Directory::start(archive)?))
-        }),
-    ]
+/// The byte home, started on an archive.
+fn homes() -> [(&'static str, Start); 1] {
+    [("segments", |archive| {
+        Ok(Arc::new(Segments::start(archive)?))
+    })]
 }
 
 fn read(home: &dyn Bytes, hash: &BlobHash, range: Range<u64>) -> Vec<u8> {
@@ -24,7 +19,7 @@ fn read(home: &dyn Bytes, hash: &BlobHash, range: Range<u64>) -> Vec<u8> {
 }
 
 fn blob_rows(archive: &Archive) -> i64 {
-    crate::archive::open_read(&archive.archive_db())
+    crate::archive::open_read(&archive.paths.inputs_db())
         .unwrap()
         .query_row("SELECT count(*) FROM blob", [], |row| row.get(0))
         .unwrap()
@@ -176,7 +171,7 @@ fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
         .unwrap();
         drop(home);
         // The record as a copy of it was taken here.
-        let conn = crate::archive::open_read(&archive.archive_db()).unwrap();
+        let conn = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
         conn.execute("VACUUM INTO ?1", [saved.to_str().unwrap()])
             .unwrap();
         let home = Segments::start(&archive).unwrap();
@@ -187,18 +182,21 @@ fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
         )
         .unwrap();
     }
-    let segment = directory.path().join(segments::CURRENT);
+    let paths = crate::paths::HomePaths::of(directory.path());
+    let segment = paths.segment(1);
     let length = std::fs::metadata(&segment).unwrap().len();
     for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(directory.path().join(format!("archive.db{suffix}")));
+        let _ = std::fs::remove_file(crate::index::file::with_suffix(&paths.inputs_db(), suffix));
     }
-    std::fs::rename(&saved, directory.path().join("archive.db")).unwrap();
+    std::fs::rename(&saved, paths.inputs_db()).unwrap();
     let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
     let error = Segments::start(&archive).err().expect("the open stops");
     let message = error.to_string();
-    let end: i64 = crate::archive::open_read(&archive.archive_db())
+    let end: i64 = crate::archive::open_read(&archive.paths.inputs_db())
         .unwrap()
-        .query_row("SELECT committed_end FROM segment", [], |row| row.get(0))
+        .query_row("SELECT committed_length FROM segment_file", [], |row| {
+            row.get(0)
+        })
         .unwrap();
     assert!(
         message.contains(&format!("holds {length} bytes"))
@@ -207,4 +205,58 @@ fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
     );
     // Nothing was cut off.
     assert_eq!(std::fs::metadata(&segment).unwrap().len(), length);
+}
+
+/// A segment committed to its target length is complete: the next put goes
+/// to the next segment, whose row appears with that put's commit.
+#[test]
+fn a_full_segment_hands_the_next_put_to_the_next_segment() {
+    let directory = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+    {
+        let home = Segments::start(&archive).unwrap();
+        home.put(
+            archive
+                .prepare_bytes(&b"a synthetic first blob\n"[..])
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    // The first segment as if it had reached the target: a sparse file and
+    // its record.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(archive.paths.segment(1))
+        .unwrap()
+        .set_len(crate::paths::SEGMENT_TARGET)
+        .unwrap();
+    rusqlite::Connection::open(archive.paths.inputs_db())
+        .unwrap()
+        .execute(
+            "UPDATE segment_file SET committed_length=?1 WHERE name=?2",
+            rusqlite::params![
+                crate::paths::SEGMENT_TARGET as i64,
+                crate::paths::segment_name(1)
+            ],
+        )
+        .unwrap();
+    let home = Segments::start(&archive).unwrap();
+    let bytes = b"a synthetic second blob\n".to_vec();
+    let hash = home
+        .put(archive.prepare_bytes(bytes.as_slice()).unwrap())
+        .unwrap();
+    let names: Vec<String> = rusqlite::Connection::open(archive.paths.inputs_db())
+        .unwrap()
+        .prepare("SELECT name FROM segment_file ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        names,
+        [crate::paths::segment_name(1), crate::paths::segment_name(2)]
+    );
+    assert!(std::fs::metadata(archive.paths.segment(2)).unwrap().len() > 0);
+    assert_eq!(read(&home, &hash, 0..bytes.len() as u64), bytes);
 }

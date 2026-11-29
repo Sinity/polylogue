@@ -63,7 +63,6 @@ pub(crate) fn prepare_query_plan_on(
     authored: &Connection,
     text: &str,
     supplied: &Bindings,
-    self_session: Option<&str>,
     provisional: Option<&ProvisionalQueries>,
 ) -> Result<Plan, SelectionError> {
     if original.is_autocommit() || authored.is_autocommit() {
@@ -73,8 +72,7 @@ pub(crate) fn prepare_query_plan_on(
         .into());
     }
     if let Ok(Reference::Run(id)) = Reference::parse(text) {
-        let source = crate::source::Source::reading(original)?;
-        let run = crate::query_objects::lookup_run(original, source, &id)?.ok_or_else(|| {
+        let run = crate::query_objects::lookup_run(original, &id)?.ok_or_else(|| {
             SelectionError::invalid(
                 polylogue_model::Code::NotFound,
                 format!("no saved run {id}"),
@@ -86,22 +84,19 @@ pub(crate) fn prepare_query_plan_on(
                 "this run read an object and has no query question to run again",
             )
         })?;
-        let object =
-            crate::query_objects::query_object_on(original, source, &question.to_string())?
-                .or_else(|| provisional.and_then(|prepared| prepared.object(question).cloned()))
-                .ok_or_else(|| QueryError::Unavailable {
-                    reason: format!("run:{id} question query:{question} is unavailable"),
-                })?;
+        let object = crate::query_objects::query_object_on(original, &question.to_string())?
+            .or_else(|| provisional.and_then(|prepared| prepared.object(question).cloned()))
+            .ok_or_else(|| QueryError::Unavailable {
+                reason: format!("run:{id} question query:{question} is unavailable"),
+            })?;
         // Only the immutable question is reused. Lowering resolves time, here
         // and private reading marks with this invocation's execution options.
         return Ok(polylogue_query::plan::replay(&object)?);
     }
     let bindings = named_definitions(original, authored, text, &supplied.origins, provisional)?;
-    Ok(polylogue_query::plan::prepare(
-        text,
-        &bindings,
-        |condition| resolve_reference(condition, self_session),
-    )?)
+    // `self` stays in the question: the compiler binds it to the calling
+    // session of each execution, so a saved query follows whoever runs it.
+    Ok(polylogue_query::plan::prepare(text, &bindings, |_| Ok(()))?)
 }
 
 /// The ids written as `result:<id>` in `text`, read from its characters:
@@ -227,12 +222,7 @@ pub(crate) fn named_definitions(
         if !prefix || bindings.saved.contains_key(name) {
             continue;
         }
-        let stored = crate::query_objects::query_object_on(
-            original,
-            crate::source::Source::reading(original)?,
-            name,
-        )?
-        .map(|found| found.id);
+        let stored = crate::query_objects::query_object_on(original, name)?.map(|found| found.id);
         let found = match stored {
             Some(found) => Some(found),
             None => match provisional {
@@ -301,12 +291,11 @@ fn named_kept_bindings<'a>(
 )> {
     use rusqlite::OptionalExtension;
     let ids = ids.into_iter().collect::<BTreeSet<_>>();
-    let source = crate::source::Source::reading(conn)?;
-    let mut kept = kept_results_named(conn, source, ids.iter().copied())?;
+    let mut kept = kept_results_named(conn, ids.iter().copied())?;
     let mut names = BTreeMap::new();
-    let mut lookup = conn.prepare_cached(&source.sql(
-        "SELECT id FROM @source.saved_rows WHERE name=?1 ORDER BY ran_at DESC,id DESC LIMIT 1",
-    ))?;
+    let mut lookup = conn.prepare_cached(
+        "SELECT id FROM authored.saved_result WHERE name=?1 ORDER BY ran_at DESC,id DESC LIMIT 1",
+    )?;
     for name in ids {
         // Client request IDs are opaque. An exact existing ID always remains
         // addressable, even when it could also be a saved name.
@@ -324,7 +313,6 @@ fn named_kept_bindings<'a>(
     }
     kept.extend(kept_results_named(
         conn,
-        source,
         names.values().map(String::as_str),
     )?);
     for (name, id) in &names {
@@ -414,48 +402,13 @@ fn stored_bindings(
     provisional: Option<&ProvisionalQueries>,
     hash: QuestionId,
 ) -> Result<Option<BTreeMap<String, Vec<SavedQuery>>>, SelectionError> {
-    let object = crate::query_objects::query_object_on(
-        original,
-        crate::source::Source::reading(original)?,
-        &hash.to_string(),
-    )?
-    .or_else(|| provisional.and_then(|prepared| prepared.object(hash).cloned()));
+    let object = crate::query_objects::query_object_on(original, &hash.to_string())?
+        .or_else(|| provisional.and_then(|prepared| prepared.object(hash).cloned()));
     let Some(object) = object else {
         return Ok(None);
     };
-    crate::query_objects::validate_result_bindings(
-        authored,
-        crate::source::Source::reading(authored)?,
-        &object,
-    )?;
+    crate::query_objects::validate_result_bindings(authored, &object)?;
     Ok(Some(polylogue_query::plan::saved_query_bindings(&object)?))
-}
-
-pub(super) fn resolve_reference(
-    condition: &mut ConditionKind,
-    self_session: Option<&str>,
-) -> Result<(), QueryError> {
-    // `latest` depends on the query's other conditions, so the
-    // compiler resolves it inside the query.
-    let is_self = match condition {
-        ConditionKind::Reference { reference } => reference == "self",
-        ConditionKind::Text {
-            text,
-            mode: TextMode::Word,
-        } => text == "self",
-        _ => false,
-    };
-    if is_self {
-        let id = self_session
-            .map(str::to_owned)
-            .ok_or_else(|| QueryError::NotFound {
-                message: "`self` names the calling session, and this caller is not one".into(),
-            })?;
-        *condition = ConditionKind::Reference {
-            reference: format!("session:{id}"),
-        };
-    }
-    Ok(())
 }
 
 #[cfg(test)]

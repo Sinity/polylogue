@@ -42,7 +42,7 @@ fn typed_query_runs_through_one_answer_in_process_and_on_the_socket() {
         panic!("expected a listing")
     };
     assert_eq!(typed.rows().unwrap().len(), 1);
-    let socket = crate::client::call_ready(&daemon.daemon.archive, &envelope).unwrap();
+    let socket = crate::client::call_ready(&daemon.daemon.address(), &envelope).unwrap();
     assert_eq!(
         socket.value().unwrap()["reply"]["rows"],
         answer.value().unwrap()["reply"]["rows"]
@@ -56,7 +56,7 @@ fn a_page_whose_count_runs_past_the_deadline_answers_rows_and_count_deferred() {
     use std::time::Duration;
 
     let daemon = crate::test_daemon::start("optional count fixture");
-    let socket = daemon.daemon.archive.socket();
+    let socket = daemon.daemon.address().socket;
     let mut exact = request(
         "rows",
         json!({"selection":"session:claude-code:s1", "page_size":1}),
@@ -137,7 +137,7 @@ fn typed_query_refuses_unknown_fields_and_another_operations_arguments() {
 fn status_operation_uses_its_typed_answer_on_the_shared_socket_path() {
     let daemon = crate::test_daemon::start("typed status example");
     let answer = crate::client::call_ready(
-        &daemon.daemon.archive,
+        &daemon.daemon.address(),
         &request("status", json!({}), "status-wire"),
     )
     .unwrap();
@@ -145,10 +145,7 @@ fn status_operation_uses_its_typed_answer_on_the_shared_socket_path() {
     let status: crate::protocol::status::Answer =
         serde_json::from_value(answer.value().unwrap().clone()).unwrap();
     assert_eq!(status.pid, std::process::id());
-    assert!(matches!(
-        status.mode,
-        crate::protocol::status::Mode::Standalone
-    ));
+    assert_eq!(status.version.polylogue, env!("CARGO_PKG_VERSION"));
     if let Some(counts) = status.store {
         assert_eq!(counts.messages, 1);
     }
@@ -203,7 +200,7 @@ fn each_typed_request_is_closed() {
 fn typed_sql_empty_rows_are_successful_empty_reads() {
     let daemon = crate::test_daemon::start("SQL operation example");
     let socket = crate::client::call(
-        &daemon.daemon.archive.socket(),
+        &daemon.daemon.address().socket,
         &request(
             "dev sql",
             json!({"statement": "SELECT 1 AS example WHERE 0"}),
@@ -220,7 +217,7 @@ fn typed_sql_empty_rows_are_successful_empty_reads() {
 fn the_socket_rejects_another_operations_arguments_before_execution() {
     let daemon = crate::test_daemon::start("typed socket validation");
     let answer = crate::client::call_ready(
-        &daemon.daemon.archive,
+        &daemon.daemon.address(),
         &request("status", json!({"query":"sessions"}), "bad-status-wire"),
     )
     .unwrap();
@@ -238,7 +235,7 @@ fn the_socket_rejects_another_operations_arguments_before_execution() {
 fn typed_schema_selection_refuses_conflicting_origin_controls_on_the_socket() {
     let daemon = crate::test_daemon::start("typed schema selection");
     let answer = crate::client::call_ready(
-        &daemon.daemon.archive,
+        &daemon.daemon.address(),
         &request(
             "dev schema infer",
             json!({"origin":"claude-code", "all":true}),
@@ -406,7 +403,7 @@ fn measurement_answers_keep_resolved_context_on_shared_socket() {
         ("sessions | measure time", true),
     ] {
         let answer = crate::client::call_ready(
-            &daemon.daemon.archive,
+            &daemon.daemon.address(),
             &request(
                 "rows",
                 json!({"selection":text}),
@@ -535,7 +532,7 @@ fn named_context_budget_and_identity_survive_the_socket() {
         );
         assert_eq!(actual.budget_tokens, budget);
     }
-    let answer = crate::client::call_ready(&daemon.daemon.archive, &envelope).unwrap();
+    let answer = crate::client::call_ready(&daemon.daemon.address(), &envelope).unwrap();
     assert_eq!(answer.exit_code(), 0, "{answer:?}");
     let crate::protocol::line::StepAnswer::Brief(prepared) = crate::test_answers::step(answer)
     else {
@@ -546,7 +543,7 @@ fn named_context_budget_and_identity_survive_the_socket() {
     let mut unsupported = envelope;
     unsupported.operation = "status".into();
     unsupported.arguments = json!({});
-    let refused = crate::client::call_ready(&daemon.daemon.archive, &unsupported).unwrap();
+    let refused = crate::client::call_ready(&daemon.daemon.address(), &unsupported).unwrap();
     assert_eq!(
         refused.failure().map(|failure| failure.message.as_str()),
         Some("status does not take budget_tokens"),
@@ -602,15 +599,14 @@ fn setting_write_returns_its_result_and_value() {
     let (_, _, arguments) =
         crate::cli::request_arguments(&["polylogue", "set", "reading.alternates", "[]"]).unwrap();
     let ready = request("set", Value::Object(arguments), "setting-cli-socket");
-    let first = crate::client::call_ready(&daemon.daemon.archive, &ready).unwrap();
+    let first = crate::client::call_ready(&daemon.daemon.address(), &ready).unwrap();
     let crate::protocol::setting::Answer::Outcome(write_result) =
         serde_json::from_value(first.value().unwrap().clone()).unwrap()
     else {
         panic!("write must return a write result: {first:?}")
     };
-    assert!(!write_result.pending);
     assert!(!write_result.repeat);
-    let repeated = crate::client::call_ready(&daemon.daemon.archive, &ready).unwrap();
+    let repeated = crate::client::call_ready(&daemon.daemon.address(), &ready).unwrap();
     let crate::protocol::setting::Answer::Outcome(repeat) =
         serde_json::from_value(repeated.value().unwrap().clone()).unwrap()
     else {
@@ -618,9 +614,8 @@ fn setting_write_returns_its_result_and_value() {
     };
     assert_eq!(repeat.id, write_result.id);
     assert!(repeat.repeat);
-    assert!(!repeat.pending);
     let shown = crate::client::call_ready(
-        &daemon.daemon.archive,
+        &daemon.daemon.address(),
         &request(
             "set",
             json!({"key":"reading.alternates"}),

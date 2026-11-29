@@ -337,7 +337,7 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
         }),
     )
     .unwrap();
-    crate::alternates::project(&conn, None).unwrap();
+    crate::alternates::project(&conn).unwrap();
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     assert!(steps.load(Ordering::Relaxed) > 0);
     assert!(

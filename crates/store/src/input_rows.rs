@@ -217,7 +217,8 @@ impl Seen {
 }
 
 impl InputRows {
-    /// Inserts the rows of one step at write counter `seq`. A revision already
+    /// Inserts the rows of one step into `inputs.db` (attached as `inputs`)
+    /// at commit number `seq`. A revision already
     /// present takes the incoming length: a later chunk of the same read grew
     /// it. A stored extent never changes: the writer places a step's bytes at
     /// its chain's stored end, so an extent at a stored place is either the
@@ -225,20 +226,17 @@ impl InputRows {
     /// Inserting the rows twice changes nothing.
     pub fn insert(&self, tx: &Connection, seq: i64) -> Result<()> {
         self.validate_source_read()?;
-        let source = crate::source::Source::of(tx)?;
-        tx.prepare_cached(
-            &source.sql("INSERT OR IGNORE INTO @source.input(id, origin) VALUES (?1, ?2)"),
-        )?
-        .execute(params![self.input, self.origin])?;
+        tx.prepare_cached("INSERT OR IGNORE INTO inputs.input(id, origin) VALUES (?1, ?2)")?
+            .execute(params![self.input, self.origin])?;
         if let Some(r) = &self.revision {
-            tx.prepare_cached(&source.sql(
-                "INSERT INTO @source.revision(input, number, produced, chain, length, seen_at,
-                     mtime_ns, ctime_ns, commit_seq)
+            tx.prepare_cached(
+                "INSERT INTO inputs.revision(input, number, kind, chain, length, seen_at,
+                     file_mtime_ns, file_ctime_ns, commit_number)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(input, number) DO UPDATE SET length = excluded.length,
-                     mtime_ns = coalesce(excluded.mtime_ns, mtime_ns),
-                     ctime_ns = coalesce(excluded.ctime_ns, ctime_ns)",
-            ))?
+                     file_mtime_ns = coalesce(excluded.file_mtime_ns, file_mtime_ns),
+                     file_ctime_ns = coalesce(excluded.file_ctime_ns, file_ctime_ns)",
+            )?
             .execute(params![
                 self.input,
                 r.number,
@@ -257,10 +255,10 @@ impl InputRows {
                     "a chain's agreement is written with its first revision",
                 ));
             }
-            tx.prepare_cached(&source.sql(
-                "INSERT INTO @source.chain(input, number, begins_like, agrees_to, commit_seq)
+            tx.prepare_cached(
+                "INSERT INTO inputs.chain(input, number, agrees_with_chain, agrees_through, commit_number)
                  VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(input, number) DO NOTHING",
-            ))?
+            )?
             .execute(params![
                 self.input,
                 r.number,
@@ -274,14 +272,17 @@ impl InputRows {
         }
         // Only the extent already stored there matches; any other
         // changes no row, which is refused below.
-        let replace = "ON CONFLICT(input,chain,offset) DO UPDATE SET
-             commit_seq=min(commit_seq,excluded.commit_seq)
-         WHERE length=excluded.length AND blob=excluded.blob AND blob_offset=excluded.blob_offset";
         for e in &self.extents {
-            let written = tx.prepare_cached(
-                &source.sql(&format!("INSERT INTO @source.extent(input, chain, offset, length, blob, blob_offset, commit_seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) {replace}")),
-            )?
+            let written = tx
+                .prepare_cached(
+                    "INSERT INTO inputs.extent(input, chain, chain_offset, length, blob, blob_offset,
+                         commit_number)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(input, chain, chain_offset) DO UPDATE SET
+                         commit_number = min(commit_number, excluded.commit_number)
+                     WHERE length = excluded.length AND blob = excluded.blob
+                         AND blob_offset = excluded.blob_offset",
+                )?
             .execute(params![
                 self.input,
                 e.chain,
@@ -306,8 +307,7 @@ impl InputRows {
                     )
                 })?;
                 if chain < 1
-                    || crate::source::Source::committed_through(tx, &self.input, chain, length)?
-                        .is_none()
+                    || crate::source::committed_through(tx, &self.input, chain, length)?.is_none()
                 {
                     return Err(crate::StoreError::internal(
                         "a prefix observation needs a committed chain prefix",
@@ -315,15 +315,15 @@ impl InputRows {
                 }
             }
             let (class, revision, chain, length) = o.seen.columns();
-            tx.prepare_cached(&source.sql(
-                "INSERT OR IGNORE INTO @source.machine(id, host, first_seen_at) VALUES (?1, ?2, ?3)",
-            ))?
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO inputs.machine(id, host, first_seen_at) VALUES (?1, ?2, ?3)",
+            )?
             .execute(params![o.machine, o.host, o.seen_at])?;
             tx.prepare_cached(
-                &source.sql("INSERT OR IGNORE INTO @source.observation(id, input, machine, class, revision, length,
-                     device, inode, size, mtime_ns, ctime_ns, polylogue_version, seen_at, commit_seq,
-                     details_json, chain, path_bytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
+                "INSERT OR IGNORE INTO inputs.observation(id, input, machine, kind, revision, length,
+                     file_device, file_inode, file_length, file_mtime_ns, file_ctime_ns,
+                     polylogue_version, seen_at, commit_number, details_json, chain, path_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             )?
             .execute(params![
                 o.id,
@@ -346,7 +346,9 @@ impl InputRows {
             ])?;
             if let Some(c) = &o.container {
                 tx.prepare_cached(
-                    &source.sql("INSERT OR IGNORE INTO @source.observation_container VALUES (?1, ?2, ?3, ?4, ?5)"),
+                    "INSERT OR IGNORE INTO inputs.container_member(observation, container_input,
+                         position, kind, path_bytes)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?
                 .execute(params![
                     o.id,

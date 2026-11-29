@@ -163,7 +163,7 @@ fn typed_read_pages_unicode_once_and_writes_a_bundle() {
         panic!("manifest must lead the bundle");
     };
     manifest.validate().unwrap();
-    assert!(manifest.freshness.up_to_date(), "{manifest:?}");
+    assert!(manifest.missing.is_empty(), "{manifest:?}");
     assert!(manifest.incomplete.is_empty(), "{manifest:?}");
     assert!(manifest.coverage.is_empty(), "{manifest:?}");
 

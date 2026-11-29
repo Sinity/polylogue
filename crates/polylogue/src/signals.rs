@@ -203,7 +203,7 @@ fn persist(
     pending_delivery: Vec<PendingDelivery>,
     events: Vec<Event>,
 ) -> Result<bool, Held> {
-    let writes = d.writes.as_ref().ok_or("writer is unavailable")?;
+    let writes = &d.writes;
     let commit = Commit {
         prior,
         checkpoint,
@@ -214,8 +214,8 @@ fn persist(
         .map_err(|e| e.to_string())?;
     let id = format!("signal:{}", id.to_hex());
     let request = context.request(id, UserWrite::SignalCommit(Box::new(commit)));
-    let outcome = writes.archive().user(request)?;
-    Ok(!outcome.pending)
+    writes.archive().user(request)?;
+    Ok(true)
 }
 
 struct Tick {

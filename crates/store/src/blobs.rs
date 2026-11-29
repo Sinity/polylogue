@@ -145,7 +145,7 @@ impl NewBlob {
 
 /// Read a committed blob with the shared frame checks.
 pub fn read(archive: &rusqlite::Connection, store: &Blobs, hash: &BlobHash) -> Result<Vec<u8>> {
-    let extent = load_extent(archive, "", &hashed_blobs::Hash(hash.0))?
+    let extent = load_extent(archive, &hashed_blobs::Hash(hash.0))?
         .ok_or_else(|| crate::StoreError::NotFound(format!("blob {hash}")))?;
     Ok(hashed_blobs::Reader::new(store.root()).read(&[extent], None)?)
 }

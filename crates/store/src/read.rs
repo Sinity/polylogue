@@ -4,7 +4,6 @@
 
 use crate::ConnExt as _;
 use crate::archive::Archive;
-use crate::archive::index_build::Reads;
 use crate::archive::writer::Position;
 use crate::blobs::FileFacts;
 use crate::row::{Json, MessagePk, Rows as _, SessionPk, Statement, row};
@@ -30,7 +29,7 @@ mod object;
 pub use object::{ObjectRead, ObjectRecord};
 mod behind_index;
 pub(crate) mod completeness;
-pub use completeness::ReadingContract;
+pub use completeness::{COUNT_BOUND, FileCount, FileCounts, FileState, ReadingContract};
 mod captured;
 mod cursor_index_instance;
 pub use cursor_index_instance::{authenticate as authenticate_cursor, open_cursor};
@@ -45,7 +44,7 @@ pub use revisions::RevisionPoint;
 #[cfg(any(test, feature = "fixture"))]
 mod tool_outcomes;
 mod tool_pairs;
-pub use behind_index::{BehindChain, ChainCensus, RevisionChains, StoredSource};
+pub use behind_index::{ChainCensus, OrderKey, Page, PendingChain, StoredSource};
 pub use captured::{CapturedSession, StoredFile};
 pub(crate) use tool_pairs::tool_result_reference;
 mod order;
@@ -58,6 +57,7 @@ mod snapshot_cache;
 mod span;
 mod status_totals;
 pub use span::SpanSource;
+pub use status_totals::{OriginSessions, SideFiles};
 mod source_snapshot;
 use order::RecordOrder;
 
@@ -120,7 +120,7 @@ row! {
     }
     statements {
         const OF_VERSION = "SELECT i.id AS input, r.chain, r.source_start + r.source_length AS source_end
-            FROM message_parse r JOIN input_ref i ON i.pk=r.input_pk WHERE r.message_id=?1 AND r.hash=?2";
+            FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_id=?1 AND r.hash=?2";
     }
 }
 
@@ -149,8 +149,8 @@ row! {
     }
     statements {
         const CURRENT = "SELECT (SELECT value FROM main.meta WHERE key='index_instance') AS index_instance,
-            COALESCE((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key='write_counter'),0) AS \"index\",
-            COALESCE((SELECT CAST(value AS INTEGER) FROM source_meta WHERE key='write_counter'),0) AS archive";
+            COALESCE((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key='commit_number'),0) AS \"index\",
+            COALESCE((SELECT CAST(value AS INTEGER) FROM inputs.meta WHERE key='commit_number'),0) AS archive";
     }
 }
 
@@ -163,7 +163,7 @@ row! {
     }
     statements {
         const OF_MESSAGE = "SELECT m.pk, i.id AS input, m.source_chain FROM message m
-            JOIN input_ref i ON i.pk=m.input_pk WHERE m.id=?1";
+            JOIN input_key i ON i.pk=m.input_pk WHERE m.id=?1";
     }
 }
 
@@ -239,13 +239,13 @@ row! {
         const GIVEN_ORDER = concat!(
             message_columns!(),
             "?2 AS record_order
-            FROM message m LEFT JOIN input_ref source_input ON source_input.pk=m.input_pk
+            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL ORDER BY m.session_order, m.id"
         );
         const GIVEN_ORDER_FROM = concat!(
             message_columns!(),
             "?4 AS record_order
-            FROM message m LEFT JOIN input_ref source_input ON source_input.pk=m.input_pk
+            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL AND (m.session_order, m.id) >= (?2, ?3)
             ORDER BY m.session_order, m.id"
         );
@@ -253,7 +253,7 @@ row! {
             order::record_ranks!(),
             message_columns!(),
             "record_ranks.record_order
-            FROM message m LEFT JOIN input_ref source_input ON source_input.pk=m.input_pk
+            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
             JOIN record_ranks ON record_ranks.pk=m.pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL ORDER BY m.session_order, m.id"
         );
@@ -261,7 +261,7 @@ row! {
             order::record_ranks!(),
             message_columns!(),
             "record_ranks.record_order
-            FROM message m LEFT JOIN input_ref source_input ON source_input.pk=m.input_pk
+            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
             JOIN record_ranks ON record_ranks.pk=m.pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL AND (m.session_order, m.id) >= (?2, ?3)
             ORDER BY m.session_order, m.id"
@@ -276,7 +276,7 @@ row! {
         n: u64,
     }
     statements {
-        const CAPTURE = "SELECT item AS name, sum(count) AS n FROM unused
+        const CAPTURE = "SELECT item AS name, sum(count) AS n FROM parse_unused
             WHERE item GLOB 'field:*' OR item GLOB 'unreadable:*' OR item GLOB 'fault:*'
             GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item";
     }
@@ -308,7 +308,7 @@ row! {
         chain: i64,
     }
     statements {
-        const OF_INPUT = "SELECT length, produced, chain FROM source_revision
+        const OF_INPUT = "SELECT length, kind AS produced, chain FROM inputs.revision
             WHERE input = ?1 ORDER BY number DESC LIMIT 1";
     }
 }
@@ -319,8 +319,6 @@ row! {
 /// never wait behind a full pool.
 pub struct ReadPool {
     archive: Archive,
-    /// Which index file the pool reads.
-    reads: Reads,
     state: Arc<Mutex<PoolState>>,
     available: Arc<Condvar>,
     max_readers: usize,
@@ -335,9 +333,6 @@ pub struct ReadPool {
     activity_counts: snapshot_cache::SnapshotCache<status_totals::CachedTotals>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
-    /// A pipeline pool closes its idle connections before a build file is
-    /// installed ([`crate::archive::index_build`]).
-    _release: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     changed: Condvar,
 }
@@ -561,42 +556,31 @@ pub struct Status {
     pub index_rebuild: Option<crate::index::file::IndexRebuild>,
 }
 
-/// The page-cache shares of one reader slot: index, attached archive, the
-/// full-text files together, and embeddings.
-const CACHE_SHARES: u64 = 4;
+/// The page-cache shares of one reader slot: the index, each of the three
+/// attached archive files, the full-text files together, and the vectors.
+const CACHE_SHARES: u64 = 6;
+
+/// The archive files every read connection attaches.
+const ARCHIVE_SCHEMAS: &[crate::source::ArchiveSchema] = &[
+    crate::source::ArchiveSchema::Inputs,
+    crate::source::ArchiveSchema::Authored,
+    crate::source::ArchiveSchema::Queries,
+];
 
 impl ReadPool {
-    /// A pipeline pool with a bounded connection and page-cache allocation.
+    /// A pool with a small connection and page-cache allocation.
     pub fn open(archive: &Archive) -> Result<Self> {
         Self::with_budget(archive, 4, 128 << 20)
     }
 
-    /// The pool client-facing reads use. While an index is being built and
-    /// no previous index can be served, a checkout answers
-    /// [`StoreError::IndexBuilding`] with the build's progress.
-    pub fn serving(archive: &Archive, max_readers: usize, memory_bytes: u64) -> Result<Self> {
-        Self::create(archive, Reads::Serving, max_readers, memory_bytes)
-    }
-
     /// `memory_bytes` is the combined SQLite page-cache target of the
-    /// `max_readers` reader slots. Each slot holds four equal shares: the
-    /// index, the attached archive, the full-text files together, and the
-    /// optional embeddings; the reserved connection takes one slot's share
-    /// on top. Mmap is disabled
+    /// `max_readers` reader slots. Each slot holds [`CACHE_SHARES`] equal
+    /// shares: the index, each archive file, the full-text files together,
+    /// and the optional vectors; the reserved connection takes one slot's
+    /// share on top. Mmap is disabled
     /// so mapped pages cannot multiply outside that allocation.
     /// This is not a process RSS limit: result values and SQLite work space vary.
-    /// The pool reads what the build pipeline writes; only the build pipeline
-    /// uses one.
     pub fn with_budget(archive: &Archive, max_readers: usize, memory_bytes: u64) -> Result<Self> {
-        Self::create(archive, Reads::Pipeline, max_readers, memory_bytes)
-    }
-
-    fn create(
-        archive: &Archive,
-        reads: Reads,
-        max_readers: usize,
-        memory_bytes: u64,
-    ) -> Result<Self> {
         let divisor = u64::try_from(max_readers)
             .ok()
             .and_then(|n| n.checked_mul(CACHE_SHARES * 1024))
@@ -618,20 +602,8 @@ impl ReadPool {
             Arc::new(move || wake_all(&state, &available))
         };
         archive.read_scope.on_reset(&scope_wake);
-        let release = (reads == Reads::Pipeline).then(|| {
-            let state = Arc::clone(&state);
-            let release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                let mut state = state.locked();
-                state.live -= state.idle.len();
-                state.idle.clear();
-            });
-            archive.index_build.on_release(Arc::clone(&release));
-            release
-        });
         Ok(Self {
             archive: archive.clone(),
-            reads,
-            _release: release,
             state,
             available,
             max_readers,
@@ -658,49 +630,34 @@ impl ReadPool {
         self.state.lock().unwrap().holders.values().sum()
     }
 
-    /// The index file this pool reads now.
-    fn index_path(&self) -> Result<PathBuf> {
-        match self.reads {
-            Reads::Pipeline => Ok(self.archive.index_db()),
-            Reads::Serving => self.archive.served_index(),
-        }
-    }
-
+    /// The index file this pool reads and the file it names now: a file
+    /// moved into its place is a new file, and a connection to the old one
+    /// is not reused.
     fn index_identity(&self) -> Result<IndexIdentity> {
-        self.archive.with_index_path(self.reads, |path| {
-            let metadata = std::fs::metadata(path)?;
-            Ok((path.to_path_buf(), metadata.dev(), metadata.ino()))
-        })
-    }
-
-    /// Whether this pool reads a build in progress.
-    pub(crate) fn reads_build(&self) -> bool {
-        self.reads == Reads::Pipeline && self.archive.index_build.building()
+        let path = self.archive.index_db();
+        let metadata = std::fs::metadata(&path)?;
+        Ok((path, metadata.dev(), metadata.ino()))
     }
 
     fn connect(&self, path: &Path) -> Result<Connection> {
-        let conn = self.archive.open_index_connection(path, self.reads)?;
+        let conn = self.archive.open_index_connection(path)?;
         // Set temp storage before creating views: changing it drops TEMP objects.
         conn.pragma_update(None, "temp_store", "file")?;
         conn.pragma_update(Some("temp"), "cache_size", -1024)?;
-        let uri = format!("file:{}?mode=ro", self.archive.archive_db().display());
-        conn.execute("ATTACH DATABASE ?1 AS a", [uri])?;
+        // The archive files, read-only, under their own names
+        // (`inputs.observation`, `authored.annotation`, ...).
+        crate::source::attach(&conn, &self.archive.paths, ARCHIVE_SCHEMAS)?;
         // Each view is a write to the temporary schema: one transaction per
         // connection instead of one per view.
         conn.execute_batch("BEGIN")?;
-        let created = (|| {
-            crate::source::views(&conn)?;
-            crate::sql_views::create(&conn)?;
-            Ok::<_, StoreError>(())
-        })();
-        match created {
+        match crate::sql_views::create(&conn) {
             Ok(()) => conn.execute_batch("COMMIT")?,
             Err(error) => {
                 let _ = conn.execute_batch("ROLLBACK");
                 return Err(error);
             }
         }
-        for schema in ["main", "a"] {
+        for schema in ["main", "inputs", "authored", "queries"] {
             conn.pragma_update(Some(schema), "cache_size", -self.cache_kib)?;
             conn.pragma_update(Some(schema), "mmap_size", 0)?;
         }
@@ -749,7 +706,6 @@ impl ReadPool {
     ) -> Result<Reader<'_>> {
         loop {
             if writer.followed_position() < position {
-                self.index_path()?;
                 limit::ReadLimit::set_stage("waiting for the index");
                 writer.followed(position, Some(limit))?;
             }
@@ -778,8 +734,6 @@ impl ReadPool {
         limit: Option<limit::ReadLimit>,
         connect: impl FnOnce(&Path) -> Result<Connection>,
     ) -> Result<Reader<'_>> {
-        // Refused before a slot is taken: nothing can be read until the build ends.
-        self.index_path()?;
         let scope = self.archive.read_scope.token()?;
         if let Some(limit) = &limit {
             limit.bind_scope(scope.clone())?;
@@ -1234,12 +1188,10 @@ impl Reader<'_> {
         // Start all installed or ready databases under one lock, so search
         // can still read its generation after publication removes its paths.
         const START: &str =
-            "SELECT (SELECT count(*) FROM main.meta), (SELECT count(*) FROM source_meta)";
+            "SELECT (SELECT count(*) FROM main.meta), (SELECT count(*) FROM inputs.meta),
+             (SELECT count(*) FROM authored.meta), (SELECT count(*) FROM queries.meta)";
         static WITH_SEARCH: OnceLock<String> = OnceLock::new();
-        let sql = if identity
-            .is_some_and(|(path, _, _)| path.file_name().is_some_and(|name| name != "build.db"))
-            && crate::search::files::attached(conn)?
-        {
+        let sql = if crate::search::files::attached(conn)? {
             WITH_SEARCH.get_or_init(|| {
                 let mut sql = START.to_owned();
                 for n in 0..crate::search::files::FILES {
@@ -1255,7 +1207,7 @@ impl Reader<'_> {
             .prepare_cached(sql)
             .and_then(|mut read| read.query_row([], |_| Ok(())));
         if let Err(error) = started {
-            // Finishing a private build can also move build.db to ready.db.
+            // The index file may have been replaced before the read began.
             if identity
                 .is_some_and(|identity| self.pool.index_identity().ok().as_ref() != Some(identity))
             {
@@ -1659,16 +1611,12 @@ impl Reader<'_> {
     fn capture_counts_at_position(&self) -> Result<Arc<CaptureCounts>> {
         let position = self.parsing_position()?;
         let scope = self.scope_token();
-        let cache = !self.pool.reads_build();
-        if cache
-            && let Some(counts) =
-                self.pool
-                    .capture_counts
-                    .with(&scope, &position.index_instance, |held| {
-                        held.and_then(|(at, counts)| {
-                            (*at == position.commit).then(|| counts.clone())
-                        })
-                    })
+        if let Some(counts) =
+            self.pool
+                .capture_counts
+                .with(&scope, &position.index_instance, |held| {
+                    held.and_then(|(at, counts)| (*at == position.commit).then(|| counts.clone()))
+                })
         {
             return Ok(counts);
         }
@@ -1714,14 +1662,12 @@ impl Reader<'_> {
             )
             .collect();
         let counts = Arc::new(counts);
-        if cache {
-            self.pool.capture_counts.store(
-                scope,
-                position.index_instance,
-                (position.commit, counts.clone()),
-                |_| false,
-            );
-        }
+        self.pool.capture_counts.store(
+            scope,
+            position.index_instance,
+            (position.commit, counts.clone()),
+            |_| false,
+        );
         Ok(counts)
     }
 
@@ -1746,16 +1692,16 @@ impl Reader<'_> {
             messages,
             documents: count("SELECT count(*) FROM main.document")?,
             tool_calls,
-            inputs: count("SELECT count FROM source_row_count WHERE name = 'input'")?,
-            revisions: count("SELECT count FROM source_row_count WHERE name = 'revision'")?,
-            stored_bytes: count("SELECT count FROM source_row_count WHERE name = 'stored_bytes'")?,
+            inputs: count("SELECT count(*) FROM inputs.input")?,
+            revisions: count("SELECT count(*) FROM inputs.revision")?,
+            stored_bytes: count("SELECT coalesce(sum(length), 0) FROM inputs.blob")?,
             parse_states,
             unused: capture.top.clone(),
             unused_fields: capture.fields,
             capture_faults: capture.faults.clone(),
             search_pending,
             search_pending_is_minimum,
-            summaries_due: count("SELECT count(*) FROM main.summary_due")?,
+            summaries_due: count("SELECT count(*) FROM main.summary_pending")?,
             capture_coverage: self.all_capture_coverage()?,
             index_rebuild: crate::index::file::IndexRebuild::recorded(c)?,
         })
@@ -1769,7 +1715,7 @@ impl Reader<'_> {
         chain: i64,
         range: std::ops::Range<u64>,
     ) -> Result<()> {
-        crate::staging::require_range(self.conn()?, "source_", input, chain, range)
+        crate::staging::require_range(self.conn()?, input, chain, range)
     }
 
     fn chain_source(&self) -> crate::blobs::ChainSource {
@@ -1847,15 +1793,8 @@ impl Reader<'_> {
         range: std::ops::Range<u64>,
     ) -> Result<crate::blobs::StoredChain> {
         let conn = self.conn()?;
-        crate::staging::require_range(conn, "source_", input, chain, range.clone())?;
-        crate::blobs::StoredChain::load_on(
-            conn,
-            "source_",
-            &self.chain_source(),
-            input,
-            chain,
-            range,
-        )
+        crate::staging::require_range(conn, input, chain, range.clone())?;
+        crate::blobs::StoredChain::load_on(conn, &self.chain_source(), input, chain, range)
     }
 
     /// Reads only the extents a range covers, with their integrity checks.
@@ -2014,33 +1953,33 @@ impl Reader<'_> {
             (
                 "x.machine = ?1 AND x.path_bytes = ?2",
                 "SELECT r.input FROM (
-                 SELECT DISTINCT input FROM source_observation WHERE machine = ?1 AND path_bytes = ?2
-             ) paths CROSS JOIN source_revision r ON r.input = paths.input
-             WHERE r.produced = 'imported'",
+                 SELECT DISTINCT input FROM inputs.observation WHERE machine = ?1 AND path_bytes = ?2
+             ) paths CROSS JOIN inputs.revision r ON r.input = paths.input
+             WHERE r.kind = 'imported'",
             )
         } else {
             (
                 "x.machine = ?1",
-                "SELECT input FROM source_revision WHERE produced = 'imported'",
+                "SELECT input FROM inputs.revision WHERE kind = 'imported'",
             )
         };
         let sql = format!(
-            "SELECT o.input, i.origin, o.class, o.device, o.inode,
-                    CASE WHEN nr.commit_seq > o.commit_seq AND o.class <> 'deleted' THEN nr.length ELSE o.size END AS size,
-                    CASE WHEN nr.commit_seq > o.commit_seq AND o.class <> 'deleted' THEN nr.mtime_ns ELSE o.mtime_ns END AS mtime_ns,
-                    CASE WHEN nr.commit_seq > o.commit_seq AND o.class <> 'deleted' THEN nr.ctime_ns ELSE o.ctime_ns END AS ctime_ns,
+            "SELECT o.input, i.origin, o.kind AS class, o.file_device AS device, o.file_inode AS inode,
+                    CASE WHEN nr.commit_number > o.commit_number AND o.kind <> 'deleted' THEN nr.length ELSE o.file_length END AS size,
+                    CASE WHEN nr.commit_number > o.commit_number AND o.kind <> 'deleted' THEN nr.file_mtime_ns ELSE o.file_mtime_ns END AS mtime_ns,
+                    CASE WHEN nr.commit_number > o.commit_number AND o.kind <> 'deleted' THEN nr.file_ctime_ns ELSE o.file_ctime_ns END AS ctime_ns,
                     nr.chain AS chain, nr.length AS length,
                     o.path_bytes
              FROM (
-                 SELECT MAX(x.id) AS latest FROM source_observation x
+                 SELECT MAX(x.id) AS latest FROM inputs.observation x
                  WHERE {location}
                    AND (?3 OR x.input NOT IN ({imported}))
                  GROUP BY x.path_bytes
              ) latest
-             JOIN source_observation o ON o.id = latest.latest
-             JOIN source_input i ON i.id = o.input
-             LEFT JOIN source_revision nr ON nr.input = o.input
-               AND nr.number = (SELECT max(number) FROM source_revision WHERE input = o.input)"
+             JOIN inputs.observation o ON o.id = latest.latest
+             JOIN inputs.input i ON i.id = o.input
+             LEFT JOIN inputs.revision nr ON nr.input = o.input
+               AND nr.number = (SELECT max(number) FROM inputs.revision WHERE input = o.input)"
         );
         let observed = self.conn()?.all(
             &Statement::<Observation>::built(sql),
@@ -2180,8 +2119,8 @@ pub(crate) fn retitled_sessions(
     let mut sessions = std::collections::BTreeSet::new();
     for root in crate::annotations::changed_roots(conn, after)? {
         sessions.extend(conn.values::<String>(
-            "SELECT DISTINCT substr(l.ref, 9) FROM source_annotation a \
-             JOIN source_annotation_link l ON l.annotation = a.id AND l.role = 'about' \
+            "SELECT DISTINCT substr(l.ref, 9) FROM authored.annotation a \
+             JOIN authored.annotation_link l ON l.annotation = a.id AND l.role = 'about' \
              WHERE a.root = ?1 AND a.kind = 'title' AND l.ref LIKE 'session:%'",
             [&root],
         )?);

@@ -3,8 +3,7 @@ use super::*;
 /// The reply without a snapshot, as `answer` composes it while none is read.
 fn unread(
     d: &Daemon,
-    answers_from: crate::protocol::status::AnswersFrom,
-    build: Option<Build>,
+    figures_from: crate::protocol::status::AnswersFrom,
     vectors: Option<Result<polylogue_store::vectors::VectorStatus, String>>,
     whole_log: bool,
     details: bool,
@@ -12,9 +11,8 @@ fn unread(
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
     compose(
         d,
-        answers_from,
+        figures_from,
         None,
-        build,
         Parts {
             vectors,
             whole_log,
@@ -22,62 +20,6 @@ fn unread(
             changes,
         },
     )
-}
-
-/// While an index is built and none can be read, status answers from the
-/// build: its header and steps, no archive figures, and no error fields
-/// holding the build's words (docs/operations.md#status).
-#[test]
-fn a_build_that_serves_no_index_is_what_status_answers_from() {
-    use crate::protocol::status::AnswersFrom;
-    let daemon = crate::test_daemon::start("synthetic source");
-    let header = polylogue_store::archive::index_build::IndexBuild {
-        reason: polylogue_store::index::file::RebuildReason::NoIndex,
-        chains: 3,
-        chains_read: 1,
-        bytes: 900,
-        bytes_read: 100,
-    };
-    let steps: polylogue_store::archive::build_progress::BuildProgress =
-        serde_json::from_value(serde_json::json!({"to_come": ["installing"]})).unwrap();
-    for vectors in [None, Some(Err(header.to_string()))] {
-        let requested = vectors.is_some();
-        let answer = unread(
-            &daemon.daemon,
-            AnswersFrom::Build,
-            Some((header.clone(), steps.clone())),
-            vectors,
-            false,
-            false,
-            0,
-        );
-        assert_eq!(answer.exit_code(), 5);
-        let command_surface::Outcome::Degraded { value, missing } = &answer.outcome else {
-            panic!("{answer:?}");
-        };
-        assert_eq!(missing, &["the index is being built"]);
-        assert_eq!(value.answers_from, AnswersFrom::Build);
-        assert_eq!(
-            (&value.index_build, &value.build_progress),
-            (&Some(header.clone()), &Some(steps.clone()))
-        );
-        assert_eq!(
-            (
-                value.store.is_none(),
-                value.totals_error.as_deref(),
-                value.notices.is_none(),
-                value.running.is_none(),
-                value.quota.is_empty(),
-            ),
-            (true, None, true, true, true)
-        );
-        assert!(value.vectors.is_none() && value.verification.is_none());
-        assert_eq!(
-            value.vectors_error,
-            requested.then(|| header.to_string()),
-            "a refused vector read names the build"
-        );
-    }
 }
 
 /// Before a snapshot is read, status says since when: the daemon's start,
@@ -98,7 +40,6 @@ fn status_says_what_it_answers_from() {
         AnswersFrom::NotReadYet {
             since: NotReadSince::Start,
         },
-        None,
         None,
         false,
         false,
@@ -125,7 +66,7 @@ fn status_says_what_it_answers_from() {
         panic!("{installed:?}");
     };
     assert_eq!(
-        value.answers_from,
+        value.figures_from,
         AnswersFrom::NotReadYet {
             since: NotReadSince::Install
         }
@@ -140,8 +81,8 @@ fn status_says_what_it_answers_from() {
     d.status_snapshot.refresh(d, &d.reads.reader().unwrap(), 0);
     let read = answer(d, None, false, false);
     let value = read.value().unwrap();
-    let AnswersFrom::Snapshot { read_at } = value.answers_from else {
-        panic!("{:?}", value.answers_from);
+    let AnswersFrom::Snapshot { read_at } = value.figures_from else {
+        panic!("{:?}", value.figures_from);
     };
     assert!(read_at >= before, "{read_at:?} {before:?}");
     assert_eq!(value.store.as_ref().map(|store| store.messages), Some(1));
@@ -197,7 +138,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
         let reply = Call::new("status", json!({})).answer(d);
         let (value, _) = crate::test_answers::degraded(reply);
         assert_eq!(
-            value["answers_from"],
+            value["figures_from"],
             json!({"kind":"not_read_yet", "since":"install"})
         );
         assert!(value["store"].is_null(), "{value}");
@@ -210,7 +151,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
             crate::test_answers::ok(waiting.join().unwrap()),
             reading_vectors.join().unwrap(),
         );
-        assert_eq!(value["answers_from"]["kind"], "snapshot");
+        assert_eq!(value["figures_from"]["kind"], "snapshot");
         assert_eq!(value["store"]["messages"], 1, "{value}");
         assert_eq!(value["caught_up"], true);
         assert_eq!(
@@ -368,7 +309,7 @@ fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpu
         std::fs::write(project.join(format!("{session}.jsonl")), text).unwrap();
     }
     let total = 1 + (SESSIONS * TURNS * 2) as u64;
-    let socket = daemon.daemon.archive.socket();
+    let socket = daemon.daemon.address().socket;
     let status = || {
         let request = crate::client::request(
             "status",
@@ -488,7 +429,7 @@ fn status_answers_while_every_reader_is_held() {
         serde_json::json!({}),
         polylogue_store::user_writes::new_request_id(),
     );
-    let answer = crate::client::call(&daemon.daemon.archive.socket(), &request).unwrap();
+    let answer = crate::client::call(&daemon.daemon.address().socket, &request).unwrap();
     drop(releases);
     let status = answer
         .value()
@@ -576,7 +517,7 @@ fn lasting_worker_failure_is_a_status_problem() {
         let thread = std::thread::Builder::new()
             .name("status failure test".into())
             .spawn(move || {
-                polylogue_store::follow::follow(
+                polylogue_store::activity::follow::follow(
                     "status failure test",
                     Some(&subscription),
                     &stopped,
@@ -607,7 +548,6 @@ fn lasting_worker_failure_is_a_status_problem() {
                 crate::protocol::status::AnswersFrom::NotReadYet {
                     since: crate::protocol::status::NotReadSince::Start,
                 },
-                None,
                 None,
                 false,
                 false,

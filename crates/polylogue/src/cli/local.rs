@@ -85,7 +85,8 @@ enum DaemonEnd {
     /// The start was refused because an earlier process of this boot
     /// recorded a storage failure.
     StorageFailedEarlier,
-    /// The archive or the embeddings are in a format this build refuses.
+    /// The archive or the embeddings are in a format this build refuses,
+    /// or `sinex.toml` asks for a mode this build does not run.
     ArchiveRefused,
     /// Another process holds the archive lock.
     Locked,
@@ -123,13 +124,17 @@ impl DaemonEnd {
         if inner.is_some_and(|inner| inner.is::<crate::daemon::storage_stop::StorageStopped>()) {
             return Self::StorageFailedEarlier;
         }
+        if inner.is_some_and(|inner| inner.is::<crate::daemon::service::ModeRefused>()) {
+            return Self::ArchiveRefused;
+        }
         let store = inner.and_then(|inner| inner.downcast_ref::<polylogue_store::StoreError>());
         match store {
             Some(
                 polylogue_store::StoreError::NewerSchema { .. }
                 | polylogue_store::StoreError::OtherFormat { .. }
-                | polylogue_store::StoreError::EmbeddingsSchemaDiffers { .. }
-                | polylogue_store::StoreError::OlderFormat { .. },
+                | polylogue_store::StoreError::SchemaDiffers { .. }
+                | polylogue_store::StoreError::OtherArchive { .. }
+                | polylogue_store::StoreError::EarlierLayout { .. },
             ) => return Self::ArchiveRefused,
             Some(polylogue_store::StoreError::Locked { .. }) => return Self::Locked,
             _ => {}
@@ -162,7 +167,10 @@ pub fn mcp(
 ) -> ExitCode {
     let target = match &client.mcp_socket {
         Some(socket) => crate::client::Target::Socket(socket.clone()),
-        None => crate::client::Target::Archive(polylogue_store::Archive::at(&client.archive)),
+        None => crate::client::Target::Daemon(crate::client::Address::of(
+            &client.paths,
+            &client.archive,
+        )),
     };
     match crate::mcp::serve_stdio(target) {
         Ok(()) => ExitCode::SUCCESS,
@@ -211,7 +219,7 @@ pub fn browser_host(
 ) -> ExitCode {
     crate::browser::native::run(
         &startup.engine,
-        &polylogue_store::Archive::at(&startup.config.archive),
+        startup.config.paths.socket(&startup.config.archive),
     )
 }
 
@@ -363,11 +371,12 @@ fn install_drive(
 ) -> ExitCode {
     let result = (|| -> std::io::Result<()> {
         let archive = polylogue_store::Archive::at(&startup.config.archive);
-        let path = polylogue_sources::ai_studio::drive::token_path(&archive.root);
+        let state = startup.engine.state_dir();
+        let path = polylogue_sources::ai_studio::drive::token_path(&state);
         let client_id = if arguments.remove || path.exists() || !archive.root.exists() {
             None
         } else {
-            let pool = polylogue_store::ReadPool::serving(
+            let pool = polylogue_store::ReadPool::with_budget(
                 &archive,
                 1,
                 startup
@@ -393,7 +402,7 @@ fn install_drive(
             }
         };
         let report = drive.install(
-            &archive.root,
+            &state,
             client_id.as_deref(),
             arguments.remove,
             arguments.dry_run,

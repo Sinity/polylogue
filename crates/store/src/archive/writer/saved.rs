@@ -34,7 +34,9 @@ impl Inner {
         };
         scoped::require_current(&self.shared.location, Some(&selected))?;
         let mut provisional = crate::selection::ProvisionalQueries::default();
-        let prepared = crate::authored_records::with_overlay(index, |authored| {
+        // A savepoint on this writer's own connection, always rolled back,
+        // before the real write of the same request on this thread.
+        let prepared = crate::authored_records::trial(&self.conn, |authored| {
             crate::user_writes::apply_resolving(
                 authored,
                 index,
@@ -48,6 +50,8 @@ impl Inner {
         })?;
         // No SQLite statement, transaction or borrowed source body survives
         // this boundary. Only validated owned question requirements remain.
-        self.write_prepared_objects(prepared).map(Some)
+        ArchiveSender(Arc::clone(&self.shared))
+            .write_prepared_objects(prepared)
+            .map(Some)
     }
 }

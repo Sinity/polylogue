@@ -48,7 +48,7 @@ fn feed_refuses_unsupported_envelopes_before_production() {
     for (envelope, field) in refused {
         let mut produced = false;
         let answer = crate::client::call_streaming(
-            &daemon.daemon.archive,
+            &daemon.daemon.address(),
             &envelope,
             Some(std::time::Duration::from_secs(5)),
             |_| {

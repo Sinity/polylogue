@@ -113,7 +113,7 @@ impl Latest {
 impl Fold for Inputs {
     type State = Spans;
     const NAME: &'static str = "inputs";
-    const VERSION: i64 = 2;
+    const VERSION: i64 = 1;
 
     fn step(state: &mut Spans, row: &SessionRow, _: &Context<'_>, _: &mut Output) -> Result<Flow> {
         if let SessionRow::Message(m) = row
@@ -175,8 +175,8 @@ pub(crate) struct Facts {
 pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> Result<()> {
     let spans = out.inputs.clone().unwrap_or_default();
     let mut statement = conn.prepare_cached(
-        "SELECT r.input_pk, r.facts
-         FROM session_stated x JOIN session_parse r ON r.session_id = x.stated_id
+        "SELECT r.input_pk, r.session_json
+         FROM session_name x JOIN session_parse r ON r.session_id = x.stated_id
          WHERE x.session_pk = ?1 ORDER BY r.input_pk, r.chain",
     )?;
     let mut rows = statement.query([session_pk])?;

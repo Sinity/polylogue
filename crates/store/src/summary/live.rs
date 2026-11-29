@@ -82,10 +82,10 @@ pub(super) fn apply(
 ) -> Result<()> {
     tx.prepare_cached("DELETE FROM live_interval WHERE session_pk = ?1 AND closed > ?2")?
         .execute(params![session_pk, after.0])?;
-    tx.prepare_cached("DELETE FROM process WHERE session_pk = ?1 AND opened > ?2")?
+    tx.prepare_cached("DELETE FROM live_process WHERE session_pk = ?1 AND opened > ?2")?
         .execute(params![session_pk, after.0])?;
     tx.prepare_cached(
-        "UPDATE process SET ended_at = NULL, ended = NULL WHERE session_pk = ?1 AND ended > ?2",
+        "UPDATE live_process SET ended_at = NULL, ended = NULL WHERE session_pk = ?1 AND ended > ?2",
     )?
     .execute(params![session_pk, after.0])?;
     let mut interval = tx.prepare_cached(
@@ -118,7 +118,7 @@ pub(super) fn apply(
         .optional()?;
     if stored != Some((text.clone(), facts.last_at)) {
         tx.prepare_cached(
-            "UPDATE session SET live_facts = ?2, live_last_at = ?3, live_changed = ?4 WHERE pk = ?1",
+            "UPDATE session SET live_facts = ?2, live_last_at = ?3, live_commit_number = ?4 WHERE pk = ?1",
         )?
         .execute(params![session_pk, text, facts.last_at, counter])?;
     }
@@ -139,7 +139,7 @@ fn record_process(
         // The session's end closes the rows of its processes: the watcher
         // stops watching an ended session, so nothing else would.
         tx.prepare_cached(
-            "UPDATE process SET ended_at = ?2, ended = ?3 WHERE session_pk = ?1 AND ended_at IS NULL",
+            "UPDATE live_process SET ended_at = ?2, ended = ?3 WHERE session_pk = ?1 AND ended_at IS NULL",
         )?
         .execute(params![session_pk, at, key.0])?;
         return Ok(());
@@ -158,7 +158,7 @@ fn record_process(
         "started" => {
             let argv = data.get("argv").map(Json::to_string);
             tx.prepare_cached(
-                "INSERT INTO process(session_pk, boot_id, pid, start, parent_pid, comm, argv, cwd,
+                "INSERT INTO live_process(session_pk, boot_id, pid, start, parent_pid, comm, argv, cwd,
                                      started_at, role, opened)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT DO UPDATE SET parent_pid = excluded.parent_pid, comm = excluded.comm,
@@ -181,7 +181,7 @@ fn record_process(
         }
         "ended" | "root_gone" => {
             tx.prepare_cached(
-                "UPDATE process SET ended_at = ?5, ended = ?6 WHERE session_pk = ?1 AND boot_id = ?2
+                "UPDATE live_process SET ended_at = ?5, ended = ?6 WHERE session_pk = ?1 AND boot_id = ?2
                      AND pid = ?3 AND start = ?4 AND ended_at IS NULL",
             )?
             .execute(params![session_pk, boot, pid, start, at, key.0])?;

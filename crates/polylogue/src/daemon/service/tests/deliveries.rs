@@ -170,7 +170,7 @@ fn hold_writer(
     polylogue_store::writer::DispatchPause,
     std::thread::JoinHandle<()>,
 ) {
-    let writer = d.daemon.writes.as_ref().unwrap();
+    let writer = &d.daemon.writes;
     let pause =
         writer.pause_user_dispatch_for_test(id, polylogue_store::writer::DispatchPhase::Owned);
     let daemon = std::sync::Arc::clone(&d.daemon);
@@ -289,7 +289,7 @@ fn a_brief_answers_while_the_writer_queue_is_full_and_its_delivery_commits_once_
     use std::time::{Duration, Instant};
     let d = daemon_with_a_project();
     let (pause, held) = hold_writer(&d, "held-with-a-full-queue");
-    let writes = d.daemon.writes.as_ref().unwrap();
+    let writes = &d.daemon.writes;
     let invocation = d
         .daemon
         .invocation(&polylogue_model::authorship::Authorship {
@@ -520,7 +520,7 @@ fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
         }
     };
     let (pause, held) = hold_writer(&d, "held-before-note");
-    let writer = d.daemon.writes.as_ref().unwrap();
+    let writer = &d.daemon.writes;
     let invocation = d
         .daemon
         .invocation(&polylogue_model::authorship::Authorship {
@@ -597,7 +597,7 @@ fn a_committed_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
         }
     };
     let (pause, held) = hold_writer(&d, "held-before-committed-note");
-    let writer = d.daemon.writes.as_ref().unwrap();
+    let writer = &d.daemon.writes;
     let invocation = d
         .daemon
         .invocation(&polylogue_model::authorship::Authorship {
@@ -696,7 +696,7 @@ fn a_delivery_sent_while_the_writer_is_busy_is_committed_and_read_by_the_next_br
     let mut d = daemon_with_a_project();
     lesson(&d, "the otter release needs a signed tag");
     let (pause, held) = hold_writer(&d, "busy-delivery-writer");
-    let writes = d.daemon.writes.as_ref().unwrap();
+    let writes = &d.daemon.writes;
     let invocation =
         d.daemon
             .invocation(&polylogue_reading::operation::Context::worker_authorship(

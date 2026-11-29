@@ -6,8 +6,8 @@
 /// unwithdrawn withdrawal still has effect, so `current` is deliberately absent.
 pub(crate) fn withdrawn_sql(alternate: &str) -> String {
     format!(
-        "EXISTS(SELECT 1 FROM source_annotation_link alternate_withdrawal \
-         JOIN source_revision_state alternate_withdrawal_state ON alternate_withdrawal_state.id=alternate_withdrawal.annotation AND alternate_withdrawal_state.withdrawn=0 \
+        "EXISTS(SELECT 1 FROM authored.annotation_link alternate_withdrawal \
+         JOIN authored.annotation_current alternate_withdrawal_state ON alternate_withdrawal_state.id=alternate_withdrawal.annotation AND alternate_withdrawal_state.withdrawn=0 \
          WHERE alternate_withdrawal.role='withdraws' AND \
          (alternate_withdrawal.ref='alternate:'||{alternate}.root OR alternate_withdrawal.ref='alternate:'||{alternate}.root||'@'||{alternate}.id))"
     )
@@ -19,9 +19,9 @@ pub(crate) fn current_sql(alternate: &str) -> String {
     format!(
         "(NOT ({}) AND NOT EXISTS( \
          WITH RECURSIVE alternate_revisers(id) AS ( \
-           SELECT next.id FROM source_alternate next WHERE next.root={alternate}.root AND next.base={alternate}.id \
-           UNION SELECT next.id FROM source_alternate next JOIN alternate_revisers prior ON next.base=prior.id WHERE next.root={alternate}.root \
-         ) SELECT 1 FROM alternate_revisers descendant JOIN source_alternate alternate_candidate ON alternate_candidate.id=descendant.id \
+           SELECT next.id FROM authored.alternate next WHERE next.root={alternate}.root AND next.base={alternate}.id \
+           UNION SELECT next.id FROM authored.alternate next JOIN alternate_revisers prior ON next.base=prior.id WHERE next.root={alternate}.root \
+         ) SELECT 1 FROM alternate_revisers descendant JOIN authored.alternate alternate_candidate ON alternate_candidate.id=descendant.id \
          WHERE alternate_candidate.id<>{alternate}.id AND NOT ({})))",
         withdrawn_sql(alternate),
         withdrawn_sql("alternate_candidate")

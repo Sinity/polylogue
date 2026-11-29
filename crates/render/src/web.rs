@@ -5,7 +5,7 @@ use command_surface::{Failure, OperationDeclarations, RunnableRequest};
 use maud::{Markup, html};
 use polylogue_model::JsonExt;
 use polylogue_model::{
-    freshness::IndexFreshness,
+    missing::Missing,
     read::{ReadPage, ReadyCall, View},
 };
 use serde_json::Value;
@@ -37,9 +37,9 @@ pub fn read(
     let selection_display = crate::terminal::json(&Value::String(selection.into()), false);
     frame.query = &selection_display[1..selection_display.len() - 1];
     frame.navigation = navigation_entries();
-    frame.status = freshness(&page.snapshot.freshness.sinex);
+    frame.status = caught_up(&page.snapshot.missing);
     let body = html! {
-        (freshness_notice(&page.snapshot.freshness, &frame.command))
+        (missing_notice(&page.snapshot.missing, &frame.command))
         nav class="read-views" aria-label="Read view" { @for view in View::ALL { a href=(view_url(view)?) aria-current=[(view==page.document.header.view).then_some("page")] { (view) } } }
         (navigation(page, table)?)
         (crate::html::document(&page.document, Some(table))?)
@@ -49,7 +49,7 @@ pub fn read(
             dt { "Index" } dd { (page.snapshot.read_position.index) }
             dt { "Archive" } dd { (page.snapshot.read_position.archive) }
             dt { "Ran at" } dd { (page.snapshot.ran_at) }
-            dt { "Up to date" } dd { (page.snapshot.freshness.up_to_date()) }
+            dt { "Up to date" } dd { (!polylogue_model::missing::degrades(&page.snapshot.missing)) }
         } }
     };
     Ok(crate::terminal::escape(
@@ -79,15 +79,12 @@ fn paging_link(
         }
     })
 }
-fn freshness(freshness: &IndexFreshness) -> Markup {
-    html! { @match freshness {
-        IndexFreshness::Standalone=>{span data-mode="standalone" {"Standalone archive"}},
-        IndexFreshness::Primary {scope,applied_position,sinex_position,sinex_position_seconds_ago,reachable,lag_positions,state,error}=>{
-            @let state = state.as_str();
-            span data-mode="primary" data-state=(state) {
-                "Primary: " @if let Some(scope)=scope { (scope) " · " } (state) " · applied " (applied_position.map_or_else(||"unknown".into(),|n|n.to_string())) " · Sinex " (sinex_position.map_or_else(||"unknown".into(),|n|n.to_string())) " · observed " (sinex_position_seconds_ago.map_or_else(||"age unknown".into(),|age|format!("{age} seconds ago"))) " · reachable " (reachable.map_or_else(||"unknown".into(),|reachable|reachable.to_string())) " · lag " (lag_positions.map_or_else(||"unknown".into(),|lag|lag.to_string())) @if let Some(error)=error {" · " (error)}
-            }
-        }
+/// Whether the archive this page was read from had caught up.
+fn caught_up(missing: &[Missing]) -> Markup {
+    html! { @if polylogue_model::missing::degrades(missing) {
+        span data-state="behind" { "Catching up" }
+    } @else {
+        span data-state="current" { "Up to date" }
     } }
 }
 /// Product destinations shared by every frame, independent of archived data.
@@ -115,19 +112,10 @@ pub fn navigation_entries() -> &'static [web_shell::Navigation<'static>] {
     &ENTRIES
 }
 
-fn freshness_notice(
-    freshness: &polylogue_model::freshness::ReadFreshness,
-    command: &str,
-) -> Markup {
-    let sinex = freshness.sinex_note();
-    html! { @for note in freshness.notes() {
-        // Local notes describe an index still catching up; the Sinex note
-        // carries its own state.
-        @let state = match sinex {
-            Some((state, text)) if text == note => state.as_str(),
-            _ => "behind",
-        };
-        (web_shell::values::view_state(state, &note, command))
+fn missing_notice(missing: &[Missing], command: &str) -> Markup {
+    html! { @for item in missing {
+        @let state = if item.is_note() { "note" } else { "behind" };
+        (web_shell::values::view_state(state, &item.sentence(), command))
     } }
 }
 

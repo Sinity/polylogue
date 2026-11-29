@@ -38,6 +38,14 @@ pub(super) fn one_spool_file(dir: &Path) -> PathBuf {
     files.into_iter().next().unwrap()
 }
 
+/// Where the hook of `startup` finds its daemon, with its runtime
+/// directory made, ready for a stand-in daemon to bind.
+fn daemon_socket(startup: &Startup) -> std::path::PathBuf {
+    let socket = startup.config.paths.socket(&startup.config.archive);
+    crate::config::create_private_dir(socket.parent().unwrap()).unwrap();
+    socket
+}
+
 #[test]
 fn hook_spool_files_get_one_line_per_event() {
     let dir = tempfile::tempdir().unwrap();
@@ -254,7 +262,7 @@ fn context_uses_the_configured_archive_socket_and_clock() {
     use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let peer = std::thread::spawn(move || {
         let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -347,7 +355,7 @@ fn pasted_session_briefs_use_rows() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let startup = Startup::for_test(startup().engine, dir.path());
-        let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+        let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let peer = std::thread::spawn(move || {
             let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -887,7 +895,7 @@ fn a_context_timeout_emits_an_unreferenced_notice_and_names_only_the_original_pr
     use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let peer = std::thread::spawn(move || {
         let accept = || {
@@ -970,7 +978,7 @@ fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
     for timed_out in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let startup = Startup::for_test(startup().engine, dir.path());
-        let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+        let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
         let (ready, listening) = std::sync::mpsc::sync_channel(0);
         let peer = std::thread::spawn(move || {
             ready.send(()).unwrap();
@@ -1036,7 +1044,7 @@ fn a_forked_session_start_asks_for_no_context() {
     use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     assert!(
         respond(
@@ -1059,7 +1067,7 @@ fn prompt_without_a_path_needs_no_advisory_exchange() {
     use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     assert!(respond(Harness::Codex, "UserPromptSubmit", &json!({"session_id":"turn-1","cwd":"/synthetic/project","prompt":"Continue the current work"}), &startup, Instant::now() + CONTEXT_BUDGET).is_none());
     assert_eq!(
@@ -1094,7 +1102,7 @@ fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
     use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let until = Instant::now();
     let result = respond(
@@ -1153,7 +1161,7 @@ fn three_pasted_sessions_give_one_index() {
     use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -1253,7 +1261,7 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
 
 #[test]
 fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_start() {
-    use crate::daemon::{server::Server, service::ArchiveMode};
+    use crate::daemon::server::Server;
     let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
     let startup = Startup::for_test(archive.config(), &archive.root);
     let spool = startup
@@ -1284,9 +1292,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
         ),
         ExitCode::SUCCESS
     );
-    let mut runtime =
-        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
-            .unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     let mut server = Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
     runtime
         .daemon
@@ -1417,9 +1423,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     );
     server.shutdown().unwrap();
     runtime.shutdown().unwrap();
-    let mut runtime =
-        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
-            .unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     runtime
         .daemon
         .status
@@ -1458,9 +1462,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
         ExitCode::SUCCESS
     );
     assert_eq!(text, TIMEOUT_NOTICE);
-    let mut runtime =
-        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
-            .unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     runtime
         .daemon
         .status
@@ -1517,11 +1519,9 @@ fn a_session_start_names_a_wrong_archive_path() {
 
 #[test]
 fn a_failed_spool_write_leaves_the_harness_running() {
-    use crate::daemon::{server::Server, service::ArchiveMode};
+    use crate::daemon::server::Server;
     let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
-    let mut runtime =
-        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
-            .unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     let mut server = Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
     let startup = Startup::for_test(
         crate::test_daemon::engine_config(archive.dir.path().join("blocked-home")),

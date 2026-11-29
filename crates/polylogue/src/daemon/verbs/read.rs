@@ -207,11 +207,7 @@ pub(crate) fn page(
         channel => crate::operation::command_line(channel) && displayed,
     };
     let history = if request.cursor.is_none() && !polylogue_reading::is_object_read(&request) {
-        call.daemon
-            .writes
-            .as_ref()
-            .map(|writer| writer.archive().reserve_history())
-            .transpose()?
+        Some(call.daemon.writes.archive().reserve_history()?)
     } else {
         None
     };
@@ -232,13 +228,13 @@ pub(crate) fn page(
     if displayed {
         record_seen(call.daemon, call.invocation, marks);
     }
-    let freshness = page.snapshot.freshness.clone();
+    let behind = page.snapshot.missing.clone();
     let missing = page.snapshot.incomplete.clone();
     let empty = page.document.footer.shown == 0
         && page.document.footer.coverage.is_empty()
         && matches!(&page.document.header.kind,
             HeaderKind::Record { record_type } if record_type == "query");
-    let mut answer = crate::protocol::read(page, &freshness);
+    let mut answer = crate::protocol::read(page, &behind);
     if !missing.is_empty() {
         answer.outcome = match answer.outcome {
             command_surface::Outcome::Ok(value) | command_surface::Outcome::Empty(value) => {
@@ -276,10 +272,7 @@ fn record_seen(
     if marks.is_empty() {
         return;
     }
-    let Some(writes) = &daemon.writes else {
-        polylogue_store::log!(warning, "seen marks: writer is unavailable");
-        return;
-    };
+    let writes = &daemon.writes;
     let request = invocation.request(
         polylogue_store::user_writes::new_request_id(),
         polylogue_model::user::UserWrite::MarkSeen { marks },
@@ -307,13 +300,16 @@ pub(crate) fn stream(
         .map_err(|error| failure(error, &request))?;
     let request = polylogue_reading::with_alternates(&reader, services, request.clone())
         .map_err(|error| failure(error, &request))?;
-    let freshness = services.freshness(&reader)?;
+    let missing = services.missing(&reader)?;
     let footer = polylogue_reading::stream(&reader, services, &request, context, output)
         .map_err(|error| failure(error, &request))?;
-    if footer.counts.is_empty() && footer.coverage.is_empty() && freshness.up_to_date() {
+    if footer.counts.is_empty()
+        && footer.coverage.is_empty()
+        && !polylogue_model::missing::degrades(&missing)
+    {
         Ok(Answer::empty(footer))
     } else {
-        Ok(crate::protocol::read(footer, &freshness))
+        Ok(crate::protocol::read(footer, &missing))
     }
 }
 
@@ -404,11 +400,11 @@ impl ReadServices for LineReads<'_> {
     fn requests(&self) -> &polylogue_model::user::RequestMetadata {
         ReadServices::requests(self.daemon)
     }
-    fn freshness(
+    fn missing(
         &self,
         reader: &Reader<'_>,
-    ) -> polylogue_store::Result<polylogue_model::freshness::ReadFreshness> {
-        ReadServices::freshness(self.daemon, reader)
+    ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
+        ReadServices::missing(self.daemon, reader)
     }
     fn compiled<T>(
         &self,

@@ -8,8 +8,7 @@ fn reference(value: &str) -> Reference {
     Reference::parse(value).unwrap()
 }
 fn db() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(&crate::schema::ARCHIVE).unwrap();
+    let conn = crate::authored_records::test_db::archive();
     conn
 }
 fn setting(

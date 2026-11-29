@@ -31,10 +31,8 @@ fn selected_passage_notes_survive_restart_and_identical_retries() {
     config.tool_dirs.clear();
     config.workers = 1;
     let root = dir.path().join("archive");
-    let mut runtime =
-        crate::test_daemon::start_runtime(&root, config.clone(), service::ArchiveMode::Standalone)
-            .unwrap();
-    let host = Arc::new(BrowserHost::at(&config, &runtime.daemon.archive).unwrap());
+    let mut runtime = crate::test_daemon::start_runtime(&root, config.clone()).unwrap();
+    let host = Arc::new(BrowserHost::at(&config, runtime.daemon.address().socket).unwrap());
     let mut socket = server::Server::start(Arc::clone(&runtime.daemon)).unwrap();
     assert_eq!(
         store_capture(
@@ -60,8 +58,7 @@ fn selected_passage_notes_survive_restart_and_identical_retries() {
     socket.shutdown().unwrap();
     runtime.shutdown().unwrap();
     drop(runtime);
-    let mut runtime =
-        crate::test_daemon::start_runtime(&root, config, service::ArchiveMode::Standalone).unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&root, config).unwrap();
     let mut socket = server::Server::start(Arc::clone(&runtime.daemon)).unwrap();
     let retry = save_note(&host, input.to_string().as_bytes());
     assert_eq!(retry.status, 200, "{}", retry.json());

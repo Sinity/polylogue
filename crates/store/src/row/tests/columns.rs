@@ -91,3 +91,37 @@ fn an_unreadable_stored_value_is_a_store_failure_not_a_bad_request() {
     );
     assert_eq!(error.code(), polylogue_model::Code::Store);
 }
+
+/// No stored schema lists a closed set's names, so text a writer holds is
+/// checked against the set before it is written.
+#[test]
+fn text_for_a_closed_set_is_checked_before_it_is_written() {
+    assert_eq!(known_name::<Role>("assistant").unwrap(), "assistant");
+    let error = known_name::<Role>("robot").unwrap_err();
+    assert_eq!(error.code(), polylogue_model::Code::Internal);
+    assert!(
+        error
+            .to_string()
+            .contains("\"robot\" is not a stored name of"),
+        "{error}"
+    );
+}
+
+/// A typed value binds its own stored name and reads back as itself.
+#[test]
+fn a_closed_set_value_binds_its_name_and_reads_back() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(v TEXT)").unwrap();
+    let mut insert = conn.prepare("INSERT INTO t VALUES (?1)").unwrap();
+    bind(&mut insert, 1, &polylogue_model::SessionKind::Main).unwrap();
+    insert.raw_execute().unwrap();
+    let stored: String = conn.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(
+        stored,
+        polylogue_model::StoredName::as_str(polylogue_model::SessionKind::Main)
+    );
+    let back: polylogue_model::SessionKind = conn
+        .query_row("SELECT v FROM t", [], |r| crate::row::read(r, 0, "v"))
+        .unwrap();
+    assert_eq!(back, polylogue_model::SessionKind::Main);
+}

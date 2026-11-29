@@ -22,7 +22,6 @@ use crate::commands::{COMMANDS, Cli, Command, GROUPS, LocalRun, Run};
 use clap::ArgAction;
 use clap::parser::{ArgMatches, ValueSource};
 use command_surface::{Answer, ArgumentForm, CliArgument, ParsedCommand, TextStyle};
-use polylogue_store::Archive;
 use serde::Deserialize as _;
 use serde_json::Value;
 use std::process::ExitCode;
@@ -496,7 +495,7 @@ fn request(
         }
     } else {
         // `call_ready` answers a passed deadline as a deadline failure.
-        match crate::client::call_ready(&Archive::at(&root), call) {
+        match crate::client::call_ready(&crate::client::Address::of(&client.paths, &root), call) {
             Ok(r) => r,
             Err(e) if crate::client::is_down(&e) => {
                 return fail(
@@ -691,6 +690,7 @@ fn status_view(
             now_ms: client.clock.now().as_millisecond(),
             zone: &client.zone(),
             whole_log: arguments.log,
+            details: arguments.details,
         },
     )
 }
@@ -712,7 +712,7 @@ fn watch_status(
             "--watch redraws the view on a color terminal; without one, run `polylogue status` as often as needed",
         );
     }
-    let archive = Archive::at(&client.archive);
+    let daemon = crate::client::Address::of(&client.paths, &client.archive);
     let mut answer = first.clone();
     loop {
         let frame = match &answer.outcome {
@@ -727,7 +727,7 @@ fn watch_status(
         print!("\x1b[H\x1b[2J{frame}");
         let _ = std::io::Write::flush(&mut std::io::stdout());
         std::thread::sleep(std::time::Duration::from_secs(2));
-        answer = match crate::client::call_ready(&archive, &values.request) {
+        answer = match crate::client::call_ready(&daemon, &values.request) {
             Ok(answer) => answer,
             Err(error) => {
                 return fail(

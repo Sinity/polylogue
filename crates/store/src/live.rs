@@ -1,7 +1,7 @@
 //! Live facts and their history, as read. The live summary
 //! (summary/live.rs) folds each session's live events (events of route
 //! `hook`, `process`, `registry` or `git`) into its `live_facts`, the
-//! intervals they closed (`live_interval`) and its processes (`process`);
+//! intervals they closed (`live_interval`) and its processes (`live_process`);
 //! the live state itself is computed when asked, from the facts and the
 //! time (`pl_live`); nothing here looks at the clock.
 
@@ -277,7 +277,7 @@ impl crate::Reader<'_> {
         let mut statement = conn.prepare(&format!(
             "SELECT r.pid, r.parent_pid, r.comm, r.argv, r.cwd, r.started_at, r.ended_at,
                     r.role, {tool_call}
-             FROM process r WHERE r.session_pk = ?1
+             FROM live_process r WHERE r.session_pk = ?1
              ORDER BY r.role <> 'harness', r.started_at, r.pid",
             tool_call = processes_tool_call(&aliases)
         ))?;
@@ -309,18 +309,18 @@ impl crate::Reader<'_> {
         }))
     }
 
-    /// The index write counter this read sees, and the sessions whose own
-    /// rows or live columns changed after write counter `after`: what a
+    /// The index commit number this read sees, and the sessions whose own
+    /// rows or live columns changed after index commit `after`: what a
     /// follower that last looked at `after` needs to look at again.
     pub fn sessions_changed_after(&self, after: i64) -> Result<(i64, BTreeSet<String>)> {
         let conn = self.conn()?;
         let now = conn.scalar(
-            "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key='write_counter'),0)",
+            "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key='commit_number'),0)",
             [])?;
         let changed = conn
             .prepare_cached(
-                "SELECT id FROM session WHERE changed > ?1
-                 UNION SELECT id FROM session WHERE live_changed > ?1",
+                "SELECT id FROM session WHERE commit_number > ?1
+                 UNION SELECT id FROM session WHERE live_commit_number > ?1",
             )?
             .query_map([after], |r| r.get(0))?
             .collect::<rusqlite::Result<BTreeSet<String>>>()?;

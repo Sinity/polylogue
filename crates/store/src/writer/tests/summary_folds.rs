@@ -324,16 +324,16 @@ fn summaries(w: &WriterArchive) -> Json {
                     tool_same_timestamp, tool_reversed, timed_messages, untimed_messages,
                     unordered_gaps, first_failure_at, prompts_to_failure, prompted, ends_with,
                     ends_with_message, last_stop_reason
-             FROM session_span p JOIN session s ON s.pk = p.session_pk ORDER BY s.id",
+             FROM session_timing p JOIN session s ON s.pk = p.session_pk ORDER BY s.id",
         ),
         (
             "time",
-            "SELECT s.id, party, key, ms FROM session_time t JOIN session s ON s.pk = t.session_pk
+            "SELECT s.id, party, key, ms FROM session_party_time t JOIN session s ON s.pk = t.session_pk
              ORDER BY s.id, party, key",
         ),
         (
             "values",
-            "SELECT s.id, field, value, count FROM session_value v JOIN session s ON s.pk = v.session_pk
+            "SELECT s.id, field, value, count FROM session_field_count v JOIN session s ON s.pk = v.session_pk
              WHERE count > 0 ORDER BY s.id, field, value",
         ),
         (

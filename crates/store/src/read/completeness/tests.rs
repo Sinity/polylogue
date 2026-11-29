@@ -22,6 +22,31 @@ fn expected(origin: &str, version: &str) -> ReadingContract {
     }
 }
 
+/// Each origin's files by state, for counts above zero.
+fn files(reader: &Reader<'_>, contracts: &[ReadingContract]) -> BTreeMap<(String, FileState), u64> {
+    let counts = reader.file_counts(contracts).unwrap();
+    assert!(!counts.from_previous_run);
+    counts
+        .counts
+        .into_iter()
+        .filter(|count| count.count > 0)
+        .map(|count| ((count.origin, count.state), count.count))
+        .collect()
+}
+
+fn one(origin: &str, state: FileState) -> BTreeMap<(String, FileState), u64> {
+    BTreeMap::from([((origin.to_owned(), state), 1)])
+}
+
+/// The file kinds of a reply's missing items.
+fn file_items(missing: &[Missing]) -> Vec<Missing> {
+    missing
+        .iter()
+        .filter(|item| item.origin.is_some())
+        .cloned()
+        .collect()
+}
+
 #[test]
 fn derived_writes_count_checkpoints_across_counter_domains() {
     let mut stored = WriterArchive::new();
@@ -34,17 +59,12 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
         before.index > before.archive,
         "derivation advances only the index domain"
     );
-    let pending = CompletenessDimension::Unknown(vec![CountedReason::new(
-        CompletenessReason::ParsingCoveragePending,
-    )]);
-    let before_measurement = pinned.completeness_during_catch_up(&contracts).unwrap();
-    assert_eq!(before_measurement.parsing, pending);
-    assert_eq!(before_measurement.kept_chains, None);
-    assert_eq!(before_measurement.raw_only_chains, None);
-    let measured = pinned.completeness(&contracts).unwrap();
-    assert!(measured.caught_up());
+    // Before any census and with none stored, nothing is known missing.
+    assert!(file_items(&pinned.missing_during_catch_up(&contracts).unwrap()).is_empty());
+    let measured = pinned.missing(&contracts).unwrap();
+    assert!(measured.is_empty(), "{measured:?}");
     assert_eq!(
-        pinned.completeness_during_catch_up(&contracts).unwrap(),
+        pinned.missing_during_catch_up(&contracts).unwrap(),
         measured
     );
 
@@ -61,25 +81,17 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
     raw.parse.clear();
     let body = stored.archive.prepare_bytes(&b"r\n"[..]).unwrap();
     let appended = stored.writer.store_bytes(body, raw).unwrap();
-    assert!(pinned.completeness(&contracts).unwrap().caught_up());
+    assert!(pinned.missing(&contracts).unwrap().is_empty());
     drop(pinned);
     let fresh = pool.reader().unwrap();
+    assert!(file_items(&fresh.missing_during_catch_up(&contracts).unwrap()).is_empty());
     assert_eq!(
-        fresh
-            .completeness_during_catch_up(&contracts)
-            .unwrap()
-            .parsing,
-        pending
-    );
-    let completeness = fresh.completeness(&contracts).unwrap();
-    assert!(!completeness.caught_up());
-    assert_eq!(
-        completeness.parsing,
-        CompletenessDimension::Incomplete(vec![CountedReason::inputs(
-            CompletenessReason::ParserBehind,
+        file_items(&fresh.missing(&contracts).unwrap()),
+        [Missing::files(
+            MissingKind::NewLinesNotRead,
             "claude-code",
             1
-        )])
+        )]
     );
 
     // Replacing the reading writes no source bytes. A new reader must stop
@@ -102,17 +114,7 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
     assert!(stored.writer.flush().unwrap().errors.is_empty());
     let fresh = pool.reader().unwrap();
     assert_eq!(fresh.change_position().unwrap().archive, capture);
-    assert_eq!(
-        fresh
-            .completeness_during_catch_up(&contracts)
-            .unwrap()
-            .parsing,
-        pending
-    );
-    assert_eq!(
-        fresh.completeness(&contracts).unwrap().parsing,
-        CompletenessDimension::Complete
-    );
+    assert!(file_items(&fresh.missing(&contracts).unwrap()).is_empty());
 }
 
 #[test]
@@ -121,56 +123,44 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
     let fixture = Fixture::new(root.path()).unwrap();
     edit(
         &fixture.archive.archive_db(),
-        "capture_position",
+        "capture_commit",
         "INSERT INTO input VALUES('waiting','synthetic');
-        INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES('waiting',1,'first',1,10,1);",
+        INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES('waiting',1,'first',1,10,1);",
     );
     edit(
         &fixture.archive.index_db(),
         "parsing_position",
-        "INSERT INTO input_ref(id,origin) VALUES('waiting','synthetic');
-        INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_to,waiting)
-        SELECT pk,1,'v1','parsed',4,6 FROM input_ref WHERE id='waiting';",
+        "INSERT INTO input_key(id,origin) VALUES('waiting','synthetic');
+        INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting)
+        SELECT pk,1,'v1','parsed',4,6 FROM input_key WHERE id='waiting';",
     );
     let pool = fixture.reads().unwrap();
-    let matching = pool
-        .reader()
-        .unwrap()
-        .completeness(&[expected("synthetic", "v1")])
-        .unwrap();
-    assert!(matching.caught_up());
-    let unknown = pool.reader().unwrap().completeness(&[]).unwrap();
-    assert!(matches!(unknown.parsing, CompletenessDimension::Unknown(_)));
-    let kept = pool
-        .reader()
-        .unwrap()
-        .completeness(&[ReadingContract::Kept {
-            origin: "synthetic".into(),
-        }])
-        .unwrap();
-    assert!(kept.caught_up());
-    assert_eq!(kept.kept_chains, Some(1));
-    assert_eq!(kept.raw_only_chains, Some(0));
+    let v1 = [expected("synthetic", "v1")];
+    let reader = pool.reader().unwrap();
+    assert!(file_items(&reader.missing(&v1).unwrap()).is_empty());
+    assert_eq!(files(&reader, &v1), one("synthetic", FileState::Growing));
+    // An origin this version does not know is a status count, never missing work.
+    assert!(file_items(&reader.missing(&[]).unwrap()).is_empty());
+    assert_eq!(
+        files(&reader, &[]),
+        one("synthetic", FileState::UnknownOrigin)
+    );
+    let kept = [ReadingContract::Kept {
+        origin: "synthetic".into(),
+    }];
+    assert!(file_items(&reader.missing(&kept).unwrap()).is_empty());
+    assert_eq!(files(&reader, &kept), one("synthetic", FileState::Side));
+    drop(reader);
     // The parser saw 9 bytes of the 10 stored.
     edit(
         &fixture.archive.index_db(),
         "parsing_position",
         "UPDATE parse_state SET waiting=5 WHERE parser_version='v1'",
     );
-    let behind = pool
-        .reader()
-        .unwrap()
-        .completeness(&[expected("synthetic", "v1")])
-        .unwrap();
     assert_eq!(
-        behind.parsing,
-        CompletenessDimension::Incomplete(vec![CountedReason::inputs(
-            CompletenessReason::ParserBehind,
-            "synthetic",
-            1
-        )])
+        file_items(&pool.reader().unwrap().missing(&v1).unwrap()),
+        [Missing::files(MissingKind::NewLinesNotRead, "synthetic", 1)]
     );
-    assert!(!behind.caught_up());
     // A failure at the stored length waits for new bytes or a new parser:
     // waiting does not end it, so the index is up to date beside it, and
     // the failure is counted by origin for status.
@@ -179,40 +169,18 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
         "parsing_position",
         "UPDATE parse_state SET state='failed',waiting=6,failure_kind='refused',failure_detail='not a synthetic file'",
     );
-    let refused = pool
-        .reader()
-        .unwrap()
-        .completeness(&[expected("synthetic", "v1")])
-        .unwrap();
-    assert_eq!(refused.parsing, CompletenessDimension::Complete);
-    assert!(refused.caught_up());
-    assert_eq!(
-        refused.failed_parses,
-        [CountedReason::inputs(
-            CompletenessReason::Refused,
-            "synthetic",
-            1
-        )]
-    );
+    let reader = pool.reader().unwrap();
+    assert!(file_items(&reader.missing(&v1).unwrap()).is_empty());
+    assert_eq!(files(&reader, &v1), one("synthetic", FileState::Refused));
+    drop(reader);
     edit(
         &fixture.archive.index_db(),
         "parsing_position",
         "UPDATE parse_state SET failure_kind='malformed'",
     );
-    let failed = pool
-        .reader()
-        .unwrap()
-        .completeness(&[expected("synthetic", "v1")])
-        .unwrap();
-    assert!(failed.caught_up());
-    assert_eq!(
-        failed.failed_parses,
-        [CountedReason::inputs(
-            CompletenessReason::ParseFailed,
-            "synthetic",
-            1
-        )]
-    );
+    let reader = pool.reader().unwrap();
+    assert!(file_items(&reader.missing(&v1).unwrap()).is_empty());
+    assert_eq!(files(&reader, &v1), one("synthetic", FileState::Failed));
 }
 
 /// docs/operations.md, Status: a failed and a refused parse are named with
@@ -223,35 +191,30 @@ fn status_names_failed_and_refused_parses_and_not_lag() {
     let fixture = Fixture::new(root.path()).unwrap();
     edit(
         &fixture.archive.archive_db(),
-        "capture_position",
+        "capture_commit",
         "INSERT INTO input VALUES('broken','synthetic'),('foreign','synthetic');
-        INSERT INTO revision(input,number,produced,chain,length,commit_seq)
+        INSERT INTO revision(input,number,kind,chain,length,commit_number)
         VALUES('broken',1,'first',1,10,1),('foreign',1,'first',1,7,1);",
     );
     edit(
         &fixture.archive.index_db(),
         "parsing_position",
-        "INSERT INTO input_ref(id,origin) VALUES('broken','synthetic'),('foreign','synthetic');
-        INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_to,waiting,failure_kind,failure_detail)
-        SELECT pk,1,'v1','failed',0,10,'malformed','not a record' FROM input_ref WHERE id='broken';
-        INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_to,waiting,failure_kind,failure_detail)
-        SELECT pk,1,'v1','failed',0,7,'refused','no parser reads this path' FROM input_ref WHERE id='foreign';",
+        "INSERT INTO input_key(id,origin) VALUES('broken','synthetic'),('foreign','synthetic');
+        INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind,failure_detail)
+        SELECT pk,1,'v1','failed',0,10,'malformed','not a record' FROM input_key WHERE id='broken';
+        INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind,failure_detail)
+        SELECT pk,1,'v1','failed',0,7,'refused','no parser reads this path' FROM input_key WHERE id='foreign';",
     );
     let contracts = [expected("synthetic", "v1")];
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let freshness = polylogue_model::freshness::ReadFreshness {
-        local: reader.completeness(&contracts).unwrap(),
-        sinex: polylogue_model::freshness::IndexFreshness::Standalone,
-    };
-    assert!(freshness.up_to_date());
-    assert!(freshness.notes().is_empty());
+    assert!(file_items(&reader.missing(&contracts).unwrap()).is_empty());
     assert_eq!(
-        freshness.status_notes(),
-        [
-            "1 synthetic input failed to parse",
-            "1 synthetic input was refused by its parser"
-        ]
+        files(&reader, &contracts),
+        BTreeMap::from([
+            (("synthetic".to_owned(), FileState::Refused), 1),
+            (("synthetic".to_owned(), FileState::Failed), 1),
+        ])
     );
     assert_eq!(
         reader.status(&contracts).unwrap().parse_states,
@@ -266,20 +229,17 @@ fn bytes_only_declaration_needs_no_parser_or_parsed_coverage() {
         origin: "unparsed-provider".into(),
     }];
     let pool = ReadPool::open(&stored.archive).unwrap();
-    let empty = pool.reader().unwrap().completeness(&contracts).unwrap();
-    assert_eq!(empty.parsing, CompletenessDimension::Complete);
-    assert_eq!(empty.raw_only_chains, Some(0));
+    assert!(files(&pool.reader().unwrap(), &contracts).is_empty());
     import(&stored, b"raw provider bytes", "unparsed-provider", None);
     // Bytes kept with no parser are counted and leave the index complete.
-    let present = pool.reader().unwrap().completeness(&contracts).unwrap();
-    assert_eq!(present.parsing, CompletenessDimension::Complete);
-    assert_eq!(present.raw_only_chains, Some(1));
-    assert_eq!(present.kept_chains, Some(0));
-    assert!(present.caught_up());
+    let reader = pool.reader().unwrap();
+    assert!(file_items(&reader.missing(&contracts).unwrap()).is_empty());
+    assert_eq!(
+        files(&reader, &contracts),
+        one("unparsed-provider", FileState::NoReader)
+    );
     assert!(matches!(
-        pool.reader()
-            .unwrap()
-            .completeness(&[expected("unparsed-provider", "")]),
+        reader.missing(&[expected("unparsed-provider", "")]),
         Err(crate::StoreError::Internal(_))
     ));
 }
@@ -294,27 +254,25 @@ fn walked(reader: &Reader<'_>, contracts: &[ReadingContract]) -> Walked {
     let mut statement = conn
         .prepare(
             "WITH chains AS (
-                SELECT input, chain, max(length) AS length FROM source_revision GROUP BY input, chain
+                SELECT input, chain, max(length) AS length FROM inputs.revision GROUP BY input, chain
             ), formats AS (
                 SELECT o.input, json_extract(o.details_json, '$.import_format') AS format,
                     row_number() OVER (PARTITION BY o.input
                         ORDER BY (json_extract(o.details_json, '$.import_format') = 'export-file'),
-                                 o.commit_seq DESC, o.id DESC) AS choice
-                FROM source_observation o WHERE o.class = 'imported' AND json_valid(o.details_json)
+                                 o.commit_number DESC, o.id DESC) AS choice
+                FROM inputs.observation o WHERE o.kind = 'imported' AND json_valid(o.details_json)
                     AND json_type(o.details_json, '$.import_format') = 'text'
             )
             SELECT COALESCE(f.format, i.origin), c.length, p.state, p.parser_version,
-                p.parsed_to + p.waiting, p.failure_kind
-            FROM chains c JOIN source_input i ON i.id = c.input
+                p.parsed_length + p.waiting, p.failure_kind
+            FROM chains c JOIN inputs.input i ON i.id = c.input
             LEFT JOIN formats f ON f.input = c.input AND f.choice = 1
-            LEFT JOIN input_ref ir ON ir.id = c.input
+            LEFT JOIN input_key ir ON ir.id = c.input
             LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain",
         )
         .unwrap();
     let mut rows = statement.query([]).unwrap();
-    let mut missing: BTreeMap<(CompletenessReason, String), u64> = BTreeMap::new();
-    let mut stopped: BTreeMap<(CompletenessReason, String), u64> = BTreeMap::new();
-    let (mut unknown, mut kept, mut raw_only) = (false, 0, 0);
+    let mut walked: Walked = BTreeMap::new();
     while let Some(row) = rows.next().unwrap() {
         let origin: String = row.get(0).unwrap();
         let length: i64 = row.get(1).unwrap();
@@ -322,54 +280,41 @@ fn walked(reader: &Reader<'_>, contracts: &[ReadingContract]) -> Walked {
         let version: Option<String> = row.get(3).unwrap();
         let seen_to: Option<i64> = row.get(4).unwrap();
         let failure: Option<String> = row.get(5).unwrap();
-        let count = |into: &mut BTreeMap<_, u64>, reason| {
-            *into.entry((reason, origin.clone())).or_default() += 1;
-        };
-        match declared.get(origin.as_str()) {
-            None => {
-                unknown = true;
-                count(&mut missing, CompletenessReason::MissingDeclaration);
-            }
-            Some(ReadingContract::Kept { .. }) => kept += 1,
-            Some(ReadingContract::RawOnly { .. }) => raw_only += 1,
+        let state = match declared.get(origin.as_str()) {
+            None => FileState::UnknownOrigin,
+            Some(ReadingContract::Kept { .. }) => FileState::Side,
+            Some(ReadingContract::RawOnly { .. }) => FileState::NoReader,
             Some(ReadingContract::Expected {
                 version: wanted, ..
             }) => {
                 if state.is_none() {
-                    if length > 0 {
-                        count(&mut missing, CompletenessReason::MissingCheckpoint);
-                    }
+                    FileState::NotRead
                 } else if version.as_ref() != Some(wanted) {
-                    count(&mut missing, CompletenessReason::ParseVersionChanged);
+                    FileState::ReadAgain
                 } else if seen_to != Some(length) {
-                    count(&mut missing, CompletenessReason::ParserBehind);
+                    FileState::NewLines
                 } else if failure.as_deref() == Some("refused") {
-                    count(&mut stopped, CompletenessReason::Refused);
+                    FileState::Refused
                 } else if failure.is_some() {
-                    count(&mut stopped, CompletenessReason::ParseFailed);
+                    FileState::Failed
+                } else {
+                    FileState::Read
                 }
             }
-        }
+        };
+        // An empty chain with no parse state has nothing to read.
+        let state = if state == FileState::NotRead && length == 0 {
+            FileState::Read
+        } else {
+            state
+        };
+        *walked.entry((origin, state)).or_default() += 1;
     }
-    let counted = |reasons: BTreeMap<(CompletenessReason, String), u64>| -> Vec<CountedReason> {
-        reasons
-            .into_iter()
-            .map(|((reason, origin), n)| CountedReason::inputs(reason, &origin, n))
-            .collect()
-    };
-    let parsing = if missing.is_empty() {
-        CompletenessDimension::Complete
-    } else if unknown {
-        CompletenessDimension::Unknown(counted(missing))
-    } else {
-        CompletenessDimension::Incomplete(counted(missing))
-    };
-    (parsing, kept, raw_only, counted(stopped))
+    walked
 }
 
-/// The parsing dimension, the kept and bytes-only chains, and the failed
-/// or refused parses.
-type Walked = (CompletenessDimension, u64, u64, Vec<CountedReason>);
+/// Each origin's files by state.
+type Walked = BTreeMap<(String, FileState), u64>;
 
 /// Stores bytes of an export member that the import reads as `format`.
 fn import(
@@ -442,13 +387,7 @@ fn caught_up_equals_a_full_walk() {
     let mut agree = |stage: &str| {
         let reader = pool.reader().unwrap();
         for contracts in &contract_sets {
-            let kept = reader.completeness(contracts).unwrap();
-            let answer = (
-                kept.parsing,
-                kept.kept_chains.unwrap(),
-                kept.raw_only_chains.unwrap(),
-                kept.failed_parses,
-            );
+            let answer = files(&reader, contracts);
             assert_eq!(answer, walked(&reader, contracts), "{stage}: {contracts:?}");
             answers.push(answer);
         }
@@ -545,7 +484,7 @@ fn a_second_read_at_one_position_does_not_judge_the_chains_again() {
         let pool = ReadPool::open(&stored.archive).unwrap();
         let reader = pool.reader().unwrap();
         let contracts = [expected("claude-code", "synthetic=1")];
-        assert!(reader.completeness(&contracts).unwrap().caught_up());
+        assert!(reader.missing(&contracts).unwrap().is_empty());
         let counted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = std::sync::Arc::clone(&counted);
         let conn = reader.conn().unwrap();
@@ -557,7 +496,7 @@ fn a_second_read_at_one_position_does_not_judge_the_chains_again() {
             }),
         )
         .unwrap();
-        assert!(reader.completeness(&contracts).unwrap().caught_up());
+        assert!(reader.missing(&contracts).unwrap().is_empty());
         conn.progress_handler(0, None::<fn() -> bool>).unwrap();
         counted.load(std::sync::atomic::Ordering::Relaxed)
     };
@@ -576,9 +515,11 @@ fn a_new_sqlite_member_updates_its_original_and_keeps_the_pinned_read() {
     ];
     let original = import(&stored, b"synthetic database bytes", "synthetic-db", None);
     let pinned = pool.reader().unwrap();
-    let before = pinned.completeness(&contracts).unwrap();
-    assert_eq!(before.kept_chains, Some(0));
-    assert!(!before.caught_up());
+    let before = pinned.missing(&contracts).unwrap();
+    assert_eq!(
+        file_items(&before),
+        [Missing::files(MissingKind::FilesNotRead, "synthetic-db", 1)]
+    );
 
     import(
         &stored,
@@ -596,24 +537,23 @@ fn a_new_sqlite_member_updates_its_original_and_keeps_the_pinned_read() {
         *fresh.chain_census_at_position(&contracts).unwrap(),
         fresh.chain_census(&contracts).unwrap()
     );
-    let current = fresh.completeness(&contracts).unwrap();
-    assert_eq!(current.kept_chains, Some(1));
+    let current = fresh.missing(&contracts).unwrap();
     assert_eq!(
-        current.parsing,
-        CompletenessDimension::Incomplete(vec![CountedReason::inputs(
-            CompletenessReason::MissingCheckpoint,
-            "synthetic-db",
-            1,
-        )])
+        fresh
+            .file_counts(&contracts)
+            .unwrap()
+            .total(FileState::Side),
+        1
+    );
+    assert_eq!(
+        file_items(&current),
+        [Missing::files(MissingKind::FilesNotRead, "synthetic-db", 1)]
     );
     drop(fresh);
-    assert_eq!(pinned.completeness(&contracts).unwrap(), before);
+    assert_eq!(pinned.missing(&contracts).unwrap(), before);
     drop(pinned);
     let fresh = pool.reader().unwrap();
-    assert_eq!(
-        fresh.completeness_during_catch_up(&contracts).unwrap(),
-        current
-    );
+    assert_eq!(fresh.missing_during_catch_up(&contracts).unwrap(), current);
 }
 
 #[test]
@@ -666,13 +606,10 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
         conn.progress_handler(0, None::<fn() -> bool>).unwrap();
         assert_eq!(*updated, reader.chain_census(&contracts).unwrap());
         assert_eq!(
-            updated.behind["claude-code"][&CompletenessReason::ParseVersionChanged],
+            updated.behind["claude-code"][&MissingKind::FilesReadAgain],
             1
         );
-        assert_eq!(
-            updated.behind["claude-code"][&CompletenessReason::MissingCheckpoint],
-            1
-        );
+        assert_eq!(updated.behind["claude-code"][&MissingKind::FilesNotRead], 1);
         steps.load(std::sync::atomic::Ordering::Relaxed)
     };
     let smaller = measure(12);
@@ -686,14 +623,14 @@ fn an_empty_chain_is_done_without_a_parse_state() {
     let fixture = Fixture::new(root.path()).unwrap();
     edit(
         &fixture.archive.archive_db(),
-        "capture_position",
+        "capture_commit",
         "INSERT INTO input VALUES('empty','synthetic');
-        INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES('empty',1,'first',1,0,1);",
+        INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES('empty',1,'first',1,0,1);",
     );
     let contracts = [expected("synthetic", "v1")];
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    assert!(reader.completeness(&contracts).unwrap().caught_up());
+    assert!(reader.missing(&contracts).unwrap().is_empty());
     assert_eq!(
         reader.status(&contracts).unwrap().parse_states,
         BTreeMap::from([("done".to_owned(), 1)])

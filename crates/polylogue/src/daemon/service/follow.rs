@@ -26,11 +26,7 @@ pub(crate) fn run(
     };
     // A cancelled follow (its client gone, or the daemon stopping) stops
     // waiting for the next commit at once.
-    let commits = super::wait::Commits::of(
-        d.writes
-            .as_ref()
-            .map(|w| w.completion_commits_with_wake(interests, || {})),
-    );
+    let commits = super::wait::Commits::of(d.writes.completion_commits_with_wake(interests, || {}));
     let mut marks = marks.unwrap_or_default();
     // The index write counter of the last look; before the first look every
     // selected session is looked at.
@@ -87,9 +83,6 @@ pub(crate) fn run(
             return Err(Failure::store(
                 &polylogue_store::StoreError::ReadDeadlineExceeded,
             ));
-        }
-        if !commits.can_wait() {
-            return Ok(marks);
         }
         call.waiting(|| commits.next(None, "follow wait"));
     }

@@ -1,21 +1,21 @@
 use super::Reader;
+use crate::Result;
 use crate::row::Rows as _;
-use crate::{Result, source::Source};
 use polylogue_model::signal::{Checkpoint, StoredPendingDelivery};
 
 impl Reader<'_> {
     pub fn signal_checkpoint(&self, evaluator: &str) -> Result<Option<Checkpoint>> {
-        crate::signals::checkpoint(self.conn()?, Source::Cache, evaluator)
+        crate::signals::checkpoint(self.conn()?, evaluator)
     }
 
-    /// Older records stay readable but never trigger effects.
+    /// Every stored notice delivery with its evaluation, oldest first.
     pub fn visit_signals(
         &self,
         mut visit: impl FnMut(StoredPendingDelivery) -> Result<()>,
     ) -> Result<()> {
         let conn = self.conn()?;
         let ids: Vec<String> = conn.values(
-            "SELECT id FROM source_delivery WHERE signal IS NOT NULL ORDER BY at,id",
+            "SELECT id FROM authored.delivery WHERE notice IS NOT NULL ORDER BY at,id",
             [],
         )?;
         for id in ids {
@@ -29,12 +29,12 @@ impl Reader<'_> {
     pub fn last_firings(&self) -> Result<std::collections::BTreeMap<String, i64>> {
         let conn = self.conn()?;
         let ids: Vec<String> = conn.values(
-            "SELECT id FROM source_delivery WHERE signal IS NOT NULL",
+            "SELECT id FROM authored.delivery WHERE notice IS NOT NULL",
             [],
         )?;
         let mut last = std::collections::BTreeMap::new();
         for id in ids {
-            let Some(metadata) = crate::signals::metadata(conn, Source::Cache, &id)? else {
+            let Some(metadata) = crate::signals::metadata(conn, &id)? else {
                 continue;
             };
             let fired = metadata.delivery.fired;

@@ -7,7 +7,7 @@ pub use error::Error;
 use operation::Context;
 use polylogue_model::Reason;
 use polylogue_model::bundle::ReadSnapshot;
-use polylogue_model::{MessageId, freshness::ReadFreshness, read::*};
+use polylogue_model::{MessageId, missing::Missing, read::*};
 use polylogue_render::pager::{PageBuilder, PageError, Push};
 use polylogue_store::{Reader, WriterSender, selection::NearFn};
 use polylogue_store::{selection::PreparedSelection, writer::HistorySlot};
@@ -163,7 +163,8 @@ pub fn resolve_start(
 
 pub trait ReadServices {
     fn requests(&self) -> &polylogue_model::user::RequestMetadata;
-    fn freshness(&self, reader: &Reader<'_>) -> polylogue_store::Result<ReadFreshness>;
+    /// What this reader's snapshot is missing.
+    fn missing(&self, reader: &Reader<'_>) -> polylogue_store::Result<Vec<Missing>>;
     /// Compile options for `target` with this archive's ranking.
     fn compiled<T>(
         &self,
@@ -249,7 +250,7 @@ fn page_terms(request: &ReadRequest) -> (Format, PageBudget, String) {
 fn cursor_seal(reader: &polylogue_store::Reader<'_>) -> Result<CursorSeal, Error> {
     Ok(CursorSeal {
         key: reader.cursor_key()?,
-        index_instance: reader.change_position()?.index_instance,
+        index_instance: reader.read_position()?.index_instance,
     })
 }
 
@@ -355,8 +356,8 @@ fn prepared<T>(
             query: format!("query:{}", selection.question_id()),
             query_text: reading.target.clone(),
             ran_at: operation.ran_at,
-            read_position: reader.change_position()?,
-            freshness: services.freshness(reader)?,
+            read_position: reader.read_position()?,
+            missing: services.missing(reader)?,
             enabled_alternates: reading.alternates.clone(),
             author: operation.authorship.author.clone(),
             notes: selection.program().notes.clone(),
@@ -559,7 +560,7 @@ fn compiled_run(
         id: crate::operation::new_run_id(),
         query_id: Some(selection.question_id()),
         at: operation.ran_at,
-        read_position: reader.change_position()?,
+        read_position: reader.read_position()?,
         machine: operation.machine.clone(),
         authorship: operation.authorship.clone(),
         binding: RunBinding::Original {
@@ -757,11 +758,15 @@ fn validate_at(reader: &Reader<'_>, request: &ReadRequest) -> Result<(), Error> 
         return Err(Reason::HistoricalContextTakesNoAround {}.into());
     }
     if let Some(position) = request.options.annotation_position() {
-        let current = reader.change_position()?;
+        let current = reader.read_position()?;
         if position.index_instance != current.index_instance {
             return Err(Reason::PositionFromAnotherGeneration {}.into());
         }
-        if position.index > current.index || position.archive > current.archive {
+        if position.index > current.index
+            || position.inputs > current.inputs
+            || position.authored > current.authored
+            || position.queries > current.queries
+        {
             return Err(Reason::PositionAhead {}.into());
         }
     }

@@ -47,7 +47,13 @@ fn accepting_preparation_uses_original_rows() {
         .unwrap()
         .query_object()
         .unwrap();
-    let archive = crate::archive::open_write(&fixture.archive.archive_db(), 1).unwrap();
+    let archive = rusqlite::Connection::open_in_memory().unwrap();
+    crate::source::attach_writable(
+        &archive,
+        &fixture.archive.paths,
+        crate::source::ArchiveSchema::Queries,
+    )
+    .unwrap();
 
     crate::query_objects::apply_object(&archive, &object, 1).unwrap();
     let unnamed =
@@ -84,7 +90,6 @@ fn accepting_preparation_uses_original_rows() {
         &format!("query:{}", unnamed.id),
         &Bindings::default(),
         None,
-        None,
     )
     .unwrap();
     assert_eq!(by_hash.definitions()[0].question_id, unnamed.id);
@@ -95,13 +100,13 @@ fn accepting_preparation_uses_original_rows() {
     );
     let missing = format!("query:{}", "00".repeat(32));
     assert_eq!(
-        prepare_query_plan_on(original, &tx, &missing, &Bindings::default(), None, None)
+        prepare_query_plan_on(original, &tx, &missing, &Bindings::default(), None)
             .unwrap_err()
             .code(),
         polylogue_model::Code::NotYetAvailable
     );
-    let refused = prepare_query_plan_on(original, &tx, &missing, &Bindings::default(), None, None)
-        .unwrap_err();
+    let refused =
+        prepare_query_plan_on(original, &tx, &missing, &Bindings::default(), None).unwrap_err();
     let message = refused.to_string();
     let roundtrip = SelectionError::from(refused.into_store_error());
     assert_eq!(roundtrip.code(), polylogue_model::Code::NotYetAvailable);
@@ -119,16 +124,14 @@ fn accepting_preparation_uses_original_rows() {
     supplied
         .add_saved("focus", &forged, "forged", "forged")
         .unwrap();
-    let prepared =
-        prepare_query_plan_on(original, &tx, "query:focus", &supplied, None, None).unwrap();
+    let prepared = prepare_query_plan_on(original, &tx, "query:focus", &supplied, None).unwrap();
     let loaded = named_definitions(original, &tx, "query:focus", &[], None)
         .unwrap()
         .saved;
     assert_eq!(loaded["focus"][0].hash, object.id);
     assert_eq!(loaded["focus"][0].denominator, Some(object.id));
     assert_eq!(prepared.definitions()[0].question_id, object.id);
-    let plain =
-        prepare_query_plan_on(original, original, "sessions", &supplied, None, None).unwrap();
+    let plain = prepare_query_plan_on(original, original, "sessions", &supplied, None).unwrap();
     let mut options = super::super::tests::options();
     options.origins = supplied.origins;
     assert_eq!(
@@ -138,10 +141,14 @@ fn accepting_preparation_uses_original_rows() {
             .unwrap()
             .question_id()
     );
+    // Preparation keeps `self` in the question; each execution binds it, and
+    // one without a calling session is refused when it is compiled.
+    let own = prepare_query_plan_on(original, &tx, "self", &Bindings::default(), None).unwrap();
+    assert!(own.text().contains("self"), "{}", own.text());
+    let mut caller = super::super::tests::options();
+    caller.self_session = None;
     assert_eq!(
-        prepare_query_plan_on(original, &tx, "self", &Bindings::default(), None, None)
-            .unwrap_err()
-            .code(),
+        crate::query::compile("self", &caller).unwrap_err().kind(),
         polylogue_model::Code::NotFound
     );
     let new_plan =
@@ -171,7 +178,6 @@ fn accepting_preparation_uses_original_rows() {
         &tx,
         &by_hash,
         &Bindings::default(),
-        None,
         Some(&provisional),
     )
     .unwrap();
@@ -180,7 +186,7 @@ fn accepting_preparation_uses_original_rows() {
         new_plan.question_id()
     );
     assert_eq!(
-        prepare_query_plan_on(original, &tx, &by_hash, &Bindings::default(), None, None)
+        prepare_query_plan_on(original, &tx, &by_hash, &Bindings::default(), None)
             .unwrap_err()
             .code(),
         polylogue_model::Code::NotYetAvailable
@@ -190,7 +196,6 @@ fn accepting_preparation_uses_original_rows() {
         &tx,
         "query:new",
         &Bindings::default(),
-        None,
         Some(&provisional),
     )
     .unwrap();
@@ -200,12 +205,12 @@ fn accepting_preparation_uses_original_rows() {
     );
     assert_eq!(provisional.objects().count(), 1);
     assert_eq!(
-        prepare_query_plan_on(original, &tx, "query:new", &Bindings::default(), None, None)
+        prepare_query_plan_on(original, &tx, "query:new", &Bindings::default(), None)
             .unwrap_err()
             .code(),
         polylogue_model::Code::NotYetAvailable
     );
-    prepare_query_plan_on(original, &tx, "sessions", &Bindings::default(), None, None).unwrap();
+    prepare_query_plan_on(original, &tx, "sessions", &Bindings::default(), None).unwrap();
 }
 
 #[test]
@@ -220,16 +225,21 @@ fn hash_prefix_resolves() {
     .unwrap()
     .query_object()
     .unwrap();
-    let archive = crate::archive::open_write(&fixture.archive.archive_db(), 1).unwrap();
+    let archive = rusqlite::Connection::open_in_memory().unwrap();
+    crate::source::attach_writable(
+        &archive,
+        &fixture.archive.paths,
+        crate::source::ArchiveSchema::Queries,
+    )
+    .unwrap();
     crate::query_objects::apply_object(&archive, &object, 1).unwrap();
     drop(archive);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let original = reader.conn().unwrap();
     let full = object.id.to_string();
-    let prepare = |text: &str| {
-        prepare_query_plan_on(original, original, text, &Bindings::default(), None, None)
-    };
+    let prepare =
+        |text: &str| prepare_query_plan_on(original, original, text, &Bindings::default(), None);
     let by_hash = prepare(&format!("query:{full}")).unwrap();
     for length in [8, 12, 20, 63] {
         let by_prefix = prepare(&format!("query:{}", &full[..length])).unwrap();

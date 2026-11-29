@@ -10,8 +10,8 @@ fn known_inputs_choose_the_latest_usable_observation() {
     let archive = Connection::open(fixture.archive.archive_db()).unwrap();
     archive.execute_batch(
         "INSERT INTO input VALUES ('watched','codex-rollout'),('manual','codex-rollout'),('other','codex-rollout');
-         INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES ('watched',1,'first',1,10,1),('watched',2,'appended',1,20,2),('manual',1,'imported',1,5,3),('manual',2,'appended',1,7,4),('other',1,'first',1,99,4);
-         INSERT INTO observation(id,input,machine,path_bytes,class,device,inode,size,mtime_ns,ctime_ns,polylogue_version,seen_at,commit_seq) VALUES
+         INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES ('watched',1,'first',1,10,1),('watched',2,'appended',1,20,2),('manual',1,'imported',1,5,3),('manual',2,'appended',1,7,4),('other',1,'first',1,99,4);
+         INSERT INTO observation(id,input,machine,path_bytes,kind,file_device,file_inode,file_length,file_mtime_ns,file_ctime_ns,polylogue_version,seen_at,commit_number) VALUES
            ('01-first','watched','m', CAST('/home/op/session.jsonl' AS BLOB),'first',1,2,10,3,4,'test',100,10),
            ('02-gone','watched','m', CAST('/home/op/session.jsonl' AS BLOB),'deleted',NULL,NULL,NULL,NULL,NULL,'test',50,11),
            ('03-manual','manual','m', CAST('/home/op/session.jsonl' AS BLOB),'imported',5,6,5,7,8,'test',300,12),
@@ -22,9 +22,9 @@ fn known_inputs_choose_the_latest_usable_observation() {
     let index = Connection::open(fixture.archive.index_db()).unwrap();
     index
         .execute_batch(
-            "INSERT INTO input_ref(id) VALUES ('watched');
-         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_to,waiting)
-         SELECT pk,1,'parsed','v',17,3 FROM input_ref WHERE id='watched';",
+            "INSERT INTO input_key(id) VALUES ('watched');
+         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting)
+         SELECT pk,1,'parsed','v',17,3 FROM input_key WHERE id='watched';",
         )
         .unwrap();
     let pool = fixture.reads().unwrap();
@@ -78,12 +78,12 @@ fn lookup_work(history: usize, point: bool, unrelated: usize) -> usize {
         .unwrap();
     for number in 1..=history {
         tx.execute(
-            "INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES ('watched',?1,'appended',1,?1,?1)",
+            "INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES ('watched',?1,'appended',1,?1,?1)",
             [number as i64],
         )
         .unwrap();
         tx.execute(
-            "INSERT INTO observation(id,input,machine,path_bytes,class,size,polylogue_version,seen_at)
+            "INSERT INTO observation(id,input,machine,path_bytes,kind,file_length,polylogue_version,seen_at)
              VALUES (?1,'watched','m', CAST('/home/op/session.jsonl' AS BLOB),'appended',?2,'test',?2)",
             params![number.to_string(), number as i64],
         )
@@ -94,7 +94,7 @@ fn lookup_work(history: usize, point: bool, unrelated: usize) -> usize {
             .unwrap();
         for number in 1..=unrelated {
             tx.execute(
-                "INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES ('unrelated',?1,'appended',1,?1,?1)",
+                "INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES ('unrelated',?1,'appended',1,?1,?1)",
                 [number as i64],
             )
             .unwrap();

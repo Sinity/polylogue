@@ -48,16 +48,12 @@ impl<'a> SavedPreparation<'a> {
     }
     fn prepare(&mut self, text: &str) -> Result<Plan> {
         let context = self.context()?;
-        let session = match &self.request.authorship.author {
-            Author::Agent(Some(session)) => Some(session.to_string()),
-            _ => None,
-        };
+        // A saved `self` stays symbolic: each later caller binds it.
         let plan = crate::selection::prepare_query_plan_on(
             self.original,
             self.authored,
             text,
             context.bindings(),
-            session.as_deref(),
             self.provisional.as_deref(),
         )
         .map_err(SelectionError::into_store_error)?;
@@ -65,11 +61,9 @@ impl<'a> SavedPreparation<'a> {
         Ok(plan)
     }
     fn object(&self, hash: QuestionId) -> Result<QueryObject> {
-        if let Some(found) = crate::query_objects::query_object_on(
-            self.original,
-            Source::reading(self.original)?,
-            &hash.to_string(),
-        )? {
+        if let Some(found) =
+            crate::query_objects::query_object_on(self.original, &hash.to_string())?
+        {
             return Ok(found);
         }
         if let Some(object) = self
@@ -89,11 +83,7 @@ impl<'a> SavedPreparation<'a> {
             return Ok(());
         }
         let object = self.object(plan.question_id())?;
-        crate::query_objects::validate_result_bindings(
-            self.authored,
-            Source::reading(self.authored)?,
-            &object,
-        )?;
+        crate::query_objects::validate_result_bindings(self.authored, &object)?;
         let prepared = plan.query_object()?;
         if !crate::query_objects::equivalent(&object, &prepared) {
             return Err(StoreError::Conflict(format!(

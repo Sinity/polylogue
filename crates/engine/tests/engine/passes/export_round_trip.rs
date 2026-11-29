@@ -208,10 +208,7 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
             query_text: "synthetic session and authored state".into(),
             ran_at: Timestamp::from_unix_ms(1_790_000_000_000).unwrap(),
             read_position: reader.change_position().unwrap(),
-            freshness: polylogue_model::freshness::ReadFreshness {
-                local: polylogue_model::freshness::ReadCompleteness::empty(),
-                sinex: polylogue_model::freshness::IndexFreshness::Standalone,
-            },
+            missing: Vec::new(),
             enabled_alternates: Vec::new(),
             author: Author::Operator,
             notes: Vec::new(),

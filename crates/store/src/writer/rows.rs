@@ -24,30 +24,30 @@ pub(crate) struct StepWrite<'a> {
 }
 
 /// Writes a parse step's rows into its chain's reading, recording what they
-/// state in `touched`.
+/// state in `touched`; returns the chain's state after the step.
 pub(crate) fn write_step(
     tx: &Transaction<'_>,
     b: &Batch,
     p: &ParsePart,
     w: StepWrite<'_>,
     touched: &mut Touched,
-) -> Result<()> {
+) -> Result<ChainState> {
     p.counts.check()?;
     // Also validates the stated hook fields against the prepared messages.
     p.prepared.validate(&p.output)?;
     let chain = w.chain;
     validate_range(b, p)?;
     if !crate::wire_shapes::admit_export(tx, &b.input.id, chain, b.length, p)? {
-        return Ok(());
+        return crate::parse_state::state_of_input(tx, &b.input.id, chain);
     }
     tx.prepare_cached(
-        "INSERT INTO input_ref(id,origin,route) VALUES (?1,?2,?3)
+        "INSERT INTO input_key(id,origin,route) VALUES (?1,?2,?3)
          ON CONFLICT(id) DO UPDATE SET origin=excluded.origin,route=excluded.route
          WHERE origin IS NOT excluded.origin OR route IS NOT excluded.route",
     )?
     .execute(params![b.input.id, b.input.format, b.input.route.as_str()])?;
     let input_pk: i64 = tx
-        .prepare_cached("SELECT pk FROM input_ref WHERE id=?1")?
+        .prepare_cached("SELECT pk FROM input_key WHERE id=?1")?
         .query_row([&b.input.id], |row| row.get(0))?;
     let previous = crate::parse_state::state(tx, input_pk, chain)?;
     if w.replacement && previous.seen_to() > b.length {
@@ -102,6 +102,22 @@ pub(crate) fn write_step(
         p,
     )?;
     crate::parse_state::write(tx, input_pk, chain, &next)?;
+    // An export's activity time is the newest message time it states
+    // (layout/ENGINE-LOOP.md, decision 1), its file's time until then.
+    if p.delivery.is_some()
+        && let Some(latest) = p
+            .output
+            .messages
+            .iter()
+            .filter_map(|row| row.message.at.map(Timestamp::unix_ms))
+            .max()
+    {
+        tx.prepare_cached(
+            "UPDATE catch_up_order SET observed_at = ?2
+             WHERE input = ?1 AND (observed_at IS NULL OR observed_at < ?2 OR ?3)",
+        )?
+        .execute(params![b.input.id, latest, p.reset])?;
+    }
     let mut attachment_faults = std::collections::BTreeMap::new();
     for failure in p
         .output
@@ -131,7 +147,7 @@ pub(crate) fn write_step(
     for (prefix, map, counted_only) in groups {
         for (what, count) in map {
             tx.prepare_cached(
-                "INSERT INTO unused(input_pk, chain, origin, item, count, counted_only)
+                "INSERT INTO parse_unused(input_pk, chain, origin, item, count, counted_only)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(input_pk, chain, item) DO UPDATE SET count = count + excluded.count",
             )?
@@ -145,7 +161,7 @@ pub(crate) fn write_step(
             ])?;
         }
     }
-    Ok(())
+    Ok(next)
 }
 
 /// Ends a transaction that wrote readings: computes the shown rows of what

@@ -64,7 +64,7 @@ fn a_continued_read_keeps_the_earlier_cut() {
             .try_into()
             .unwrap(),
     );
-    let conn = rusqlite::Connection::open(w.archive.archive_db()).unwrap();
+    let conn = rusqlite::Connection::open(w.archive.paths.inputs_db()).unwrap();
     let counts: (i64, i64) = conn
         .query_row(
             "SELECT (SELECT count(*) FROM revision), (SELECT count(*) FROM observation)",

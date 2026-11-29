@@ -29,37 +29,29 @@ pub(crate) fn engine_config(home: PathBuf) -> Config {
 pub(crate) fn start_runtime(
     root: &std::path::Path,
     engine: Config,
-    mode: service::ArchiveMode,
 ) -> std::io::Result<service::Runtime> {
     let deployment = crate::config::Config::for_test(&engine, root);
-    start_with_deployment(deployment, engine, mode)
+    start_with_deployment(deployment, engine)
 }
 
-/// Starts a fixture runtime and waits for a snapshot from the index it serves.
+/// Starts a fixture runtime and waits for its first status snapshot, which
+/// the index serves during catch-up.
 fn start_with_deployment(
     deployment: Arc<crate::config::Config>,
     engine: Config,
-    mode: service::ArchiveMode,
 ) -> std::io::Result<service::Runtime> {
     let runtime = service::start(
         deployment,
         engine,
-        mode,
         polylogue_engine::Lifetime::UntilStopped,
         &Default::default(),
     )?;
-    // A fixture over a privately rebuilding index waits for its final
-    // generation before using the status snapshot. An ordinary installed
-    // index can serve its first snapshot during catch-up.
     let until = std::time::Instant::now() + Duration::from_secs(60);
     let mut seen = runtime.daemon.status.changes();
-    while runtime.runs_loop()
-        && (runtime.daemon.archive.index_build().is_some()
-            || !runtime.daemon.status_snapshot.is_read())
-    {
+    while !runtime.daemon.status_snapshot.is_read() {
         if std::time::Instant::now() >= until {
             return Err(std::io::Error::other(
-                "the test daemon's first index was not installed within a minute",
+                "the test daemon's first status snapshot was not read within a minute",
             ));
         }
         seen = runtime.daemon.status.wait_past(seen, until, None);
@@ -171,9 +163,7 @@ fn start_with_clock_and_workers(
     if let Some(day) = day {
         deployment = deployment.standalone_for_archive(root, day).unwrap();
     }
-    let runtime =
-        start_with_deployment(deployment, config.clone(), service::ArchiveMode::Standalone)
-            .unwrap();
+    let runtime = start_with_deployment(deployment, config.clone()).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
     let server = server::Server::start(Arc::clone(&daemon)).unwrap();
     let daemon = TestDaemon {
@@ -270,7 +260,6 @@ impl TestDaemon {
         self.runtime = service::start(
             Arc::clone(&self.daemon.config),
             self.config.clone(),
-            service::ArchiveMode::Standalone,
             polylogue_engine::Lifetime::UntilStopped,
             &Default::default(),
         )

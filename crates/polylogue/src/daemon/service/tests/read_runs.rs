@@ -17,7 +17,7 @@ fn captured(d: &Daemon, selection: &str) -> (QueryRun, QueryRunOutcome) {
         )
         .answer(d),
     );
-    d.writes.as_ref().unwrap().flush_rows().unwrap();
+    d.writes.flush_rows().unwrap();
     let reply =
         crate::test_answers::listing(Call::new("rows", json!({"selection":"runs"})).answer(d));
     let value = reply

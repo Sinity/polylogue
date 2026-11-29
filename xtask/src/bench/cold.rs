@@ -1,0 +1,904 @@
+//! `bench cold` and `bench restart`: the shipped daemon converging a sample
+//! from nothing.
+//!
+//! Each run reflinks the sample's home and exports into a run directory (so
+//! the daemon may write into its home without changing the sample, and
+//! every input starts with no cached pages), starts the daemon on a fresh
+//! archive in a transient unit under the run's memory limit and CPU set,
+//! offers the exports in order, and polls every `--poll-seconds`:
+//! `status --details`, the session count per origin, and each origin's most
+//! recently active session. The run ends when status shows the archive
+//! caught up with parsing, search and session summaries complete twice in a
+//! row after the imports returned, or at `--timeout-seconds`.
+//!
+//! `bench restart --at CONDITION` kills the daemon (SIGKILL) when a
+//! condition is first met and starts it again on the same archive, then
+//! records whether what status showed before the kill was still there,
+//! and what the restarted daemon spent before it was back where it was.
+//!
+//! `bench reindex --archive DIR` starts instead from a copy of an archive a
+//! cold run kept, with its index removed: the daemon rebuilds the index
+//! from the stored originals through its ordinary catch-up, timed to
+//! converged the same way.
+use super::daemon::{self, Accounting, Client, Limits, Unit, Wrapper};
+use super::results::{self, Figures, Results};
+use super::sample::Sample;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::OsString,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    str::FromStr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ColdArgs {
+    /// A sample directory from `bench sample`.
+    #[arg(long)]
+    pub sample: PathBuf,
+    /// The `polylogue` executable to measure.
+    #[arg(long)]
+    pub binary: Option<PathBuf>,
+    /// Where run directories and results files go (default: SAMPLE/runs).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// The daemon unit's memory limit, systemd syntax (`8G`); no swap.
+    #[arg(long)]
+    pub memory_max: Option<String>,
+    /// The CPUs the daemon may run on, systemd syntax (`0,2,4,6` or `0-7`).
+    #[arg(long)]
+    pub cpus: Option<String>,
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
+    pub poll_seconds: u64,
+    /// Reads (a listing, a session read and a search, in turn) per minute
+    /// during the run, timed as reads under load; 0 for none.
+    #[arg(long, default_value_t = 0)]
+    pub reads_per_minute: u32,
+    #[arg(long, default_value_t = 86_400)]
+    pub timeout_seconds: u64,
+    /// Keep the run's archive and home copy (by default only the logs,
+    /// progress record and results stay).
+    #[arg(long)]
+    pub keep_archive: bool,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct RestartArgs {
+    /// When to kill the daemon: `seconds:N`, `stored:FRACTION` (of the
+    /// sample's bytes stored), `messages:N`, or `doing:TEXT` (a daemon
+    /// thread's current work contains TEXT). Repeat for several stops.
+    #[arg(long = "at", required = true)]
+    pub at: Vec<StopAt>,
+    #[command(flatten)]
+    pub cold: ColdArgs,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ReindexArgs {
+    /// An archive kept by `bench cold --keep-archive` on the same sample.
+    /// It is copied; the copy's index is removed.
+    #[arg(long)]
+    pub archive: PathBuf,
+    /// An entry of the archive directory that belongs to the index: a name,
+    /// or a prefix ending in `*`. Repeat to replace the defaults.
+    #[arg(long = "index", default_values = ["index", "index.db*", "search-*"])]
+    pub index: Vec<String>,
+    #[command(flatten)]
+    pub cold: ColdArgs,
+}
+
+/// Whether a directory entry's name matches an index pattern.
+pub fn index_entry(name: &str, pattern: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == pattern,
+    }
+}
+
+/// Removes the index entries of `archive`; their names, or an error when
+/// none matched.
+pub fn remove_index(archive: &Path, patterns: &[String]) -> Result<Vec<String>, String> {
+    let mut removed = Vec::new();
+    for entry in fs::read_dir(archive).map_err(|e| format!("{}: {e}", archive.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !patterns.iter().any(|p| index_entry(&name, p)) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        }
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        removed.push(name);
+    }
+    if removed.is_empty() {
+        return Err(format!(
+            "nothing in {} matched the index patterns {patterns:?}",
+            archive.display()
+        ));
+    }
+    removed.sort();
+    Ok(removed)
+}
+
+/// A point at which `bench restart` kills the daemon, read from its status.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StopAt {
+    Seconds(f64),
+    Stored(f64),
+    Messages(u64),
+    Doing(String),
+}
+
+impl FromStr for StopAt {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (kind, value) = text
+            .split_once(':')
+            .ok_or_else(|| format!("{text:?} is not KIND:VALUE"))?;
+        let number = |v: &str| v.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+        match kind {
+            "seconds" => number(value).map(StopAt::Seconds),
+            "stored" => number(value).filter(|n| *n <= 1.0).map(StopAt::Stored),
+            "messages" => value.parse().ok().map(StopAt::Messages),
+            "doing" if !value.is_empty() => Some(StopAt::Doing(value.to_owned())),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            format!("{text:?} is not seconds:N, stored:FRACTION, messages:N or doing:TEXT")
+        })
+    }
+}
+
+impl std::fmt::Display for StopAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StopAt::Seconds(n) => write!(f, "seconds:{n}"),
+            StopAt::Stored(n) => write!(f, "stored:{n}"),
+            StopAt::Messages(n) => write!(f, "messages:{n}"),
+            StopAt::Doing(t) => write!(f, "doing:{t}"),
+        }
+    }
+}
+
+impl StopAt {
+    pub fn reached(&self, seconds: f64, status: &Value, input_bytes: u64) -> bool {
+        match self {
+            StopAt::Seconds(n) => seconds >= *n,
+            StopAt::Stored(fraction) => status["store"]["stored_bytes"]
+                .as_u64()
+                .is_some_and(|b| b as f64 >= fraction * input_bytes as f64),
+            StopAt::Messages(n) => status["store"]["messages"]
+                .as_u64()
+                .is_some_and(|m| m >= *n),
+            StopAt::Doing(text) => status["threads"].as_array().is_some_and(|threads| {
+                threads.iter().any(|thread| {
+                    thread["doing"].as_array().is_some_and(|doing| {
+                        doing.iter().any(|d| {
+                            d["what"]
+                                .as_str()
+                                .is_some_and(|w| w.contains(text.as_str()))
+                        })
+                    })
+                })
+            }),
+        }
+    }
+}
+
+fn complete(status: &Value, dimension: &str) -> bool {
+    status["freshness"]["local"][dimension]["state"] == "complete"
+}
+
+/// Status says every discovered input is parsed: caught up, parsing
+/// complete, no index rebuild running. Status judges this against what it
+/// has found so far; the caller adds that the imports have returned.
+pub fn parsed(status: &Value) -> bool {
+    status["caught_up"] == true
+        && complete(status, "parsing")
+        && status["index"]["rebuilding"]["state"]
+            .as_str()
+            .is_none_or(|s| s == "no")
+}
+
+pub fn searched(status: &Value) -> bool {
+    parsed(status) && complete(status, "search") && status["store"]["search_pending"] == 0
+}
+
+pub fn summarized(status: &Value) -> bool {
+    parsed(status) && complete(status, "derivation") && status["store"]["summaries_due"] == 0
+}
+
+pub fn converged(status: &Value) -> bool {
+    searched(status) && summarized(status)
+}
+
+/// One poll of a running daemon.
+#[derive(Debug, Clone, Default)]
+pub struct Observation {
+    pub seconds: f64,
+    pub status: Option<Value>,
+    pub origins: BTreeMap<String, u64>,
+    pub newest: BTreeMap<String, String>,
+}
+
+impl Observation {
+    fn to_json(&self) -> Value {
+        json!({"seconds": self.seconds, "status": self.status,
+               "sessions_by_origin": self.origins, "newest_session_by_origin": self.newest})
+    }
+}
+
+/// When each end state was first seen.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Milestones {
+    pub parsed: Option<f64>,
+    pub search_complete: Option<f64>,
+    pub summaries_complete: Option<f64>,
+    /// The first of two polls in a row that showed everything complete.
+    pub converged: Option<f64>,
+    /// When an origin first had a readable session.
+    pub first_session: BTreeMap<String, f64>,
+    /// When an origin's most recently active session first read as it does
+    /// at the end of the run.
+    pub newest_session_complete: BTreeMap<String, f64>,
+}
+
+/// The milestones of a run's polls. Status milestones count only from
+/// `imports_done` (`None`: the imports never returned).
+pub fn milestones(observations: &[Observation], imports_done: Option<f64>) -> Milestones {
+    let mut found = Milestones::default();
+    let last_newest = observations
+        .iter()
+        .rev()
+        .find(|o| !o.newest.is_empty())
+        .map(|o| &o.newest);
+    for (index, observation) in observations.iter().enumerate() {
+        for (origin, count) in &observation.origins {
+            if *count > 0 {
+                found
+                    .first_session
+                    .entry(origin.clone())
+                    .or_insert(observation.seconds);
+            }
+        }
+        if let Some(last) = last_newest {
+            for (origin, newest) in &observation.newest {
+                if last.get(origin) == Some(newest) {
+                    found
+                        .newest_session_complete
+                        .entry(origin.clone())
+                        .or_insert(observation.seconds);
+                }
+            }
+        }
+        let Some(done) = imports_done else { continue };
+        let Some(status) = observation
+            .status
+            .as_ref()
+            .filter(|_| observation.seconds >= done)
+        else {
+            continue;
+        };
+        let first = |slot: &mut Option<f64>, reached: bool| {
+            if reached && slot.is_none() {
+                *slot = Some(observation.seconds);
+            }
+        };
+        first(&mut found.parsed, parsed(status));
+        first(&mut found.search_complete, searched(status));
+        first(&mut found.summaries_complete, summarized(status));
+        let next_converged = observations
+            .get(index + 1)
+            .and_then(|next| next.status.as_ref())
+            .is_some_and(converged);
+        first(&mut found.converged, converged(status) && next_converged);
+    }
+    found
+}
+
+/// A run directory with its copy of the sample and its daemon's
+/// environment.
+pub struct Run {
+    pub id: String,
+    pub dir: PathBuf,
+    pub out: PathBuf,
+    pub home: PathBuf,
+    pub archive: PathBuf,
+    pub log: PathBuf,
+    pub client: Client,
+    pub limits: Limits,
+    pub wrapper: Wrapper,
+    pub segments: usize,
+}
+
+fn reflink(source: &Path, destination: &Path) -> Result<(), String> {
+    let output = Command::new("cp")
+        .args(["-a", "--reflink=always"])
+        .arg(source)
+        .arg(destination)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "reflink copy of {} into {} failed (the run directory must be on the sample's filesystem): {}",
+            source.display(),
+            destination.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+impl Run {
+    pub fn prepare(
+        workload: &str,
+        sample: &Sample,
+        out: &Path,
+        binary: &Path,
+        limits: Limits,
+        wrapper: Wrapper,
+    ) -> Result<Run, String> {
+        let id = super::run_id(workload);
+        let out = std::path::absolute(out).map_err(|e| e.to_string())?;
+        let dir = out.join(&id);
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let home = dir.join("home");
+        let source_home = sample.dir.join("home");
+        if source_home.is_dir() {
+            reflink(&source_home, &home)?;
+        } else {
+            fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+        }
+        for rel in &sample.exports {
+            let destination = dir.join(rel);
+            fs::create_dir_all(destination.parent().expect("an export has a directory"))
+                .map_err(|e| e.to_string())?;
+            reflink(&sample.dir.join(rel), &destination)?;
+        }
+        let archive = dir.join("archive");
+        daemon::check_socket_path(&archive)?;
+        let environment = daemon::environment(&dir, &home)?;
+        Ok(Run {
+            log: dir.join("daemon.log"),
+            client: Client {
+                binary: std::path::absolute(binary).map_err(|e| e.to_string())?,
+                archive: archive.clone(),
+                environment,
+            },
+            id,
+            dir,
+            out,
+            home,
+            archive,
+            limits,
+            wrapper,
+            segments: 0,
+        })
+    }
+
+    /// Starts the next daemon of the run.
+    pub fn launch(&mut self, extra: &[&str]) -> Result<Unit, String> {
+        let mut program = self.wrapper.prefix(&self.dir, self.segments);
+        program.push(self.client.binary.clone().into_os_string());
+        program.push("--archive".into());
+        program.push(self.archive.clone().into_os_string());
+        program.push("daemon".into());
+        program.extend(extra.iter().map(OsString::from));
+        let name = format!("polylogue-bench-{}-{}.service", self.id, self.segments);
+        self.segments += 1;
+        Unit::start(
+            &name,
+            &program,
+            &self.client.environment,
+            &self.limits,
+            &self.log,
+            &self.dir,
+        )
+    }
+
+    /// Polls status until the daemon answers; its status and when it first
+    /// answered, from `started`.
+    pub fn wait_ready(
+        &self,
+        unit: &Unit,
+        started: Instant,
+        limit: Duration,
+    ) -> Result<(Value, f64), String> {
+        let began = Instant::now();
+        while began.elapsed() < limit {
+            if let Some(status) = self.client.status().filter(|s| s["pid"].is_u64()) {
+                return Ok((status, started.elapsed().as_secs_f64()));
+            }
+            if !unit.running() {
+                return Err(format!(
+                    "the daemon exited at startup; see {}",
+                    self.log.display()
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Err(format!("the daemon did not answer status within {limit:?}"))
+    }
+
+    /// Removes the run's archive, home and export copies unless kept.
+    pub fn clean(&self, keep_archive: bool) {
+        if keep_archive {
+            return;
+        }
+        for name in ["archive", "home", "exports", "env"] {
+            let _ = fs::remove_dir_all(self.dir.join(name));
+        }
+    }
+
+    pub fn conditions(&self, extra: Value) -> Value {
+        let mut conditions = json!({
+            "memory_max": self.limits.memory_max, "cpus": self.limits.cpus,
+            "wrapper": self.wrapper.name(),
+        });
+        if let (Some(base), Some(extra)) = (conditions.as_object_mut(), extra.as_object()) {
+            base.extend(extra.clone());
+        }
+        conditions
+    }
+}
+
+pub fn signal(pid: Option<u32>, signal: i32) {
+    if let Some(pid) = pid {
+        // SAFETY: kill sends a signal to the daemon's own process.
+        unsafe {
+            libc::kill(pid as libc::pid_t, signal);
+        }
+    }
+}
+
+fn pid_of(status: &Value) -> Option<u32> {
+    status["pid"].as_u64().map(|p| p as u32)
+}
+
+/// Total size of the files under `dir`.
+pub fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => dir_size(&entry.path()),
+            Ok(_) => entry.metadata().map_or(0, |m| m.len()),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Offers each export in turn, again after a failure (the daemon may be
+/// restarting), until it returns or the run stops.
+fn import_all(
+    client: Client,
+    exports: Vec<(String, PathBuf)>,
+    started: Instant,
+    stop: Arc<AtomicBool>,
+    log: Arc<Mutex<Vec<Value>>>,
+    done: Arc<Mutex<Option<f64>>>,
+) {
+    for (rel, path) in exports {
+        let offered = started.elapsed().as_secs_f64();
+        let mut attempts = 0;
+        let reply = loop {
+            attempts += 1;
+            let reply = client.request(&[
+                OsString::from("import"),
+                path.clone().into_os_string(),
+                "--deadline".into(),
+                "none".into(),
+            ]);
+            if matches!(reply.code, Some(0 | 5)) || stop.load(Ordering::Relaxed) {
+                break reply;
+            }
+            thread::sleep(Duration::from_secs(2));
+        };
+        let packages = reply
+            .value
+            .as_ref()
+            .and_then(|v| v["value"]["packages"].as_array().cloned())
+            .unwrap_or_default();
+        log.lock().expect("import log").push(json!({
+            "export": rel, "offered_seconds": offered,
+            "returned_seconds": started.elapsed().as_secs_f64(),
+            "exit_code": reply.code, "attempts": attempts,
+            "sessions": packages.iter().filter_map(|p| p["sessions"].as_u64()).sum::<u64>(),
+            "refused": reply.value.as_ref().and_then(|v| v["value"]["refused"].as_array().map(Vec::len)),
+        }));
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+    }
+    *done.lock().expect("import end") = Some(started.elapsed().as_secs_f64());
+}
+
+/// A word worth searching for in a title: its longest alphabetic run of
+/// five letters or more.
+pub fn search_word(title: &str) -> Option<String> {
+    title
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| w.chars().count() >= 5)
+        .max_by_key(|w| w.chars().count())
+        .map(str::to_lowercase)
+}
+
+/// Reads at a fixed rate: a listing, a read of its first session, a search
+/// for a word from that session's title, in turn.
+fn read_load(
+    client: Client,
+    per_minute: u32,
+    stop: Arc<AtomicBool>,
+    timings: Arc<Mutex<Vec<(&'static str, f64, Option<i32>)>>>,
+) {
+    let interval = Duration::from_secs_f64(60.0 / f64::from(per_minute));
+    let mut session: Option<(String, Option<String>)> = None;
+    let mut turn = 0usize;
+    while !stop.load(Ordering::Relaxed) {
+        let began = Instant::now();
+        let (class, reply) = match (turn % 3, &session) {
+            (1, Some((id, _))) => (
+                "read",
+                client.request(&[
+                    format!("session:{id}").as_str(),
+                    "read",
+                    "--budget",
+                    "4000",
+                    "--deadline",
+                    "5000",
+                ]),
+            ),
+            (2, Some((_, Some(word)))) => (
+                "search",
+                client.request(&[
+                    format!("messages where \"{word}\"").as_str(),
+                    "--page-size",
+                    "5",
+                    "--deadline",
+                    "5000",
+                ]),
+            ),
+            _ => {
+                let reply =
+                    client.request(&["sessions", "--page-size", "20", "--deadline", "5000"]);
+                if let Some(row) = reply
+                    .value
+                    .as_ref()
+                    .and_then(daemon::rows)
+                    .and_then(|rows| rows.first())
+                {
+                    if let Some(id) = row["id"].as_str() {
+                        session =
+                            Some((id.to_owned(), row["title"].as_str().and_then(search_word)));
+                    }
+                }
+                ("list", reply)
+            }
+        };
+        timings
+            .lock()
+            .expect("read timings")
+            .push((class, reply.seconds, reply.code));
+        turn += 1;
+        if let Some(rest) = interval.checked_sub(began.elapsed()) {
+            thread::sleep(rest);
+        }
+    }
+}
+
+/// Read latency figures by class: p50, p95 and largest.
+pub fn read_figures(figures: &mut Figures, timings: &[(&'static str, f64, Option<i32>)]) -> Value {
+    let mut by_class: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut failed: BTreeMap<&str, usize> = BTreeMap::new();
+    for (class, seconds, code) in timings {
+        if matches!(code, Some(0 | 1 | 5)) {
+            by_class.entry(class).or_default().push(*seconds);
+        } else {
+            *failed.entry(class).or_default() += 1;
+        }
+    }
+    for (class, values) in &by_class {
+        let (p50, p95, max) = results::percentiles(values).expect("a class has values");
+        figures.time(format!("read.{class}.p50_seconds"), Some(p50));
+        figures.time(format!("read.{class}.p95_seconds"), Some(p95));
+        figures.time(format!("read.{class}.max_seconds"), Some(max));
+    }
+    json!({"answered": by_class.iter().map(|(k, v)| (k.to_string(), v.len())).collect::<BTreeMap<_, _>>(),
+           "failed": failed})
+}
+
+/// Figures every daemon workload reports from its units' accounting.
+pub fn accounting_figures(
+    figures: &mut Figures,
+    accounting: Accounting,
+    instructions: Option<f64>,
+    input_bytes: u64,
+) {
+    let per_input = |bytes: Option<u64>| bytes.map(|b| b as f64 / input_bytes.max(1) as f64);
+    figures.work("cpu_seconds", accounting.cpu_seconds);
+    figures.work("instructions", instructions);
+    figures.work("read_per_input_byte", per_input(accounting.read_bytes));
+    figures.work(
+        "written_per_input_byte",
+        per_input(accounting.written_bytes),
+    );
+    figures.work(
+        "memory_peak_bytes",
+        accounting.memory_peak.map(|b| b as f64),
+    );
+}
+
+fn store_number(status: &Value, field: &str) -> Option<u64> {
+    status["store"][field].as_u64()
+}
+
+struct Regain {
+    index: usize,
+    stored_bytes: u64,
+    messages: u64,
+    launched: f64,
+}
+
+pub fn run(
+    args: &ColdArgs,
+    stops: &[StopAt],
+    from: Option<&ReindexArgs>,
+    binary: &Path,
+    wrapper: Wrapper,
+    out: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let sample = Sample::load(&args.sample)?;
+    let out = out
+        .map(Path::to_owned)
+        .or_else(|| args.out.clone())
+        .unwrap_or_else(|| args.sample.join("runs"));
+    let limits = Limits {
+        memory_max: args.memory_max.clone(),
+        cpus: args.cpus.clone(),
+    };
+    let workload = match (from, stops.is_empty()) {
+        (Some(_), _) => "reindex",
+        (None, true) => "cold",
+        (None, false) => "restart",
+    };
+    let mut run = Run::prepare(workload, &sample, &out, binary, limits, wrapper)?;
+    // A reindex starts from stored originals, exports included: nothing is
+    // imported again.
+    let mut removed_index = Vec::new();
+    if let Some(from) = from {
+        reflink(&from.archive, &run.archive)?;
+        removed_index = remove_index(&run.archive, &from.index)?;
+    }
+    let exports: Vec<String> = if from.is_some() {
+        Vec::new()
+    } else {
+        sample.exports.clone()
+    };
+    let binary_json = results::binary(&run.client.binary, true)?;
+    let load = devkit::bench::LoadMonitor::start()?;
+    let started = Instant::now();
+    let mut unit = run.launch(&[])?;
+    let (first, first_status_seconds) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
+    let mut pid = pid_of(&first);
+    let stop = Arc::new(AtomicBool::new(false));
+    let imports = Arc::new(Mutex::new(Vec::new()));
+    let imports_done = Arc::new(Mutex::new(exports.is_empty().then_some(0.0)));
+    let importer = (!exports.is_empty()).then(|| {
+        let exports = exports
+            .iter()
+            .map(|rel| (rel.clone(), run.dir.join(rel)))
+            .collect();
+        let (client, stop, imports, done) = (
+            run.client.clone(),
+            stop.clone(),
+            imports.clone(),
+            imports_done.clone(),
+        );
+        thread::spawn(move || import_all(client, exports, started, stop, imports, done))
+    });
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let reader = (args.reads_per_minute > 0).then(|| {
+        let (client, stop, reads) = (run.client.clone(), stop.clone(), reads.clone());
+        let per_minute = args.reads_per_minute;
+        thread::spawn(move || read_load(client, per_minute, stop, reads))
+    });
+    let mut progress =
+        fs::File::create(run.dir.join("progress.jsonl")).map_err(|e| e.to_string())?;
+    let mut observations: Vec<Observation> = Vec::new();
+    let mut accounting = Accounting::default();
+    let mut pending: VecDeque<StopAt> = stops.iter().cloned().collect();
+    let mut restarts: Vec<Value> = Vec::new();
+    let mut regain: Option<Regain> = None;
+    let mut probes = 0u64;
+    let outcome = loop {
+        thread::sleep(Duration::from_secs(args.poll_seconds));
+        let seconds = started.elapsed().as_secs_f64();
+        let status = run.client.status();
+        let origins = run.client.sessions_by_origin().unwrap_or_default();
+        let newest: BTreeMap<String, String> = origins
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .filter_map(|(origin, _)| Some((origin.clone(), run.client.newest_session(origin)?)))
+            .collect();
+        probes += 2 + origins.len() as u64;
+        let observation = Observation {
+            seconds,
+            status,
+            origins,
+            newest,
+        };
+        writeln!(progress, "{}", observation.to_json()).map_err(|e| e.to_string())?;
+        let status = observation.status.clone().unwrap_or(Value::Null);
+        observations.push(observation);
+        if let Some(back) = &regain
+            && store_number(&status, "stored_bytes").is_some_and(|b| b >= back.stored_bytes)
+            && store_number(&status, "messages").is_some_and(|m| m >= back.messages)
+        {
+            let spent = unit.accounting();
+            restarts[back.index]["back_where_it_was_seconds"] = json!(seconds - back.launched);
+            restarts[back.index]["spent_getting_back"] = json!({
+                "cpu_seconds": spent.cpu_seconds, "read_bytes": spent.read_bytes,
+                "written_bytes": spent.written_bytes,
+            });
+            regain = None;
+        }
+        if pending
+            .front()
+            .is_some_and(|at| at.reached(seconds, &status, sample.bytes))
+        {
+            let at = pending.pop_front().expect("a pending stop");
+            signal(pid, libc::SIGKILL);
+            unit.wait_exited(Duration::from_secs(60));
+            accounting = accounting.add(unit.finish(None, Duration::from_secs(5)));
+            let launched = started.elapsed().as_secs_f64();
+            unit = run.launch(&[])?;
+            let (after, ready) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
+            pid = pid_of(&after);
+            let before_bytes = store_number(&status, "stored_bytes").unwrap_or(0);
+            let before_messages = store_number(&status, "messages").unwrap_or(0);
+            let kept = store_number(&after, "stored_bytes").is_some_and(|b| b >= before_bytes)
+                && store_number(&after, "messages").is_some_and(|m| m >= before_messages);
+            restarts.push(json!({
+                "at": at.to_string(), "killed_seconds": seconds,
+                "before": {"stored_bytes": before_bytes, "messages": before_messages,
+                           "sessions": store_number(&status, "sessions")},
+                "after_restart": {"stored_bytes": store_number(&after, "stored_bytes"),
+                                  "messages": store_number(&after, "messages"),
+                                  "sessions": store_number(&after, "sessions")},
+                "answered_seconds_after_restart": ready - launched,
+                "committed_work_kept": kept,
+            }));
+            regain = Some(Regain {
+                index: restarts.len() - 1,
+                stored_bytes: before_bytes,
+                messages: before_messages,
+                launched,
+            });
+            continue;
+        }
+        let imported = imports_done.lock().expect("import end").is_some();
+        let settled = observations.len() >= 2
+            && observations[observations.len() - 2..]
+                .iter()
+                .all(|o| o.status.as_ref().is_some_and(converged));
+        if imported && settled && pending.is_empty() {
+            break "completed";
+        }
+        if seconds > args.timeout_seconds as f64 {
+            break "timeout";
+        }
+        if !unit.running() {
+            break "daemon_exited";
+        }
+    };
+    let end_seconds = started.elapsed().as_secs_f64();
+    let log_mark = daemon::log_length(&run.log);
+    stop.store(true, Ordering::Relaxed);
+    accounting = accounting.add(unit.finish(pid, Duration::from_secs(600)));
+    for worker in [importer, reader].into_iter().flatten() {
+        let _ = worker.join();
+    }
+    let load = load.finish()?;
+    let imports_done = *imports_done.lock().expect("import end");
+    let found = milestones(&observations, imports_done);
+    let instructions = run.wrapper.instructions(&run.dir, run.segments);
+    let last_status = observations
+        .iter()
+        .rev()
+        .find_map(|o| o.status.clone())
+        .unwrap_or(Value::Null);
+    let mut figures = Figures::default();
+    accounting_figures(&mut figures, accounting, instructions, sample.bytes);
+    figures.work(
+        "archive_bytes_per_input_byte",
+        Some(dir_size(&run.archive) as f64 / sample.bytes.max(1) as f64),
+    );
+    figures.work(
+        "sessions",
+        store_number(&last_status, "sessions").map(|n| n as f64),
+    );
+    figures.work(
+        "messages",
+        store_number(&last_status, "messages").map(|n| n as f64),
+    );
+    figures.time("first_status_seconds", Some(first_status_seconds));
+    figures.time("parsed_seconds", found.parsed);
+    figures.time("search_complete_seconds", found.search_complete);
+    figures.time("summaries_complete_seconds", found.summaries_complete);
+    figures.time("converged_seconds", found.converged);
+    for (origin, seconds) in &found.first_session {
+        figures.time(format!("first_session.{origin}"), Some(*seconds));
+    }
+    for (origin, seconds) in &found.newest_session_complete {
+        figures.time(format!("newest_session_complete.{origin}"), Some(*seconds));
+    }
+    let imports = imports.lock().expect("import log").clone();
+    for (index, import) in imports.iter().enumerate() {
+        let took = import["returned_seconds"]
+            .as_f64()
+            .zip(import["offered_seconds"].as_f64())
+            .map(|(r, o)| r - o);
+        figures.time(format!("import.{index}.seconds"), took);
+    }
+    for (index, restart) in restarts.iter().enumerate() {
+        figures.time(
+            format!("restart.{index}.back_where_it_was_seconds"),
+            restart["back_where_it_was_seconds"].as_f64(),
+        );
+        figures.work(
+            format!("restart.{index}.cpu_seconds_getting_back"),
+            restart["spent_getting_back"]["cpu_seconds"].as_f64(),
+        );
+        figures.work(
+            format!("restart.{index}.read_bytes_getting_back"),
+            restart["spent_getting_back"]["read_bytes"].as_f64(),
+        );
+    }
+    let reads = read_figures(&mut figures, &reads.lock().expect("read timings"));
+    figures.time("wall_seconds", Some(found.converged.unwrap_or(end_seconds)));
+    let results = Results {
+        workload,
+        run: run.id.clone(),
+        binary: binary_json,
+        sample: sample.to_json(),
+        conditions: run.conditions(json!({
+            "poll_seconds": args.poll_seconds, "reads_per_minute": args.reads_per_minute,
+            "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        })),
+        outcome: outcome.into(),
+        figures,
+        detail: json!({
+            "run_directory": run.dir,
+            "index_removed": removed_index,
+            "imports": imports,
+            "imports_returned_seconds": imports_done,
+            "restarts": restarts,
+            "reads": reads,
+            "probes": probes,
+            "sessions_by_origin": observations.last().map(|o| o.origins.clone()),
+            "final_status": last_status,
+            "opening_steps": daemon::opening_steps(&daemon::log_after(&run.log, 0)),
+            "log_after_stop": daemon::log_after(&run.log, log_mark).lines().collect::<Vec<_>>(),
+            "host_load": load.to_json(),
+        }),
+    };
+    let path = results.write(&run.out)?;
+    run.clean(args.keep_archive);
+    Ok(path)
+}

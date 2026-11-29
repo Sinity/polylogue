@@ -6,9 +6,8 @@ pub(crate) fn container_of(batch: &Batch) -> Option<&InContainer> {
     batch.observation.as_ref()?.container.as_ref()
 }
 pub(crate) fn require_original(conn: &Connection, input: &str) -> Result<()> {
-    let source = crate::source::Source::of(conn)?;
     let stored: bool = conn.scalar(
-        &source.sql("SELECT EXISTS(SELECT 1 FROM @source.revision WHERE input=?1)"),
+        "SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1)",
         [input],
     )?;
     if !stored {

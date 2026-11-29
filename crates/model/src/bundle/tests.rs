@@ -12,17 +12,9 @@ fn manifest() -> Manifest {
             index: 2,
             archive: 3,
         },
-        freshness: crate::freshness::ReadFreshness {
-            local: crate::freshness::ReadCompleteness {
-                search: crate::freshness::CompletenessDimension::Incomplete(vec![
-                    crate::freshness::CountedReason::new(
-                        crate::freshness::CompletenessReason::SearchPending,
-                    ),
-                ]),
-                ..crate::freshness::ReadCompleteness::empty()
-            },
-            sinex: crate::freshness::IndexFreshness::Standalone,
-        },
+        missing: vec![crate::missing::Missing::new(
+            crate::missing::MissingKind::SearchText,
+        )],
         counts: Counts::default(),
         flags: Flags {
             format: Format::Json,
@@ -417,7 +409,7 @@ fn hook_injection_keeps_message_and_imports_as_declared() {
 fn declared_blob_records_require_blob_transfer() {
     let mut value: Manifest = serde_json::from_str(
         r#"{
-        "format":"polylogue-bundle","version":7,
+        "format":"polylogue-bundle","version":8,
         "query":"query:0000000000000000000000000000000000000000000000000000000000000000",
         "query_text":"synthetic","ran_at":"2026-01-01T00:00:00Z",
         "read_position":{"index_instance":"synthetic","index":0,"archive":0},
@@ -425,7 +417,7 @@ fn declared_blob_records_require_blob_transfer() {
                   "authored":0,"annotations":0,"text_fragments":0,"alternates":0,"alternate_parts":0,"blobs":1},
         "flags":{"format":"jsonl","with_blobs":false,
                  "read":{"view":"transcript","hide":["annotations"]}},
-        "enabled_alternates":[],"author":"script:fixture","freshness":{"local":{"parsing":{"state":"complete"},"derivation":{"state":"complete"},"search":{"state":"complete"},"confirmed_stream":{"state":"not_applicable"},"kept_chains":0,"raw_only_chains":0},"sinex":{"mode":"standalone"}}
+        "enabled_alternates":[],"author":"script:fixture"
     }"#,
     )
     .unwrap();

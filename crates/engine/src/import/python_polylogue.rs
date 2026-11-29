@@ -112,10 +112,9 @@ impl Engine {
     ) -> Result<PythonImportReport, EngineError> {
         let scratch = self
             .archive
-            .archive_db()
-            .parent()
-            .map(|root| root.join("vector-store-copies"))
-            .ok_or_else(|| EngineError::internal("the archive has no folder"))?;
+            .paths()
+            .scratch_dir()
+            .join("vector-store-copies");
         let mut report = PythonImportReport {
             path: path.to_path_buf(),
             format: VECTORS.to_owned(),

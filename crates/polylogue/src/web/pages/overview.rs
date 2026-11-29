@@ -23,7 +23,7 @@ pub fn home(status: &Value, sessions: &Value) -> String {
         } else if !status["index_build"].is_null() {
             "The index is being rebuilt.".to_owned()
         } else if let Some(words) = serde_json::from_value::<crate::protocol::status::AnswersFrom>(
-            status["answers_from"].clone(),
+            status["figures_from"].clone(),
         )
         .ok()
         .and_then(|from| from.words())

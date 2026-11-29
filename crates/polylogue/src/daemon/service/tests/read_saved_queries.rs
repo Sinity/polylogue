@@ -172,7 +172,7 @@ fn saved_query_read_lists_dependents_with_executable_resave_lines() {
         assert!(text.contains("Dependent:"));
         assert!(text.contains("save summary"));
     }
-    d.daemon.writes.as_ref().unwrap().flush_rows().unwrap();
+    d.daemon.writes.flush_rows().unwrap();
     // A read may queue its run. It never revises a definition or keeps rows.
     let after = d
         .daemon

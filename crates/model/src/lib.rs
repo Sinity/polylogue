@@ -29,7 +29,8 @@ pub mod capture_log;
 pub mod chain;
 mod change_position;
 pub mod clock;
-pub mod freshness;
+pub mod missing;
+mod read_position;
 pub use clock::WallClock;
 pub mod command;
 pub mod context;
@@ -83,6 +84,7 @@ pub use event::{
     MicrocompactionBoundary, PrefixCopy, PrefixMember, PrefixSource, ReferenceReason,
 };
 pub use id::{BlobHash, DocumentId, IdError, MessageId, NativeId, Origin, RunId, SessionId};
+pub use read_position::ReadPosition;
 pub mod reports;
 pub use authorship::Author;
 pub use message::{

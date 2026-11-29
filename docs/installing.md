@@ -1,6 +1,6 @@
 # Installing and configuring
 
-Setting Polylogue up and keeping it: installing into harnesses, Chrome, shells and Google Drive, configuration and `set`, embedding with `embed`, the `demo` archive, several archives and machines, deployment, upgrades, and backup and restore. Running the daemon, `status`, notices and the change feed are [operations.md](operations.md); the command forms are [interfaces.md](interfaces.md#commands) and exit codes [interfaces.md#exit-codes](interfaces.md#exit-codes).
+Setting Polylogue up and keeping it: installing into harnesses, Chrome, shells and Google Drive, configuration and `set`, embedding with `embed`, the `demo` archive, several archives and machines, deployment, upgrades and moving to a new layout, and backup and restore. Running the daemon, `status`, notices and the change feed are [operations.md](operations.md); the command forms are [interfaces.md](interfaces.md#commands) and exit codes [interfaces.md#exit-codes](interfaces.md#exit-codes).
 
 ## Installing
 
@@ -35,7 +35,7 @@ Zsh installation adds a marked source block to `$ZDOTDIR/.zshrc`, using the home
 
 Alt-p runs `NAME recent pick` and inserts each chosen reference as one quoted shell word at the cursor. The picker draws on the terminal while the binding captures only its reference output. Cancelling inserts nothing.
 
-**Drive.** `install drive` runs Google's one-time consent for read access to the operator's AI Studio prompts, through a loopback redirect, and stores the refresh token in a file readable only by the user at `drive-token.json` in the archive directory. The loopback flow uses PKCE and requests offline access. It uses the OAuth client ID the operator registered with Google, read from the setting `drive.client_id`; until that is set it refuses with the line that sets it (`polylogue set drive.client_id ID`). The Drive collector starts once the token exists; `install drive --remove` revokes the token and deletes the file. Failed authorization leaves no token; failed revocation keeps the existing file. Repeating installation keeps the authorized token unchanged. A legacy token outside the archive is left in place and does not authorize the current collector.
+**Drive.** `install drive` runs Google's one-time consent for read access to the operator's AI Studio prompts, through a loopback redirect, and stores the refresh token in a file readable only by the user at `$XDG_STATE_HOME/polylogue/drive/token.json`. The loopback flow uses PKCE and requests offline access. It uses the OAuth client ID the operator registered with Google, read from the setting `drive.client_id`; until that is set it refuses with the line that sets it (`polylogue set drive.client_id ID`). The Drive collector starts once the token exists; `install drive --remove` revokes the token and deletes the file. Failed authorization leaves no token; failed revocation keeps the existing file. Repeating installation keeps the authorized token unchanged.
 
 ## Configuration
 
@@ -47,16 +47,16 @@ Configuration exists only where the operator's choice is genuinely open. Deploym
 | archive location | `$XDG_DATA_HOME/polylogue` by default, or `--archive DIR` | where the data is kept |
 | listen address and authentication of the web UI and HTTP API | deployment: `polylogue.toml`, `POLYLOGUE_LISTEN`, `POLYLOGUE_AUTH_TOKEN_FILE`; default loopback on a fixed default port with a peer-uid check; a non-loopback address needs a token file and refuses to start without one | where the web UI is reached from |
 | the logical day (zone and start) | standalone: deployment; in primary mode, read from Sinex, with no value of Polylogue's own | the operator's day; its meaning is common's [query-language](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/query-language/README.md) `DaySetting` |
-| the away command, value targets and action commands | deployment: `signals.toml` | which programs may be run or written to |
-| enabled alternates (`reading.alternates`) | `set` | which translations or summaries readers show ([alternates.md](alternates.md)) |
-| quiet hours and the interrupt budget `signal.interrupts_per_hour` | standalone: `set`; in primary mode Sinex's, applied by Sinex's deliverer | the operator's attention |
+| the away command, value targets and action commands | deployment: `notices.toml` | which programs may be run or written to |
+| enabled alternates (`reading.alternates`) | `set` | which translations or summaries readers show ([alternates](annotations.md#alternates)) |
+| quiet hours and the interrupt budget `notice.interrupts_per_hour` | standalone: `set`; in primary mode Sinex's, applied by Sinex's deliverer | the operator's attention |
 | subscription plans (`plan.<provider>`) | `set` | facts only the operator knows |
 | embedding (`embed.calls`, `embed.provider`, `embed.model`, the monthly budget) | `set` | spending money ([search.md#model-calls](search.md#model-calls)) |
 | the Drive client ID (`drive.client_id`) | `set` | a credential only the operator can register |
 
-`polylogue.toml` holds `archive`, `[http]` (`listen`, `auth_token_file`) and, standalone, `[day]` (`zone`, `start`). It and `signals.toml` default to `$XDG_CONFIG_HOME/polylogue/`; `sinex.toml` belongs to the selected archive directory. `--config FILE` selects an explicit `polylogue.toml`, and the `sinex.toml` and `signals.toml` beside it are read with it. Deployment modules generate one such configuration per declared archive. Their path options (`path`, `auth_token_file`, and a command's `program` or a value target's `path`) take absolute paths only: the generated files live in the Nix store, where a relative path would resolve to nothing the deployment owns. `--archive`, `--listen` and `--auth-token-file` override the file, and `POLYLOGUE_LISTEN` and `POLYLOGUE_AUTH_TOKEN_FILE` override the flags. These are options of the calling process, accepted before the first word on every line, as `--archive DIR` or `--archive=DIR`. A client reads only `polylogue.toml`, for the archive and the logical day's zone it shows times in; the listen address, the token file, the machine identity, `sinex.toml` and `signals.toml` are read by the daemon and by the commands that run its engine in the calling process (`demo`, `install`, the hook and the browser host). Relative paths in a file resolve against that file; relative flags against the working directory. Standalone, `[day]` may name either value or neither: the zone defaults to the host's named zone (`TZ`, then `/etc/localtime`) and the start to `04:00:00`, so Polylogue and Sinex on one host share one logical day. An invalid zone, or a host zone without an IANA name, refuses start-up. In primary mode a local `[day]` is refused, because the day is Sinex's.
+`polylogue.toml` holds `archive`, `[http]` (`listen`, `auth_token_file`) and, standalone, `[day]` (`zone`, `start`). It and `notices.toml` default to `$XDG_CONFIG_HOME/polylogue/`; `sinex.toml` belongs to the selected archive directory. `--config FILE` selects an explicit `polylogue.toml`, and the `sinex.toml` and `notices.toml` beside it are read with it. Deployment modules generate one such configuration per declared archive. Their path options (`path`, `auth_token_file`, and a command's `program` or a value target's `path`) take absolute paths only: the generated files live in the Nix store, where a relative path would resolve to nothing the deployment owns. `--archive`, `--listen` and `--auth-token-file` override the file, and `POLYLOGUE_LISTEN` and `POLYLOGUE_AUTH_TOKEN_FILE` override the flags. These are options of the calling process, accepted before the first word on every line, as `--archive DIR` or `--archive=DIR`. A client reads only `polylogue.toml`, for the archive and the logical day's zone it shows times in; the listen address, the token file, the machine identity, `sinex.toml` and `notices.toml` are read by the daemon and by the commands that run its engine in the calling process (`demo`, `install`, the hook and the browser host). Relative paths in a file resolve against that file; relative flags against the working directory. Standalone, `[day]` may name either value or neither: the zone defaults to the host's named zone (`TZ`, then `/etc/localtime`) and the start to `04:00:00`, so Polylogue and Sinex on one host share one logical day. An invalid zone, or a host zone without an IANA name, refuses start-up. In primary mode a local `[day]` is refused, because the day is Sinex's.
 
-`signals.toml` holds `[notifications]` (`deadline_ms`, and an optional `away_command = { program = "...", arguments = ["..."] }` that receives each notice the route function sends away, as JSON on standard input), `[value_targets.NAME]` (`path`) and `[action_commands.NAME]` (`program`, `arguments`). Programs and arguments are separate values, never a shell string, and relative paths resolve against the file.
+`notices.toml` holds `[notifications]` (`deadline_ms`, and an optional `away_command = { program = "...", arguments = ["..."] }` that receives each notice the route function sends away, as JSON on standard input), `[value_targets.NAME]` (`path`) and `[action_commands.NAME]` (`program`, `arguments`). Programs and arguments are separate values, never a shell string, and relative paths resolve against the file.
 
 ### Settings
 
@@ -65,7 +65,7 @@ Configuration exists only where the operator's choice is genuinely open. Deploym
 - `polylogue set` lists every setting with its value, scope, default, who set it and when.
 - `polylogue set reading.alternates` shows one setting: its value, its type and allowed values, its scope, its default, and its history (every setting revision with its exact reference, value, author, channel, recording host, known time and current/withdrawn state). History lists the newest known authored time first, with descending revision ID breaking ties; undated revisions stay undated and appear last. This display order never chooses the effective value, which follows the revision links. Host history includes only the selected target host, including changes written from another machine.
 - `polylogue set reading.alternates '["translation:pl"]'` writes it and prints the undo line, as every write does ([annotations.md#the-write-path](annotations.md#the-write-path)).
-- `polylogue set signal.interrupts_per_hour 2 --machine laptop` writes a host-scoped setting for the named machine rather than the one running the line.
+- `polylogue set notice.interrupts_per_hour 2 --machine laptop` writes a host-scoped setting for the named machine rather than the one running the line.
 
 A setting is an annotation of kind `setting` ([annotations.md#kinds](annotations.md#kinds)) with author, `via` and time, from a declared catalog with a type, default and scope per key; unknown keys and blank values are refused, with the keys or values that exist. A host-scoped key applies to the machine that wrote it, or to the machine `--machine NAME` names (the setting's stored `machine`, [annotations.md](annotations.md#kinds)); an archive-scoped key applies everywhere and refuses `--machine`. In primary mode the keys Sinex holds (quiet hours, the interrupt budget) show Sinex as where they are set and have no local value or local default; retained local setting history remains readable without becoming their effective value. Any author may change a setting; `status` lists those changed by anyone but the operator that he has not judged ([operations.md#status](operations.md#status)). Withdrawing a setting's annotation returns the key to its previous value or default. Settings are listed by `set`, not by a unit of their own.
 
@@ -93,18 +93,18 @@ Use a bound in the query to select a finite set, for example `polylogue embed --
 
 ## Several archives and machines
 
-**Several archives on one machine.** An archive lives in one directory. `--archive DIR` selects it on every line, so a client and the daemon it reaches always agree. Each archive has its own daemon, lock, socket (`daemon.sock` under the archive directory) and unit instance. A command never acts on an archive it was not pointed at, and every `status` and error names the archive path.
+**Several archives on one machine.** An archive lives in one directory. `--archive DIR` selects it on every line, so a client and the daemon it reaches always agree. Each archive has its own daemon, lock, socket (`daemon.sock` in the archive's runtime directory, below) and unit instance. A command never acts on an archive it was not pointed at, and every `status` and error names the archive path.
 
-**Managed MCP during archive cutovers.** The installed daemon and MCP launcher can share `POLYLOGUE_MCP_SOCKET`, an absolute path in the user's private runtime directory. When the daemon binds its archive socket, it publishes that path as a link to the listening socket. The MCP process connects through the link for each request, so the same stdio session follows the next managed daemon after an archive cutover. During the stop it reports `not_running`. An explicit `--archive` or `--config` uses that deployment's own archive socket. Existing MCP processes launched before this setting require a reconnect through the updated launcher.
+**Managed MCP across daemon restarts.** The installed daemon and MCP launcher can share `POLYLOGUE_MCP_SOCKET`, an absolute path in the user's private runtime directory. When the daemon binds its archive socket, it publishes that path as a link to the listening socket. The MCP process connects through the link for each request, so the same stdio session follows the next managed daemon after a restart or a move to a new archive. During the stop it reports `not_running`. An explicit `--archive` or `--config` uses that deployment's own archive socket. Existing MCP processes launched before this setting require a reconnect through the updated launcher.
 
 **Several machines.** Every observation records the machine ID and host name, so paths from two machines never collide, and sessions show their host where an archive holds more than one. Archives on different machines combine either through primary mode, each host sending to one Sinex as its own producer ([primary-mode.md](primary-mode.md)), or standalone, by writing a bundle with `polylogue 'repo:sinex' read --to DIR --format json` on one machine ([reading.md#formats-and-destinations](reading.md#formats-and-destinations)) and reading it with `polylogue import DIR` on the other. An archive directory is never synced live between machines.
 
-Runtime files use `$XDG_RUNTIME_DIR/polylogue/<archive key>/`. When `XDG_RUNTIME_DIR` is unset, they use `$XDG_STATE_HOME/runtime/polylogue/<archive key>/`; `XDG_STATE_HOME` defaults to `$HOME/.local/state`. The daemon and every client use the same resolved paths and archive key. Reader tokens and ports, mailbox flags, hosted-session records, terminal row files and this boot's storage-failure marker share that directory.
+Runtime files use `$XDG_RUNTIME_DIR/polylogue/<archive key>/`. When `XDG_RUNTIME_DIR` is unset, they use `$XDG_STATE_HOME/runtime/polylogue/<archive key>/`; `XDG_STATE_HOME` defaults to `$HOME/.local/state`. The daemon and every client use the same resolved paths and archive key. The daemon's socket, reader tokens and ports, mailbox flags, hosted-session records, terminal row files and this boot's storage-failure marker share that directory.
 
 ## Deployment
 
 - **The flake** exports `packages.polylogue`, `nixosModules.polylogue` and `homeModules.polylogue`. The modules' options are typed from the same declaration as the configuration above, through one shared settings library; a deployment only sets options. Any deployment works the same way; none is a dependency of Polylogue's behaviour.
-- **Primary mode** is not built in this version: a `sinex.toml` asking for it, or an archive whose `meta.json` records it, is refused at start with a `not_built` failure that names the mode, and the archive is left untouched. The binary reports its version and commit (`--version`, `status`).
+- **Primary mode** is not built in this version: a `sinex.toml` asking for it, or an archive whose `archive.json` records it, is refused at start with a `not_built` failure that names the mode, and the archive is left untouched. The binary reports its version and commit (`--version`, `status`).
 - **The Home Manager module installs** one wrapper and user service per archive, with explicit archive and XDG paths. The aliases `polylogue`, `plg` and `plog` select the default archive. The service uses readiness notification, a watchdog, delayed restart and lower I/O and CPU priority than interactive work. Register harness hooks, MCP and shell completion with [`polylogue install TARGET`](#installing).
 - Set `services.polylogue.browser.enable = true` to install the browser host for the selected archive and link the unpacked extension at `$XDG_DATA_HOME/polylogue/extension`. `services.polylogue.browser.userDataDirectories` lists the Chrome user-data directories that receive the manifest and defaults to `$XDG_CONFIG_HOME/google-chrome`. Load the linked directory once using **Load unpacked** in `chrome://extensions`.
 - **The daemon restarts only when its binary changes;** activating unrelated changes leaves it running.
@@ -112,61 +112,43 @@ Runtime files use `$XDG_RUNTIME_DIR/polylogue/<archive key>/`. When `XDG_RUNTIME
 
 ## Upgrades
 
-An upgrade is a version change in `status` and, when a parser changed, a while in which some chains are re-read.
+An upgrade is a version change in `status` and, when a release changed a parser or a table group, a while in which that work is done again, newest first, while the daemon serves.
 
 | Change in the release | What happens | Reads meanwhile |
 |---|---|---|
-| no storage change | restart, resume from committed positions | down for the restart |
-| a parser module's parse version | its old readings become due for replay, with live arrivals still taking priority | committed readings stay readable, and read freshness and `status` report the pending replay |
-| a change to the index schema that keeps the old index usable | a private bulk rebuild replaces the index when ready ([index replacement](#replacing-an-index-from-another-schema)) | the old index serves until the replacement installs |
-| a change to the index schema that makes the old index unusable | the daemon installs the empty current schema at open and catches up in it ([index replacement](#replacing-an-index-from-another-schema)) | committed rows and search entries become available during catch-up, with incomplete coverage reported |
-| a table added to `embeddings.db` | added in place at start; stored vectors are untouched | down for the restart |
-| `archive.db` or `embeddings.db` in another format than the binary's | refused, exit 78, not restarted | down |
-| the disk failed a sync of `archive.db` (any time, not an upgrade) | exit 74, not restarted, refuses until the machine reboots ([Storage failure](operations.md#storage-failure)) | down |
+| no storage change | restart, continue from committed state | down for the restart |
+| a parser's version | that origin's chains become pending and are parsed again, newest first, with live files still first | each chain's earlier parse serves until its new parse replaces it; replies and `status` say how many files are being read again |
+| a renamed or added index column, table or index | an in-place step at open | down for the restart |
+| what an index table group's rows mean | the group and the groups that depend on it are emptied and computed again, newest first ([index groups](architecture.md#the-indexs-table-groups)) | the other groups serve; replies name what is missing and `status` shows the recompute with its time left |
+| the index's `base` group | rebuilding the index: catch-up from an empty index | sessions appear newest first as they are parsed |
+| a table, index or nullable column added to an archive file | added in place at open; stored rows are untouched | down for the restart |
+| an archive file newer than the binary, or in a layout the binary does not read | refused, exit 78, not restarted; the files are left as they were | down |
+| the disk failed a sync of an archive file (any time, not an upgrade) | exit 74, not restarted, refuses until the machine reboots ([Storage failure](operations.md#storage-failure)) | down |
 
 **Spools across a rollback.** Hooks and the browser host keep writing their spools while the daemon is replaced, and the spools are never deleted, so the build a deployment rolls back to reads what the newer build wrote. A spool line's shape is therefore part of the deployed format: the hook's line shapes are pinned by a fixture that the previous build's reader is checked against, and a change to them is checked against the deployed reader before it ships.
 
-### Replacing an index from another schema
+### Rebuilding the index
 
-The schema identity of `index.db` is a hash of the version, format
-identity, tables, views and triggers. Read indexes are completed at open
-and a private bulk rebuild can defer their creation. An index that belongs
-to another archive, uses an incompatible schema, or is ahead of its
-archive cannot serve reads.
+Rebuilding the index is catch-up started from an empty index. It happens when there is no `index/` (deleting it while the daemon is stopped is how an operator asks for it), when the index belongs to another archive or has taken in commits the archive lacks, and when a release changes the index's `base` group. The daemon creates the empty current index and the ordinary writer fills it from the archive, newest first, while it serves: sessions and search results become readable as their own rows and search entries commit, replies say what is still missing, and `status` shows each stage with its time left. A stop keeps every committed parse and the next start continues. Original input bytes, authored records and paid vectors are in `archive/` and are never touched by it.
 
-When an installed index is usable, its SQLite connections overlap during
-startup. The writer uses the prepared connection so SQLite does not have
-to scan the committed write-ahead log again between checking and serving
-the index.
+### Moving to a new layout
 
-When there is no usable index, the daemon creates the current empty
-schema in a private file and installs it atomically. The ordinary writer
-fills it from live captures and the archive's stored inputs. Sessions and
-search results become readable once their own rows and search entries
-commit. Queries report incomplete coverage during catch-up, and status
-names pending work in capture, parsing, session figures and search.
-Stopping during catch-up keeps every committed reading. The next start
-continues work that is still due. Moving `index.db` out of the way while
-the daemon is stopped has the same effect.
+When a release changes the archive's layout (which files exist and what their tables are), it does not convert an existing archive: the open path refuses a home in an earlier layout, unchanged. The move is fresh capture into a new home:
 
-When a usable index is privately rebuilt, readers keep using it until the
-replacement is complete. The rebuild's reason and current stage are
-reported in status. An interrupted private rebuild can be recomputed from
-the record. If the finished replacement survives a stop, the open checks
-its archive identity and position before installing it.
+1. Stop the old daemon and keep the old home where it is; it remains the copy of the original bytes until the end of the move.
+2. Write out, with the old build, what only the old archive holds: earlier versions of files the tools have since rewritten, imported files, and files whose source no longer holds them, as ordinary files in each tool's own layout ([capture](capture.md#earlier-stores)); and the authored records as a bundle (`polylogue 'annotations' read --to DIR --format jsonl`, and the same for deliveries, saved results and alternates).
+3. Start the new build on a new home. It captures every source root from the start, newest first.
+4. Import the written-out files and the bundles with `polylogue import`; Python Polylogue's paid vectors with `--origin python-vectors`.
+5. Compare the two archives' sessions and authored records; only then set the old home aside.
 
-Moving a whole archive aside is a deliberate operation. Original input
-bytes, authored records and paid vectors stay in the archive across an
-index replacement. An incompatible archive or embeddings format is
-refused with exit status 78. Compatible embeddings schemas gain newly
-added tables ([archive evolution](archive.md#evolution)).
+Query history is not carried; query objects are written again as they are used.
 
 ## Backup and restore
 
-- **Backup is the deployment's filesystem backup.** Polylogue has no backup command and keeps its stores consistent at every commit. A correct backup takes the segment log, the databases and the embeddings store together; `index.db`, its full-text files (`search-<id>/`) and the `index-rebuild/` directory may be left out, since the index is rebuilt from stored bytes.
+- **Backup is the deployment's filesystem backup of `archive/`.** Polylogue has no backup command and keeps its files consistent at every commit. A correct backup takes the whole `archive/` directory together: `archive.json`, the four databases and `segments/`. `index/` and `scratch/` are left out, since the index is rebuilt from the archive.
   - An atomic snapshot of the archive directory is consistent.
-  - A file copy needs a stopped daemon, with each database's `-wal` file included when present: `archive.db`'s WAL can hold committed rows after a clean stop. A copy taken while the daemon writes is not supported: a commit between copying the databases and copying the segment log leaves the copied segment past the end its record names, and the open refuses that copy.
+  - A file copy needs a stopped daemon, with each database's `-wal` file included when present: an archive file's WAL can hold committed rows after a clean stop. A copy taken while the daemon writes is not supported: a commit between copying the databases and copying the segments leaves the copied segment past the length `inputs.db` names, and the open refuses that copy.
 - **Polylogue provides** the paths and sizes in `status`, and `status --verify` to check a restored copy ([operations.md#checking-every-stored-byte](operations.md#checking-every-stored-byte)).
-- **Restore** is putting the files back and starting the daemon. Each store opens as at any start; an uncommitted segment tail is truncated; an index behind its positions catches up; a daemon that finds a segment log but no `archive.db` refuses to start a fresh archive over it and says why. There is no restore command.
+- **Restore** is putting `archive/` back and starting the daemon. Each file opens as at any start; an uncommitted segment tail is cut; an index behind the archive catches up, and one ahead of it is set aside and rebuilt; a home that holds segments but no `archive.json` is refused as damaged, not started over. There is no restore command.
 - **A restore drill** restores the latest backup into a scratch directory and, with `--archive` naming it on each line, runs `polylogue daemon --no-sources --until-idle`, then starts `polylogue daemon --no-sources` and runs `polylogue status --verify` against it. Someone runs it when they want the check, for example after changing the backup route.
-- **Primary mode:** Back up the local record, held bytes and paid embeddings together as described in [primary mode](primary-mode.md#local-state). Sinex backs up what it has received. Its confirmed stream can restore shipped records, while unshipped writes and paid embeddings need the local backup.
+- **Primary mode** (not built): back up the local archive files, held bytes and paid vectors together as described in [primary mode](primary-mode.md#local-state). Sinex backs up what it has received. Its confirmed stream can restore shipped rows, while unshipped writes and paid vectors need the local backup.

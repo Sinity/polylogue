@@ -39,7 +39,7 @@ fn hidden() -> (WriterArchive, Connection, i64, i64) {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         })
         .unwrap();
-    crate::summary::mark(&conn, session, &crate::summary::Key::start()).unwrap();
+    crate::summary::mark(&conn, session, &crate::summary::Key::start(), None).unwrap();
     let hide = duplicate_write(&conn, session, message, Some("synthetic-repeat"));
     assert_eq!(crate::summary::apply(&conn, &hide).unwrap(), vec![true]);
     (world, conn, session, message)
@@ -80,7 +80,7 @@ fn restart_between_waves_keeps_the_earliest_changed_message_due() {
     let expected_lines = crate::items::stored_entries(&conn, session, 0).unwrap();
 
     let first = Key::message(&order, &id);
-    crate::summary::mark(&conn, session, &first).unwrap();
+    crate::summary::mark(&conn, session, &first, None).unwrap();
     let hide = duplicate_write(&conn, session, message, Some("synthetic-repeat"));
     crate::summary::apply(&conn, &hide).unwrap();
     world.writer.derive().unwrap();
@@ -90,7 +90,7 @@ fn restart_between_waves_keeps_the_earliest_changed_message_due() {
         expected_lines
     );
 
-    crate::summary::mark(&conn, session, &Key::past_every_row()).unwrap();
+    crate::summary::mark(&conn, session, &Key::past_every_row(), None).unwrap();
     crate::summary::invalidate_marks(&conn, session, true, false).unwrap();
     let committed = Cell::new(false);
     let pass = Pass::builtin().unwrap();

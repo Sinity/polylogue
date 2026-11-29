@@ -103,6 +103,14 @@ pub(crate) fn call_page(
     call_params(archive, params)
 }
 
+/// A listener where a fixture archive's daemon would answer, for a test
+/// that plays the daemon.
+fn stand_in_daemon(archive: &Archive) -> std::os::unix::net::UnixListener {
+    let socket = crate::client::Address::for_test(archive).socket;
+    crate::config::create_private_dir(socket.parent().unwrap()).unwrap();
+    crate::socket::bind(&socket).unwrap()
+}
+
 /// Runs one tool call on its own runtime, as the server's handler runs it.
 pub(crate) fn call_with_limit(
     archive: &Archive,
@@ -113,7 +121,7 @@ pub(crate) fn call_with_limit(
     tool_call_id: Option<String>,
 ) -> Result<(String, Value, bool), String> {
     super::runtime().unwrap().block_on(answer_call(
-        &Target::Archive(archive.clone()),
+        &Target::Daemon(crate::client::Address::for_test(archive)),
         name,
         arguments,
         deadline_ms,
@@ -130,7 +138,12 @@ pub(crate) fn serve_socket(
     super::runtime()?.block_on(async {
         socket.set_nonblocking(true)?;
         let (input, output) = tokio::net::UnixStream::from_std(socket)?.into_split();
-        serve(input, output, Target::Archive(archive.clone())).await
+        serve(
+            input,
+            output,
+            Target::Daemon(crate::client::Address::for_test(archive)),
+        )
+        .await
     })
 }
 
@@ -623,7 +636,7 @@ fn tool_requests_and_answers_keep_terminal_controls_visible() {
         ))
         .unwrap(),
     ] {
-        let listener = UnixListener::bind(archive.socket()).unwrap();
+        let listener = stand_in_daemon(&archive);
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = String::new();
@@ -640,7 +653,7 @@ fn tool_requests_and_answers_keep_terminal_controls_visible() {
         );
         assert!(text.contains("\\x1b") || text.contains("\\u001b"), "{text}");
         server.join().unwrap();
-        std::fs::remove_file(archive.socket()).unwrap();
+        std::fs::remove_file(crate::client::Address::for_test(&archive).socket).unwrap();
     }
 }
 
@@ -931,7 +944,7 @@ fn generated_mcp_follow_up_preserves_the_accepted_request() {
     )
     .unwrap()
         + 60_000;
-    let listener = std::os::unix::net::UnixListener::bind(archive.socket()).unwrap();
+    let listener = stand_in_daemon(&archive);
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream

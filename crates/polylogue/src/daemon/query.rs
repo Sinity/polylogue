@@ -1220,7 +1220,6 @@ fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position
             .map_err(|_| Failure::new(polylogue_model::Code::Store, "a change counter is negative"))
     };
     Ok(crate::protocol::query::Position {
-        freshness: None,
         cursor: position.to_string(),
         index: counter(position.index)?,
         archive: counter(position.archive)?,

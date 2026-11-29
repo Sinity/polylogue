@@ -77,7 +77,6 @@ fn stop_during_a_pass_keeps_committed_rows() {
     let mut resumed = crate::test_daemon::start_runtime(
         &daemon.dir.path().join("archive"),
         daemon.config.clone(),
-        crate::daemon::service::ArchiveMode::Standalone,
     )
     .unwrap();
     let until = Instant::now() + Duration::from_secs(30);
@@ -113,7 +112,7 @@ fn stop_during_index_rebuild_keeps_stored_bytes() {
 #[test]
 fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
     use crate::test_daemon;
-    use polylogue_model::freshness::CompletenessReason;
+    use polylogue_model::missing::{Missing, MissingKind};
     use serde_json::json;
 
     let mut original = test_daemon::start_with_sources_and_workers(
@@ -139,7 +138,6 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
     let mut runtime = crate::daemon::service::start(
         crate::config::Config::for_test(&config, &root),
         config.clone(),
-        crate::daemon::service::ArchiveMode::Standalone,
         polylogue_engine::Lifetime::UntilStopped,
         &Default::default(),
     )
@@ -155,15 +153,16 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
             .filter(|id| !reader.messages(id, false).unwrap().is_empty())
             .collect();
         if let [visible] = visible.as_slice() {
-            let freshness = runtime.daemon.freshness(&reader).unwrap();
+            let missing = runtime.daemon.missing(&reader).unwrap();
             assert!(
-                freshness.local.parsing.reasons().iter().any(|reason| {
-                    reason.reason == CompletenessReason::MissingCheckpoint
-                        && reason.origin.as_deref() == Some("claude-code")
-                        && reason.count == Some(1)
+                missing.iter().any(|item| {
+                    item.kind == MissingKind::FilesNotRead
+                        && item.origin.as_deref() == Some("claude-code")
+                        && item.count == Some(1)
                 }),
-                "{freshness:?}"
+                "{missing:?}"
             );
+            let _: Option<&Missing> = missing.first();
             drop(reader);
             let reply = test_daemon::call(
                 &runtime.daemon,
@@ -188,12 +187,7 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
     };
     runtime.shutdown().unwrap();
     fault::clear();
-    let mut resumed = test_daemon::start_runtime(
-        &root,
-        config,
-        crate::daemon::service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut resumed = test_daemon::start_runtime(&root, config).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let reader = resumed.daemon.reads.reader().unwrap();
@@ -293,7 +287,6 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
     let mut runtime = crate::daemon::service::start(
         crate::config::Config::for_test(&engine, &root),
         engine,
-        crate::daemon::service::ArchiveMode::Standalone,
         polylogue_engine::Lifetime::UntilStopped,
         &Default::default(),
     )
@@ -343,7 +336,7 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
         tree.snapshot.read_position.index_instance,
         position.index_instance
     );
-    assert!(!tree.snapshot.freshness.up_to_date());
+    assert!(polylogue_model::missing::degrades(&tree.snapshot.missing));
     assert!(tree.document.items.iter().any(|item| matches!(
         &item.kind, ItemKind::Card { card } if matches!(
             card.as_ref(),
@@ -393,12 +386,15 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
                     serde_json::from_value(brief["coverage"].clone()).unwrap();
                 assert_eq!(coverage.position.index_instance, position.index_instance);
                 assert!(coverage.position.index >= position.index);
-                assert!(!coverage.freshness.up_to_date(), "{brief}");
+                assert!(
+                    polylogue_model::missing::degrades(&coverage.missing),
+                    "{brief}"
+                );
                 assert!(
                     brief["prepared"]["text"]
                         .as_str()
                         .unwrap()
-                        .contains("Archive coverage is partial or unmeasured"),
+                        .contains("The archive has not caught up yet"),
                     "{brief}"
                 );
                 assert!(
@@ -508,7 +504,6 @@ fn stop_at_rebuild_stage(point: &str) {
     let mut runtime = crate::daemon::service::start(
         crate::config::Config::for_test(&config, &root),
         config.clone(),
-        crate::daemon::service::ArchiveMode::Standalone,
         polylogue_engine::Lifetime::UntilIdle,
         &Default::default(),
     )
@@ -530,12 +525,7 @@ fn stop_at_rebuild_stage(point: &str) {
     assert!(summary.work.errors.is_empty(), "{summary:?}");
     runtime.shutdown().unwrap();
     fault::clear();
-    let mut runtime = crate::test_daemon::start_runtime(
-        &root,
-        config,
-        crate::daemon::service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&root, config).unwrap();
     let started = Instant::now();
     loop {
         let reader = runtime.daemon.reads.reader().unwrap();
@@ -594,12 +584,7 @@ fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
     daemon.stop().unwrap();
     assert_eq!(due_derivations(&root), 1, "the dropped wave stays due");
 
-    let mut resumed = crate::test_daemon::start_runtime(
-        &root,
-        daemon.config.clone(),
-        crate::daemon::service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut resumed = crate::test_daemon::start_runtime(&root, daemon.config.clone()).unwrap();
     let until = Instant::now() + Duration::from_secs(30);
     while due_derivations(&root) != 0 {
         assert!(Instant::now() < until, "restart did not derive the session");
@@ -633,8 +618,7 @@ fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it(
     // The second item holds until the stop is made.
     fault::arm("parse", "conversations.json", Action::Hold, 1, 1);
     let _release = daemon.daemon.archive.stop().on_cancel(fault::release);
-    let mut client =
-        std::os::unix::net::UnixStream::connect(daemon.daemon.archive.socket()).unwrap();
+    let mut client = crate::socket::connect(&daemon.daemon.address().socket).unwrap();
     let request = command_surface::Request {
         operation: "import".into(),
         arguments: serde_json::json!({"paths": [export]}),
@@ -671,12 +655,7 @@ fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it(
             "no item after the stop was parsed"
         );
     }
-    let mut resumed = crate::test_daemon::start_runtime(
-        &root,
-        daemon.config.clone(),
-        crate::daemon::service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut resumed = crate::test_daemon::start_runtime(&root, daemon.config.clone()).unwrap();
     crate::test_answers::ok(
         crate::test_daemon::Call::new("import", serde_json::json!({"paths": [export]}))
             .answer(&resumed.daemon),
@@ -732,7 +711,6 @@ fn status_reports_a_source_walk_and_the_finished_pass() {
     let mut runtime = crate::daemon::service::start(
         crate::config::Config::for_test(&config, &archive),
         config,
-        crate::daemon::service::ArchiveMode::Standalone,
         polylogue_engine::Lifetime::UntilIdle,
         &Default::default(),
     )
@@ -753,12 +731,7 @@ fn status_reports_a_source_walk_and_the_finished_pass() {
     let partial = test_daemon::call(&runtime.daemon, "rows", json!({"selection": "sessions"}));
     fault::release();
     assert_eq!(partial.exit_code(), 5, "{partial:?}");
-    assert_eq!(
-        partial.value().unwrap()["reply"]["read_position"]["freshness"]["local"]["parsing"],
-        json!({"state": "incomplete", "reasons": [
-            {"reason": "capture_pending", "waiting_ends": true}
-        ]})
-    );
+    assert_eq!(held["missing"][0], json!({"kind": "folders_being_checked"}));
     let threads: Vec<polylogue_store::activity::Thread> =
         serde_json::from_value(held["threads"].clone()).unwrap();
     let walking = threads

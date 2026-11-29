@@ -1,21 +1,23 @@
 //! Authored records: the stored requests with their outcomes and effects.
-//! Authored changes are fixed once. A saved query's preflight resolves earlier
-//! records in a private copy ([`with_overlay`]); literal deliveries come
-//! directly from their committed body; restored records apply recorded
-//! effects without selecting targets, families or claims again.
+//! Authored changes are fixed once. A saved query's preflight runs its request
+//! in a savepoint on the authored writer's connection and rolls it back
+//! ([`trial`]); literal deliveries come directly from their committed body;
+//! restored records apply recorded effects without selecting targets,
+//! families or claims again.
 mod records;
+#[cfg(test)]
+pub(crate) mod test_db;
 #[cfg(test)]
 pub(crate) use records::declared_rows;
 pub(crate) use records::{
     capture, delivery_events_from, insert_delivery, insert_delivery_event, insert_kept,
 };
 
-use crate::source::Source;
 use crate::{OptionExt as _, ResultExt as _};
 use crate::{Result, StoreError};
 use polylogue_model::authored::PreparedRequest;
 use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 /// A retry is the same request when its accepting machine and authored intent
 /// match; a retry timestamp does not change the committed request. Stored requests
@@ -36,10 +38,9 @@ pub(crate) fn pack(value: &impl serde::Serialize) -> Result<Vec<u8>> {
 /// The stored request with its outcome and effect. A request whose outcome
 /// and effect were not yet written is incomplete.
 pub(crate) fn stored_request(conn: &Connection, id: &str) -> Result<Option<PreparedRequest>> {
-    let source = Source::reading(conn)?;
     let stored = conn
         .query_row(
-            &source.sql("SELECT content_hash,request,outcome,effect FROM @source.client_request WHERE id=?1"),
+            "SELECT content_hash,request,outcome,effect FROM authored.request WHERE id=?1",
             [id],
             |row| <(Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)>::try_from(row),
         )
@@ -78,32 +79,17 @@ pub(crate) fn known_request(
     }
 }
 
-/// A private copy of the original snapshot's authored records, in which a
-/// preflight resolves its request without writing the archive.
-pub(crate) fn with_overlay<T>(
-    index: &Connection,
-    visit: impl FnOnce(&Transaction<'_>) -> Result<T>,
+/// Runs `visit` on the authored writer's connection inside a savepoint that is
+/// always rolled back, so a preflight sees the archive with its own request
+/// applied and writes nothing.
+pub(crate) fn trial<T>(
+    authored: &Connection,
+    visit: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
-    let _snapshot = if index.is_autocommit() {
-        Some(Transaction::new_unchecked(
-            index,
-            TransactionBehavior::Deferred,
-        )?)
-    } else {
-        None
-    };
-    // Private scratch can spill beyond the SQLite page cache; it holds nothing
-    // that must survive a crash, so it needs no journal or sync.
-    let scratch_file = tempfile::NamedTempFile::new()?;
-    let mut scratch = Connection::open(scratch_file.path())?;
-    scratch.execute_batch(
-        "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-4096;",
-    )?;
-    scratch.pragma_update(None, "foreign_keys", true)?;
-    scratch.execute_batch(&crate::source::schema()?.ddl)?;
-    let tx = scratch.transaction()?;
-    records::copy(index, &tx)?;
-    visit(&tx)
+    authored.execute_batch("SAVEPOINT trial")?;
+    let result = visit(authored);
+    authored.execute_batch("ROLLBACK TO trial; RELEASE trial")?;
+    result
 }
 
 /// Checks a recorded request's internal consistency without applying it.
@@ -248,9 +234,8 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
 
 /// A literal delivery's ID is new: it is checked before the request applies.
 pub(crate) fn require_new_delivery(conn: &Connection, id: &str) -> Result<()> {
-    let source = Source::reading(conn)?;
     if conn
-        .prepare_cached(&source.sql("SELECT 1 FROM @source.delivery WHERE id=?1"))?
+        .prepare_cached("SELECT 1 FROM authored.delivery WHERE id=?1")?
         .exists([id])?
     {
         return Err(StoreError::Conflict(id.into()));
@@ -260,7 +245,7 @@ pub(crate) fn require_new_delivery(conn: &Connection, id: &str) -> Result<()> {
 
 /// Applies a prepared request's recorded effect as it is; no selection or
 /// domain precondition runs again. A repeat of a stored request changes nothing.
-pub(crate) fn apply(tx: &Transaction<'_>, prepared: &PreparedRequest, counter: i64) -> Result<()> {
+pub(crate) fn apply(tx: &Connection, prepared: &PreparedRequest, counter: i64) -> Result<()> {
     if let Some(known) = known_request(tx, &prepared.request)? {
         return if known == *prepared {
             Ok(())
@@ -301,8 +286,7 @@ pub(crate) fn restore(
 }
 
 fn insert_request(conn: &Connection, prepared: &PreparedRequest, counter: i64) -> Result<()> {
-    let source = Source::of(conn)?;
-    conn.execute(&source.sql("INSERT INTO @source.client_request(id,content_hash,created_at,request,outcome,effect,commit_seq) VALUES(?1,?2,?3,?4,?5,?6,?7)"),params![prepared.request.id,&request_hash(&prepared.request)?[..],prepared.request.at.unix_ms(),pack(&prepared.request)?,pack(&prepared.outcome)?,pack(&prepared.effect)?,counter])?;
+    conn.execute("INSERT INTO authored.request(id,content_hash,created_at,request,outcome,effect,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![prepared.request.id,&request_hash(&prepared.request)?[..],prepared.request.at.unix_ms(),pack(&prepared.request)?,pack(&prepared.outcome)?,pack(&prepared.effect)?,counter])?;
     Ok(())
 }
 
@@ -311,10 +295,8 @@ pub(crate) fn visit(
     conn: &Connection,
     accept: &mut dyn FnMut(&PreparedRequest) -> Result<()>,
 ) -> Result<()> {
-    let source = Source::reading(conn)?;
-    let mut statement = conn.prepare(
-        &source.sql("SELECT id FROM @source.client_request ORDER BY commit_seq,created_at,id"),
-    )?;
+    let mut statement =
+        conn.prepare("SELECT id FROM authored.request ORDER BY commit_number,created_at,id")?;
     let ids = statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -334,12 +316,12 @@ impl crate::Reader<'_> {
     }
 }
 
-/// Uses the logical source views of a Reader.
+/// One notice delivery with its evaluation and recorded events.
 pub(crate) fn pending_delivery(
     conn: &Connection,
     id: &str,
 ) -> Result<polylogue_model::signal::StoredPendingDelivery> {
-    let record = records::delivery_from(conn, Source::Cache, id)?;
+    let record = records::delivery_from(conn, id)?;
     let metadata = record
         .signal
         .or_internal("delivery has no signal metadata")?;
@@ -350,6 +332,6 @@ pub(crate) fn pending_delivery(
             record: record.prepared,
             metadata,
         },
-        events: crate::signals::events(conn, Source::Cache, id)?,
+        events: crate::signals::events(conn, id)?,
     })
 }

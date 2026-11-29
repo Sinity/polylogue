@@ -18,8 +18,6 @@ impl Test {
         Connection::open(&db).unwrap().execute_batch(sql).unwrap();
         let (archive, lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
         let writer = Writer::start(&archive).unwrap();
-        // A new archive's first index is its empty rebuild, installed.
-        crate::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
         Self {
             observation: Observation {
                 machine: "test-machine".into(),
@@ -345,7 +343,7 @@ fn parsing_earlier_bytes_preserves_newer_comparison_rows_and_schema() {
         .query_row("SELECT schema FROM tool_database", [], |r| r.get(0))
         .unwrap();
     let pk: i64 = conn
-        .query_row("SELECT pk FROM input_ref WHERE id=?1", [&t.input.id], |r| {
+        .query_row("SELECT pk FROM input_key WHERE id=?1", [&t.input.id], |r| {
             r.get(0)
         })
         .unwrap();
@@ -359,9 +357,11 @@ fn parsing_earlier_bytes_preserves_newer_comparison_rows_and_schema() {
         before
     );
     let hash: Vec<u8> = conn
-        .query_row("SELECT hash FROM tool_row WHERE key='[1]'", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT hash FROM tool_database_row WHERE key='[1]'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(
         hash,
@@ -446,7 +446,7 @@ fn an_invalid_comparison_position_does_not_change_row_hashes() {
     let conn = Connection::open(t.archive.index_db()).unwrap();
     let (pk, before): (i64, Vec<u8>) = conn
         .query_row(
-            "SELECT input_pk,hash FROM tool_row WHERE table_name='items'",
+            "SELECT input_pk,hash FROM tool_database_row WHERE table_name='items'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -465,7 +465,7 @@ fn an_invalid_comparison_position_does_not_change_row_hashes() {
     );
     let after: Vec<u8> = conn
         .query_row(
-            "SELECT hash FROM tool_row WHERE table_name='items'",
+            "SELECT hash FROM tool_database_row WHERE table_name='items'",
             [],
             |r| r.get(0),
         )

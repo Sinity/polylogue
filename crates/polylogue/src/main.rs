@@ -128,7 +128,7 @@ fn run() -> ExitCode {
             };
             browser::native::run(
                 &startup.engine,
-                &polylogue_store::Archive::at(&startup.config.archive),
+                startup.config.paths.socket(&startup.config.archive),
             )
         }
         Shape::Help | Shape::Hook | Shape::Command(_) => {
@@ -178,7 +178,7 @@ fn run() -> ExitCode {
             // daemon down the word stays a search, and the line fails as
             // every line does then.
             if let Some(word) = parsed.possible_saved_name()
-                && cli::completion::is_saved_name(&client.archive, word)
+                && cli::completion::is_saved_name(&client.paths.socket(&client.archive), word)
             {
                 let saved = cli::line::SavedNames {
                     authored: vec![word.to_owned()],

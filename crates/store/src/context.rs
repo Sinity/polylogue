@@ -39,10 +39,10 @@ pub struct DeliveryRow {
     pub recipient_id: Option<String>,
     pub at: Timestamp,
     pub bytes: u64,
-    /// The archive write counter of the transaction that wrote it.
+    /// The authored.db commit number of the transaction that wrote it.
     pub seq: i64,
-    /// The archive write counter of the read its content was prepared from,
-    /// when the sender recorded one.
+    /// The inputs.db commit number its content was read at, when the
+    /// sender recorded one (column `inputs_commit`).
     pub prepared_position: Option<i64>,
     /// What happened to it, in order: delivered, failed, not_sent, used.
     pub events: Vec<String>,
@@ -322,7 +322,7 @@ impl Reader<'_> {
         };
         let body: Vec<u8> = self
             .conn()?
-            .scalar("SELECT body FROM source_delivery WHERE id = ?1", [id])?;
+            .scalar("SELECT body FROM authored.delivery WHERE id = ?1", [id])?;
         let text = crate::encoding::unpack_text(&body)?;
         Ok(Some((row, text)))
     }
@@ -331,7 +331,7 @@ impl Reader<'_> {
     pub fn delivery_refs(&self, id: &str) -> Result<Option<Vec<String>>> {
         let refs: Option<String> = self
             .conn()?
-            .scalar_optional("SELECT refs_json FROM source_delivery WHERE id=?1", [id])?;
+            .scalar_optional("SELECT refs_json FROM authored.delivery WHERE id=?1", [id])?;
         refs.map(|refs| serde_json::from_str(&refs).map_err(crate::StoreError::from))
             .transpose()
     }
@@ -339,12 +339,12 @@ impl Reader<'_> {
     fn deliveries(&self, filter: &str, arg: &str) -> Result<Vec<DeliveryRow>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT d.id, d.event, d.sender, d.recipient_id, d.at, d.bytes, d.commit_seq,
+            "SELECT d.id, d.event, d.sender, d.recipient_id, d.at, d.bytes, d.commit_number,
                     (SELECT group_concat(e.outcome, ',') FROM
-                        (SELECT outcome FROM source_delivery_event e WHERE e.delivery = d.id ORDER BY at) e),
-                    d.prepared_position
-               FROM source_delivery d {filter}
-              ORDER BY d.commit_seq DESC"
+                        (SELECT outcome FROM authored.delivery_event e WHERE e.delivery = d.id ORDER BY at) e),
+                    d.inputs_commit
+               FROM authored.delivery d {filter}
+              ORDER BY d.commit_number DESC"
         ))?;
         let rows = stmt.query_map([arg], |r| {
             Ok(DeliveryRow {
@@ -370,9 +370,9 @@ impl Reader<'_> {
     pub fn pending_hook_deliveries(&self, session: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT d.id, d.body FROM source_delivery d
+            "SELECT d.id, d.body FROM authored.delivery d
               WHERE d.recipient_id = ?1 AND d.event IN ('message', 'notice') AND d.sender <> 'act'
-                AND NOT EXISTS (SELECT 1 FROM source_delivery_event e WHERE e.delivery = d.id)
+                AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery = d.id)
               ORDER BY d.at, d.id",
         )?;
         let rows = stmt.query_map([session], |r| <(String, Vec<u8>)>::try_from(r))?;
@@ -393,7 +393,7 @@ impl Reader<'_> {
     ) -> Result<Vec<(String, Option<String>, i64)>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT d.recipient_id, d.cwd, d.at FROM source_delivery d
+            "SELECT d.recipient_id, d.cwd, d.at FROM authored.delivery d
               WHERE d.event = 'first_turn' AND d.recipient_id IS NOT NULL
                 AND EXISTS (SELECT 1 FROM json_each(d.refs_json) r WHERE r.value = ?1)
               ORDER BY d.at DESC, d.id DESC",
@@ -407,9 +407,9 @@ impl Reader<'_> {
     pub fn sessions_with_pending_hook_deliveries(&self) -> Result<Vec<String>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT DISTINCT d.recipient_id FROM source_delivery d
+            "SELECT DISTINCT d.recipient_id FROM authored.delivery d
               WHERE d.recipient_id IS NOT NULL AND d.event IN ('message', 'notice') AND d.sender <> 'act'
-                AND NOT EXISTS (SELECT 1 FROM source_delivery_event e WHERE e.delivery = d.id)
+                AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery = d.id)
               ORDER BY d.recipient_id",
         )?;
         Ok(stmt
@@ -446,7 +446,7 @@ impl Reader<'_> {
         let stored_keys = self
             .conn()?
             .prepare(
-                "SELECT DISTINCT key FROM source_annotation WHERE kind='setting' ORDER BY key",
+                "SELECT DISTINCT key FROM authored.annotation WHERE kind='setting' ORDER BY key",
             )?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -497,10 +497,10 @@ impl Reader<'_> {
             &serde_json::json!({"directories":directories,"session":session}),
         )?;
         let candidates = self.deliveries(
-            &format!("WHERE d.sender='signal' AND d.signal IS NULL AND NOT EXISTS (SELECT 1 FROM source_delivery_event e WHERE e.delivery=d.id) AND (d.recipient_id=json_extract(?1,'$.session') OR (d.recipient_id IS NULL AND d.cwd IS NOT NULL AND (EXISTS (SELECT 1 FROM json_each(?1,'$.directories') scope WHERE {}))))", crate::session_sql::path_under_column("d.cwd", "scope.value")),
+            &format!("WHERE d.sender='signal' AND d.notice IS NULL AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id) AND (d.recipient_id=json_extract(?1,'$.session') OR (d.recipient_id IS NULL AND d.cwd IS NOT NULL AND (EXISTS (SELECT 1 FROM json_each(?1,'$.directories') scope WHERE {}))))", crate::session_sql::path_under_column("d.cwd", "scope.value")),
             &selection,
         )?;
-        let inspect_count: i64 = self.conn()?.scalar("SELECT count(*) FROM source_delivery d WHERE d.sender='signal' AND ((d.recipient_id IS NULL AND d.cwd IS NULL) OR d.signal IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM source_delivery_event e WHERE e.delivery=d.id)", [])?;
+        let inspect_count: i64 = self.conn()?.scalar("SELECT count(*) FROM authored.delivery d WHERE d.sender='signal' AND ((d.recipient_id IS NULL AND d.cwd IS NULL) OR d.notice IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id)", [])?;
         self.check()?;
         Ok((
             candidates,
@@ -518,13 +518,13 @@ impl Reader<'_> {
     ) -> Result<(u64, Vec<(DeliveryRow, String)>)> {
         let conn = self.conn()?;
         let count = conn.scalar(
-            "SELECT count(*) FROM source_delivery WHERE sender='signal' AND at >= ?1",
+            "SELECT count(*) FROM authored.delivery WHERE sender='signal' AND at >= ?1",
             [since],
         )?;
         let ids: Vec<String> = conn
             .prepare_cached(
-                "SELECT id FROM source_delivery WHERE sender = 'signal' AND at >= ?1
-                  ORDER BY at DESC, commit_seq DESC LIMIT ?2",
+                "SELECT id FROM authored.delivery WHERE sender = 'signal' AND at >= ?1
+                  ORDER BY at DESC, commit_number DESC LIMIT ?2",
             )?
             .query_map(rusqlite::params![since, latest as i64], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;

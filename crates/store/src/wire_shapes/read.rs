@@ -8,18 +8,18 @@ WITH readings AS (
  SELECT r.input_pk,r.chain,r.parser_version,r.origin,r.active,r.state,
    pl_wire_status(r.state,CASE WHEN p.state='failed' AND p.failure_kind='refused' THEN 'refused'
      WHEN p.state='failed' THEN 'failed' WHEN p.waiting>0 THEN 'waiting' WHEN p.state='parsed' THEN 'done' END) AS status
- FROM wire_parse r LEFT JOIN parse_state p ON r.active=1 AND p.input_pk=r.input_pk
+ FROM field_shape_parse r LEFT JOIN parse_state p ON r.active=1 AND p.input_pk=r.input_pk
    AND p.chain=r.chain AND p.parser_version=r.parser_version
  WHERE (?1 IS NULL OR r.origin=?1) AND (?2 IS NULL OR r.parser_version=?2)
    AND (?3 OR r.active=1)
  UNION ALL
  SELECT p.input_pk,p.chain,p.parser_version,i.origin,1,
-   json_object('input',i.id,'parsed_to',p.parsed_to,'length',NULL,'first',NULL,'last',NULL),
+   json_object('input',i.id,'parsed_to',p.parsed_length,'length',NULL,'first',NULL,'last',NULL),
    CASE WHEN p.state='failed' AND p.failure_kind='refused' THEN 'refused'
      WHEN p.state='failed' THEN 'failed' WHEN p.waiting>0 THEN 'waiting' ELSE 'unknown' END
- FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk
+ FROM parse_state p JOIN input_key i ON i.pk=p.input_pk
  WHERE (?1 IS NULL OR i.origin=?1) AND (?2 IS NULL OR p.parser_version=?2)
-   AND NOT EXISTS(SELECT 1 FROM wire_parse r WHERE r.input_pk=p.input_pk AND r.chain=p.chain AND r.active=1)
+   AND NOT EXISTS(SELECT 1 FROM field_shape_parse r WHERE r.input_pk=p.input_pk AND r.chain=p.chain AND r.active=1)
 ), latest AS (
  SELECT origin,parser_version,MAX(json_extract(state,'$.last.write_counter')) AS occurrence
  FROM readings GROUP BY origin,parser_version
@@ -95,7 +95,7 @@ SELECT r.origin,s.parser_version,s.record_kind,s.path,json_extract(s.table_key,'
  MIN(d.expected),MAX(d.dynamic_map),MIN(d.known_kinds),
  SUM(s.unknown_kinds),SUM(s.unknown_tables),
  pl_wire_first(first_occurrence.occurrence),pl_wire_last(last_occurrence.occurrence),
- pl_wire_last(CASE WHEN EXISTS(SELECT 1 FROM wire_type t WHERE t.input_pk=s.input_pk AND t.chain=s.chain
+ pl_wire_last(CASE WHEN EXISTS(SELECT 1 FROM field_shape_type t WHERE t.input_pk=s.input_pk AND t.chain=s.chain
      AND t.parser_version=s.parser_version AND t.record_kind=s.record_kind AND t.path=s.path
      AND t.table_key=s.table_key AND t.count>0)
    THEN CASE WHEN json_extract(first_occurrence.occurrence,'$.write_counter')<=json_extract(r.state,'$.completed.write_counter')
@@ -103,14 +103,14 @@ SELECT r.origin,s.parser_version,s.record_kind,s.path,json_extract(s.table_key,'
    ELSE CASE WHEN json_extract(last_occurrence.occurrence,'$.write_counter')<=json_extract(r.state,'$.completed_before_reset.write_counter')
      THEN json_extract(r.state,'$.completed_before_reset') END END),
  MAX(CASE WHEN json_extract(r.state,'$.last.write_counter')=l.occurrence AND EXISTS(
-   SELECT 1 FROM wire_type t WHERE t.input_pk=s.input_pk AND t.chain=s.chain AND t.parser_version=s.parser_version
+   SELECT 1 FROM field_shape_type t WHERE t.input_pk=s.input_pk AND t.chain=s.chain AND t.parser_version=s.parser_version
      AND t.record_kind=s.record_kind AND t.path=s.path AND t.table_key=s.table_key AND t.count>0)
    THEN 1 ELSE 0 END),SUM(s.unused)
-FROM wire_shape s JOIN readings r ON r.input_pk=s.input_pk AND r.chain=s.chain AND r.parser_version=s.parser_version
+FROM field_shape s JOIN readings r ON r.input_pk=s.input_pk AND r.chain=s.chain AND r.parser_version=s.parser_version
 JOIN latest l ON l.origin=r.origin AND l.parser_version=r.parser_version
-JOIN wire_declaration d ON d.origin=r.origin AND d.parser_version=s.parser_version AND d.record_kind=s.record_kind AND d.path=s.path AND d.table_key=s.table_key
-JOIN wire_occurrence first_occurrence ON first_occurrence.input_pk=s.input_pk AND first_occurrence.chain=s.chain AND first_occurrence.parser_version=s.parser_version AND first_occurrence.position=s.first_position
-JOIN wire_occurrence last_occurrence ON last_occurrence.input_pk=s.input_pk AND last_occurrence.chain=s.chain AND last_occurrence.parser_version=s.parser_version AND last_occurrence.position=s.last_position
+JOIN field_shape_declaration d ON d.origin=r.origin AND d.parser_version=s.parser_version AND d.record_kind=s.record_kind AND d.path=s.path AND d.table_key=s.table_key
+JOIN field_shape_occurrence first_occurrence ON first_occurrence.input_pk=s.input_pk AND first_occurrence.chain=s.chain AND first_occurrence.parser_version=s.parser_version AND first_occurrence.position=s.first_position
+JOIN field_shape_occurrence last_occurrence ON last_occurrence.input_pk=s.input_pk AND last_occurrence.chain=s.chain AND last_occurrence.parser_version=s.parser_version AND last_occurrence.position=s.last_position
 GROUP BY r.origin,s.parser_version,s.record_kind,s.path,s.table_key
 ORDER BY r.origin,s.parser_version,s.record_kind,s.path,json_extract(s.table_key,'$')"#
     );
@@ -156,9 +156,9 @@ ORDER BY r.origin,s.parser_version,s.record_kind,s.path,json_extract(s.table_key
         r#"{READINGS}
 SELECT r.origin,t.parser_version,t.record_kind,t.path,json_extract(t.table_key,'$'),t.json_type,
  SUM(t.count),pl_wire_first(first_occurrence.occurrence),pl_wire_last(last_occurrence.occurrence)
-FROM wire_type t JOIN readings r ON r.input_pk=t.input_pk AND r.chain=t.chain AND r.parser_version=t.parser_version
-JOIN wire_occurrence first_occurrence ON first_occurrence.input_pk=t.input_pk AND first_occurrence.chain=t.chain AND first_occurrence.parser_version=t.parser_version AND first_occurrence.position=t.first_position
-JOIN wire_occurrence last_occurrence ON last_occurrence.input_pk=t.input_pk AND last_occurrence.chain=t.chain AND last_occurrence.parser_version=t.parser_version AND last_occurrence.position=t.last_position
+FROM field_shape_type t JOIN readings r ON r.input_pk=t.input_pk AND r.chain=t.chain AND r.parser_version=t.parser_version
+JOIN field_shape_occurrence first_occurrence ON first_occurrence.input_pk=t.input_pk AND first_occurrence.chain=t.chain AND first_occurrence.parser_version=t.parser_version AND first_occurrence.position=t.first_position
+JOIN field_shape_occurrence last_occurrence ON last_occurrence.input_pk=t.input_pk AND last_occurrence.chain=t.chain AND last_occurrence.parser_version=t.parser_version AND last_occurrence.position=t.last_position
 GROUP BY r.origin,t.parser_version,t.record_kind,t.path,t.table_key,t.json_type
 ORDER BY r.origin,t.parser_version,t.record_kind,t.path,json_extract(t.table_key,'$'),t.json_type"#
     );

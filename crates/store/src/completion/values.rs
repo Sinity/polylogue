@@ -70,9 +70,9 @@ impl Reader<'_> {
             let current = crate::annotations::sql::current_annotation("n");
             let mut statement = conn.prepare(&format!(
                 "SELECT value, count(*) FROM (
-                   SELECT n.key AS value FROM source_annotation n WHERE n.kind='tag' AND {current}
+                   SELECT n.key AS value FROM authored.annotation n WHERE n.kind='tag' AND {current}
                    UNION ALL
-                   SELECT n.key || ':' || json_extract(n.value, '$.value') FROM source_annotation n
+                   SELECT n.key || ':' || json_extract(n.value, '$.value') FROM authored.annotation n
                    WHERE n.kind='tag' AND json_extract(n.value, '$.value') IS NOT NULL AND {current})
                  WHERE value >= ?1 AND (?2 IS NULL OR value < ?2) GROUP BY value"
             ))?;
@@ -83,7 +83,7 @@ impl Reader<'_> {
             }
         } else {
             let mut statement = conn.prepare(
-                "SELECT value, sum(count) FROM session_value WHERE field = ?1 AND count > 0
+                "SELECT value, sum(count) FROM session_field_count WHERE field = ?1 AND count > 0
                  AND value >= ?2 AND (?3 IS NULL OR value < ?3) GROUP BY value",
             )?;
             let mut rows = statement.query(params![field, prefix, upper])?;
@@ -168,7 +168,7 @@ impl Reader<'_> {
             "SELECT k.id, k.name,
                CASE WHEN json_valid(k.rows_json) AND json_type(k.rows_json,'$.unit')='text' THEN json_extract(k.rows_json,'$.unit') END,
                CASE WHEN json_valid(k.rows_json) AND json_type(k.rows_json,'$.rows')='array' THEN json_array_length(k.rows_json,'$.rows') END
-             FROM source_saved_rows k
+             FROM authored.saved_result k
              WHERE (k.name >= ?1 AND (?2 IS NULL OR k.name < ?2)) OR (k.id >= ?1 AND (?2 IS NULL OR k.id < ?2))
              ORDER BY coalesce(k.name, k.id), k.id",
         )?;
@@ -192,7 +192,7 @@ impl Reader<'_> {
         let names = self
             .conn()?
             .prepare(&format!(
-                "SELECT DISTINCT n.key FROM source_annotation n WHERE n.kind='saved_query' AND {current}
+                "SELECT DISTINCT n.key FROM authored.annotation n WHERE n.kind='saved_query' AND {current}
                  AND n.key >= ?1 AND (?2 IS NULL OR n.key < ?2) ORDER BY n.key"
             ))?
             .query_map(params![prefix, prefix_end(prefix)], |row| row.get(0))?
@@ -205,7 +205,7 @@ impl Reader<'_> {
     pub fn completion_setting_keys(&self) -> Result<Vec<String>> {
         let keys = self
             .conn()?
-            .prepare("SELECT DISTINCT key FROM source_annotation WHERE kind='setting' AND key IS NOT NULL ORDER BY key")?
+            .prepare("SELECT DISTINCT key FROM authored.annotation WHERE kind='setting' AND key IS NOT NULL ORDER BY key")?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         self.check()?;

@@ -133,7 +133,7 @@ fn withdraw_saved_query_by_name_pins_the_family_and_undo_restores_its_watch() {
     else {
         panic!("expected withdrawal")
     };
-    assert!(!outcome.repeat && !outcome.pending);
+    assert!(!outcome.repeat);
     assert_eq!(undo.len(), 1);
     let original = request(&d, "withdraw-focus-1");
     let root = Reference::Annotation(RevisionReference {

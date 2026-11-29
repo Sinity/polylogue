@@ -69,10 +69,7 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
             index: 1,
             archive: 1,
         },
-        freshness: polylogue_model::freshness::ReadFreshness {
-            local: polylogue_model::freshness::ReadCompleteness::empty(),
-            sinex: polylogue_model::freshness::IndexFreshness::Standalone,
-        },
+        missing: Vec::new(),
         counts: bundle::Counts {
             sessions: 1,
             messages: 1,

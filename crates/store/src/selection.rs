@@ -207,14 +207,7 @@ impl Reader<'_> {
         options: &Options,
     ) -> Result<Plan, SelectionError> {
         let conn = self.conn()?;
-        let plan = prepare_query_plan_on(
-            conn,
-            conn,
-            text,
-            &options.bindings(),
-            options.self_session.as_deref(),
-            None,
-        );
+        let plan = prepare_query_plan_on(conn, conn, text, &options.bindings(), None);
         self.conn()?;
         plan
     }
@@ -288,11 +281,8 @@ impl Reader<'_> {
                 ));
             }
         }
-        let prepare_plan = |text: &str| {
-            polylogue_query::plan::prepare(text, &options.bindings(), |condition| {
-                prepare::resolve_reference(condition, options.self_session.as_deref())
-            })
-        };
+        let prepare_plan =
+            |text: &str| polylogue_query::plan::prepare(text, &options.bindings(), |_| Ok(()));
         // Each selection is compiled once: a direct reference as the query
         // over its unit, anything else from its prepared plan.
         let (plan, mut program) = match &direct {
@@ -390,7 +380,9 @@ impl Reader<'_> {
             read_positions: BTreeMap::from([
                 ("index_instance".into(), position.index_instance),
                 ("index".into(), position.index.to_string()),
-                ("archive".into(), position.archive.to_string()),
+                ("inputs".into(), position.inputs.to_string()),
+                ("authored".into(), position.authored.to_string()),
+                ("queries".into(), position.queries.to_string()),
                 (
                     "index_file".into(),
                     format!("{}:{}", index_file.0, index_file.1),
@@ -780,11 +772,7 @@ impl Reader<'_> {
     pub fn lower_plan(&self, plan: &Plan, options: &Options) -> Result<Program, SelectionError> {
         let conn = self.conn()?;
         let mut options = options.clone();
-        options.kept = kept_results_named(
-            conn,
-            crate::source::Source::Cache,
-            plan.bindings().kept.keys().map(String::as_str),
-        )?;
+        options.kept = kept_results_named(conn, plan.bindings().kept.keys().map(String::as_str))?;
         self.conn()?;
         Ok(crate::query::lower(plan, &options)?)
     }
@@ -794,16 +782,15 @@ impl Reader<'_> {
 /// absent from the map.
 pub(crate) fn kept_results_named<'a>(
     conn: &rusqlite::Connection,
-    source: crate::source::Source,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> crate::Result<BTreeMap<String, polylogue_query::Kept>> {
     let ids: Vec<&str> = ids.into_iter().collect();
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut statement = conn.prepare_cached(&source.sql(
-        "SELECT id,rows_json FROM @source.saved_rows WHERE id IN (SELECT value FROM json_each(?1))",
-    ))?;
+    let mut statement = conn.prepare_cached(
+        "SELECT id,rows_json FROM authored.saved_result WHERE id IN (SELECT value FROM json_each(?1))",
+    )?;
     let mut rows = statement.query([serde_json::to_string(&ids)?])?;
     let mut values = BTreeMap::new();
     while let Some(row) = rows.next()? {

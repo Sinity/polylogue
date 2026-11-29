@@ -140,7 +140,7 @@ fn answer(host: &BrowserHost, mut message: Value) -> Result<Answer<Value>, crate
         Message::Status => Ok(Answer::ok(json!({
             "revision": option_env!("POLYLOGUE_REVISION").filter(|revision| *revision != "unavailable"),
         }))),
-        Message::Call { request } => Ok(std::os::unix::net::UnixStream::connect(&host.socket)
+        Message::Call { request } => Ok(crate::socket::connect(&host.socket)
             .and_then(|socket| crate::client::Exchange::new(&request).on(socket, |_| Ok(false)))
             .map(|answer| answer.expect("events are consumed until the answer"))
             .unwrap_or_else(|error| {
@@ -184,8 +184,8 @@ pub fn serve(
 }
 
 /// The command Chrome runs for an extension allowed by the host manifest.
-pub fn run(config: &polylogue_engine::Config, archive: &polylogue_store::Archive) -> ExitCode {
-    let host = match BrowserHost::at(config, archive) {
+pub fn run(config: &polylogue_engine::Config, socket: std::path::PathBuf) -> ExitCode {
+    let host = match BrowserHost::at(config, socket) {
         Ok(host) => Arc::new(host),
         Err(error) => {
             let answer: Answer<Value> = crate::daemon::Failure::io(&error).answer();

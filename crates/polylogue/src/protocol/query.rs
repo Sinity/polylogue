@@ -7,8 +7,6 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Position {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub freshness: Option<polylogue_model::freshness::ReadFreshness>,
     pub index_instance: String,
     pub index: u64,
     pub archive: u64,

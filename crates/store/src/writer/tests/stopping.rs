@@ -145,7 +145,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
             ["committed body"]
         );
         assert_eq!(
-            r.query("SELECT used+skipped+unreadable AS records,parsed_to AS parsed_upto,CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status FROM parse_state", &[])
+            r.query("SELECT used+skipped+unreadable AS records,parsed_length AS parsed_upto,CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status FROM parse_state", &[])
                 .unwrap(),
             vec![serde_json::json!({"records":1,"parsed_upto":100,"status":"done"})]
         );
@@ -204,7 +204,7 @@ fn stopping_still_commits_an_explicit_parse_failure() {
     let reads = ReadPool::open(&w.archive.reopened()).unwrap();
     let r = reads.reader().unwrap();
     assert_eq!(
-        r.query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,failure_detail AS reason,parsed_to AS parsed_upto FROM parse_state", &[])
+        r.query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,failure_detail AS reason,parsed_length AS parsed_upto FROM parse_state", &[])
             .unwrap(),
         vec![
             serde_json::json!({"status":"refused","reason":"declared source is invalid","parsed_upto":0})
@@ -341,8 +341,8 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
                 .collect::<Vec<_>>(),
             ["before stop"]
         );
-        assert_eq!(r.query("SELECT CASE WHEN p.state='failed' AND p.failure_kind='refused' THEN 'refused' WHEN p.state='failed' THEN 'failed' WHEN p.waiting>0 THEN 'waiting' ELSE 'done' END AS status,p.failure_detail AS reason,p.parsed_to AS parsed_upto FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk WHERE i.id='diagnosis'", &[]).unwrap(), vec![serde_json::json!({"status":"refused","reason":"diagnosis survives stop","parsed_upto":0})]);
-        assert_eq!(r.query("SELECT p.used+p.skipped+p.unreadable AS records,p.parsed_to AS parsed_upto,p.parser_version AS parse_version FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk WHERE i.id='normal'", &[]).unwrap(), vec![serde_json::json!({"records":1,"parsed_upto":100,"parse_version":"synthetic=1"})]);
+        assert_eq!(r.query("SELECT CASE WHEN p.state='failed' AND p.failure_kind='refused' THEN 'refused' WHEN p.state='failed' THEN 'failed' WHEN p.waiting>0 THEN 'waiting' ELSE 'done' END AS status,p.failure_detail AS reason,p.parsed_length AS parsed_upto FROM parse_state p JOIN input_key i ON i.pk=p.input_pk WHERE i.id='diagnosis'", &[]).unwrap(), vec![serde_json::json!({"status":"refused","reason":"diagnosis survives stop","parsed_upto":0})]);
+        assert_eq!(r.query("SELECT p.used+p.skipped+p.unreadable AS records,p.parsed_length AS parsed_upto,p.parser_version AS parse_version FROM parse_state p JOIN input_key i ON i.pk=p.input_pk WHERE i.id='normal'", &[]).unwrap(), vec![serde_json::json!({"records":1,"parsed_upto":100,"parse_version":"synthetic=1"})]);
     }
 }
 

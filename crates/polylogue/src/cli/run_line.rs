@@ -3,7 +3,6 @@ use super::{line::*, picker};
 use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
 use command_surface::{Answer, Outcome, RunnableRequest};
 use polylogue_model::Code;
-use polylogue_store::Archive;
 use serde_json::{Value, json};
 use std::{
     io::{self, IsTerminal, Read, Write},
@@ -211,10 +210,10 @@ pub(crate) fn refusal(error: Refusal, client: &crate::config::Client, json: bool
     super::fail_with(client.output, json, &error.failure(), &[])
 }
 fn call(
-    archive: &Archive,
+    daemon: &crate::client::Address,
     request: &RunnableRequest,
 ) -> Result<Answer<Value>, command_surface::Failure> {
-    crate::client::call_ready(archive, request).map_err(client_failure)
+    crate::client::call_ready(daemon, request).map_err(client_failure)
 }
 fn client_failure(error: io::Error) -> command_surface::Failure {
     crate::protocol::failure(
@@ -227,11 +226,11 @@ fn client_failure(error: io::Error) -> command_surface::Failure {
     )
 }
 async fn picker_call(
-    archive: &Archive,
+    daemon: &crate::client::Address,
     request: &RunnableRequest,
 ) -> picker::Result<Answer<Value>> {
-    let (archive, request) = (archive.clone(), request.clone());
-    tokio::task::spawn_blocking(move || crate::client::call_ready(&archive, &request))
+    let (daemon, request) = (daemon.clone(), request.clone());
+    tokio::task::spawn_blocking(move || crate::client::call_ready(&daemon, &request))
         .await
         .map_err(crate::daemon::Failure::internal)?
         .map_err(client_failure)
@@ -349,7 +348,7 @@ fn choose_in_picker(
 ) -> std::ops::ControlFlow<ExitCode> {
     use std::ops::ControlFlow::{Break, Continue};
     let json = parsed.line.json;
-    let archive = Archive::at(&client.archive);
+    let daemon = crate::client::Address::of(&client.paths, &client.archive);
     let needs_choice = parsed.selection.is_none()
         && matches!(
             parsed.steps.first().map(|step| step.verb),
@@ -406,7 +405,7 @@ fn choose_in_picker(
             let code = if streamed {
                 super::write_out::line_stream(client, &before, parsed, output_state)
             } else {
-                let answer = match call(&archive, &before) {
+                let answer = match call(&daemon, &before) {
                     Ok(answer) => answer,
                     Err(error) => return failed(&error),
                 };
@@ -445,7 +444,7 @@ fn choose_in_picker(
                 Err(error) => return failed(&error),
             }
         } else {
-            let first = match call(&archive, &before) {
+            let first = match call(&daemon, &before) {
                 Ok(answer) => answer,
                 Err(error) => return failed(&error),
             };
@@ -562,7 +561,7 @@ fn deliver(
     output_state: &mut OutputState,
 ) -> ExitCode {
     let json = parsed.line.json;
-    let archive = Archive::at(&client.archive);
+    let daemon = crate::client::Address::of(&client.paths, &client.archive);
     if !parsed.line.dry_run
         && !parsed.line.explain
         && super::attachment::reads_attachment(request)
@@ -596,7 +595,7 @@ fn deliver(
             output_state,
         ));
     }
-    let answer = match call(&archive, request) {
+    let answer = match call(&daemon, request) {
         Ok(answer) => answer,
         // The grammar part of `--explain` was printed without the daemon.
         Err(error)
@@ -962,15 +961,15 @@ impl picker::Source for Source {
             call.arguments["selection"] = json!(request.selection);
             call.arguments["references"] = json!([]);
         }
-        let archive = Archive::at(&self.archive);
+        let daemon = crate::client::Address::of(&self.paths, &self.archive);
         if request.fuzzy.is_none() {
             call.cursor = request.cursor;
-            let answer = picker_call(&archive, &call).await?;
+            let answer = picker_call(&daemon, &call).await?;
             return candidates(&answer).map_err(crate::daemon::Failure::from);
         }
         let mut matched = picker::FuzzyRows::new(&request, picker::CANDIDATE_PAGE)?;
         loop {
-            let answer = picker_call(&archive, &call).await?;
+            let answer = picker_call(&daemon, &call).await?;
             let page = candidates(&answer).map_err(crate::daemon::Failure::from)?;
             matched.extend(page.rows);
             call.cursor = page.next;
@@ -989,7 +988,11 @@ impl picker::Source for Source {
         call.deadline = command_surface::Deadline::Milliseconds(
             u64::try_from(request.deadline.as_millis()).unwrap_or(u64::MAX),
         );
-        let answer = picker_call(&Archive::at(&self.archive), &call).await?;
+        let answer = picker_call(
+            &crate::client::Address::of(&self.paths, &self.archive),
+            &call,
+        )
+        .await?;
         match decoded(&answer).map_err(crate::daemon::Failure::from)? {
             LineAnswer::Steps(steps) => Ok(super::print::line(
                 &LineAnswer::Steps(steps),
@@ -1015,8 +1018,11 @@ impl picker::Source for Source {
             json!({"references":references,"steps":[{"verb":"read"}]}),
             polylogue_store::user_writes::new_request_id(),
         );
-        let answer =
-            self::call(&Archive::at(&self.archive), &call).map_err(crate::daemon::Failure::from)?;
+        let answer = self::call(
+            &crate::client::Address::of(&self.paths, &self.archive),
+            &call,
+        )
+        .map_err(crate::daemon::Failure::from)?;
         print!(
             "{}",
             super::print::line(

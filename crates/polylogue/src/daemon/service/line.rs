@@ -870,7 +870,9 @@ fn rows_page<'daemon>(
     let reader = call.reader()?;
     let context = call.context()?;
     let d = call.daemon;
-    let freshness = d.freshness(&reader)?;
+    // Every missing item ends by itself, so waiting for rows always can.
+    let missing = d.missing(&reader)?;
+    let current = !polylogue_model::missing::degrades(&missing);
     crate::daemon::query::with_ranking(&reader, &d.warm, &d.config, |ranking_identity, near| {
         let ask = crate::daemon::query::Ask {
             cursor: call.cursor,
@@ -882,9 +884,7 @@ fn rows_page<'daemon>(
         };
         let may_wait = waiting.is_some();
         crate::daemon::query::listing(&reader, ask, call, waiting, |prepared| {
-            let wait_again = may_wait
-                && prepared.is_empty()
-                && (freshness.up_to_date() || freshness.catching_up());
+            let wait_again = may_wait && prepared.is_empty();
             let answer = if wait_again {
                 prepared.without_count()
             } else {
@@ -903,11 +903,11 @@ fn rows_page<'daemon>(
                 .transpose()?;
             let count = answer.value.count();
             let exact = count.is_some()
-                && freshness.up_to_date()
+                && current
                 && answer.outcome != crate::daemon::query::Outcome::Incomplete;
             Ok(polylogue_reading::execution::Completed {
                 value: (
-                    super::query_outcome(answer, &freshness)
+                    super::query_outcome(answer, &missing)
                         .map(|found| LineAnswer::Listing(Box::new(found))),
                     wait_again,
                 ),

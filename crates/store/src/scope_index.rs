@@ -13,7 +13,7 @@
 
 use crate::row::Columns;
 use crate::{Reader, Result};
-use polylogue_model::{ChangePosition, SessionId, SessionKind, Timestamp};
+use polylogue_model::{ReadPosition, SessionId, SessionKind, Timestamp};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -103,7 +103,7 @@ pub struct OpenBead {
 /// those that changed after a position.
 #[derive(Debug)]
 pub struct ScopeChanges {
-    position: ChangePosition,
+    position: ReadPosition,
     /// The rows are every session: the index replaces what it holds.
     full: bool,
     rows: Vec<ScopeRow>,
@@ -122,7 +122,7 @@ struct ScopeRow {
 /// The scope index itself. See the module documentation.
 #[derive(Debug, Default)]
 pub struct ScopeIndex {
-    position: Option<ChangePosition>,
+    position: Option<ReadPosition>,
     sessions: HashMap<i64, ScopeSession>,
     by_id: HashMap<String, i64>,
     /// Every recorded working directory, with the sessions that recorded it.
@@ -202,8 +202,8 @@ impl Reader<'_> {
     /// when `after` is `None` or names another index generation, otherwise
     /// the sessions whose rows or live columns changed after it and the
     /// sessions removed after it.
-    pub fn scope_changes(&self, after: Option<&ChangePosition>) -> Result<ScopeChanges> {
-        let position = self.change_position()?;
+    pub fn scope_changes(&self, after: Option<&ReadPosition>) -> Result<ScopeChanges> {
+        let position = self.read_position()?;
         let after = after.filter(|after| after.index_instance == position.index_instance);
         let conn = self.conn()?;
         let columns = columns();
@@ -219,7 +219,11 @@ impl Reader<'_> {
             }
             Some(since) => {
                 let after = since.index;
-                for changed in ["changed", "live_changed", "summary_changed"] {
+                for changed in [
+                    "commit_number",
+                    "live_commit_number",
+                    "summary_commit_number",
+                ] {
                     let mut statement = conn.prepare_cached(&format!(
                         "SELECT {columns} FROM session WHERE {changed} > ?1"
                     ))?;
@@ -231,14 +235,15 @@ impl Reader<'_> {
                 // An authored title changes what the session is shown as.
                 let mut statement =
                     conn.prepare_cached(&format!("SELECT {columns} FROM session WHERE id = ?1"))?;
-                for id in crate::read::retitled_sessions(conn, since.archive)? {
+                for id in crate::read::retitled_sessions(conn, since.authored)? {
                     let mut found = statement.query([id])?;
                     while let Some(row) = found.next()? {
                         rows.push(scope_row(row)?);
                     }
                 }
-                let mut statement = conn
-                    .prepare_cached("SELECT session_id FROM removed_session WHERE changed > ?1")?;
+                let mut statement = conn.prepare_cached(
+                    "SELECT session_id FROM removed_session WHERE commit_number > ?1",
+                )?;
                 for id in statement.query_map([after], |r| r.get::<_, String>(0))? {
                     removed.push(id?);
                 }
@@ -263,7 +268,7 @@ impl ScopeIndex {
     }
 
     /// Where it has followed the change feed to.
-    pub fn position(&self) -> Option<&ChangePosition> {
+    pub fn position(&self) -> Option<&ReadPosition> {
         self.position.as_ref()
     }
 
@@ -273,7 +278,7 @@ impl ScopeIndex {
         self.position.as_ref().is_some_and(|stored| {
             stored.index_instance == changes.position.index_instance
                 && (stored.index > changes.position.index
-                    || stored.archive > changes.position.archive)
+                    || stored.authored > changes.position.authored)
         })
     }
 

@@ -284,7 +284,7 @@ pub const SESSION_HAS: [Has; 8] = [
         name: "note",
         sql: |s| {
             format!(
-                "EXISTS (SELECT 1 FROM source_annotation hn JOIN source_annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
+                "EXISTS (SELECT 1 FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
                  WHERE (ht.ref = 'session:' || {s}.id OR ht.ref IN (SELECT 'message:' || xm.id FROM message xm WHERE xm.session_pk = {s}.pk)) \
                  AND {})",
                 current_annotation("hn")
@@ -295,7 +295,7 @@ pub const SESSION_HAS: [Has; 8] = [
         name: "conflict",
         sql: |s| {
             format!(
-                "EXISTS (SELECT 1 FROM source_annotation hn JOIN source_annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
+                "EXISTS (SELECT 1 FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
                  WHERE ht.ref = 'session:' || {s}.id AND {} AND {})",
                 current_annotation("hn"),
                 crate::annotations::sql::in_conflict("hn")
@@ -374,9 +374,9 @@ pub fn rule(id: FieldId) -> Rule {
         TurnsMonthDay => Rule::NONE.sql("pl_month_day({r}.start)"),
         LiveIntervalsMonthDay => Rule::NONE.sql("pl_month_day({r}.started_at)"),
         ProcessesMonthDay => Rule::NONE.sql("pl_month_day({r}.started_at)"),
-        AlternatesMonthDay => Rule::NONE.sql("pl_month_day(CAST(unixepoch({r}.created_at,'subsec')*1000 AS INTEGER))"),
+        AlternatesMonthDay => Rule::NONE.sql("pl_month_day({r}.created_at)"),
         QueriesMonthDay => Rule::NONE.sql("pl_month_day({r}.saved_at)"),
-        RunsMonthDay => Rule::NONE.sql("pl_month_day((CAST({r}.at AS INTEGER)/1000000))"),
+        RunsMonthDay => Rule::NONE.sql("pl_month_day({r}.started_at)"),
         ResultsMonthDay => Rule::NONE.sql("pl_month_day({r}.ran_at)"),
         AlternatesId => Rule::NONE.sql("{r}.id"),
         AlternatesRoot => Rule::NONE.sql("{r}.root"),
@@ -389,7 +389,7 @@ pub fn rule(id: FieldId) -> Rule {
         AlternatesAuthor => Rule::NONE.sql("{r}.author"),
         AlternatesVia => Rule::NONE.sql("{r}.via"),
         AlternatesMethod => Rule::NONE.sql("{r}.method"),
-        AlternatesCreatedAt => Rule::NONE.sql("CAST(unixepoch({r}.created_at,'subsec')*1000 AS INTEGER)"),
+        AlternatesCreatedAt => Rule::NONE.sql("{r}.created_at"),
         AlternatesCurrent => Rule::NONE.sql_fn(|a| crate::alternates::current_sql(&a.row)),
         AlternatesWithdrawn => Rule::NONE.sql_fn(|a| crate::alternates::withdrawn_sql(&a.row)),
         AlternatesSince => Rule::NONE.custom(custom::since),
@@ -399,14 +399,15 @@ pub fn rule(id: FieldId) -> Rule {
         QueriesRevision => Rule::NONE.sql("{r}.revision"),
         QueriesText => Rule::NONE.sql("{r}.text"),
         QueriesSavedAt => Rule::NONE.sql("{r}.saved_at"),
-        QueriesKept => Rule::NONE.sql("(SELECT 'result:'||k.id FROM source_saved_rows k WHERE k.name={r}.name ORDER BY k.id DESC LIMIT 1)"),
-        QueriesWatched => Rule::NONE.sql("EXISTS(SELECT 1 FROM source_annotation w JOIN source_revision_state ws ON ws.id=w.id AND ws.current=1 AND ws.withdrawn=0 WHERE w.kind='signal' AND w.key={r}.name)"),
+        QueriesKept => Rule::NONE.sql("(SELECT 'result:'||k.id FROM authored.saved_result k WHERE k.name={r}.name ORDER BY k.id DESC LIMIT 1)"),
+        QueriesWatched => Rule::NONE.sql("EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.current=1 AND ws.withdrawn=0 WHERE w.kind='signal' AND w.key={r}.name)"),
         QueriesSince => Rule::NONE.custom(custom::since),
         QueriesUntil => Rule::NONE.custom(custom::until),
         RunsId => Rule::NONE.sql("'run:'||{r}.id"),
         RunsQuery => Rule::NONE.sql("'query:'||{r}.query"),
-        RunsAt => Rule::NONE.sql("(CAST({r}.at AS INTEGER)/1000000)"),
-        RunsReadAt => Rule::NONE.sql("{r}.read_position"),
+        RunsStartedAt => Rule::NONE.sql("{r}.started_at"),
+        RunsFinishedAt => Rule::NONE.sql("{r}.finished_at"),
+        RunsReadPosition => Rule::NONE.sql("{r}.read_position"),
         RunsAuthor => Rule::NONE.sql("json_extract({r}.author,'$')"),
         RunsVia => Rule::NONE.sql("{r}.via"),
         RunsCount => Rule::NONE.sql("CAST({r}.count AS INTEGER)"),
@@ -507,7 +508,7 @@ pub fn rule(id: FieldId) -> Rule {
         // session's last activity and does not hold the session; or the newest
         // chain of an input that states the session states it gone (the Drive
         // collector's listing of a removed prompt).
-        SessionsSource => Rule::NONE.sql("CASE WHEN {s}.has_transcript = 0 THEN 'missing' WHEN EXISTS(SELECT 1 FROM session_parse {s}_g WHERE {s}_g.session_id={s}.id AND json_extract({s}_g.facts,'$.gone')=1 AND {s}_g.chain=(SELECT max({s}_n.chain) FROM session_parse {s}_n WHERE {s}_n.input_pk={s}_g.input_pk AND {s}_n.session_id={s}_g.session_id)) THEN 'gone' WHEN EXISTS(SELECT 1 FROM export_parse {s}_e JOIN input_ref {s}_ei ON {s}_ei.pk={s}_e.input_pk WHERE {s}_e.origin={s}.origin AND {s}_e.latest_at>{s}.last_active_at AND NOT EXISTS(SELECT 1 FROM session_parse {s}_p JOIN input_ref {s}_pi ON {s}_pi.pk={s}_p.input_pk WHERE {s}_p.session_id={s}.id AND ({s}_pi.pk={s}_e.input_pk OR {s}_pi.id IN (SELECT {s}_m.input FROM import_member {s}_m JOIN import_member {s}_x ON {s}_x.import_id={s}_m.import_id WHERE {s}_x.input={s}_ei.id)))) THEN 'gone' ELSE 'present' END"),
+        SessionsSource => Rule::NONE.sql("CASE WHEN {s}.has_transcript = 0 THEN 'missing' WHEN EXISTS(SELECT 1 FROM session_parse {s}_g WHERE {s}_g.session_id={s}.id AND json_extract({s}_g.session_json,'$.gone')=1 AND {s}_g.chain=(SELECT max({s}_n.chain) FROM session_parse {s}_n WHERE {s}_n.input_pk={s}_g.input_pk AND {s}_n.session_id={s}_g.session_id)) THEN 'gone' WHEN EXISTS(SELECT 1 FROM complete_export {s}_e JOIN input_key {s}_ei ON {s}_ei.pk={s}_e.input_pk WHERE {s}_e.origin={s}.origin AND {s}_e.latest_at>{s}.last_active_at AND NOT EXISTS(SELECT 1 FROM session_parse {s}_p JOIN input_key {s}_pi ON {s}_pi.pk={s}_p.input_pk WHERE {s}_p.session_id={s}.id AND ({s}_pi.pk={s}_e.input_pk OR {s}_pi.id IN (SELECT {s}_m.input FROM import_member {s}_m JOIN import_member {s}_x ON {s}_x.import_id={s}_m.import_id WHERE {s}_x.input={s}_ei.id)))) THEN 'gone' ELSE 'present' END"),
         SessionsLive => Rule::NONE.custom(custom::live).sql_clock(sessions_live),
         SessionsWaiting => Rule::NONE.custom(custom::waiting).sql_clock(sessions_waiting),
         SessionsRunning => Rule::NONE.custom(custom::running).sql_clock(sessions_running),
@@ -568,8 +569,8 @@ pub fn rule(id: FieldId) -> Rule {
         SessionsEndsWith => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"ends_with")),
         SessionsLastStopReason => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"last_stop_reason")),
         SessionsTimeSource => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"time_source")),
-        SessionsWaitingModel => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_time st WHERE st.session_pk={s}.pk AND st.party='model' AND st.key='' AND {})",crate::session_sql::current(&a.s,"session_span"),s=a.s)),
-        SessionsWaitingHuman => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_time st WHERE st.session_pk={s}.pk AND st.party='human' AND st.key='' AND {})",crate::session_sql::current(&a.s,"session_span"),s=a.s)),
+        SessionsWaitingModel => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_party_time st WHERE st.session_pk={s}.pk AND st.party='model' AND st.key='' AND {})",crate::session_sql::current(&a.s,"session_span"),s=a.s)),
+        SessionsWaitingHuman => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_party_time st WHERE st.session_pk={s}.pk AND st.party='human' AND st.key='' AND {})",crate::session_sql::current(&a.s,"session_span"),s=a.s)),
         SessionsHumanWords => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"human_word_count")),
         SessionsModelWords => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"model_word_count")),
         SessionsThinkingMessages => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"thinking_count")),
@@ -648,7 +649,7 @@ pub fn rule(id: FieldId) -> Rule {
         EventsData => Rule::NONE.sql(crate::content::DATA_SQL),
         EventsSourceChain => Rule::NONE.sql("{r}.source_chain"),
         EventsSourceStart => Rule::NONE.sql("{r}.source_start"),
-        EventsSourceEnd => Rule::NONE.sql("{r}.source_end"),
+        EventsSourceEnd => Rule::NONE.sql("({r}.source_start + {r}.source_length)"),
         EventsKind => Rule::NONE.sql("{r}.kind"),
         EventsAt => Rule::NONE.sql("{r}.at"),
         EventsFirstSeen => Rule::NONE.sql_fn(event_first_seen),
@@ -672,8 +673,8 @@ pub fn rule(id: FieldId) -> Rule {
         AnnotationsAgent => Rule::NONE.sql("({r}.author = 'agent' OR {r}.author LIKE 'agent:%')"),
         AnnotationsVia => Rule::NONE.sql("{r}.via"),
         AnnotationsJudged => Rule::NONE.sql_fn(notes_judged),
-        AnnotationsAbout => Rule::NONE.custom(custom::annotation_about).sql("(SELECT group_concat(ref, ' ') FROM (SELECT nt.ref FROM source_annotation_link nt WHERE nt.annotation = {r}.id AND nt.role = 'about' ORDER BY nt.ref))"),
-        AnnotationsWriteCounter => Rule::NONE.sql("{r}.commit_seq"),
+        AnnotationsAbout => Rule::NONE.custom(custom::annotation_about).sql("(SELECT group_concat(ref, ' ') FROM (SELECT nt.ref FROM authored.annotation_link nt WHERE nt.annotation = {r}.id AND nt.role = 'about' ORDER BY nt.ref))"),
+        AnnotationsWriteCounter => Rule::NONE.sql("{r}.commit_number"),
         AnnotationsCreatedAt => Rule::NONE.sql("{r}.created_at"),
         AnnotationsRoot => Rule::NONE.sql("{r}.root"),
         AnnotationsCurrent => Rule::NONE.sql_fn(notes_current),
@@ -837,7 +838,7 @@ fn sessions_title(a: &Aliases) -> String {
 
 fn sessions_outcome(a: &Aliases) -> String {
     format!(
-        "(SELECT CASE WHEN count(*)=0 THEN '{missing}' WHEN count(*)=1 THEN min(lower(CASE json_type(n.value) WHEN 'text' THEN json_extract(n.value,'$') ELSE json_extract(n.value,'$.text') END)) ELSE NULL END FROM source_annotation n JOIN source_annotation_link nt ON nt.annotation=n.id AND nt.role='about' WHERE n.kind='outcome' AND nt.ref='session:' || {s}.id AND {live})",
+        "(SELECT CASE WHEN count(*)=0 THEN '{missing}' WHEN count(*)=1 THEN min(lower(CASE json_type(n.value) WHEN 'text' THEN json_extract(n.value,'$') ELSE json_extract(n.value,'$.text') END)) ELSE NULL END FROM authored.annotation n JOIN authored.annotation_link nt ON nt.annotation=n.id AND nt.role='about' WHERE n.kind='outcome' AND nt.ref='session:' || {s}.id AND {live})",
         missing = polylogue_query::fields::NO_SESSION_OUTCOME,
         s = a.s,
         live = current_annotation("n"),
@@ -860,7 +861,7 @@ pub(crate) fn processes_tool_call(a: &Aliases) -> String {
 /// The latest delivery event's `col` for delivery `r`.
 fn latest_delivery_event(r: &str, col: &str) -> String {
     format!(
-        "(SELECT e.{col} FROM source_delivery_event e WHERE e.delivery = {r}.id ORDER BY e.at DESC LIMIT 1)"
+        "(SELECT e.{col} FROM authored.delivery_event e WHERE e.delivery = {r}.id ORDER BY e.at DESC LIMIT 1)"
     )
 }
 
@@ -877,7 +878,7 @@ fn deliveries_detail(a: &Aliases) -> String {
 
 fn turns_corrected(a: &Aliases) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM source_annotation nc JOIN source_annotation_link nct ON nct.annotation = nc.id AND nct.role = 'about' \
+        "EXISTS (SELECT 1 FROM authored.annotation nc JOIN authored.annotation_link nct ON nct.annotation = nc.id AND nct.role = 'about' \
          WHERE nc.kind = 'correction' AND nct.ref = 'message:' || {r}.answer \
          AND {} AND NOT {})",
         current_annotation("nc"),
@@ -983,7 +984,7 @@ fn notes_current(a: &Aliases) -> String {
 /// family holds it; several current values that differ are `conflict`.
 fn notes_judged(a: &Aliases) -> String {
     format!(
-        "(SELECT CASE WHEN count(DISTINCT j.key) > 1 THEN 'conflict' ELSE min(j.key) END FROM source_annotation j JOIN source_annotation_link jt ON jt.annotation=j.id AND jt.role='about' WHERE jt.ref='annotation:' || {r}.root || '@' || {r}.id AND j.kind='judgment' AND j.author='operator' AND {live})",
+        "(SELECT CASE WHEN count(DISTINCT j.key) > 1 THEN 'conflict' ELSE min(j.key) END FROM authored.annotation j JOIN authored.annotation_link jt ON jt.annotation=j.id AND jt.role='about' WHERE jt.ref='annotation:' || {r}.root || '@' || {r}.id AND j.kind='judgment' AND j.author='operator' AND {live})",
         r = a.row,
         live = current_annotation("j"),
     )
@@ -1000,8 +1001,8 @@ pub use crate::annotations::sql::{current_annotation, withdrawn_annotation};
 /// whose records hold a version of it.
 pub fn first_seen_of(m: &str) -> String {
     format!(
-        "(SELECT min(fr.seen_at) FROM assembled_message_parse fs JOIN input_ref fi ON fi.pk = fs.input_pk \
-         JOIN source_revision fr ON fr.input = fi.id AND fr.chain = fs.chain \
+        "(SELECT min(fr.seen_at) FROM composed_message_parse fs JOIN input_key fi ON fi.pk = fs.input_pk \
+         JOIN inputs.revision fr ON fr.input = fi.id AND fr.chain = fs.chain \
          AND fr.length > fs.source_start AND fr.length >= fs.source_start + fs.source_length \
          WHERE fs.message_pk = {m}.pk)"
     )
@@ -1026,9 +1027,9 @@ fn message_first_seen(a: &Aliases) -> String {
 
 fn session_first_seen(a: &Aliases) -> String {
     format!(
-        "(SELECT min(fr.seen_at) FROM message fm JOIN assembled_message_parse fs ON fs.message_pk = fm.pk \
-         JOIN input_ref fi ON fi.pk = fs.input_pk \
-         JOIN source_revision fr ON fr.input = fi.id AND fr.chain = fs.chain \
+        "(SELECT min(fr.seen_at) FROM message fm JOIN composed_message_parse fs ON fs.message_pk = fm.pk \
+         JOIN input_key fi ON fi.pk = fs.input_pk \
+         JOIN inputs.revision fr ON fr.input = fi.id AND fr.chain = fs.chain \
          AND fr.length > fs.source_start AND fr.length >= fs.source_start + fs.source_length \
          WHERE fm.session_pk = {}.pk)",
         a.s
@@ -1038,9 +1039,9 @@ fn session_first_seen(a: &Aliases) -> String {
 /// An event's first observation, as for a message, over its one chain.
 pub fn event_first_seen(a: &Aliases) -> String {
     format!(
-        "(SELECT min(fr.seen_at) FROM input_ref fi \
-         JOIN source_revision fr ON fr.input = fi.id AND fr.chain = {r}.source_chain \
-         AND fr.length > {r}.source_start AND fr.length >= coalesce({r}.source_end, {r}.source_start) \
+        "(SELECT min(fr.seen_at) FROM input_key fi \
+         JOIN inputs.revision fr ON fr.input = fi.id AND fr.chain = {r}.source_chain \
+         AND fr.length > {r}.source_start AND fr.length >= {r}.source_start + coalesce({r}.source_length, 0) \
          WHERE fi.pk = {r}.input_pk)",
         r = a.row
     )
@@ -1049,7 +1050,7 @@ pub fn event_first_seen(a: &Aliases) -> String {
 /// A current `hidden` note targets the session.
 pub fn hidden(s: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM source_annotation hn JOIN source_annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
+        "EXISTS (SELECT 1 FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
          WHERE hn.kind = 'hidden' AND ht.ref = 'session:' || {s}.id AND {})",
         current_annotation("hn")
     )
@@ -1059,7 +1060,7 @@ pub fn hidden(s: &str) -> String {
 /// sessions [`hidden`] holds for, without visiting every session.
 pub fn hidden_session_ids() -> String {
     format!(
-        "SELECT substr(ht.ref, 9) FROM source_annotation hn JOIN source_annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
+        "SELECT substr(ht.ref, 9) FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
          WHERE hn.kind = 'hidden' AND ht.ref LIKE 'session:%' AND {}",
         current_annotation("hn")
     )
@@ -1119,7 +1120,7 @@ pub(crate) fn message_alternate_match(alternate: &str, part: &str, message: &str
 }
 fn message_alternate(a: &Aliases) -> String {
     format!(
-        "EXISTS(SELECT 1 FROM source_alternate_part vp JOIN source_alternate v ON v.id=vp.alternate WHERE {} AND {})",
+        "EXISTS(SELECT 1 FROM authored.alternate_part vp JOIN authored.alternate v ON v.id=vp.alternate WHERE {} AND {})",
         crate::alternates::current_sql("v"),
         message_alternate_match("v", "vp", &a.m)
     )

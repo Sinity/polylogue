@@ -24,8 +24,8 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let row = conn.query_row(
             "SELECT i.origin,r.number,r.chain,r.length,
-             coalesce((SELECT o.path_bytes FROM source_observation o WHERE o.input=i.id AND o.commit_seq<=r.commit_seq ORDER BY o.id DESC LIMIT 1),X'')
-             FROM source_input i JOIN source_revision r ON r.input=i.id
+             coalesce((SELECT o.path_bytes FROM inputs.observation o WHERE o.input=i.id AND o.commit_number<=r.commit_number ORDER BY o.id DESC LIMIT 1),X'')
+             FROM inputs.input i JOIN inputs.revision r ON r.input=i.id
              WHERE i.id=?1 AND (?2 IS NULL OR r.number=?2) ORDER BY r.number DESC LIMIT 1",
             params![input, revision], |r| <(String, i64, i64, i64, Vec<u8>)>::try_from(r)
         ).optional()?;
@@ -77,10 +77,10 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let base = "WITH selected AS (
           SELECT i.id,i.origin,r.number,r.chain,r.length,
-            coalesce((SELECT o.path_bytes FROM source_observation o WHERE o.input=i.id AND o.commit_seq<=r.commit_seq ORDER BY o.id DESC LIMIT 1),X'') AS path,
-            (SELECT o.seen_at FROM source_observation o WHERE o.input=i.id AND o.commit_seq<=r.commit_seq ORDER BY o.id DESC LIMIT 1) AS observed_at
-          FROM source_input i LEFT JOIN source_revision r ON r.input=i.id
-            AND r.number=coalesce(?2,(SELECT max(newer.number) FROM source_revision newer WHERE newer.input=i.id))
+            coalesce((SELECT o.path_bytes FROM inputs.observation o WHERE o.input=i.id AND o.commit_number<=r.commit_number ORDER BY o.id DESC LIMIT 1),X'') AS path,
+            (SELECT o.seen_at FROM inputs.observation o WHERE o.input=i.id AND o.commit_number<=r.commit_number ORDER BY o.id DESC LIMIT 1) AS observed_at
+          FROM inputs.input i LEFT JOIN inputs.revision r ON r.input=i.id
+            AND r.number=coalesce(?2,(SELECT max(newer.number) FROM inputs.revision newer WHERE newer.input=i.id))
           WHERE (?1 IS NULL OR i.origin=?1))";
         let unknown_time_inputs = if after.is_none() {
             let count: i64 = conn.scalar(&format!("{base} SELECT count(*) FROM selected WHERE number IS NOT NULL AND observed_at IS NULL"), params![origin, revision])?;

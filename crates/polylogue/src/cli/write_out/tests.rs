@@ -12,15 +12,6 @@ fn begin() -> serde_json::Value {
             "query_text": "sessions",
             "ran_at": "2026-01-01T00:00:00Z",
             "read_position": {"index_instance":"synthetic", "index":1, "archive":1},
-            "freshness": {
-                "local": polylogue_model::freshness::ReadCompleteness::empty(),
-                "sinex": {
-                    "mode":"primary", "scope":"synthetic",
-                    "applied_position":1, "sinex_position":1,
-                    "sinex_position_seconds_ago":0.436835857,
-                    "reachable":true, "lag_positions":0, "state":"current"
-                }
-            },
             "enabled_alternates":[], "author":"operator"
         },
         "options": ReadOptions::default()
@@ -99,7 +90,7 @@ fn deliver(destination: &Path, failed: bool) -> Result<u8, OutputError> {
 }
 
 #[test]
-fn streamed_primary_bundle_keeps_decimal_observation_age() {
+fn a_streamed_bundle_over_current_data_carries_no_missing_work() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
     std::fs::create_dir(&destination).unwrap();
@@ -114,16 +105,13 @@ fn streamed_primary_bundle_keeps_decimal_observation_age() {
     let Record::Manifest(manifest) = &records[0] else {
         panic!("manifest first")
     };
-    assert_eq!(
-        serde_json::to_value(&manifest.freshness).unwrap(),
-        begin()["snapshot"]["freshness"]
+    assert!(manifest.missing.is_empty());
+    assert!(
+        serde_json::to_value(manifest)
+            .unwrap()
+            .get("missing")
+            .is_none()
     );
-    assert!(matches!(
-        manifest.freshness.sinex,
-        polylogue_model::freshness::IndexFreshness::Primary {
-            sinex_position_seconds_ago: Some(age), ..
-        } if age == 0.436835857
-    ));
     assert_eq!(records[1].reference(), Some("session:codex:synthetic"));
 }
 
@@ -242,16 +230,16 @@ fn write_out_keeps_the_earlier_failure_status() {
 }
 
 #[test]
-fn write_out_installs_a_completed_read_while_parsing_counts_are_pending() {
-    use polylogue_model::freshness::{CompletenessDimension, CompletenessReason, CountedReason};
-
+fn write_out_installs_a_completed_read_while_file_counts_are_from_the_previous_run() {
+    use polylogue_model::missing::{Missing, MissingKind};
     let mut header = begin();
-    header["snapshot"]["freshness"]["local"]["parsing"] =
-        serde_json::to_value(CompletenessDimension::Unknown(vec![CountedReason::new(
-            CompletenessReason::ParsingCoveragePending,
-        )]))
-        .unwrap();
+    header["snapshot"]["missing"] =
+        serde_json::to_value([Missing::new(MissingKind::CountFromPreviousRun)]).unwrap();
     assert_eq!(write_with_snapshot(header), 0);
+    let mut header = begin();
+    header["snapshot"]["missing"] =
+        serde_json::to_value([Missing::counted(MissingKind::SearchText, 3, false)]).unwrap();
+    assert_eq!(write_with_snapshot(header), 5);
 }
 
 fn write_with_snapshot(header: serde_json::Value) -> u8 {

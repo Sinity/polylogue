@@ -15,8 +15,7 @@ fn each_runtime_joins_its_storage_watcher() {
     config.reads_sources = false;
     let mut ended = Vec::new();
     for _ in 0..3 {
-        let mut runtime =
-            test_daemon::start_runtime(&root, config.clone(), ArchiveMode::Standalone).unwrap();
+        let mut runtime = test_daemon::start_runtime(&root, config.clone()).unwrap();
         let events = runtime.worker_events();
         runtime.shutdown().unwrap();
         assert_eq!(runtime.worker_events.sender_count(), 1);
@@ -265,8 +264,7 @@ fn config(home: &std::path::Path) -> Config {
 fn runtime_shutdown_wakes_signals_releases_lock_and_refuses_old_handles() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("archive");
-    let mut runtime =
-        test_daemon::start_runtime(&root, config(dir.path()), ArchiveMode::Standalone).unwrap();
+    let mut runtime = test_daemon::start_runtime(&root, config(dir.path())).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
     assert!(daemon.archive.lock_held());
     let (done, stopped) = sync_channel(1);
@@ -291,11 +289,10 @@ fn startup_failure_after_workers_start_releases_the_runtime_and_lock() {
     let root = dir.path().join("archive");
     let weak;
     {
-        let runtime =
-            test_daemon::start_runtime(&root, config(dir.path()), ArchiveMode::Standalone).unwrap();
+        let runtime = test_daemon::start_runtime(&root, config(dir.path())).unwrap();
         weak = Arc::downgrade(&runtime.daemon);
         // A directory cannot be replaced by the Unix socket binder.
-        std::fs::create_dir(runtime.daemon.archive.socket()).unwrap();
+        std::fs::create_dir(runtime.daemon.address().socket).unwrap();
         let Err(error) = crate::daemon::server::Server::start(Arc::clone(&runtime.daemon)) else {
             panic!("the server replaced a directory with its listening socket");
         };
@@ -332,8 +329,7 @@ fn repeated_test_daemon_drops_release_every_shared_daemon_reference() {
 fn an_old_daemon_handle_does_not_prevent_empty_archive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("archive");
-    let mut runtime =
-        test_daemon::start_runtime(&root, config(dir.path()), ArchiveMode::Standalone).unwrap();
+    let mut runtime = test_daemon::start_runtime(&root, config(dir.path())).unwrap();
     let old = Arc::clone(&runtime.daemon);
     let check_empty_status = |daemon: &Daemon| {
         let mut request =
@@ -346,8 +342,7 @@ fn an_old_daemon_handle_does_not_prevent_empty_archive_restart() {
     check_empty_status(&old);
     runtime.shutdown().unwrap();
     assert!(matches!(old.reads.reader(), Err(StoreError::Stopped)));
-    let mut next =
-        test_daemon::start_runtime(&root, config(dir.path()), ArchiveMode::Standalone).unwrap();
+    let mut next = test_daemon::start_runtime(&root, config(dir.path())).unwrap();
     check_empty_status(&next.daemon);
     next.shutdown().unwrap();
     assert!(
@@ -361,12 +356,8 @@ fn standalone_start_does_not_read_the_sinex_configuration() {
     let configuration = dir.path().join(".config/polylogue");
     std::fs::create_dir_all(&configuration).unwrap();
     std::fs::write(configuration.join("sinex.toml"), "invalid deployment bytes").unwrap();
-    let mut runtime = test_daemon::start_runtime(
-        &dir.path().join("archive"),
-        config(dir.path()),
-        ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut runtime =
+        test_daemon::start_runtime(&dir.path().join("archive"), config(dir.path())).unwrap();
     assert!(runtime.daemon.archive.archive_db().ends_with("archive.db"));
     runtime.shutdown().unwrap();
 }
@@ -374,12 +365,8 @@ fn standalone_start_does_not_read_the_sinex_configuration() {
 #[test]
 fn stopping_releases_requests_waiting_for_a_full_pool_before_workers_or_running_readers_finish() {
     let dir = tempfile::tempdir().unwrap();
-    let mut runtime = test_daemon::start_runtime(
-        &dir.path().join("archive"),
-        config(dir.path()),
-        ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut runtime =
+        test_daemon::start_runtime(&dir.path().join("archive"), config(dir.path())).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
     let reader = daemon.reads.reader().unwrap();
     assert_eq!(reader.query("SELECT 42 AS n", &[]).unwrap()[0]["n"], 42);
@@ -462,7 +449,7 @@ fn invalid_reader_resource_configuration_refuses_startup_and_releases_the_lock()
         let mut config = config(dir.path());
         config.workers = workers;
         config.reader_memory_bytes = memory;
-        let Err(error) = test_daemon::start_runtime(&root, config, ArchiveMode::Standalone) else {
+        let Err(error) = test_daemon::start_runtime(&root, config) else {
             panic!("{workers} workers with {memory} bytes started");
         };
         assert!(error.to_string().contains(refusal), "{error}");
@@ -490,8 +477,7 @@ fn read_and_query_share_stored_titles() {
             fresh: false,
             format: Default::default(),
         };
-        let mut socket =
-            std::os::unix::net::UnixStream::connect(w.daemon.archive.socket()).unwrap();
+        let mut socket = crate::socket::connect(&w.daemon.address().socket).unwrap();
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(30)))
             .unwrap();

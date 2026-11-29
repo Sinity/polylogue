@@ -10,7 +10,7 @@ use polylogue_model::{
 };
 use std::path::Path;
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 pub const ORIGIN: &str = "aider";

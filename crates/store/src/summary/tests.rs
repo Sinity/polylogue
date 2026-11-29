@@ -165,7 +165,7 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
                  WHERE key='summary_versions';
              UPDATE session SET prompt_title='Old title';
              UPDATE transcript_line SET source_key=X'00' WHERE source_key IS NOT NULL;
-             INSERT INTO summary_due (session_pk, from_order)
+             INSERT INTO summary_pending (session_pk, from_order)
                  SELECT pk, X'' FROM session WHERE id='claude-code:a';",
         )
         .unwrap();
@@ -173,7 +173,7 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     drop(index);
     assert_eq!(
         w.rows(
-            "SELECT s.id, hex(d.from_order) AS mark FROM summary_due d
+            "SELECT s.id, hex(d.from_order) AS mark FROM summary_pending d
                 JOIN session s ON s.pk=d.session_pk ORDER BY s.id"
         ),
         vec![
@@ -188,7 +188,7 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     index
         .authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read {
-                table_name: "session" | "summary_due",
+                table_name: "session" | "summary_pending",
                 ..
             } => Authorization::Deny,
             _ => Authorization::Allow,
@@ -457,14 +457,14 @@ fn summary_steps(sessions: i64) -> usize {
     index
         .execute(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-             INSERT INTO session(id, origin, native_id, kind, changed)
+             INSERT INTO session(id, origin, native_id, kind, commit_number)
              SELECT 'test:s' || i, 'test', 's' || i, 'main', 1 FROM n",
             [sessions],
         )
         .unwrap();
     crate::summary::mark_every_session(&index).unwrap();
     super::run(&mut index).unwrap();
-    crate::summary::mark(&index, 1, &super::Key::start()).unwrap();
+    crate::summary::mark(&index, 1, &super::Key::start(), None).unwrap();
     // Statements the first pass cached are prepared again after a schema
     // change, a number of times that depends on that pass's history; the
     // measured pass starts with none cached.
@@ -557,7 +557,7 @@ fn steps_to_summarize_from_start(w: &WriterArchive, name: &str) -> usize {
     index
         .execute("DELETE FROM summary_state WHERE session_pk = ?1", [pk])
         .unwrap();
-    crate::summary::mark(&index, pk, &super::Key::start()).unwrap();
+    crate::summary::mark(&index, pk, &super::Key::start(), None).unwrap();
     let steps = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&steps);
     index
@@ -645,8 +645,8 @@ fn noop_derive_leaves_session_changed() {
     w.write("a", prose("a", 1, 1_000, "a first prompt"));
     let state = |w: &WriterArchive| {
         (
-            w.rows("SELECT id, changed FROM session ORDER BY id"),
-            w.rows("SELECT value FROM meta WHERE key = 'write_counter'"),
+            w.rows("SELECT id, commit_number FROM session ORDER BY id"),
+            w.rows("SELECT value FROM meta WHERE key = 'commit_number'"),
         )
     };
     let before = state(&w);
@@ -656,9 +656,10 @@ fn noop_derive_leaves_session_changed() {
     // session keeps the counter of the write that stored its rows.
     w.write_underived("b", prose("b", 1, 2_000, "another prompt"));
     let stored_at: i64 = state(&w).1[0]["value"].as_str().unwrap().parse().unwrap();
-    let stored = w.rows("SELECT changed FROM session WHERE id = 'claude-code:b'")[0]["changed"]
-        .as_i64()
-        .unwrap();
+    let stored =
+        w.rows("SELECT commit_number FROM session WHERE id = 'claude-code:b'")[0]["changed"]
+            .as_i64()
+            .unwrap();
     assert!(stored <= stored_at);
     assert!(w.writer.derive().unwrap() > 0);
     let (sessions, counter) = state(&w);
@@ -696,14 +697,14 @@ fn user_write_served_between_derive_commits() {
     let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     index
         .execute(
-            "INSERT INTO summary_due(session_pk, from_order) SELECT pk, X'' FROM session WHERE true
+            "INSERT INTO summary_pending(session_pk, from_order) SELECT pk, X'' FROM session WHERE true
              ON CONFLICT(session_pk) DO UPDATE SET from_order = X''",
             [],
         )
         .unwrap();
     let due = || -> i64 {
         index
-            .query_row("SELECT count(*) FROM summary_due", [], |r| r.get(0))
+            .query_row("SELECT count(*) FROM summary_pending", [], |r| r.get(0))
             .unwrap()
     };
     let sender = w.writer.sender();
@@ -753,7 +754,8 @@ fn a_changed_lookup_derives_only_the_repository_of_sessions_under_it() {
         s.offer_cwd(cwd);
         w.write_session(s, prose(name, 1, 1_000, "hi"));
     }
-    let state = |w: &WriterArchive| w.rows("SELECT id, repo, changed FROM session ORDER BY id");
+    let state =
+        |w: &WriterArchive| w.rows("SELECT id, repo, commit_number FROM session ORDER BY id");
     let before = state(&w);
     // A lookup collector's record, written on an input of its own, with
     // the derive step left to run separately so its work can be counted.
@@ -881,9 +883,9 @@ fn a_value_computed_from_rows_that_changed_is_not_stored() {
         rusqlite::Connection::open(&installed)
             .unwrap()
             .query_row(
-                "SELECT (SELECT sp.last_at FROM session_span sp WHERE sp.session_pk = s.pk),
+                "SELECT (SELECT sp.last_at FROM session_timing sp WHERE sp.session_pk = s.pk),
                         s.message_count,
-                        (SELECT count(*) FROM summary_due d WHERE d.session_pk = s.pk),
+                        (SELECT count(*) FROM summary_pending d WHERE d.session_pk = s.pk),
                         (SELECT count(*) FROM summary_state d WHERE d.session_pk = s.pk)
                  FROM session s WHERE s.id = 'claude-code:a'",
                 [],
@@ -934,7 +936,7 @@ fn a_stop_reaches_the_derive_worker_before_writer_teardown() {
     let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
         index
-            .query_row("SELECT count(*) FROM summary_due", [], |r| r
+            .query_row("SELECT count(*) FROM summary_pending", [], |r| r
                 .get::<_, i64>(0))
             .unwrap(),
         1
@@ -946,7 +948,7 @@ fn a_stop_reaches_the_derive_worker_before_writer_teardown() {
     let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
         index
-            .query_row("SELECT count(*) FROM summary_due", [], |r| r
+            .query_row("SELECT count(*) FROM summary_pending", [], |r| r
                 .get::<_, i64>(0))
             .unwrap(),
         0
@@ -973,7 +975,7 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
     crate::sql_functions::register(&index).unwrap();
     let (pk, from): (i64, Vec<u8>) = index
         .query_row(
-            "SELECT s.pk, d.from_order FROM session s JOIN summary_due d ON d.session_pk = s.pk
+            "SELECT s.pk, d.from_order FROM session s JOIN summary_pending d ON d.session_pk = s.pk
              WHERE s.id = 'claude-code:s'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1017,7 +1019,7 @@ fn a_transcript_read_after_a_commit_shows_the_new_lines() {
     w.write_underived("s", prose("s", 1, 2_000, "a later question"));
     let due: i64 = rusqlite::Connection::open(w.archive.index_db())
         .unwrap()
-        .query_row("SELECT count(*) FROM summary_due", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM summary_pending", [], |r| r.get(0))
         .unwrap();
     assert_eq!(due, 1);
     let reader = pool.reader().unwrap();

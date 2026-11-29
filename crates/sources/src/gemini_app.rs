@@ -10,7 +10,7 @@
 //! own. Responses are HTML in the export and are kept as text.
 
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 1;
 
 parser_modules! {
     mod stream;

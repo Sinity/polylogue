@@ -588,12 +588,13 @@ fn split(
 }
 
 pub(crate) fn write(conn: &Connection, pk: i64, span: &Span, parties: &[PartyTime]) -> Result<()> {
-    conn.prepare_cached("INSERT OR REPLACE INTO session_span(session_pk,first_at,last_at,time_source,wall_ms,clustered_ms,tool_sum_ms,tool_union_ms,tool_overlap_ms,tool_untimed,tool_no_result,tool_same_timestamp,tool_reversed,timed_messages,untimed_messages,unordered_gaps,first_failure_at,prompts_to_failure,prompted,ends_with,ends_with_message,last_stop_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)")?
+    conn.prepare_cached("INSERT OR REPLACE INTO session_timing(session_pk,first_at,last_at,time_source,wall_ms,clustered_ms,tool_sum_ms,tool_union_ms,tool_overlap_ms,tool_untimed,tool_no_result,tool_same_timestamp,tool_reversed,timed_messages,untimed_messages,unordered_gaps,first_failure_at,prompts_to_failure,prompted,ends_with,ends_with_message,last_stop_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)")?
         .execute(params![pk,span.first_at,span.last_at,span.time_source,span.wall_ms,span.clustered_ms,span.tool_sum_ms,span.tool_union_ms,span.tool_overlap_ms,span.tool_untimed,span.tool_no_result,span.tool_same_timestamp,span.tool_reversed,span.timed_messages,span.untimed_messages,span.unordered_gaps,span.first_failure_at,span.prompts_to_failure,span.prompted,span.ends_with,span.ends_with_message,span.last_stop_reason])?;
-    conn.prepare_cached("DELETE FROM session_time WHERE session_pk=?1")?
+    conn.prepare_cached("DELETE FROM session_party_time WHERE session_pk=?1")?
         .execute([pk])?;
-    let mut statement = conn
-        .prepare_cached("INSERT INTO session_time(session_pk,party,key,ms) VALUES(?1,?2,?3,?4)")?;
+    let mut statement = conn.prepare_cached(
+        "INSERT INTO session_party_time(session_pk,party,key,ms) VALUES(?1,?2,?3,?4)",
+    )?;
     for l in parties {
         statement.execute(params![pk, l.party.as_str(), l.key, l.ms])?;
     }
@@ -630,7 +631,7 @@ fn span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Span> {
 fn stored(conn: &Connection, pk: i64) -> Result<Option<Span>> {
     Ok(conn
         .prepare_cached(&format!(
-            "SELECT {SPAN_COLUMNS} FROM session_span WHERE session_pk=?1"
+            "SELECT {SPAN_COLUMNS} FROM session_timing WHERE session_pk=?1"
         ))?
         .query_row([pk], span_row)
         .optional()?)
@@ -663,7 +664,7 @@ pub(crate) fn selected_spans(
         .map(|c| format!("f.{c}"))
         .collect::<Vec<_>>()
         .join(",");
-    let spans=conn.prepare(&format!("SELECT {columns} FROM session s JOIN session_span f ON f.session_pk=s.pk WHERE {condition} AND {}",session_sql::current("s","session_span")))?.query_map(rusqlite::params_from_iter(params.iter()),span_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let spans=conn.prepare(&format!("SELECT {columns} FROM session s JOIN session_timing f ON f.session_pk=s.pk WHERE {condition} AND {}",session_sql::current("s","session_span")))?.query_map(rusqlite::params_from_iter(params.iter()),span_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     let pending = count as u64 - spans.len() as u64;
     Ok((spans, pending))
 }
@@ -684,7 +685,7 @@ pub(crate) fn read(
     let span = stored(conn, pk)?;
     let parties = conn
         .prepare_cached(
-            "SELECT party,key,ms FROM session_time WHERE session_pk=?1 ORDER BY party,key",
+            "SELECT party,key,ms FROM session_party_time WHERE session_pk=?1 ORDER BY party,key",
         )?
         .query_map([pk], |r| {
             Ok(PartyTime {

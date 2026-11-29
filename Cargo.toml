@@ -100,3 +100,11 @@ debug = false
 # the build time, see docs/development.md.
 [profile.release]
 strip = "symbols"
+
+# What `cargo xtask bench profile` reads: the release build with line tables
+# and its symbols kept. Build it with frame pointers too, so `perf record
+# --call-graph fp` and samply unwind cheaply (docs/development.md#profiling).
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"

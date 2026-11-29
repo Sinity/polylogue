@@ -289,14 +289,7 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
         );
         let mut replay = Pass::default();
         engine
-            .execute_pool(
-                Vec::new(),
-                vec![replacement],
-                &[],
-                &mut replay,
-                false,
-                &mut None,
-            )
+            .execute_pool(Vec::new(), vec![replacement], Vec::new(), &[], &mut replay)
             .unwrap();
         assert!(replay.errors.is_empty(), "{replay:?}");
         assert_eq!(replay.bytes_stored, 0);

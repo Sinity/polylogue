@@ -4,11 +4,11 @@
 //! visibility rules; this module splits words as the index does, writes the
 //! statements that search the full-text files, and cuts a query result's
 //! snippet. The entries are held in several files beside the index
-//! ([`files`]) and ranked with the statistics of all of them ([`rank`]). A
-//! first build fills the files while it composes; afterwards the search
-//! thread computes entries shortly after their text commits
+//! ([`files`]) and ranked with the statistics of all of them ([`rank`]). The
+//! search thread computes entries shortly after their text commits
 //! (`search_pending`) and the writer applies them, and a flush writes every
-//! waiting entry before it returns.
+//! waiting entry before it returns; a recomputed search group queues every
+//! text again ([`files::refill`]).
 //!
 //! The indexes are contentless: a hit is a `text.id`, and its snippet is
 //! selected and cut from stored text.
@@ -109,11 +109,6 @@ pub(crate) fn table(index: SnippetIndex) -> &'static str {
         SnippetIndex::Output => "output_fts",
     }
 }
-
-/// The search indexes with the bit each has in `text.indexed` and
-/// `search_pending.fts_table`.
-pub(crate) const INDEX_BITS: [(u8, SnippetIndex); 2] =
-    [(1, SnippetIndex::Prose), (2, SnippetIndex::Output)];
 
 /// The full-text table of the index whose bit is `bit`.
 pub(crate) fn table_of_bit(bit: impl Into<i64>) -> &'static str {

@@ -325,20 +325,21 @@ pub(crate) fn changes_after(
 ) -> Result<String, QueryError> {
     let position = x
         .one()
-        .and_then(|text| polylogue_model::ChangePosition::parse(&text));
+        .and_then(|text| polylogue_model::ReadPosition::parse(&text));
     let Some(position) = position else {
         return Err(QueryError::Invalid {
-            message: "after: takes a feed position `INDEX_INSTANCE:INDEX:ARCHIVE`".into(),
+            message: "after: takes a feed position `INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES`"
+                .into(),
             position: x.span.start,
         });
     };
     c.change_generations.push(position.index_instance);
     Ok(format!(
-        "(({r}.kind = 'annotation' AND {r}.seq > {archive}) OR ({r}.kind = 'removed' AND {r}.seq > {index}) \
+        "(({r}.kind = 'annotation' AND {r}.seq > {authored}) OR ({r}.kind = 'removed' AND {r}.seq > {index}) \
          OR ({r}.kind = 'session' AND ({r}.changed > {index} OR {r}.live_changed > {index} OR {r}.summary_changed > {index})))",
         r = x.row(),
         index = position.index,
-        archive = position.archive,
+        authored = position.authored,
     ))
 }
 
@@ -492,9 +493,9 @@ pub(crate) fn cwd(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, 
         }
         // A key range over every directory the session recorded, its last
         // one included.
-        let range = c.directory_range("session_cwd_member.cwd", &v);
+        let range = c.directory_range("session_directory.cwd", &v);
         parts.push(format!(
-            "{s}.pk IN (SELECT session_cwd_member.session_pk FROM session_cwd_member WHERE {range})"
+            "{s}.pk IN (SELECT session_directory.session_pk FROM session_directory WHERE {range})"
         ));
     }
     any_of(x, parts)
@@ -590,7 +591,7 @@ pub(crate) fn tag(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, 
     for v in x.values() {
         let p = c.text_param(&v.to_lowercase());
         parts.push(format!(
-            "EXISTS (SELECT 1 FROM source_annotation tn JOIN source_annotation_link tt ON tt.annotation = tn.id AND tt.role = 'about' \
+            "EXISTS (SELECT 1 FROM authored.annotation tn JOIN authored.annotation_link tt ON tt.annotation = tn.id AND tt.role = 'about' \
              WHERE tn.kind = 'tag' AND tt.ref = 'session:' || {s}.id AND {} \
              AND ((tn.key IS NULL AND lower(json_extract(tn.value,'$.value')) = {p}) \
                OR lower(tn.key) || ':' || lower(json_extract(tn.value,'$.value')) = {p} \
@@ -878,7 +879,7 @@ pub(crate) fn annotation_about(
         })?;
     let p = c.text_param(&reference.to_string());
     Ok(format!(
-        "EXISTS(SELECT 1 FROM source_annotation_link nt WHERE nt.annotation={r}.id AND nt.role='about' AND nt.ref={p})",
+        "EXISTS(SELECT 1 FROM authored.annotation_link nt WHERE nt.annotation={r}.id AND nt.role='about' AND nt.ref={p})",
         r = x.row()
     ))
 }
@@ -932,7 +933,7 @@ pub(crate) fn links_to(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Str
             .map_err(|error| x.bad(value.clone(), error.to_string()))?;
         let p = c.text_param(&reference.to_string());
         clauses.push(format!(
-            "EXISTS(SELECT 1 FROM source_annotation_link l WHERE l.annotation={}.id AND l.role<>'about' AND {})",
+            "EXISTS(SELECT 1 FROM authored.annotation_link l WHERE l.annotation={}.id AND l.role<>'about' AND {})",
             x.row(),
             crate::session_sql::names_record("l.ref", &p)
         ));
@@ -967,9 +968,9 @@ pub(crate) fn here(
     })?;
     let mut parts = Vec::new();
     for path in scope.paths {
-        let range = c.directory_range("session_cwd_member.cwd", &path);
+        let range = c.directory_range("session_directory.cwd", &path);
         parts.push(format!(
-            "{}.pk IN (SELECT session_pk FROM session_cwd_member WHERE {range})",
+            "{}.pk IN (SELECT session_pk FROM session_directory WHERE {range})",
             x.s()
         ));
     }
@@ -999,26 +1000,31 @@ fn since_seen(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Quer
     let index = format!(
         "CAST(substr({at},instr({at},':')+1,instr(substr({at},instr({at},':')+1),':')-1) AS INTEGER)"
     );
-    let archive = format!(
-        "CAST(substr(substr({at},instr({at},':')+1),instr(substr({at},instr({at},':')+1),':')+1) AS INTEGER)"
+    // The mark's position is `INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES`;
+    // an annotation is compared by the authored.db commit (the fourth part).
+    let after_index = format!("substr({at},instr({at},':')+1)");
+    let after_inputs = format!("substr({after_index},instr({after_index},':')+1)");
+    let after_authored_start = format!("substr({after_inputs},instr({after_inputs},':')+1)");
+    let authored = format!(
+        "CAST(substr({after_authored_start},1,instr({after_authored_start},':')-1) AS INTEGER)"
     );
     let same_index = format!(
         "substr({at},1,instr({at},':')-1)=(SELECT value FROM main.meta WHERE key='index_instance')"
     );
     let unchanged = match x.unit {
         Unit::Sessions => format!(
-            "{same_index} AND {s}.changed<={index} AND COALESCE({s}.live_changed,0)<={index} AND COALESCE({s}.summary_changed,0)<={index}",
+            "{same_index} AND {s}.commit_number<={index} AND COALESCE({s}.live_commit_number,0)<={index} AND COALESCE({s}.summary_commit_number,0)<={index}",
             s = x.s()
         ),
-        Unit::Annotations => format!("{}.commit_seq<={archive}", x.row()),
+        Unit::Annotations => format!("{}.commit_number<={authored}", x.row()),
         Unit::Feed => format!(
-            "(({r}.kind='annotation' AND {r}.seq<={archive}) OR ({r}.kind IN ('session','removed') AND {same_index} AND {r}.seq<={index}))",
+            "(({r}.kind='annotation' AND {r}.seq<={authored}) OR ({r}.kind IN ('session','removed') AND {same_index} AND {r}.seq<={index}))",
             r = x.row()
         ),
         _ => unreachable!(),
     };
     Ok(format!(
-        "NOT EXISTS(SELECT 1 FROM source_annotation mark JOIN source_revision_state ms ON ms.id=mark.id AND ms.current=1 AND ms.withdrawn=0 WHERE mark.kind='seen' AND mark.author={author} AND mark.key={target} AND {unchanged})"
+        "NOT EXISTS(SELECT 1 FROM authored.annotation mark JOIN authored.annotation_current ms ON ms.id=mark.id AND ms.current=1 AND ms.withdrawn=0 WHERE mark.kind='seen' AND mark.author={author} AND mark.key={target} AND {unchanged})"
     ))
 }
 
@@ -1029,7 +1035,7 @@ pub(crate) fn alternate_lang(
     let mut clauses = Vec::new();
     for lang in x.values() {
         let p = c.text_param(&lang);
-        clauses.push(format!("EXISTS(SELECT 1 FROM source_alternate_part vp JOIN source_alternate v ON v.id=vp.alternate WHERE v.to_lang={p} AND {} AND {})",crate::alternates::current_sql("v"),fields::message_alternate_match("v","vp",&x.scope.a.m)));
+        clauses.push(format!("EXISTS(SELECT 1 FROM authored.alternate_part vp JOIN authored.alternate v ON v.id=vp.alternate WHERE v.to_lang={p} AND {} AND {})",crate::alternates::current_sql("v"),fields::message_alternate_match("v","vp",&x.scope.a.m)));
     }
     any_of(x, clauses)
 }

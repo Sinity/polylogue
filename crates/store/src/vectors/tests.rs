@@ -509,8 +509,8 @@ fn put_refuses_different_vector() {
         values,
     };
     let stored = || -> Vec<(Vec<u8>, Vec<u8>)> {
-        let conn = rusqlite::Connection::open(archive.embeddings_db()).unwrap();
-        conn.prepare("SELECT text_hash, vector FROM embedded ORDER BY text_hash")
+        let conn = rusqlite::Connection::open(archive.paths.vectors_db()).unwrap();
+        conn.prepare("SELECT text_hash, vector FROM vector ORDER BY text_hash")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
@@ -860,7 +860,7 @@ fn a_stored_vector_of_another_length_is_named_by_its_values() {
     vectors
         .conn
         .execute(
-            "INSERT INTO embedded(text_hash, model, chunk, dims, vector, embedded_at)
+            "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, dims, vector, embedded_at)
              VALUES (x'02', ?1, 0, 3, zeroblob(12), 0)",
             [key],
         )
@@ -978,4 +978,47 @@ fn status_counts_refused_texts_under_a_key_with_no_vectors() {
             },
         ]
     );
+}
+
+/// The writer raises a key's revision once per row it inserts, changes or
+/// refuses, and leaves other keys alone; nothing else keeps the revision.
+#[test]
+fn the_writer_raises_a_key_revision_once_per_changed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
+    let clock = polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH);
+    let key = "local/test/2/document/unit";
+    let other = "local/other/2/document/unit";
+    let mut v = Vectors::writer(&archive, 1024).unwrap();
+    assert_eq!(v.revision(key).unwrap(), 0);
+    let vector = |text: u8| Vector {
+        text_hash: vec![text],
+        chunk: 0,
+        values: unit(&[1.0, 0.0]),
+    };
+    v.put(key, &[vector(1), vector(2)], &clock).unwrap();
+    assert_eq!(v.revision(key).unwrap(), 2);
+    // The same vectors again change no row.
+    v.put(key, &[vector(1), vector(2)], &clock).unwrap();
+    assert_eq!(v.revision(key).unwrap(), 2);
+    v.fail(key, &[3], "too long", &clock).unwrap();
+    assert_eq!(v.revision(key).unwrap(), 3);
+    // A newer purchase at a stored address replaces it in place: one row.
+    let bytes: Vec<u8> = unit(&[0.0, 1.0])
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    let restored = v
+        .restore(&[StoredVector {
+            text_hash: vec![1],
+            model: key.into(),
+            chunk: 0,
+            dims: 2,
+            vector: bytes,
+            embedded_at: 10,
+        }])
+        .unwrap();
+    assert_eq!(restored, [Restored::Stored]);
+    assert_eq!(v.revision(key).unwrap(), 4);
+    assert_eq!(v.revision(other).unwrap(), 0);
 }

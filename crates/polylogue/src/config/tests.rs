@@ -55,10 +55,7 @@ fn explicit_configuration_selects_its_auxiliary_files_without_changing_xdg_paths
     assert_eq!(startup.config.archive, selected.join("archive"));
     assert_eq!(startup.config.paths.config, root.path().join("config"));
     assert_eq!(startup.config.paths.home, root.path().join("home"));
-    assert!(matches!(
-        startup.mode,
-        crate::daemon::service::ArchiveMode::Standalone
-    ));
+    assert!(startup.mode_refusal.is_none());
     let command = &startup.config.signals.action_commands["refresh"];
     assert_eq!(command.program, selected.join("bin/refresh"));
     assert_eq!(command.arguments, ["two words"]);
@@ -312,10 +309,7 @@ fn unreadable_primary_deployment_stays_blocked_without_local_day() {
     // A directory gives a deterministic read failure even under a privileged test runner.
     std::fs::create_dir_all(root.path().join("home/.local/share/polylogue/sinex.toml")).unwrap();
     let startup = loaded(&process(root.path()), Overrides::default()).unwrap();
-    assert!(matches!(
-        startup.mode,
-        crate::daemon::service::ArchiveMode::Blocked { .. }
-    ));
+    assert!(startup.mode_refusal.is_some());
     assert!(matches!(
         startup.config.standalone_day(),
         Err(Error::SinexDay)
@@ -504,19 +498,16 @@ fn archive_override_selects_its_own_mode_configuration() {
         .unwrap()
     };
     let broken = load(first.clone());
-    let crate::daemon::service::ArchiveMode::Blocked { path, error, .. } = broken.mode else {
+    let Some(refused) = broken.mode_refusal else {
         panic!("invalid archive configuration was accepted")
     };
-    assert_eq!(path, first.join("sinex.toml"));
-    assert!(!error.is_empty());
+    assert_eq!(refused.path, first.join("sinex.toml"));
+    assert!(!refused.problem.is_empty());
     assert!(matches!(
         broken.config.standalone_day(),
         Err(Error::SinexDay)
     ));
-    assert!(matches!(
-        load(second).mode,
-        crate::daemon::service::ArchiveMode::Standalone
-    ));
+    assert!(load(second).mode_refusal.is_none());
 }
 
 #[test]

@@ -1,0 +1,129 @@
+-- archive/inputs.db: the record of captured inputs. Written only by the
+-- capture writer (and the segment put thread for `blob` and `segment_file`).
+-- Attached on every other connection as schema `inputs`.
+-- Rules for this file: STRICT everywhere; no CHECK list of enum values (the
+-- row codecs check them on write and refuse unknown values on read); no
+-- trigger that maintains a derived value; a change is a new table or a new
+-- nullable column (OPEN.md).
+-- `commit_number` in every table is the value of meta `commit_number` in the
+-- transaction that inserted the row; it orders this file's commits.
+
+-- One key of this file: `archive_id` (32 hex digits, random, written when the
+-- archive is created; every index records it), `commit_number` (incremented
+-- once per committed transaction), `capture_commit` (the commit number of the
+-- last transaction that stored input bytes).
+CREATE TABLE meta (
+  key           TEXT PRIMARY KEY,
+  value         TEXT NOT NULL
+) STRICT;
+
+-- One host name seen with one machine ID (/etc/machine-id).
+CREATE TABLE machine (
+  id            TEXT NOT NULL,
+  host          TEXT NOT NULL,
+  first_seen_at INTEGER NOT NULL,
+  PRIMARY KEY (id, host)
+) STRICT, WITHOUT ROWID;
+
+-- One segment file under archive/segments/ and how far it is committed.
+-- The row with the largest name is the segment new bytes are appended to.
+CREATE TABLE segment_file (
+  name              TEXT PRIMARY KEY,        -- 'segments/00000001.seg', relative to archive/
+  committed_length  INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- One content-addressed blob: its decoded and stored length and where its
+-- frames are (the shared hashed-blobs extent descriptor, which names its
+-- segment file).
+CREATE TABLE blob (
+  hash          BLOB PRIMARY KEY,
+  length        INTEGER NOT NULL,
+  stored_length INTEGER NOT NULL,
+  location      BLOB NOT NULL
+) STRICT;
+
+-- One input: a file at one location on one machine, a file a tool names by
+-- a provider ID, or an imported file named by its content.
+CREATE TABLE input (
+  id            TEXT PRIMARY KEY,
+  origin        TEXT NOT NULL
+) STRICT;
+
+-- One distinct content of an input. Never deleted.
+CREATE TABLE revision (
+  input         TEXT NOT NULL REFERENCES input(id),
+  number        INTEGER NOT NULL,            -- 1, 2, ... in the order stored
+  kind          TEXT NOT NULL,               -- first | imported | appended | rewritten
+  chain         INTEGER NOT NULL,            -- the revision number that started its chain
+  length        INTEGER NOT NULL,
+  seen_at       INTEGER,                     -- Polylogue's clock when its bytes were read; NULL unknown
+  file_mtime_ns INTEGER,
+  file_ctime_ns INTEGER,
+  commit_number INTEGER NOT NULL,
+  PRIMARY KEY (input, number)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX revision_commit_number ON revision(commit_number);
+
+-- One chain, with the earlier chain of the same input its bytes agree with
+-- for longest and through which byte, fixed when the chain was stored.
+CREATE TABLE chain (
+  input             TEXT NOT NULL,
+  number            INTEGER NOT NULL,        -- the revision number that started it
+  agrees_with_chain INTEGER,                 -- NULL: agrees with none
+  agrees_through    INTEGER NOT NULL DEFAULT 0,
+  commit_number     INTEGER NOT NULL,
+  PRIMARY KEY (input, number),
+  FOREIGN KEY (input, number) REFERENCES revision(input, number)
+) STRICT, WITHOUT ROWID;
+
+-- One range of a blob placed at an offset in a chain's bytes.
+CREATE TABLE extent (
+  input         TEXT NOT NULL,
+  chain         INTEGER NOT NULL,
+  chain_offset  INTEGER NOT NULL,
+  length        INTEGER NOT NULL,
+  blob          BLOB NOT NULL REFERENCES blob(hash),
+  blob_offset   INTEGER NOT NULL,
+  commit_number INTEGER NOT NULL,
+  PRIMARY KEY (input, chain, chain_offset),
+  FOREIGN KEY (input, chain) REFERENCES revision(input, number)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX extent_blob ON extent(blob);
+
+-- One time an input was found at a location as the location changed: first,
+-- appended (at another location than the last), rewritten, deleted, back,
+-- imported. The latest observation of an input has the largest id.
+CREATE TABLE observation (
+  id                TEXT PRIMARY KEY,        -- commit number and position in fixed-width hex, UUID, input
+  input             TEXT NOT NULL REFERENCES input(id),
+  machine           TEXT NOT NULL,
+  kind              TEXT NOT NULL,
+  revision          INTEGER,
+  chain             INTEGER,
+  length            INTEGER,
+  file_device       INTEGER,
+  file_inode        INTEGER,
+  file_length       INTEGER,
+  file_mtime_ns     INTEGER,
+  file_ctime_ns     INTEGER,
+  details_json      TEXT,                    -- imported: the member it was read as and its format
+  polylogue_version TEXT NOT NULL,
+  seen_at           INTEGER NOT NULL,
+  commit_number     INTEGER NOT NULL,
+  path_bytes        BLOB NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX observation_input ON observation(input, seen_at);
+CREATE INDEX observation_commit_number ON observation(commit_number);
+CREATE INDEX observation_path_bytes ON observation(machine, path_bytes, commit_number);
+CREATE INDEX observation_imported ON observation(input) WHERE kind = 'imported';
+
+-- One observation of a container member: which container input holds it,
+-- at which position and under which member path.
+CREATE TABLE container_member (
+  observation       TEXT PRIMARY KEY REFERENCES observation(id),
+  container_input   TEXT NOT NULL REFERENCES input(id),
+  position          INTEGER NOT NULL,
+  kind              TEXT NOT NULL,
+  path_bytes        BLOB NOT NULL
+) STRICT;
+CREATE INDEX container_member_input ON container_member(container_input);

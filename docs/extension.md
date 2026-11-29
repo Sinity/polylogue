@@ -1,6 +1,6 @@
 # Browser extension
 
-The browser extension captures web chats (ChatGPT, claude.ai, Grok, Gemini, AI Studio, Codex Cloud) into the archive as the operator uses them, imports their history on request, and puts Polylogue into the provider's own pages: per-message state and actions, archive search, related conversations and a popup. It also writes turns in web chats and renames conversations on request (chat actions). Where its captures go once stored is [archive.md](archive.md); every other capture route is [capture.md](capture.md); the web workbench is [web.md](web.md); deliveries and authorship are [agent-context.md#deliveries](agent-context.md#deliveries) and [authorship.md](authorship.md); installing the messaging host (`polylogue install chrome`) is [installing.md](installing.md#installing).
+The browser extension captures web chats (ChatGPT, claude.ai, Grok, Gemini, AI Studio, Codex Cloud) into the archive as the operator uses them, imports their history on request, and puts Polylogue into the provider's own pages: per-message state and actions, archive search, related conversations and a popup. It also writes turns in web chats and renames conversations on request (chat actions). Where its captures go once stored is [archive.md](archive.md); every other capture route is [capture.md](capture.md); the web web UI is [web.md](web.md); deliveries and authorship are [agent-context.md#deliveries](agent-context.md#deliveries) and [annotations.md](annotations.md#authorship); installing the messaging host (`polylogue install chrome`) is [installing.md](installing.md#installing).
 
 The extension is designed whole rather than adjusted.
 
@@ -44,7 +44,7 @@ The extension captures the provider's data, not its rendered page; a DOM route e
 
 ## In-page UI
 
-The extension's main surface is inside the provider's page, blended with the provider's controls; the popup is secondary. The in-page UI has no board yet and is drawn before it is built ([web-design.md#views-without-a-board](web-design.md#views-without-a-board)).
+The extension's main surface is inside the provider's page, blended with the provider's controls; the popup is secondary. The in-page UI has no board yet and is drawn before it is built ([views without a board](web.md#views-without-a-board)).
 
 - **Per-message state and actions in the provider's own action row**, next to its copy button: the message's capture state, **Save to Polylogue** (capture now), **Annotate**, **Copy reference**, **Open in Polylogue** (the reader at that message), and the message's note count with a hover preview.
 - **A summonable chip and panel:** a small chip on the page's edge, with a keyboard shortcut; the panel floats over the page and shows:
@@ -100,4 +100,4 @@ A chat action is a turn the extension writes in a web chat at a user's request; 
 
 ## Authorship from the extension
 
-Acts made in the extension's own UI (a selection note, allowing or denying a held turn, capture now) are authored `operator` with `via: extension`. Acts the extension performs for a request (a turn sent or drafted in a web chat, a rename, a provider import) carry the requester's author from the request record. The rules for computing authors are [authorship.md](authorship.md).
+Acts made in the extension's own UI (a selection note, allowing or denying a held turn, capture now) are authored `operator` with `via: extension`. Acts the extension performs for a request (a turn sent or drafted in a web chat, a rename, a provider import) carry the requester's author from the request record. The rules for computing authors are [annotations.md](annotations.md#authorship).

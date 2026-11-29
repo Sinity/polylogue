@@ -1,7 +1,8 @@
 //! The AI Studio collector: reads the prompts AI Studio
 //! saves in the operator's Drive and writes them into the spool the
-//! `ai-studio` origin watches. It runs only with the archive's explicitly
-//! authorized `drive-token.json`, in Google's authorized-user format.
+//! `ai-studio` origin watches. It runs only with the explicitly authorized
+//! `drive/token.json` in Polylogue's state directory, in Google's
+//! authorized-user format.
 //!
 //! The first sync takes a start page token from Drive's changes feed and
 //! lists the prompts folder once; every later sync reads the changes since
@@ -22,15 +23,22 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// One credential location shared by authorization and collection.
-pub fn token_path(archive: &Path) -> PathBuf {
-    archive.join("drive-token.json")
+/// One credential location shared by authorization and collection, in
+/// Polylogue's state directory `state` (`$XDG_STATE_HOME/polylogue`), beside
+/// the Drive listing and spool.
+pub fn token_path(state: &Path) -> PathBuf {
+    state.join("drive").join("token.json")
 }
-/// No archive credential has been published. Present but unreadable or invalid
+/// No credential has been published. Present but unreadable or invalid
 /// credentials still reach the collector and report their actual error.
-pub fn needs_authorization(archive: &Path) -> bool {
-    std::fs::symlink_metadata(token_path(archive))
+pub fn needs_authorization(state: &Path) -> bool {
+    std::fs::symlink_metadata(token_path(state))
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+/// The state directory of the origin's spool (`<state>/drive/ai-studio`,
+/// [`super::LOCATIONS`]).
+fn state_of(spool: &Path) -> &Path {
+    spool.parent().and_then(Path::parent).unwrap_or(spool)
 }
 pub const SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 const FOLDER: &str = "Google AI Studio";
@@ -800,28 +808,30 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), DriveError> {
 }
 
 /// The origin's collector: Google's Drive, the token the operator
-/// explicitly authorized in its archive, and the origin's spool.
+/// explicitly authorized, and the origin's spool.
 pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
     background: false,
     advance: Some(|paths, accepted| {
-        if !token_path(paths.archive).is_file() {
+        let state = state_of(paths.spool);
+        if !token_path(state).is_file() {
             return Ok(());
         }
         Drive {
             endpoints: Endpoints::default(),
-            token_path: token_path(paths.archive),
+            token_path: token_path(state),
             spool: paths.spool.to_path_buf(),
         }
         .advance(accepted)
         .map_err(|e| e.to_string())
     }),
     sync: |paths, _stop| {
-        if needs_authorization(paths.archive) {
+        let state = state_of(paths.spool);
+        if needs_authorization(state) {
             return Vec::new();
         }
         Drive {
             endpoints: Endpoints::default(),
-            token_path: token_path(paths.archive),
+            token_path: token_path(state),
             spool: paths.spool.to_path_buf(),
         }
         .sync()

@@ -35,7 +35,7 @@ fn a_parent_cancelled_after_queueing_cannot_store_the_question_or_begin() {
         &object,
         "parent-queued-begin",
         123_456,
-        pool.reader().unwrap().change_position().unwrap(),
+        pool.reader().unwrap().read_position().unwrap(),
     );
     let cancellation = crate::cancellation::Cancellation::default();
     let parent = ParentLifetime::capture(None, cancellation.clone());
@@ -67,7 +67,7 @@ fn checked_begin_finishes_after_parent_cancellation() {
         &object,
         "parent-owned-begin",
         123_456,
-        pool.reader().unwrap().change_position().unwrap(),
+        pool.reader().unwrap().read_position().unwrap(),
     );
     let cancellation = crate::cancellation::Cancellation::default();
     let parent = ParentLifetime::capture(None, cancellation.clone());

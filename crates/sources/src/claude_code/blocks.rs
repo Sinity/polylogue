@@ -2,7 +2,7 @@
 //! message a record is.
 
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 

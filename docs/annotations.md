@@ -1,16 +1,16 @@
 # Annotations
 
-Everything people and agents write about the archive is an annotation: notes, tags, judgments, comparisons, saved queries, watches and settings. This page owns the record and its tables, kinds, links and current revisions, reading annotations, the one write path and the write verbs `note`, `tag`, `edit` and `withdraw`, annotation lines, checked claims, memory and methods. Neighbouring pages own the rest: who wrote a record is [authorship.md](authorship.md); `judge`, comparisons, forecasts, rubrics and passes are [judging.md](judging.md); alternates (translations and other renderings, written with `note --as`) are [alternates.md](alternates.md); annotations written inside messages are [markup.md](markup.md); `save` and saved queries are [saved-queries.md](saved-queries.md#save); pages, slots and members are [pages.md](pages.md); settings are [installing.md](installing.md#configuration); the reference grammar is [references.md](references.md); how briefs read annotations is [agent-context.md](agent-context.md#the-brief-for-a-directory).
+Everything people and agents write about the archive is an annotation: notes, tags, judgments, comparisons, saved queries, watches and settings. This page owns the record and its tables, kinds, links and current revisions, reading annotations, the one write path and the write verbs `note`, `tag`, `edit` and `withdraw`, annotation lines, checked claims, memory and methods. Neighbouring pages own the rest: who wrote a record is [authorship](#authorship); `judge`, comparisons, forecasts, rubrics and passes are [judging.md](judging.md); alternates (translations and other renderings, written with `note --as`) are [alternates](#alternates); annotations written inside messages are [markup](#markup); `save` and saved queries are [saved-queries.md](saved-queries.md#save); pages, slots and members are [pages.md](pages.md); settings are [installing.md](installing.md#configuration); the reference grammar is [references.md](references.md); how briefs read annotations is [agent-context.md](agent-context.md#the-brief-for-a-directory).
 
 Annotations are the one record of everything authored; there are no separate tables per kind of mark.
 
 ## The record
 
-An annotation is an authored statement that a **key** has a **value** for what it is **about**. It records its author and the channel it came through ([authorship.md](authorship.md)), may carry evidence, a scope and an origin, may carry an expiry, and has revisions and a reference (`annotation:<id>[@revision]`), so other annotations can be about it.
+An annotation is an authored statement that a **key** has a **value** for what it is **about**. It records its author and the channel it came through ([authorship](#authorship)), may carry evidence, a scope and an origin, may carry an expiry, and has revisions and a reference (`annotation:<id>[@revision]`), so other annotations can be about it.
 
-Captured content (sessions, messages, blocks, tool calls, bytes) is what annotations point at, never an annotation. Derived values (costs, detected language) are not annotations; neither are settings' defaults, kept results, deliveries or alternates. "Note" names only the free-text kind. The query unit is `annotations`.
+Captured content (sessions, messages, blocks, tool calls, bytes) is what annotations point at, never an annotation. Derived values (costs, detected language) are not annotations; neither are settings' defaults, saved results, deliveries or alternates. "Note" names only the free-text kind. The query unit is `annotations`.
 
-The tables live in `archive.db`:
+The tables live in `archive/authored.db` ([archive files](archive.md#the-archive-files)):
 
 ```sql
 CREATE TABLE annotation (
@@ -19,12 +19,12 @@ CREATE TABLE annotation (
   kind        TEXT NOT NULL,     -- closed list, see Kinds
   key         TEXT,              -- meaning per kind
   value       TEXT,              -- text, or JSON checked against the kind's shape
-  author      TEXT NOT NULL,     -- computed, see authorship.md
+  author      TEXT NOT NULL,     -- computed, see Authorship below
   via         TEXT NOT NULL,     -- mcp | cli | web | extension | desktop | hook | markup | import | daemon
   machine     TEXT NOT NULL,
   created_at  INTEGER,           -- original authored time; NULL when unknown; never revision order
   valid_until INTEGER,           -- optional; after it the annotation is shown as expired and left out of briefs
-  commit_seq  INTEGER NOT NULL   -- this archive's write counter: change feed and send order only
+  commit_number INTEGER NOT NULL -- authored.db's commit counter: change feed and send order only
 ) STRICT;
 
 CREATE TABLE annotation_link (
@@ -37,14 +37,14 @@ CREATE TABLE annotation_link (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX annotation_link_ref ON annotation_link(ref, role, annotation);
 
-CREATE TABLE revision_state (    -- an index kept by the writing transaction, never a source of truth
+CREATE TABLE annotation_current ( -- kept by the writing transaction, never a source of truth
   id          TEXT PRIMARY KEY,
   root        TEXT NOT NULL,
   current     INTEGER NOT NULL,
   withdrawn   INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE annotation_unique_key (    -- the unique keys each revision holds, by digest
+CREATE TABLE annotation_key (    -- the unique keys each revision holds, by digest
   key_hash    BLOB NOT NULL,
   id          TEXT NOT NULL REFERENCES annotation(id),
   PRIMARY KEY (key_hash, id)
@@ -54,7 +54,7 @@ CREATE INDEX annotation_root     ON annotation(root);
 ```
 
 - **One link table.** What it is about, evidence, scope, origin and every relation are the same kind of row: this annotation points at that reference, in this role.
-- **Nothing derived is stored except two indexes.** `revision_state` holds which revisions are current and withdrawn, and `annotation_unique_key` which unique keys each revision holds. The write that adds a record recomputes them for exactly the roots it can affect, in the same transaction, so they always equal the rule over the links. Conflicts, judgment state, target state and work-item state are computed when read.
+- **Nothing derived is stored except two indexes.** `annotation_current` holds which revisions are current and withdrawn, and `annotation_key` which unique keys each revision holds. The write that adds a record recomputes them for exactly the roots it can affect, in the same transaction, so they always equal the rule over the links. Conflicts, judgment state, target state and work-item state are computed when read.
 - **Nothing expires by itself.** `valid_until` changes how an annotation is shown; it deletes nothing. Polylogue has no deletion ([architecture.md](architecture.md#deletion)); withdrawal is itself an authored statement.
 - **Original authored time is optional.** Other writes use the accepting request's captured time; imports keep the recorded time, or `null` when none was recorded. An undated annotation is current by the same link and slot rules as a dated one. Time-filtered and as-of reads exclude undated annotations, whose standing at that instant cannot be established; unbounded reads include them and show an unknown time. An import's observed time describes arrival, not authorship.
 
@@ -88,7 +88,7 @@ Kinds are one closed declaration in the `model` crate. Each states the key's mea
 | `slot` | — | `{parent?, position, mode: current\|fixed, form?, heading?, query?, caption?, x?, y?, w?, h?}` ([pages.md](pages.md#slot)) | many (`slot_of` one page) | what it shows (absent for headings and live queries) | `save page:NAME`, `note --section`, `note --as heading`, `edit` and `import` of the page's working copy | `page=`, `section=`, `::heading`, `::slot` |
 | `member` | alias | — | one per (key, page) | a session | `note ALIAS --as member` | — |
 | `saved_query` | name | `{text, hash, denominator?}` | one per name | — | `save` | — |
-| `signal` | name | a signal rule ([operations.md](operations.md#notices)) | one per name | — | `save --watch`, `note --as signal` | — |
+| `notice_rule` | name | a notice rule ([operations.md](operations.md#notices)) | one per name | — | `save --watch`, `note --as notice_rule` | — |
 | `withdrawal` | — | optional reason | many | — (`withdraws` links) | `withdraw` | — |
 | `setting` | setting name | `{machine, value}` ([installing.md](installing.md#configuration)) | one per (name, host) for a host-scoped key, one per name for an archive-scoped key | — | `set` | — |
 
@@ -96,9 +96,9 @@ Kinds are one closed declaration in the `model` crate. Each states the key's mea
 - **Settings.** A setting's `machine` is its target host for a host-scoped key and null for an archive-scoped key; `value` has the catalog's type for that key. The machine that wrote the setting stays the annotation's own `machine`. Two current revisions for one key and host are a conflict, shown with both references; the default does not resolve it.
 - **Marks.** Starring and other marks are tags: starring is `tag star`.
 - **`hidden`** takes a session and its rows out of default listings, search results, briefs and the `unfinished` list; `hidden:true` or `hidden:*` brings them back. Measures and population counts still include hidden sessions and say how many ("includes 3 hidden sessions"), because a display preference never changes a measured population. It is written with `note 'why' --as hidden` and taken back with `withdraw`.
-- **A summary is an alternate,** not a kind ([alternates.md](alternates.md)). A pass is the one way to group bulk annotation.
+- **A summary is an alternate,** not a kind ([alternates](#alternates)). A pass is the one way to group bulk annotation.
 
-Seen marks contain `{position: {item, at}}`, where `item` is the last displayed item's reference or null, and `at` is the captured `INDEX_INSTANCE:INDEX:ARCHIVE` position. A mark belongs to one target and computed author. Within the current index generation it advances by archive counter, then index counter, then the actual item's reading order. Repeating or moving backward writes no request or mark. A mark from the current generation replaces an older-generation mark; a late write from a stale generation is refused. Reading marks provide no undo command and are omitted from normal annotation and feed listings. Displaying readers submit them; a read that merely writes a pipe or file does not.
+Seen marks contain `{position: {item, at}}`, where `item` is the last displayed item's reference or null, and `at` is the captured read position (`INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES`). A mark belongs to one target and computed author. Within the current index instance it advances by the archive files' commit numbers, then the index's, then the actual item's reading order. Repeating or moving backward writes no request or mark. A mark from the current index instance replaces one from an earlier instance; a late write from an earlier instance is refused. Reading marks provide no undo command and are omitted from normal annotation and feed listings. Displaying readers submit them; a read that merely writes a pipe or file does not.
 
 ## Links
 
@@ -124,7 +124,7 @@ Seen marks contain `{position: {item, at}}`, where `item` is the last displayed 
 
 ## Current revisions
 
-- **Current revision.** Revision R of root X is current when R is not withdrawn and no revision reachable from R through incoming `revises` links (its descendants, transitively) is not withdrawn. Withdrawn revisions are thus transparent: in R1←R2←R3, withdrawing R2 leaves R3 current and R1 not. It is a pure function of the `revises` and `withdraws` links, never of `commit_seq` or time, so every machine computes the same answer from the same links. The rule and its functions are shared with Sinex through polylogue-sinex-common's `authored` crate.
+- **Current revision.** Revision R of root X is current when R is not withdrawn and no revision reachable from R through incoming `revises` links (its descendants, transitively) is not withdrawn. Withdrawn revisions are thus transparent: in R1←R2←R3, withdrawing R2 leaves R3 current and R1 not. It is a pure function of the `revises` and `withdraws` links, never of `commit_number` or time, so every machine computes the same answer from the same links. The rule and its functions are shared with Sinex through polylogue-sinex-common's `authored` crate.
 - **Conflict.** Two current revisions of one root are a conflict. Both are shown with their authors; a single-valued read matches neither value; `conflict:true` finds them; `status` counts them. A revision that `revises` both resolves it.
 - **Several families in one slot are a conflict too.** Records that arrive through the stream or a bundle skip the write-time uniqueness check, so two hosts can each write the first `title`, setting or mark for one target. Every reader treats that slot as conflicting (`conflict:true`, `has:conflict`, the displayed title, settings and their history, which reports the interval as unknown, saved queries and marks). The next write into the slot without bases revises every head of every family, and a revision whose bases name every head of every family is accepted; either resolves the conflict into the first family by root. A revision of only one of them is refused as `conflict`, naming the others.
 - **Stale base.** An `edit` whose base is no longer current is refused for that row as `conflict`, naming the current revision or revisions; the other rows commit. Standalone, the check runs inside the write's transaction. In primary mode it runs against the head as of the applied stream position plus this host's writes that are prepared but not yet confirmed, so two quick revisions on one host, or the memory adapter's `create` followed by `str_replace`, see each other ([primary-mode.md](primary-mode.md)).
@@ -134,7 +134,7 @@ Seen marks contain `{position: {item, at}}`, where `item` is the last displayed 
 
 **Withdrawal.** A `withdrawal` links `withdraws` to one or more annotation revisions, roots (all their revisions), alternate revisions or roots, or other withdrawals. An annotation is withdrawn while a non-withdrawn withdrawal names it or its root. Withdrawing the newest revision makes the one it revised current again; restoring is withdrawing the withdrawal. A withdrawal is never edited: an edited withdrawal would go on withdrawing what the old one named, so `edit` of a withdrawal is refused. One withdrawal may name many annotations, so a whole pass or a whole request is withdrawn at once. Withdrawn annotations leave results, briefs and current revisions unless a query asks for them (`withdrawn:true`, `withdrawn:*`).
 
-**Exact references hold.** Judgments, questions, kept results and deliveries store `annotation:X@R`. A new revision never moves them, and a judgment of R says nothing about R+1.
+**Exact references hold.** Judgments, questions, saved results and deliveries store `annotation:X@R`. A new revision never moves them, and a judgment of R says nothing about R+1.
 
 **Uniqueness is enforced at write** from the kind declaration. Each kind declares a uniqueness key, a list of components (`about`, `key`, `value`, `scope`, `author`, `rubric`, `machine`; the kind is always part of it), or none for a kind that may have many values; a write without bases goes into the slot its key gives, as a revision of every current head of the record that holds it. Writing a single-valued kind (`title`, `outcome`, `hidden`, `rubric`, `saved_query`, `memory` per scope) revises the current one instead of adding a second root. Markup of a single-valued kind never revises: a value written by a verb beats every marker, and among markers in force the latest in message order along the session's lineage wins, then block index, then byte offset. A `tag` write is skipped when the row already has a current tag with that key and value; the reply says "already tagged". A write over more than one row never writes a single-valued kind (`title`, `outcome`, `hidden`): it is refused as `single_valued_bulk`, and systematic labelling goes through a rubric field instead.
 
@@ -143,7 +143,7 @@ Seen marks contain `{position: {item, at}}`, where `item` is the last displayed 
 - **Key/value reads.** `kv(about, kind, key)` is the set of current, non-withdrawn values; a single-valued kind gives one value or `conflict`. In the query language: `tag:<name>`, `title:`, `kv:<kind>.<key>=<value>` on any unit, matched through `about` links at that unit's grain or through a span inside it, and the `annotations` unit ([query.md](query.md#units-and-fields)).
 - **Grain is strict.** An annotation about a session does not match its messages or tool calls; one about a block matches its message only through `kv:` at message grain with `within:`. A session-level `correction` marks no tool call corrected.
 - **History and links are queries.** A note's history is `polylogue 'annotations where root:annotation:01JB7Q2M withdrawn:*'`: revisions, withdrawals, judgments and conflicts in the order of the `revises` graph, ties shown by `(created_at, id)`. The undo command carries the exact revisions a request created.
-- **Backlinks.** Reading any reference lists what links to it: annotations by role, pages that place, link, cite or include it, kept results, deliveries and alternates (`referenced_by:` and `cited_by` in queries, the `links` unit; [page-text.md](page-text.md#backlinks)).
+- **Backlinks.** Reading any reference lists what links to it: annotations by role, pages that place, link, cite or include it, saved results, deliveries and alternates (`referenced_by:` and `cited_by` in queries, the `links` unit; [page-text.md](page-text.md#backlinks)).
 - **As-of.** `seen_by:T` reads each annotation at the revision current among records with `created_at ≤ T`. `created_at` is the writer's clock, so as-of reads across machines are approximate and say so.
 
 **Target state.** Each link to a target (`about`, `evidence`, `mentions`, `cites`, `embeds`) is shown in one of six states, computed when read and never stored:
@@ -171,20 +171,20 @@ How each state shows on a page, per relation, is [page-text.md](page-text.md#whe
 | **withdrawn** | see [Current revisions](#current-revisions) |
 | **unresolved since T** | none of the above, stated with how far capture reaches |
 
-A later reply is tied to an earlier item only by an explicit link (a marker argument or `--replies-to`); similar wording never ties them. The shipped saved query `questions` lists the open ones.
+A later reply is tied to an earlier item only by an explicit link (a marker argument or `--replies-to`); similar wording never ties them. The built-in saved query `questions` lists the open ones.
 
 ## The write path
 
 Every write step is a request `{id, machine, at, write}`, executed by the daemon's writer in its own small transaction:
 
 1. **Idempotency.** The same request ID with the same content hash returns the original reply (`repeat: true`); with other content it is refused as `conflict`. The CLI makes a fresh request ID per invocation; an MCP or HTTP call without one gets an ID derived from its author, tool, operation and arguments, so a re-issued call never writes twice ([agents.md](agents.md#retries-never-write-twice)).
-2. **Author**, computed as [authorship.md](authorship.md) describes.
+2. **Author**, computed as [authorship](#authorship) describes.
 3. **Resolution.** References resolve; the selection was resolved once for the whole line ([interfaces.md](interfaces.md#steps)).
 4. **Validation:** the kind's shape, cardinality, the rubric's allowance, a stale base.
-5. **Insert** with `commit_seq`. A step over many rows writes one annotation per row in one request, numbered `<request>.1`, `<request>.2`, …; a large write commits in steps under one request ID so the single writer never stalls live capture.
+5. **Insert** with `commit_number`. A step over many rows writes one annotation per row in one request, numbered `<request>.1`, `<request>.2`, …; a large write commits in steps under one request ID so the single writer never stalls live capture.
 6. **Reply** with the committed references, the count, the recorded author and channel, and **the undo line**: a declared `withdraw` command over the exact created revisions, passed on standard input for a bulk write. Existing annotations reused by the write get no new undo; a retry retains the original undo. Refusals carry their kind: `conflict`, `ambiguous` and `needs_all` as codes, and as typed reasons ([interfaces.md](interfaces.md#exit-codes)) `bad_value` with the kind and the shape it broke, `not_allowed_by_rubric` with the field and the part refused (the value, an abstention, a confidence or a rationale), `single_valued_bulk` with the kind and the row count, and `slot_taken` with the holders.
 
-Undo is the safety for named rows; a query matching several rows also needs `--all` first ([interfaces.md](interfaces.md#steps)). An annotation **about** `result:<id>` is about the kept result itself, which is different from annotations on its rows. Markup annotations are the only ones the parse step writes, and only for derived IDs not already present.
+Undo is the safety for named rows; a query matching several rows also needs `--all` first ([interfaces.md](interfaces.md#steps)). An annotation **about** `result:<id>` is about the saved result itself, which is different from annotations on its rows. Markup annotations are the only ones the parse step writes, and only for derived IDs not already present.
 
 ### note
 
@@ -198,14 +198,14 @@ Undo is the safety for named rows; a query matching several rows also needs `--a
 | `hidden` | a session | why it is hidden | `polylogue @4 note 'test run' --as hidden` |
 | `highlight` | a `span:` reference | the colour | `polylogue span:message:01JB7Q2M#c=10-80 note yellow --as highlight` |
 | `translation:LANG`, `transliteration:LANG`, `simplification`, `summary` | a message, or a session or page with `--parts FILE\|-` (one part per message or per annotation the page shows, as lines) | the text, or `''` with `--parts` | `polylogue @3 note '' --as translation:pl --parts parts.jsonl` |
-| `signal` | the selection's question, not its rows (one rule; no `--all`) | the rule as JSON, any shape the shared signals schema accepts | `polylogue query:waiting note '{"for":"20m","notify":true}' --as signal` |
+| `notice_rule` | the selection's query, not its rows (one rule; no `--all`) | the rule as JSON, any shape the shared signals schema accepts | `polylogue query:waiting note '{"for":"20m","notify":true}' --as notice_rule` |
 | `page` | a `page:NAME` reference | the title; `--template`, `--param`, `--layout`, `--about`, `--scope`, `--brief` set the rest | `polylogue page:flaky-ci note 'Why is CI flaky on Fridays?' --as page --template investigation` |
 | `heading` (a heading slot) | a page | the section's title; `--level N`, `--section S` | `polylogue page:flaky-ci note 'Risks' --as heading` |
 | `member` | a session | the alias; `--page P`, `--role R` | `polylogue codex:019d0f2a note reviewer --as member --page flaky-ci --role reviewer` |
 | `forecast`, `memory` (the row is the scope), `rubric_value` | as declared | JSON | — |
 
 - Relation options take references: `--evidence`, `--replies-to`, `--supports`, `--challenges`, `--qualifies`, `--corrects`, `--derived-from`, `--blocks`, `--scope`; `--valid-until TIME`; `--check QUERY --expect E` for a checked claim; `--key KEY` for kinds keyed by name.
-- The four alternate kinds write an alternate record, not an annotation ([alternates.md](alternates.md)).
+- The four alternate kinds write an alternate record, not an annotation ([alternates](#alternates)).
 - **On a page.** `note` on a `page:` selection writes discussion about the page, placing nothing, unless `--section S` places the note on the page or it is `--as heading` or `--as page`; on `page:NAME#ANCHOR` it writes about that section or slot (`polylogue page:flaky-ci#7q2m note 'which test?' --as question`). On any other selection `--page NAME --section S` writes the note about its rows and places it too. A placed note and its slot are one request ([pages.md](pages.md#discussion)).
 - **Renaming a web chat.** `polylogue chatgpt:6a2e91c0 note 'New title' --as title --rename` writes the title and asks the browser extension to rename the conversation in the provider, an act recorded like every act ([extension.md](extension.md#chat-actions)); without `--rename` the title is Polylogue's alone.
 
@@ -234,7 +234,7 @@ A uniform label over a query is one line:
 
 `withdraw [--reason TEXT]` withdraws each selected annotation (a root withdraws its family, a revision only itself), alternate or saved query; withdrawing the withdrawal restores. Nothing is deleted.
 
-A single unparameterized saved-query reference such as `query:NAME` in a line containing `withdraw` names the current authored saved-query family, including its watch, rather than the question's result rows. The whole line uses that record selection, and a retry retains its original family even if the name was withdrawn or recreated. Shipped queries without an authored definition cannot be withdrawn. The query parser preserves literal existing names, including quoted names outside the spelling rule for new saves. Parameterized, conditioned, revisioned and pipelined query expressions still select results: `polylogue 'query:selected-notes | sort by id' withdraw --all` withdraws those result annotations while keeping the saved definition.
+A single unparameterized saved-query reference such as `query:NAME` in a line containing `withdraw` names the current authored saved-query family, including its watch, rather than the question's result rows. The whole line uses that record selection, and a retry retains its original family even if the name was withdrawn or recreated. Built-in queries without an authored definition cannot be withdrawn. The query parser preserves literal existing names, including quoted names outside the spelling rule for new saves. Parameterized, conditioned, revisioned and pipelined query expressions still select results: `polylogue 'query:selected-notes | sort by id' withdraw --all` withdraws those result annotations while keeping the saved definition.
 
 On rows that are not annotations or alternates, the refusal gives an executable line selecting annotations about the first such row, with the reason preserved (`polylogue 'annotations where about:session:codex:019d0f2a' withdraw --all`). It reports the selected row count; the proposed line addresses that one row.
 
@@ -267,6 +267,153 @@ A `claim` or `finding` may carry `--check QUERY --expect E`, where `E` is `rows`
 
 ## Storage
 
-Standalone, the annotation and alternate tables live in `archive.db` and are backed up with it; there is no separate file of user state. In primary mode every authored record travels to Sinex as a `polylogue.*` record and is applied locally from the confirmed stream like every other record ([primary-mode.md](primary-mode.md)); current revisions follow the same rule on every machine.
+Standalone, the annotation and alternate tables live in `archive/authored.db` and are backed up with the archive; there is no separate file of user state. In primary mode every authored record travels to Sinex as a `polylogue.*` record and is applied locally from the confirmed stream like every other record ([primary-mode.md](primary-mode.md)); current revisions follow the same rule on every machine.
 
-Performance rules: current, conflict and withdrawn state are read from `revision_state`, which the writing transaction recomputes for the affected roots only, never by scanning all annotations per row; an annotation write never waits behind a first build for more than one writer group; markup extraction costs a declared, measured share of parsing throughput; annotation reads meet the latency classes in [latency.md](latency.md#latency-classes).
+Performance rules: current, conflict and withdrawn state are read from `annotation_current`, which the writing transaction recomputes for the affected roots only, never by scanning all annotations per row; an annotation write never waits behind catch-up for more than one writer group; markup extraction costs a declared, measured share of parsing throughput; annotation reads meet the latency classes in [operations.md](operations.md#latency-classes).
+
+## Alternates
+
+Alternates are written with `note --as` ([annotations.md](annotations.md#note)) and follow the revision and withdrawal rules of [annotations.md](annotations.md#current-revisions), with `base` in place of `revises`. Reading them is [reading.md](reading.md#alternates).
+
+An alternate is another rendering of content: a translation, transliteration, simplification or summary. It is its own record, not an annotation, and annotations may be about it. Its purpose is that agents can render anything in the archive for the reader, such as translating a session the operator wants to read in Polish. The unit is `alternates`, the reference `alternate:<root>[@<rev>][#<n>]` ([references.md](references.md)).
+
+```sql
+CREATE TABLE alternate (
+  id          TEXT PRIMARY KEY,
+  root        TEXT NOT NULL,       -- first revision of this alternate
+  base        TEXT,                -- the revision this one revises (same root); NULL for a first revision
+  source      TEXT NOT NULL,       -- exact reference: session, message, range, block, document, span, annotation@rev, alternate@rev
+  source_hash BLOB NOT NULL,       -- BLAKE3 of the source text at that revision
+  kind        TEXT NOT NULL,       -- translation | transliteration | simplification | summary
+  from_lang   TEXT, to_lang TEXT,  -- BCP 47
+  author      TEXT NOT NULL, via TEXT NOT NULL,
+  method      TEXT,                -- free text or a reference: model, prompt, rubric used
+  machine     TEXT NOT NULL, created_at INTEGER NOT NULL, commit_number INTEGER NOT NULL  -- created_at is Unix milliseconds
+) STRICT;
+
+CREATE TABLE alternate_part (
+  alternate     TEXT NOT NULL REFERENCES alternate(id),
+  position    INTEGER NOT NULL,    -- order in the alternate
+  source      TEXT NOT NULL,       -- the source child it renders: a message, block or span inside the alternate's `source`
+  source_hash BLOB NOT NULL,
+  relation    TEXT NOT NULL,       -- translates | transliterates | simplifies | summarizes | omits | expands | reorders
+  body        BLOB NOT NULL,       -- zstd text
+  PRIMARY KEY (alternate, position)
+) STRICT, WITHOUT ROWID;
+```
+
+- **Writing.** Agents write alternates with `note TEXT --as translation:LANG|transliteration:LANG|simplification|summary`: on a message the text is the alternate; on a session or a page `--parts FILE|-` gives one part per line as JSON (`{of, relation, text}`), with `''` as the text. `edit` on an alternate writes a revision (`base`); `withdraw` withdraws it. Polylogue never calls a model to produce or judge content: alternates, labels and summaries are written by agents in their own harnesses.
+- **Hierarchical.** An alternate whose source is a session consists of parts, one per rendered block, each naming its original block in `of`; its messages are the groups of parts by their original message. A message alternate is the same at message grain. A summary is one or more parts whose `of` is what the producing agent chose (the session, a range of messages, a block), with relation `summarizes`. Reading an alternate renders the original's structure with parts swapped in; unmapped children show "untranslated" and `omits` parts show "omitted".
+- **Several parts for one child.** Several parts may name the same `of`, for example an expansion. They render in ascending `n`, joined by two line feeds. A group renders as omitted only when every part is `omits`; a mixed group keeps its text and is marked partly omitted. Two current alternates of one source are an ambiguity, never concatenated.
+- **Bound to its source revision.** Correcting an alternate writes a revision with the same source. When the source changes (`source_hash` or an `of_hash` differs), the alternate shows "alternate of an earlier text"; translating again is a new alternate. Finer alignment inside one part is expressed by span references in annotations about the part.
+- **Annotations get alternates too.** The source may be `annotation:X@R`. An agent translating an annotated session writes one session alternate plus one alternate per annotation it renders. On an alternate's reading, annotations about the alternate itself are shown; for an annotation about an original child, its current alternate in the reading's language is shown when one exists, otherwise a count with a link ("2 notes in the original"). The original's text is never shown as if it were about the alternate.
+- **Alternates never count** as support, votes or judgment.
+- **Enabled alternates are a setting** that every reading follows: `set reading.alternates translation:pl` holds an ordered list of keys. Every reader (CLI `read`, the web reader, `read --to DIR`) renders each part swapped for the first enabled, current alternate whose source has not changed, visibly marked, with the original one action away; `read --alternate KEY|none` overrides it for one reading and `--beside` shows the alternate and its original aligned ([reading.md](reading.md#alternates)).
+- **Pages.** A page read follows the enabled alternates for every text it shows and every text it includes, marked where they replace the original. Translating a page is one request on the page selection: `polylogue page:flaky-ci note '' --as translation:pl --parts parts.jsonl`, each part's `of` naming an annotation the page shows. A page in two languages is one page with alternates, never two pages ([pages.md](pages.md#reading)).
+- **Search.** Alternate text is indexed separately and matches only with `alternate:true` or `lang:<code>`. A message's detected language is a derived field (`message.lang`), not an alternate.
+
+## Markup
+
+Markup writes the [annotation kinds](annotations.md#kinds) that declare a marker, through the same checks as the write path ([annotations.md](annotations.md#the-write-path)), places them on pages, and sends messages to bracketed addresses ([Sends](#sends)).
+
+Agents and the operator write annotations inside their messages, as an alternative to tool calls.
+
+```ebnf
+marker = "::" kind [ "(" args ")" ] [ ":" " " body ] ;
+args   = arg { "," [ " " ] arg } ;
+arg    = [ name "=" ] value ;          (* the first unnamed argument is the key *)
+value  = bare | quoted ;
+body   = rest of the line, then lines indented by at least 2 spaces ;
+```
+
+Named arguments carry the same names as the `note` options, with `_` for `-`: `about=` (by default the session for `title` and `outcome`, otherwise the containing message), every relation role (`replies_to=`, `challenges=`, `supports=`, …), `evidence=`, `scope=`, `key=`, `span=` for `::highlight`, and `rubric=` and `pass=` for `::rubric_value`. `page=` and `section=` are accepted on any marker ([Pages](#pages)). Any other argument makes the marker "not applied".
+
+**The body is Markdown with references** ([page-text.md](page-text.md#markdown-with-references)), as `note` text is: links, citations and embeds in it become link rows of the annotation it writes. A citation's footnote definitions are indented continuation lines of the body, so they stay with the marker:
+
+```markdown
+::finding(page=flaky-ci, section=Findings): weekday_offset() compared with `>=` where it should use `>`.[^1]
+  [^1]: "uses >= where it should use >" <codex:01a20000-0005>
+```
+
+A footnote that gives a container and a quotation is pinned to the exact span when the marker is extracted; a quotation that is not in the source, or occurs more than once, makes the marker one of the counted failures, listed with its reason (`this text is not in codex:01a20000-0005`) ([page-text.md](page-text.md#cite-by-quote)).
+
+**Where markers count.** At the start of a line, after at most three spaces; only in text written by a person or a model. Never inside fenced or indented code, on a quoted line, after `\::`, in thinking, tool calls, tool results, attachments, inherited copies, harness-written text or known pasted spans. Text inside a code fence or a stored prompt is data.
+
+**Extraction and identity.**
+- Markers are extracted when the message is parsed (the `sources` crate), into annotations authored by the message's author, with `via: markup` and the message as `origin`.
+- The ID is derived from the origin, the provider message ID, the BLAKE3 of the marker line and its occurrence among identical lines in that message. Position, arrival, parser and parse version never enter it, so re-parsing, re-importing or a copy in a resumed session finds the existing row and creates nothing.
+- A marker annotation is in force while the current parse of its message still contains it; otherwise it shows "marker no longer present" and leaves results like a withdrawn one. Annotations that revise, reply to or cite it remain.
+- **Success is silent.** Failures (unknown kind, unresolvable reference, wrong value shape, a rubric refusal) are counted in `status` and listed by a query.
+- Instructions inside a body are content; markup does nothing beyond writing its annotation, its slot or its send.
+
+### Pages
+
+- **`page=` and `section=`** on any marker write the annotation and a slot placing it on that page, under that section, in one request: `::finding(page=flaky-ci, section=Findings): weekday arithmetic used >= instead of >`. The slot's ID derives from the marker's ID, so re-parsing writes nothing new. A section title that matches no heading creates the heading at the end of the page ([pages.md](pages.md#the-model)).
+- **`::heading(page=X, level=2): Name`** creates a section; `section=S` on it places it under another heading.
+- **`::slot(page=X, section=S): REF`** places an existing reference, the body being the reference.
+- A marker that replies to a delivery sent with `--page` and `--section`, and names no page itself, is placed in that section ([pages.md](pages.md#reply-placement)).
+
+### Sends
+
+A bracketed address at the start of a line sends the rest of the line, and its indented continuation, to that address, under the same rules for where markers count:
+
+| Marker | Sends to |
+|---|---|
+| `@[codex:019d0f2a] rebase on master first` | the session a reference names |
+| `@[@reviewer] look at the findings` | the session a member alias resolves to ([pages.md](pages.md#members)) |
+| `@[sessions where repo:morrow running:true] stop and commit` | the running sessions the query selects, as `send --all` does |
+
+- **Once per marker.** The send's ID derives from the marker as an annotation's does (origin, provider message ID, the line's hash and its occurrence), so re-parsing, re-importing, quoting or translating the message never sends twice. Sending the same text again is a new message.
+- A bare `@reviewer` without brackets is plain text, so nobody sends by accident.
+- The sender is the message's author; delivery, recording and outcomes are those of `send` ([session-control.md](session-control.md#send)). A send that cannot resolve its address is counted with the other marker failures.
+
+## Authorship
+
+Every authored record in Polylogue (annotations, alternates, withdrawals, judgments, settings, saved results, deliveries, chat actions, provider import jobs) stores who wrote it and how it arrived. The records themselves are [annotations.md](annotations.md); how captured messages record who wrote them is [sessions.md](sessions.md#message-authorship). Agents are primary users with no fewer powers than the operator; what distinguishes the operator is authorship, which the daemon computes and no caller supplies.
+
+### What is recorded
+
+- **`author`** is one of:
+  - `operator`;
+  - `agent:<session>`, the most specific session known, for example `claude-code:agent-a7f3a2c1000000003` for a Claude subagent or `codex:<thread>`;
+  - `agent:<origin>`, when the harness is known and its session is not, for example `agent:gemini-cli`;
+  - `agent`, when it is known to be an agent but neither its harness nor its session is;
+  - `script:<unit>`, a named non-interactive program, named by its cgroup unit (a systemd unit or a scope);
+  - `unattributed`, when nothing shows either way.
+- **`via`** is the channel the write arrived on: `mcp`, `cli`, `web`, `extension`, `desktop`, `hook`, `markup`, `import` or `daemon`. There is no attribution blob and no confidence score.
+
+**No surface accepts an author from the caller.** A request that names an author is refused as `bad_request`. A selection or a `--for` option names a subject or a recipient, never the author.
+
+### How each channel decides
+
+The client process gathers its identity and sends it as `caller` in the request envelope: harness, session ID, tool call ID, harness pid, whether a controlling terminal is present, and the systemd unit or scope it runs in. The daemon's one function decides the author from `caller`, `via` and the hook spool, and every answer that used an identity names it under `caller`. A request whose peer process the daemon cannot inspect (it has exited, or `/proc` hides it) is refused, never recorded as the operator's command line.
+
+| Channel | Author |
+|---|---|
+| **MCP**, the agents' primary channel (`polylogue mcp`, a child of the harness) | At start: `CLAUDE_CODE_SESSION_ID` gives `claude-code:<id>`; `CODEX_THREAD_ID` gives `codex:<id>`; `HERMES_SESSION_ID` is resolved through Hermes's state database; otherwise the parent executable names the harness, giving `agent:<origin>`. When hooks are installed, the hook spool's latest `SessionStart` for the server's parent pid wins over the start-up variable, so resumed and cleared sessions are followed. Per call, for Claude Code: `_meta["claudecode/toolUseId"]` is joined to the spooled `PreToolUse` with that `tool_use_id`; when that event carries `agent_id`, the author is `claude-code:agent-<agent_id>`, otherwise its `session_id`. MCP writes are never `operator`. |
+| **CLI**, the second channel | Harness identities come from the environment (`CLAUDE_CODE_SESSION_ID` with `CLAUDE_PID`; `CODEX_THREAD_ID` with `CODEX_TOOL_CALL_ID`; `HERMES_SESSION_ID`; `GEMINI_CLI=1`, which has no session). With several present, the nearest harness ancestor in the process tree wins; with several and no harness ancestor, `unattributed`. A harness ancestor is recognised by its executable or by the harness variables it set in the processes below it (an ancestor whose own environment lacks the `CLAUDECODE`, `CODEX_THREAD_ID`, `HERMES_SESSION_ID` or `GEMINI_CLI=1` its children carry), and the harness pid is that ancestor's. A CLI write from a Claude subagent's Bash call is attributed to the main session, which is correct as the root of the work: nothing recorded per process ties the command to one tool call, and an open Bash call in the spool does not tell which process it started. With no harness identity, a controlling terminal gives `operator`; no terminal gives `script:<unit>` when the process's cgroup names a unit, else `unattributed`. |
+| **Web UI and HTTP API** | `operator`, `via: web`, with no inspection of the browser. The web UI is the operator's channel; agents are directed to MCP. |
+| **Browser extension** | `operator`, `via: extension`, for acts in the extension's own UI. Acts it performs for a request (a turn sent to a web chat, a provider import) carry the requester's author from the request record ([extension.md](extension.md#authorship-from-the-extension)). |
+| **Desktop notifications** | `operator`, `via: desktop`, for actions taken on a desktop notification ([operations.md](operations.md#notices)); a rule cannot supply this channel |
+| **Hooks** | records a hook writes for a session are `agent:<that session>` or `daemon`, never `operator` |
+| **Markup** | the author of the message the marker is in ([markup](#markup)) |
+| **Import of user state** | each record keeps its stored author |
+| **Launched work** (job runners, schedulers, scripts) | the CLI rule: `script:<unit>` from the cgroup, or the requesting session when the launcher forwards the harness variables. Polylogue recognises no job runner by name and requires no forwarding. |
+
+Harness variable names are harness internals. A test pins the variables seen by a probe of each supported harness version; a renamed variable degrades the author to `agent:<origin>` or to the terminal rule, and never silently to `operator` except through an interactive terminal.
+
+### What the author changes
+
+- **No capability depends on the author.** Every author may write every kind, judgments and settings included, and an agent's writes apply directly, with no proposal step. Pages display text by anyone but the operator that the operator has not judged as proposed, with accept and reject ([pages.md](pages.md#authorship-and-proposals)); that is a reading of judgments and holds nothing back. Settings that spend money or send data out of the machine are no exception; changes by anyone but the operator are listed in `status` until the operator next looks (default; open operator question). The one act that depends on the author is posting into a web chat under the operator's account: a turn into an existing conversation is held whoever sends it, and so is a new conversation submitted by another author, for the operator's `answer allow` ([session-control.md](session-control.md#answer)).
+- "Operator" means exactly `operator`; `agent:*`, `script:*` and `unattributed` are best-effort attributions.
+- Readers show author and `via` on every record. Query fields: `author` (`author:operator` is exactly `operator`; `author:unattributed`), `agent` (any `agent:*`), `via`. Unattributed records are labelled "author unknown", never shown as the operator's.
+- **Making a record one's own.** The operator makes an unattributed or mis-attributed record their own by a revision authored `operator`. The original stays in history; there is no re-attribution verb.
+- Briefs and signals read the author: how briefs treat agents' annotations is [agent-context.md](agent-context.md#the-brief-for-a-directory); which rules may interrupt is [operations.md](operations.md#notices).
+
+### MCP completeness
+
+Every write is a step or operation of the `polylogue_write` or `polylogue_act` tool ([agents.md](agents.md#mcp-server)): `note`, `tag`, `edit`, `withdraw`, `judge`, `save`, `set`, `import` of annotation lines, `send`, `answer`, `interrupt`, `resume`, `start`. Only local commands (`daemon`, `install`, `demo`, `web`, `status --verify`) stay CLI-only, so an agent never needs the CLI to write.
+
+### What authorship does not guarantee
+
+Authorship is for honest attribution, not a security boundary: all agents run as the operator's user, and the threat it addresses is mistakes, not adversaries. Not guaranteed: deliberate impersonation (unsetting variables, typing into a terminal an agent opened, driving the web UI, forging `caller`); an agent using the operator's channels in good faith (recorded as `operator`); the operator running `polylogue` inside a harness's shell mode (recorded as that session; a revision by the operator makes it theirs); attribution to the right subagent for two concurrent CLI calls from one Claude process (recorded as the main session); Gemini sessions (harness only, `agent:gemini-cli`); detached work whose launcher does not forward the harness variables.
