@@ -104,18 +104,6 @@ impl IndexFreshness {
             }
         )
     }
-    pub fn with_scope(mut self, applied_scope: Option<String>) -> Self {
-        if let Self::Primary { scope, .. } = &mut self {
-            *scope = applied_scope;
-        }
-        self
-    }
-    pub fn scope(&self) -> Option<&str> {
-        match self {
-            Self::Standalone => None,
-            Self::Primary { scope, .. } => scope.as_deref(),
-        }
-    }
 }
 
 stored_names! {

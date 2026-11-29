@@ -6,13 +6,15 @@ root_markers = ["Cargo.toml", "crates"]
 [environment]
 kind = "direct"
 command = ["env"]
-inherit = ["HOME", "USER", "PATH", "LANG", "XDG_RUNTIME_DIR", "SINEXD", "SCCACHE_DIR"]
+inherit = ["HOME", "USER", "PATH", "LANG", "XDG_RUNTIME_DIR", "SCCACHE_DIR"]
 unset = ["CARGO_TARGET_DIR", "PYTHONPATH", "PYTHONHOME"]
 
 [environment.values]
-# Share CPU and memory with other builds.
+# Operations that agents run many at once share CPU and memory with each
+# other. `compile` and `check` run one build at a time and use every core.
 CARGO_BUILD_JOBS = "2"
-# Avoid extra incremental-cache reads and writes on the shared drive.
+# Avoid extra incremental-cache reads and writes on the shared drive; only
+# `compile` re-checks the same packages often enough to gain from them.
 CARGO_INCREMENTAL = "0"
 
 [operations.fast]
@@ -30,21 +32,24 @@ description = "Type-check while writing: selected packages and targets, e.g. -p 
 exec = ["nix", "develop", "--command", "cargo", "check", "--locked"]
 arguments = "required"
 pool = "compile"
-environment = { CARGO_BUILD_JOBS = "4" }
+# Incremental data applies to workspace members only; dependencies stay in
+# the compiler cache.
+environment = { CARGO_BUILD_JOBS = "default", CARGO_INCREMENTAL = "1" }
 result = "exit"
 timeout_seconds = 1800
 scratch = "nvme"
-unit_properties = ["MemoryHigh=8G"]
+unit_properties = ["MemoryHigh=16G"]
 
 [operations.check]
-description = "Formatting, both clippy configurations and all tests: only to reproduce a failure the hosted check reported, which runs the suite"
+description = "Formatting, Clippy and all tests in one batch build with every core: to reproduce a failure the hosted check reported, or to verify a batch of changes"
 exec = ["nix", "develop", "--command", "cargo", "run", "--locked", "-p", "xtask", "--", "check"]
 pool = "bulk"
+environment = { CARGO_BUILD_JOBS = "default" }
 result = "exit"
 timeout_seconds = 7200
 scratch = "tmpfs"
 cache = "none"
-unit_properties = ["MemoryHigh=8G"]
+unit_properties = ["MemoryHigh=16G"]
 
 [operations.scenarios]
 description = "End-to-end runs of the real daemon, CLI and MCP server over synthetic archives"

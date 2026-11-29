@@ -18,8 +18,8 @@ pub(crate) fn parsing_commit(conn: &Connection) -> Result<i64> {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct ParsingPosition {
-    index_instance: String,
-    commit: i64,
+    pub(super) index_instance: String,
+    pub(super) commit: i64,
 }
 
 #[derive(PartialEq, Eq)]

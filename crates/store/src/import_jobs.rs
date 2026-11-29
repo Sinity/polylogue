@@ -151,18 +151,23 @@ pub(crate) fn start(
                     counts,
                     detail: None,
                 };
-                add_event(tx, &id, &event, seq)?;
+                insert_event(tx, &id, &event, seq)?;
                 return Ok(id);
             }
             _ => return Ok(id),
         }
     }
-    tx.execute(
-        &source.sql(
-            "INSERT INTO @source.import_job(id, provider, since, created_at, commit_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        ),
-        params![new.id, new.provider, new.since, at, seq],
+    insert(
+        tx,
+        &ImportJob {
+            id: new.id.clone(),
+            provider: new.provider.clone(),
+            since: new.since,
+            created_at: at,
+            execution: polylogue_model::authored::RunsHere::Live,
+            events: Vec::new(),
+        },
+        seq,
     )?;
     let event = ImportJobEvent {
         request: request.into(),
@@ -173,7 +178,7 @@ pub(crate) fn start(
         counts: ImportJobCounts::default(),
         detail: None,
     };
-    add_event(tx, &new.id, &event, seq)?;
+    insert_event(tx, &new.id, &event, seq)?;
     Ok(new.id.clone())
 }
 
@@ -203,7 +208,7 @@ pub(crate) fn claim(tx: &Connection, by: &str, at: i64, seq: i64, request: &str)
         counts,
         detail: None,
     };
-    add_event(tx, &job.id, &event, seq)?;
+    insert_event(tx, &job.id, &event, seq)?;
     Ok(job.id)
 }
 
@@ -238,7 +243,7 @@ pub(crate) fn report(
         counts: report.counts,
         detail: report.detail.clone(),
     };
-    add_event(tx, id, &event, seq)
+    insert_event(tx, id, &event, seq)
 }
 
 /// The operator stops a job.
@@ -258,12 +263,38 @@ pub(crate) fn cancel(tx: &Connection, id: &str, at: i64, seq: i64, request: &str
         counts,
         detail: None,
     };
-    add_event(tx, id, &event, seq)
+    insert_event(tx, id, &event, seq)
 }
 
-fn add_event(tx: &Connection, id: &str, e: &ImportJobEvent, seq: i64) -> Result<()> {
-    let source = Source::of(tx)?;
-    tx.execute(
+/// Stores a job; its events go through [`insert_event`].
+pub(crate) fn insert(conn: &Connection, job: &ImportJob, counter: i64) -> Result<()> {
+    let source = Source::of(conn)?;
+    conn.execute(
+        &source.sql(
+            "INSERT INTO @source.import_job(id, provider, since, created_at, execution, commit_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        ),
+        params![
+            job.id,
+            job.provider,
+            job.since,
+            job.created_at,
+            job.execution.as_str(),
+            counter
+        ],
+    )?;
+    Ok(())
+}
+
+/// Appends one event after the job's last.
+pub(crate) fn insert_event(
+    conn: &Connection,
+    id: &str,
+    e: &ImportJobEvent,
+    seq: i64,
+) -> Result<()> {
+    let source = Source::of(conn)?;
+    conn.execute(
         &source.sql(
             "INSERT INTO @source.import_job_event(job, position, at, kind, by, provider_position, listed, captured,
              unchanged, failed, detail, request, commit_seq)

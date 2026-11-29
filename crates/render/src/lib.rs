@@ -4,8 +4,9 @@
 //!
 //! The service selects the shown `bundle::Record` values, calls
 //! `model::read::project_record`, and supplies `LayoutFacts`.
-//! `visit_record` emits `ReadItem` values to a callback; `layout_record`
-//! collects the same items for one record. Selection, source access, context
+//! `layout_record` lays one record out as `ReadItem` values;
+//! `visit_source_block` and `visit_document_root` emit a block's or a
+//! document root's items to a callback. Selection, source access, context
 //! membership, grants and tool relationship lookup belong to the service and
 //! store.
 //!
@@ -60,10 +61,9 @@ pub mod schema;
 pub mod terminal;
 pub mod web;
 pub use encode::{ARCHIVE_NOTICE, EncodeOptions, Encoder, encode_document, json_bytes};
-pub use layout::{
-    layout_record, presentation_text_visible, visit_document_root, visit_record, visit_source_block,
-};
-pub use polylogue_model::read;
+#[cfg(test)]
+use layout::visit_record;
+pub use layout::{layout_record, visit_document_root, visit_source_block};
 pub use polylogue_model::read::{Format, ReadError};
 
 /// `45s`, `7m`, `3h12m`, `2d4h`.

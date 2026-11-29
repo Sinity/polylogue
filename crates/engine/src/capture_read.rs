@@ -27,7 +27,6 @@ impl SourceReadContext {
             observed_at: self.clock.now().into(),
             generation: None,
             raw_total: None,
-            previous_revision: None,
             chunks: Vec::new(),
         }
     }
@@ -58,7 +57,6 @@ impl SourceReadContext {
                 source: self.source.clone(),
                 input,
                 role,
-                namespace: None,
             },
             observed,
             window,

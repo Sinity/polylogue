@@ -279,7 +279,7 @@ pub(super) fn lay_out(
     let mut footer = ReadFooter::default();
     let mut captured = HashSet::new();
     for (slot, entry) in page.iter().enumerate() {
-        still_wanted()?;
+        still_wanted(reader)?;
         let inherited = composed.parts[entry.part].inherited;
         let key = match &entry.entry.key {
             EntryKey::Message { message, .. } => EntryKey::header(message),

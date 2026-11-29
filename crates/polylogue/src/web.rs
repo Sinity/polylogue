@@ -221,14 +221,21 @@ fn has_token(web: &Web, headers: &HeaderMap) -> bool {
 /// response carries. No CORS headers are ever sent.
 async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
     let headers = req.headers();
+    let path = req.uri().path().to_owned();
+    let api = path.starts_with("/api/");
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     if !access::host_allowed(host, web.port) {
-        return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
+        return http_refusal(
+            &web,
+            StatusCode::MISDIRECTED_REQUEST,
+            api,
+            polylogue_model::Code::BadRequest,
+            "unknown host",
+        );
     }
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    let path = req.uri().path().to_owned();
     if !open_route(&path) && !has_token(&web, headers) {
-        return if req.method() == Method::GET && !path.starts_with("/api/") {
+        return if req.method() == Method::GET && !api {
             let next = polylogue_render::html::encode_path_segment(
                 req.uri().path_and_query().map_or("/", |uri| uri.as_str()),
             );
@@ -242,11 +249,13 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
             }
             response
         } else {
-            (
+            http_refusal(
+                &web,
                 StatusCode::UNAUTHORIZED,
+                api,
+                polylogue_model::Code::Refused,
                 "the access token is missing or stale",
             )
-                .into_response()
         };
     }
     // A write from a page must come from the reader's own origin.
@@ -254,14 +263,33 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
         let ok = origin.is_some_and(|o| access::host_allowed(o.strip_prefix("http://"), web.port));
         let bearer_only = origin.is_none() && bearer_token(headers).is_some();
         if !ok && !bearer_only {
-            return (
+            return http_refusal(
+                &web,
                 StatusCode::FORBIDDEN,
+                api,
+                polylogue_model::Code::Refused,
                 "writes come from the reader's own pages",
-            )
-                .into_response();
+            );
         }
     }
     next.run(req).await
+}
+
+/// A request refused before it reaches an operation: on the JSON API the
+/// shared error envelope with its typed code, on a page plain text, under
+/// the HTTP status that names the cause.
+fn http_refusal(
+    web: &Web,
+    status: StatusCode,
+    api: bool,
+    code: polylogue_model::Code,
+    message: &str,
+) -> HttpResponse {
+    if !api {
+        return (status, message.to_owned()).into_response();
+    }
+    let (_, bytes) = prepare_json_answer(web, crate::daemon::service::error(code, message));
+    (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 
 /// What bounds one HTTP request's life: its connection's cancellation,
@@ -318,7 +346,7 @@ async fn guard(State(web): State<Arc<Web>>, mut req: HttpRequest, next: Next) ->
     };
     // The outer wall-clock header becomes one instant for the whole request.
     let outer_deadline = deadline_ms.and_then(|deadline| {
-        std::time::Instant::now().checked_add(crate::daemon::execution::remaining(Some(deadline)))
+        std::time::Instant::now().checked_add(crate::daemon::execution::remaining(deadline))
     });
     req.extensions_mut().insert(Lifetime {
         stop,
@@ -362,16 +390,22 @@ where
     browser_response(answer, &web.daemon.archive.root)
 }
 
-/// Archive paths never reach a browser, in values, failures or notes.
+/// Archive paths never reach a browser, in values, failures or notes: the
+/// reply's `archive` field is dropped and the path is replaced everywhere.
+fn hide_archive(answer: &mut Value, root: &std::path::Path) {
+    if let Some(object) = answer.get_mut("value").and_then(Value::as_object_mut) {
+        object.remove("archive");
+    }
+    access::scrub_value(answer, root);
+}
+
+/// An answer as a browser may see it ([`hide_archive`]).
 fn browser_response<T: serde::Serialize + serde::de::DeserializeOwned>(
     answer: Answer<T>,
     root: &std::path::Path,
 ) -> Answer<T> {
     let mut value = serde_json::to_value(answer).expect("answer serializes");
-    access::scrub_value(&mut value, root);
-    if let Some(object) = value.get_mut("value").and_then(Value::as_object_mut) {
-        object.remove("archive");
-    }
+    hide_archive(&mut value, root);
     serde_json::from_value(value).expect("scrubbed answer deserializes")
 }
 
@@ -488,14 +522,7 @@ async fn search(
         p.cursor.clone(),
     )
     .await;
-    let mut cli = String::from("polylogue --why");
-    if let Some(cursor) = &p.cursor {
-        cli.push_str(&format!(
-            " --cursor {}",
-            polylogue_render::shell_quote(cursor)
-        ));
-    }
-    cli.push_str(&format!(" -- {}", polylogue_render::shell_quote(&p.q)));
+    let cli = pages::query_command(&p.q, true, p.cursor.as_deref());
     answer_page(&[(&answer, &cli)], || {
         pages::search(&p.q, &answer.value().unwrap()["reply"], p.cursor.as_deref())
     })
@@ -512,8 +539,8 @@ async fn cost(
     } else {
         p.q.trim()
     };
-    let text = format!("{scope} | measure usage");
-    let cli = format!("polylogue -- {}", polylogue_render::shell_quote(&text));
+    let text = pages::cost_query(scope);
+    let cli = pages::query_command(&text, false, None);
     let answer = view::<Line>(&web, &lifetime, line(text, None, false), None).await;
     answer_page(&[(&answer, &cli)], || {
         pages::cost(scope, &answer.value().unwrap()["reply"]["data"])
@@ -536,7 +563,7 @@ async fn day(
     };
     let mut answers = Vec::new();
     for query in pages::day_queries(date) {
-        let cli = format!("polylogue -- {}", polylogue_render::shell_quote(&query));
+        let cli = pages::query_command(&query, false, None);
         let answer = view::<Line>(&web, &lifetime, line(query, None, false), None).await;
         answers.push((answer, cli));
     }
@@ -655,13 +682,7 @@ pub(crate) fn prepare_json_answer(
         .and_then(|status| StatusCode::from_u16(status).ok())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut value = serde_json::to_value(answer).expect("answer serializes");
-    if let Some(data) = value
-        .get_mut("value")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        data.remove("archive");
-    }
-    access::scrub_value(&mut value, &web.daemon.archive.root);
+    hide_archive(&mut value, &web.daemon.archive.root);
     (
         status,
         serde_json::to_vec(&value).expect("answer serializes"),

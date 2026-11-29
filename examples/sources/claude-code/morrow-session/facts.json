@@ -146,5 +146,15 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 13,
+    "used": {
+      "ai-title": 1,
+      "assistant": 6,
+      "user": 6
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

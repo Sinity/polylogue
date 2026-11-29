@@ -493,15 +493,20 @@ impl Reader<'_> {
     }
 
     /// A session's lines, or `None` when the session is not stored. One
-    /// range scan, after the session's summary when it is due.
+    /// range scan, after the session's summary when it is due. A stored
+    /// session with no lines (none summarized, or its last line moved to
+    /// another session) reads as empty.
     pub fn item_index(&self, id: &SessionId) -> Result<Option<StoredItems>> {
         let Some(pk) = self.summarized(id)? else {
             return Ok(None);
         };
         let Some(state) = crate::summary::lines::state(self.conn()?, pk)? else {
-            return Err(StoreError::stored_data(format!(
-                "session {id} has no transcript lines"
-            )));
+            return Ok(Some(StoredItems {
+                session_pk: pk,
+                append_seq: 0,
+                rewrite_version: 0,
+                entries: Vec::new(),
+            }));
         };
         let versions = ItemVersions::of(&state)?;
         Ok(Some(StoredItems {
@@ -520,9 +525,15 @@ impl Reader<'_> {
             return Ok(None);
         };
         let Some(state) = crate::summary::lines::state(self.conn()?, pk)? else {
-            return Err(StoreError::stored_data(format!(
-                "session {id} has no transcript lines"
-            )));
+            return Ok(Some(ItemState {
+                session_pk: pk,
+                versions: ItemVersions {
+                    append_seq: 0,
+                    rewrite_version: 0,
+                },
+                entries: 0,
+                counts: ItemCounts::default(),
+            }));
         };
         Ok(Some(ItemState {
             session_pk: pk,

@@ -44,7 +44,7 @@ fn an_installed_index_is_current_beside_its_archive() {
     let dir = tempfile::tempdir().unwrap();
     built(dir.path());
     assert_eq!(
-        IndexFiles::read(dir.path()).unwrap(),
+        IndexFiles::read_files(dir.path(), true).unwrap(),
         IndexFiles {
             installed: Installed::Current {
                 archive: archive_id(dir.path()),
@@ -76,7 +76,7 @@ fn a_removed_index_can_be_rebuilt_with_its_old_wal_present() {
             .is_none()
     );
     assert!(matches!(
-        IndexFiles::read(dir.path()).unwrap().installed,
+        IndexFiles::read_files(dir.path(), true).unwrap().installed,
         Installed::Current { .. }
     ));
 }
@@ -113,7 +113,7 @@ fn an_index_of_another_archive_is_replaced_by_a_rebuild() {
     built(dir.path());
     set_index_meta(dir.path(), ARCHIVE_ID, "0123456789abcdef0123456789abcdef");
     assert_eq!(
-        IndexFiles::read(dir.path()).unwrap().installed,
+        IndexFiles::read_files(dir.path(), true).unwrap().installed,
         Installed::Unusable {
             why: RebuildReason::OtherArchive
         }
@@ -154,7 +154,7 @@ fn an_index_ahead_of_its_archive_is_replaced_by_a_rebuild() {
         archive: archive_position,
     };
     assert_eq!(
-        IndexFiles::read(dir.path()).unwrap().installed,
+        IndexFiles::read_files(dir.path(), true).unwrap().installed,
         Installed::Unusable { why: why.clone() }
     );
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
@@ -173,7 +173,7 @@ fn serving_open_does_not_install_a_ready_index_from_another_archive() {
         let ready = open_write(&paths.ready, cache::SETUP).unwrap();
         crate::meta_set(&ready, ARCHIVE_ID, "a different archive").unwrap();
     }
-    let expected = IndexFiles::read(dir.path()).unwrap().installed;
+    let expected = IndexFiles::read_files(dir.path(), true).unwrap().installed;
     let (archive, _lock) = Archive::open_for_serving(dir.path()).unwrap();
     assert_eq!(
         archive.index_files().unwrap(),
@@ -327,7 +327,7 @@ fn serving_open_replaces_an_index_with_invalid_search_files() {
             _ => unreachable!(),
         };
         assert_eq!(
-            IndexFiles::read(dir.path()).unwrap(),
+            IndexFiles::read_files(dir.path(), true).unwrap(),
             IndexFiles {
                 installed: Installed::Unusable {
                     why: reason.clone()
@@ -428,7 +428,7 @@ fn a_second_process_sees_the_files_the_open_made() {
     {
         let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
         assert_eq!(
-            IndexFiles::read(dir.path()).unwrap(),
+            IndexFiles::read_files(dir.path(), true).unwrap(),
             archive.index_files().unwrap()
         );
         assert_eq!(served_reason(&archive), RebuildReason::NoIndex);
@@ -442,7 +442,7 @@ fn a_second_process_sees_the_files_the_open_made() {
         .execute_batch("CREATE INDEX synthetic_extra ON message(pk)")
         .unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
-    let files = IndexFiles::read(dir.path()).unwrap();
+    let files = IndexFiles::read_files(dir.path(), true).unwrap();
     assert_eq!(files, archive.index_files().unwrap());
     assert_eq!(
         files.rebuilding,

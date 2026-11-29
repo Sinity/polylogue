@@ -47,28 +47,15 @@ pub struct Document {
     pub metadata: Json,
 }
 
+source_time!(
+    Document,
+    source_time,
+    source_time_quality,
+    source_time_precision,
+    source_time_until
+);
+
 impl Document {
-    pub fn time_accuracy(&self) -> crate::TimeAccuracy {
-        crate::TimeAccuracy {
-            quality: self.source_time_quality,
-            precision: self.source_time_precision,
-            until: self.source_time_until,
-        }
-    }
-
-    pub fn set_time(
-        &mut self,
-        at: Option<Timestamp>,
-        accuracy: crate::TimeAccuracy,
-    ) -> Result<(), crate::TimeAccuracyError> {
-        accuracy.validate(at)?;
-        self.source_time = at;
-        self.source_time_quality = accuracy.quality;
-        self.source_time_precision = accuracy.precision;
-        self.source_time_until = accuracy.until;
-        Ok(())
-    }
-
     pub fn new(id: DocumentId, purpose: DocumentPurpose) -> Self {
         Self {
             id,

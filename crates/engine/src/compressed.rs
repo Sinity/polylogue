@@ -426,11 +426,7 @@ impl RolloutCapture {
                 Some(original.clone()),
                 original_context,
                 original_context.observed_file(
-                    InputKey {
-                        id: original_id.clone(),
-                        format: found_origin.name.into(),
-                        route: found_origin.route.imported(),
-                    },
+                    crate::plan::input_key(original_id.clone(), found_origin, true),
                     observed.clone(),
                     polylogue_store::capture_read::RawStreamRole::ProviderBytes,
                     polylogue_store::capture_read::RawRange {
@@ -493,11 +489,7 @@ impl RolloutCapture {
             prepared,
             context,
             context.observed_file(
-                InputKey {
-                    id: id.clone(),
-                    format: origin.name.into(),
-                    route: origin.route,
-                },
+                crate::plan::input_key(id.clone(), origin, false),
                 observed.clone(),
                 role,
                 polylogue_store::capture_read::RawRange {
@@ -669,17 +661,14 @@ impl Engine {
             EngineError::internal("captured rollout input has no current revision")
         })?;
         let previous = captured.previous;
-        if let Some(build) = self.archive.index_build() {
-            let bytes = build
-                .bytes
-                .saturating_sub(previous.as_ref().map_or(0, |p| p.stored))
-                .saturating_add(progress.stored);
-            let read = build
-                .bytes_read
-                .saturating_sub(previous.as_ref().map_or(0, |p| p.state.parsed_to()))
-                .saturating_add(progress.state.parsed_to());
-            self.archive.record_build_bytes(bytes, read);
-        }
+        crate::build_log::recount_bytes(
+            &self.archive,
+            (previous.as_ref().map_or(0, |p| p.stored), progress.stored),
+            (
+                previous.as_ref().map_or(0, |p| p.state.parsed_to()),
+                progress.state.parsed_to(),
+            ),
+        );
         let mut state = InputState::new(id, read_as(found_origin));
         state.facts = Some(facts);
         state.take_progress(&progress);
@@ -692,30 +681,6 @@ impl Engine {
             plan.capture_followup = true;
             plan
         }))
-    }
-
-    /// Captures a rollout on this thread, as the pass does on a worker.
-    #[cfg(test)]
-    pub(crate) fn capture_rollout(
-        &mut self,
-        found: &collect::Found,
-        facts: FileFacts,
-        pass: &mut Pass,
-    ) -> Result<Option<Plan>, EngineError> {
-        match self.rollout_step(found, facts, pool::Priority::Bulk)? {
-            RolloutStep::Planned(plan) => Ok(plan.map(|plan| *plan)),
-            RolloutStep::Capture(capture) => {
-                let read_memory = self.config.reader_memory_per_connection()?;
-                let mut captured = capture.run(
-                    &self.archive,
-                    &self.blobs,
-                    &self.writer.sender(),
-                    read_memory,
-                );
-                captured.answered();
-                self.captured_rollout(captured, pass)
-            }
-        }
     }
 
     fn rollout_batch(
@@ -738,27 +703,19 @@ impl Engine {
                 generation,
             )
         });
+        let mut batch = crate::plan::batch(input, change, length);
+        batch.observation = Some(observation);
+        let blob = bytes
+            .as_ref()
+            .map(|bytes| polylogue_store::NewBlob::whole(bytes.hash(), bytes.len()));
+        if body_only {
+            batch.blobs = blob.into_iter().collect();
+        } else {
+            batch.new_blob = blob;
+        }
+        batch.capture_read = source_read;
         PreparedBatch {
-            batch: polylogue_store::Batch {
-                input,
-                change,
-                observation: Some(observation),
-                continues: false,
-                length,
-                new_blob: bytes
-                    .as_ref()
-                    .filter(|_| !body_only)
-                    .map(|bytes| polylogue_store::NewBlob::whole(bytes.hash(), bytes.len())),
-                blobs: bytes
-                    .as_ref()
-                    .filter(|_| body_only)
-                    .map(|bytes| polylogue_store::NewBlob::whole(bytes.hash(), bytes.len()))
-                    .into_iter()
-                    .collect(),
-                parse: Vec::new(),
-                capture_read: source_read,
-                release: Default::default(),
-            },
+            batch,
             files: bytes.into_iter().collect(),
         }
     }

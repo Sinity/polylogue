@@ -1,13 +1,14 @@
 //! Where and how a capture read happened: the source it read, the byte range
-//! and the observed file or database state, recorded with the extents it
-//! stored (`extent.capture_read`) and used to plan the next read of the source.
+//! and the observed file or database state. The writer checks the extents a
+//! step stores against it; a step that stores no extents keeps it in its
+//! observation's `details_json` (`capture_read`).
 use crate::OptionExt as _;
 use crate::{InputKey, Result, StoreError};
 use serde::{Deserialize, Serialize};
 mod input;
 
-/// Receiver-minted IO evidence. Native field observation does not identify
-/// Polylogue as its producer; producer proof is a separate post-emit receipt.
+/// How the bytes were read: by capture from where the tool writes them, or by
+/// an explicit `import`. Set by the capture code, never by the bytes' content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadRoute {
@@ -15,8 +16,9 @@ pub enum ReadRoute {
     ExplicitImport,
 }
 
-/// Original body acquisition, before overlap trimming and final source chain
-/// assignment. Historical absence is unknown. Payload declarations cannot mint it.
+/// One read of a source as the capture code made it, before bytes already
+/// stored are trimmed and before its chain is chosen. A parsed payload cannot
+/// create one; a step without one says nothing about how it was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureRead {
@@ -30,8 +32,6 @@ pub struct CaptureRead {
     pub generation: Option<ObservedState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_total: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_revision: Option<String>,
     /// The body's content-defined chunks, in order, when it is stored as
     /// chunks; empty when it is one blob.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -48,7 +48,7 @@ impl CaptureRead {
         }
         self.range.length()?;
         let Some(generation) = &self.generation else {
-            return if self.raw_total.is_none() && self.previous_revision.is_none() {
+            return if self.raw_total.is_none() {
                 Ok(())
             } else {
                 Err(inconsistent())
@@ -65,10 +65,6 @@ impl CaptureRead {
             || self
                 .raw_total
                 .is_some_and(|end| end != window.end || end != self.range.end)
-            || self
-                .previous_revision
-                .as_ref()
-                .is_some_and(|body| body.is_empty() || self.range.start == window.start)
             || matches!(generation,
                 ObservedState::File { stream: RawStream { role: RawStreamRole::ProviderBytes, .. }, observed, .. }
                 if self.raw_total.is_some_and(|end| end != observed.size))
@@ -140,7 +136,6 @@ pub struct RawStream {
     #[schemars(with = "input::Identity")]
     pub input: InputKey,
     pub role: RawStreamRole,
-    pub namespace: Option<String>,
 }
 
 impl PartialEq for RawStream {
@@ -149,7 +144,6 @@ impl PartialEq for RawStream {
             && self.input.id == other.input.id
             && self.input.format == other.input.format
             && self.role == other.role
-            && self.namespace == other.namespace
     }
 }
 impl Eq for RawStream {}
@@ -164,9 +158,6 @@ pub enum RawStreamRole {
         path_bytes: Vec<u8>,
     },
     DatabaseDump,
-    DatabaseTable {
-        table: String,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -187,9 +178,10 @@ pub struct FileSnapshot {
     pub changed: FileTime,
 }
 
-/// Chosen once while an actual consistent provider read is held. This nonce is
-/// custody-only, not a provider revision, arrival order or data_version. A new
-/// transaction, including after restart, always has a new nonce.
+/// A random name for one read transaction on a tool database, chosen while
+/// that transaction is open. It only tells reads apart: it is not the
+/// database's revision or order. Every transaction, after a restart too, gets
+/// a new one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DatabaseSnapshotToken {
     pub nonce: String,
@@ -228,7 +220,6 @@ impl ObservedState {
             || stream.input.id.is_empty()
             || stream.source.machine.is_empty()
             || stream.source.path_bytes.is_empty()
-            || stream.namespace.as_ref().is_some_and(String::is_empty)
         {
             return Err(StoreError::internal(
                 "byte cursor stream identity is incomplete",
@@ -266,7 +257,6 @@ impl ObservedState {
                 }
                 match &stream.role {
                     RawStreamRole::DatabaseDump => {}
-                    RawStreamRole::DatabaseTable { table } if !table.is_empty() => {}
                     _ => {
                         return Err(StoreError::internal(
                             "observed database state has an incompatible stream role",

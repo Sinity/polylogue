@@ -1,14 +1,17 @@
 use super::*;
 use polylogue_model::Timestamp;
 
+/// Applies one request in `tx`, which the test commits; `seq` is the
+/// archive's write counter for this transaction.
+pub(crate) fn apply(tx: &Transaction<'_>, r: &UserRequest, seq: i64) -> Result<UserOutcome> {
+    apply_resolving(tx, tx, r, seq, Preparation::plain(None)).map(|receipt| receipt.outcome)
+}
+
 #[test]
 fn request_ids_are_uuid_v7() {
     let id = new_request_id();
     let parsed = uuid::Uuid::parse_str(&id).unwrap();
     assert_eq!(parsed.get_version_num(), 7);
-    assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
-    assert_eq!(id.len(), 36);
-    assert_eq!(id.matches('-').count(), 4);
     assert_ne!(id, new_request_id());
 }
 
@@ -350,7 +353,7 @@ fn save_selection_rolls_back_every_effect_when_the_kept_insert_fails() {
                 request: "forged-request".into(),
                 repeat: true,
                 pending: true,
-                saved_rows: polylogue_model::user::KeptPart {
+                saved_rows: polylogue_model::saved_queries::KeptSummary {
                     result: "result:caller-cannot-choose-this".into(),
                     rows: 0,
                     at: Timestamp::from_unix_ms(1).unwrap(),

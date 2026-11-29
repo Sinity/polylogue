@@ -3,7 +3,7 @@ use super::*;
 const COLUMNS: &str = "id,root,base,source,source_hash,kind,from_lang,to_lang,author,via,method,machine,created_at,commit_seq";
 
 fn alternate(row: &rusqlite::Row<'_>) -> Result<Alternate> {
-    use crate::encoding::Columns;
+    use crate::row::Columns;
     Ok(Alternate {
         id: row.get(0)?,
         root: row.get(1)?,
@@ -51,7 +51,7 @@ pub(super) fn visit(
     Ok(())
 }
 fn part(row: &rusqlite::Row<'_>) -> Result<AlternatePart> {
-    use crate::encoding::Columns;
+    use crate::row::Columns;
     Ok(AlternatePart {
         alternate: row.get(0)?,
         n: row.get(1)?,

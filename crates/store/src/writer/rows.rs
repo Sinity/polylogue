@@ -33,8 +33,8 @@ pub(crate) fn write_step(
     touched: &mut Touched,
 ) -> Result<()> {
     p.counts.check()?;
+    // Also validates the stated hook fields against the prepared messages.
     p.prepared.validate(&p.output)?;
-    super::hook_fields::validate(&p.output, &p.prepared.messages)?;
     let chain = w.chain;
     validate_range(b, p)?;
     if !crate::wire_shapes::admit_export(tx, &b.input.id, chain, b.length, p)? {

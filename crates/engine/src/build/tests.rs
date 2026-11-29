@@ -1,5 +1,12 @@
 use super::*;
 
+impl Admission {
+    /// The bytes admitted and not yet released.
+    fn held(&self) -> u64 {
+        *self.held.lock().unwrap()
+    }
+}
+
 /// Four large inputs in flight at once, each holding a range's share: the
 /// readings held together never exceed the allowance of two ranges, and
 /// every input is read. A share above the allowance runs alone.

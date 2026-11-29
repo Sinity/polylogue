@@ -432,12 +432,16 @@ impl Acts {
             return true;
         }
         let asks = {
-            let confirmed = crate::hook::HarnessVersion::parse(
-                crate::hook::CONFIRMED_FROM
-                    .iter()
-                    .find(|(event, _)| *event == "PermissionRequest")
-                    .map_or("", |(_, from)| from),
-            );
+            let confirmed =
+                polylogue_model::live::channel::harness(crate::hook::Harness::ClaudeCode.origin())
+                    .and_then(|declared| {
+                        let event = declared.permission_hook?;
+                        declared
+                            .hook_events_from
+                            .iter()
+                            .find(|(known, _)| *known == event)
+                            .and_then(|(_, from)| crate::hook::HarnessVersion::parse(from))
+                    });
             crate::hook::probe_version(crate::hook::Harness::ClaudeCode)
                 .zip(confirmed)
                 .is_some_and(|(installed, from)| installed >= from)
@@ -474,7 +478,6 @@ impl Acts {
             &crate::hosting::Record {
                 session: session.to_string(),
                 protocol: polylogue_model::live::channel::HostProtocol::CodexAppServer,
-                socket: None,
                 protocol_session: Some(hosted.thread().to_owned()),
             },
         )?;
@@ -575,8 +578,11 @@ impl Acts {
                     record.protocol_session.as_deref().unwrap_or_default(),
                 )
                 .map(|hosted| (Hosted::Codex(hosted), Vec::new())),
-                _ => crate::hosting::HostedStdio::reattach(&record)
-                    .map(|(hosted, deliveries)| (Hosted::Stdio(hosted), deliveries)),
+                _ => crate::hosting::HostedStdio::reattach(
+                    &crate::hosting::socket_path(&self.hosts, &key),
+                    &record,
+                )
+                .map(|(hosted, deliveries)| (Hosted::Stdio(hosted), deliveries)),
             };
             match hosted {
                 Ok((hosted, deliveries)) => {
@@ -737,5 +743,8 @@ fn gone(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         ErrorKind::NotFound | ErrorKind::ConnectionRefused
-    ) || error.to_string().contains("refused thread/resume")
+    ) || error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<CodexRefusal>())
+        .is_some_and(|refusal| refusal.method == "thread/resume")
 }

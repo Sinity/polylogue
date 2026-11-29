@@ -6,5 +6,13 @@
       "kind": "prompt_history",
       "at": "2023-11-14T22:13:20Z"
     }
-  ]
+  ],
+  "counts": {
+    "records": 1,
+    "used": {
+      "prompt": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

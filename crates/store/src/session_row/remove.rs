@@ -2,7 +2,8 @@
 use crate::Result;
 use rusqlite::{Transaction, params};
 
-/// Removes a session's derived rows within its reading-replacement transaction.
+/// Removes a session's rows within the index transaction that composed it
+/// away.
 pub(crate) fn remove(i: &Transaction<'_>, pk: i64, id: &str, counter: i64) -> Result<()> {
     // The completion/change feed shares this replacement transaction's index
     // counter. It is derived index metadata, separate from source commits.

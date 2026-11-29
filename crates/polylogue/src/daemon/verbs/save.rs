@@ -1,8 +1,9 @@
 //! `save [NAME]`: name the question and keep this line's rows; `--watch`
 //! also watches the question.
-use super::{RowRule, Selection, StepCall, StepDone, Verb};
+use super::{RowRule, Selection, StepDone, Verb};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
+use crate::daemon::handler::Call;
 use crate::daemon::service::handlers;
 use crate::protocol::line::StepAnswer;
 use crate::protocol::steps::SaveStep;
@@ -13,11 +14,7 @@ impl Verb for Save {
     const NAME: &'static str = "save";
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Write;
-    fn run(
-        step: SaveStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure> {
+    fn run(step: SaveStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         check(&step, selection)?;
         let rows = selection
             .query_text()
@@ -33,7 +30,7 @@ impl Verb for Save {
                 .iter()
                 .find(|definition| definition.name == *name)
         {
-            let reader = call.call.reader()?;
+            let reader = call.reader()?;
             let reference = polylogue_model::RevisionReference {
                 root: definition.root.clone(),
                 revision: Some(definition.revision.clone()),
@@ -50,29 +47,21 @@ impl Verb for Save {
             .map_err(|error| Failure::internal(error.to_string()))?;
             question = value.text;
         }
-        let mut undo = Vec::new();
-        let mut position = None;
-        let mut done = StepDone::from(
-            handlers::save_selection(step, question, selection, &call.call)?.map(|committed| {
-                position = Some(committed.position);
-                let result = committed.outcome;
-                undo = result.written;
+        super::committed_step(
+            handlers::save_selection(step, question, selection, call)?,
+            call.request_id,
+            |result| {
                 let mut report = result
                     .save
                     .expect("Save transaction returns its resolved outcomes");
                 report.pending = result.outcome.pending;
                 report.repeat |= result.outcome.repeat;
                 StepAnswer::Saved(report)
-            }),
+            },
         )
-        .checked()?;
-        done.position = position;
-        done.undo
-            .extend(super::undo_line(call.call.request_id, &undo)?);
-        Ok(done)
     }
 
-    fn would(step: &SaveStep, selection: &Selection, _: &StepCall<'_>) -> Result<String, Failure> {
+    fn would(step: &SaveStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         check(step, selection)?;
         Ok(match &step.name {
             Some(name) if step.watch => {
@@ -127,7 +116,11 @@ fn check(step: &SaveStep, selection: &Selection) -> Result<(), Failure> {
         .as_deref()
         .is_some_and(|name| name.starts_with("page:"))
     {
-        return Err(crate::unbuilt::refusal("save", "page:NAME").into());
+        return Err(crate::protocol::not_built(
+            "save page:NAME",
+            "saved-queries.md#saving-to-a-page",
+        )
+        .into());
     }
     if let Some(name) = &step.name
         && !polylogue_model::annotation::policy::valid_saved_name(name)

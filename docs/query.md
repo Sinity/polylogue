@@ -58,21 +58,22 @@ Each unit declares, once, its rows, key and identity, default filters, default o
 | Unit | Rows |
 |---|---|
 | `sessions` | logical sessions by default ([sessions.md](sessions.md#logical-sessions)); `physical:true` lists physical sessions |
-| `messages`, `blocks`, `tool_calls`, `documents`, `attachments`, `events`, `session_links`, `turns`, `files` | as parsed ([sessions.md](sessions.md)); `session_links` are the links between sessions ([sessions.md](sessions.md#session-links)) |
-| `pastes` | paste spans: content hash, source of the span, state, message and session; `group by hash` gives repeats |
+| `messages`, `blocks`, `tool_calls`, `documents`, `events`, `session_links`, `turns`, `files` | as parsed ([sessions.md](sessions.md)); `session_links` are the links between sessions ([sessions.md](sessions.md#session-links)) |
+| `attachments` | not built: the files attached to messages, as parsed ([sessions.md](sessions.md)) |
+| `pastes` | not built: paste spans: content hash, source of the span, state, message and session; `group by hash` gives repeats |
 | `annotations` | annotations ([annotations.md](annotations.md)) |
 | `alternates` | alternates and their parts ([alternates.md](alternates.md)) |
 | `deliveries` | deliveries ([agent-context.md](agent-context.md#deliveries)) |
 | `feed` | the change feed as rows ([operations.md](operations.md#the-change-feed)) |
-| `pages`, `slots` | pages and the items placed on them ([pages.md](pages.md)) |
+| `pages`, `slots` | not built: pages and the items placed on them ([pages.md](pages.md)) |
 | `queries`, `runs`, `results` | questions and saved queries, runs and kept results ([saved-queries.md](saved-queries.md#query-objects)) |
 | `import_jobs`, `chat_actions` | what the browser extension was asked to do: provider imports and turns drafted or sent in web chats ([extension.md](extension.md)) |
-| `prices` | the price catalog's rows: model, effective date, rates and source ([measures.md](measures.md#the-price-catalog)) |
+| `prices` | not built: the price catalog's rows: model, effective date, rates and source ([measures.md](measures.md#the-price-catalog)) |
 | `live_intervals` | the intervals of each session's activity, wait and stall, with the event that closed each ([live-sessions.md](live-sessions.md)) |
 | `processes` | harness processes |
-| `commits` | commit and pull-request links |
+| `commits` | not built: commit and pull-request links |
 
-A unit whose rows have no producer yet (`pages`, `slots`, `prices`, `commits`, `pastes`, `attachments`) is declared with its columns and answers `not_built`.
+A unit marked not built has no producer yet and is not in the build's catalog: a query over it is refused as an unknown unit, with the units that exist, and completion does not offer it.
 
 `import_jobs` (id, provider, since, state, listed, captured, unchanged, failed, position, detail, created_at, updated_at, claimed_by) and `chat_actions` (id, provider, conversation, model, text, kind `draft` or `submit`, state, phase, needs_approval, created_at, updated_at, claimed_by, detail) read the archive's job and action rows, newest first. A row's `state` is computed from its events at the query's `now`, by the same rule the writer applies: a claim held past its lifetime (3 minutes without a report) reads as `waiting` for an import job and `queued` for a chat action, or `outcome_unknown` once that action may have been sent. `claimed_by` names the extension instance holding an unexpired claim; `detail` is the latest event's, and `position` the latest reported list position: `polylogue 'import_jobs where state:running'`, `polylogue 'chat_actions where state:awaiting_approval'`.
 
@@ -82,6 +83,7 @@ Field rules:
 
 - **Session-field shorthand.** In a row query, a session field without `session.` means `session.<field>` when the row unit has no field of that name; `--explain` shows the full form.
 - **String matching** is case-insensitive. `title`, `path`, `command` and `input` match substrings; `output` and `thinking` match words; `cwd` and `checkout` match subtrees (whole path components, case-sensitive, `_` and `%` literal, a trailing slash ignored, `/` matching every absolute path); everything else matches whole values.
+- **Session tree fields** on `sessions`: `parent:X` (the sessions X links to as children), `root:X` and `depth` (the explicit lineage), `link:` (the kind or reason of an incoming link), `connected:X` (every session linked to X, in any direction) and `family:X` (X's parent and the parent's other children, never X; a mention is not a child). Each is a structure field and lifts the logical-session fold. From a subagent, `polylogue 'family:self'` lists its parent and its siblings.
 - **Two models in one session** match either; `group by model` counts the session under each.
 - **Counts and content fields** include `project`, `has:code` and `code_lang`, per-role counts (`human_words`, `model_words`, `thinking_messages`), `since_session:<ref>`, and `time_quality` and `precision` on every time.
 - **Live and open fields on sessions:** `running`, `waiting`, `live_rank`, `live_since` and `last_event_at` ([session-control.md](session-control.md)); `ends_open` (an unanswered prompt, an unfinished tool call, an open todo or handoff, a partial outcome); `triage_score` ([saved-queries.md](saved-queries.md#shipped-saved-queries)).
@@ -124,7 +126,7 @@ Different physical sessions can make one logical session match both `cwd:/a` and
 
 Time expressions (relative, calendar, natural-language dates, bounds, daylight-saving rules) and the logical day are the shared language's. Polylogue's use of them:
 
-- Session-window bounds passed to measurement reads use the same truncated milliseconds as stored message times.
+- Session-window bounds passed to measurement reads are rounded as time conditions round them (to the first whole millisecond at or after the bound), so a measure reads the messages inside the sessions it selects.
 - A query resolves its times once, against one `now` and zone, recorded in `resolved`. A cursor carries them and a kept result records them; a saved query and a watch resolve them again on each run.
 - Every time Polylogue reads carries `time_quality` and `precision` ([sessions.md](sessions.md#times)), in the closed sets shared with Sinex.
 - A tool call's `result_at` is the time of its result or completion notice. `reported_duration` is the harness's own duration in milliseconds, unknown when absent; it is separate from the elapsed `duration` of [measures](measures.md), which needs both times on one clock.
@@ -156,7 +158,7 @@ Conditions over related rows, transforms after `|`, attached rows and combining 
 - For tool-call queries, a named session resolves to one indexed session key.
 - **Cursors** (`--cursor`) hold the last row's total order key, the index instance, and the identity of the recorded run. The run holds the original question, a resolved clock, a random seed, the definitions and options, and the first page's read position. A continuation uses those recorded definitions and options. It checks that the index, read authority, and ranking context still agree, and skips the optional population count. Cursors are opaque and integrity-checked.
 - **Continuation is by key,** never by offset, and no read transaction is held between pages. When the archive changes between pages, no row whose key did not change is skipped or repeated, and `notes` say "the archive changed since the first page", listing rows that moved before the cursor's position.
-- **Refusals:** a cursor from another query is `invalid_query`; one from an earlier index instance, or a ranked cursor after a vector write, is `stale_cursor`, never restarted silently. Only the page size may change between pages.
+- **Refusals:** a cursor from another query is `invalid_query`; one from an earlier index instance, a ranked cursor after a vector write, or a cursor whose semantic ranking became available or unavailable since its first page, is `stale_cursor`, never restarted silently. Only the page size may change between pages.
 - A page may be empty and still carry a cursor; only a page without `next` is the end. An enumeration that must not change is saved first ([saved-queries.md](saved-queries.md#kept-results)), then paged.
 - The optional count is computed on the first page. Later pages reuse that run’s observed count, even if new rows arrive.
 - A listing that should wait for rows takes the line option `--wait D` ([interfaces.md](interfaces.md#steps)).

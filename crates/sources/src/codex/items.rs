@@ -82,13 +82,7 @@ fn image(
     match url.and_then(data_url) {
         Some((media_type, data)) => {
             attachment.media_type = Some(media_type.to_owned());
-            match crate::inline_bytes::decode(data, blobs) {
-                Ok((hash, size)) => {
-                    attachment.blob = Some(hash);
-                    attachment.size = Some(size);
-                }
-                Err(failure) => attachment.failure = Some(failure),
-            }
+            crate::inline_bytes::attach(&mut attachment, data, blobs);
         }
         None => attachment.url = url.map(str::to_owned),
     }
@@ -506,7 +500,7 @@ fn duration_ms(v: &Json) -> Option<u64> {
 
 /// The tool call and result a thread item records, for a command the
 /// harness ran with no call item of its own (code-mode scripts run
-/// commands this way; the Python version recovered them the same way).
+/// commands this way).
 pub fn recovered_call(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Option<Vec<Block>> {
     let id = item.str("id").filter(|s| !s.is_empty())?.to_owned();
     let (tool, input, command, path, output) = match ty(item) {

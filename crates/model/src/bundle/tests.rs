@@ -448,9 +448,7 @@ fn annotation_record_carries_no_invented_request() {
         root: "imported-root".into(),
         kind: AnnotationKind::Note,
         key: None,
-        value: Some(
-            serde_json::json!({"text":"original text","predecessor":{"id":"old-17","extra":["preserved",2]}}),
-        ),
+        value: Some(serde_json::json!("original text")),
         author: Author::Operator,
         via: crate::authorship::Channel::Import,
         machine: "importing-host".into(),

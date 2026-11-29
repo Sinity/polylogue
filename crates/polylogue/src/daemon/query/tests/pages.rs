@@ -12,7 +12,7 @@ fn continuation_refuses_the_pre_logical_session_compiler() {
     let reader = pool.reader().unwrap();
     let request = ask(text);
     let opts = options(&reader, &request, 1).unwrap();
-    let question = page::identity(text, &opts).unwrap();
+    let question = polylogue_query::compile(text, &opts).unwrap().question_id();
     let seal = CursorSeal::new(reader.cursor_key().unwrap());
     let mut cursor = page::open(
         first["next"].as_str().unwrap(),
@@ -502,7 +502,9 @@ fn random_selection_count_rows_and_pages_use_one_resolved_seed() {
         let reader = pool.reader().unwrap();
         let request = ask(query);
         let options = options(&reader, &request, 0).unwrap();
-        let question = page::identity(query, &options).unwrap();
+        let question = polylogue_query::compile(query, &options)
+            .unwrap()
+            .question_id();
         let seal = CursorSeal::new(reader.cursor_key().unwrap());
         let seed = page::open(
             first["next"].as_str().unwrap(),

@@ -19,7 +19,7 @@ parser_modules! {
 use crate::RecordOutcome;
 use crate::document::{Sink, session_id};
 use crate::export::{ExportParser, ExportState};
-use crate::parse::{MessageRow, Parse};
+use crate::parse::Parse;
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, Event, Json, Message, PromptKind, Role, Session,
     SessionKind, Usage,
@@ -40,7 +40,7 @@ pub fn open(_path: &Path) -> Option<Parse> {
 }
 
 #[derive(Default)]
-pub struct GeminiApp {
+pub(crate) struct GeminiApp {
     /// Turns named so far, which the activity page gives no IDs: tells
     /// their written names apart ([`crate::content_ids`]).
     named: u64,
@@ -201,15 +201,7 @@ impl ExportParser for GeminiApp {
             rows.push(reply);
         }
         for row in rows {
-            let offset = sink.position();
-            sink.out.messages.push(MessageRow {
-                response: None,
-                page_text: false,
-                id_kind: polylogue_model::IdKind::Content,
-                offset,
-                end: offset + 1,
-                message: row,
-            });
+            sink.push_message(polylogue_model::IdKind::Content, row);
         }
         state.set_last_message(&sid, &last)?;
         sink.records.record("Prompted", &RecordOutcome::Used);
@@ -320,7 +312,7 @@ fn text_of(segment: &str) -> String {
 /// HTML to readable text: block ends become newlines, list items keep a
 /// dash, the common named entities and numeric references are decoded, other
 /// tags dropped.
-pub fn html_text(html: &str) -> String {
+fn html_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(lt) = rest.find('<') {

@@ -1,10 +1,10 @@
 //! The one mapping between the model's [`Session`] and its `session` row,
-//! both ways. The derive step writes a session's merged facts through it,
+//! both ways. The session summary writes a session's merged facts through it,
 //! and reads and exports read them back through it, so a `Session` field
 //! is stored and read in one place.
 
 use crate::Result;
-use crate::encoding::Columns;
+use crate::row::Columns;
 use polylogue_model::{Session, SessionId, SessionKind, Title, TitleSource};
 use rusqlite::{Connection, Row, params};
 

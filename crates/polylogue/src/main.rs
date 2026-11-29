@@ -4,11 +4,10 @@
 //! the daemon exits with code 6 when it is not running.
 
 mod advisory;
+mod auth;
 mod brief;
 mod browser;
 mod cli;
-pub use cli::picker;
-mod auth;
 mod client;
 mod commands;
 mod completion;
@@ -36,7 +35,6 @@ mod socket;
 mod test_answers;
 #[cfg(test)]
 mod test_daemon;
-mod unbuilt;
 mod web;
 
 use cli::invocation::Shape;
@@ -57,7 +55,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// `RestartPreventExitStatus=78`).
 pub const EXIT_SCHEMA_REFUSED: u8 = 78;
 
-/// Exit code when the disk failed a sync of the register (sysexits'
+/// Exit code when the disk failed a sync of the archive (sysexits'
 /// `EX_IOERR`). Writing stops for the rest of the boot, so a service manager
 /// should not restart on it (systemd: `RestartPreventExitStatus=74`).
 pub const EXIT_STORAGE_FAILED: u8 = 74;
@@ -73,6 +71,9 @@ fn main() -> ExitCode {
     });
     let timing = std::env::var_os("POLYLOGUE_TIMING_WORKERS").is_some();
     polylogue_store::timing::set_workers_enabled(timing);
+    polylogue_store::log::set_performance_enabled(
+        std::env::var_os("POLYLOGUE_LOG_PERFORMANCE").as_deref() == Some(std::ffi::OsStr::new("1")),
+    );
     let result = run();
     if timing {
         eprintln!(
@@ -107,18 +108,18 @@ fn run() -> ExitCode {
         json: invocation.json,
         output: process.output,
     };
-    if let Shape::Completion(completion) = &invocation.shape {
-        return complete(&process, &invocation, completion, &arguments);
-    }
-    if let Some(problem) = &invocation.problem {
+    // Completion offers what the arguments so far select, readable or not.
+    if let Some(problem) = &invocation.problem
+        && !matches!(invocation.shape, Shape::Completion(_))
+    {
         return start.failed(&protocol::failure(
             polylogue_model::Code::BadRequest,
             problem,
         ));
     }
     let words = &invocation.words;
-    match invocation.shape {
-        Shape::Completion(_) => ExitCode::SUCCESS,
+    match &invocation.shape {
+        Shape::Completion(completion) => complete(&process, &invocation, completion, &arguments),
         Shape::NativeHost => {
             client_pipe_signal();
             let startup = match load_startup(&process, &invocation, &start) {
@@ -128,17 +129,15 @@ fn run() -> ExitCode {
             browser::native::run(
                 &startup.engine,
                 &polylogue_store::Archive::at(&startup.config.archive),
-                &startup.config.paths,
             )
         }
-        Shape::Help if cli::run_line::help(&words[1..]) => ExitCode::SUCCESS,
         Shape::Help | Shape::Hook | Shape::Command(_) => {
             let mut argv = vec!["polylogue".to_owned()];
             argv.extend(words.iter().cloned());
+            // `--help` and `-h` as the first word are `help`.
             if matches!(invocation.shape, Shape::Help) {
                 argv[1] = "help".into();
             }
-            let argv_words = argv[1..].to_vec();
             let matches = match cli::command().try_get_matches_from(argv) {
                 Ok(matches) => matches,
                 Err(error) => {
@@ -146,39 +145,24 @@ fn run() -> ExitCode {
                     if start.hook {
                         return hook_startup_error(error);
                     }
-                    if let Some(unbuilt) = cli::unbuilt_option(&error, &argv_words) {
-                        return cli::fail_with(process.output, invocation.json, &unbuilt, &[]);
-                    }
                     return cli::parse_error(error, process.output);
                 }
             };
             if !keeps_sigpipe_ignored(&matches) {
                 client_pipe_signal();
             }
-            match cli::configuration(&matches) {
-                cli::Configuration::None => cli::run_local(&matches, process.output),
-                cli::Configuration::Client => {
-                    let client = match config::Client::load(&process, invocation.overrides) {
-                        Ok(client) => client,
-                        Err(error) => return start.failed(&error.failure()),
-                    };
-                    crate::client::remember_this_process(&process.environment);
-                    cli::run(&matches, &client)
-                }
-                cli::Configuration::Deployment => {
-                    let startup = match load_startup(&process, &invocation, &start) {
-                        Ok(startup) => startup,
-                        Err(exit) => return exit,
-                    };
-                    cli::run_configured(&matches, &startup)
-                }
-            }
+            cli::run_command(
+                &matches,
+                process.output,
+                || load_client(&process, &invocation, &start),
+                || load_startup(&process, &invocation, &start),
+            )
         }
         Shape::Line => {
             client_pipe_signal();
-            let client = match config::Client::load(&process, invocation.overrides.clone()) {
+            let client = match load_client(&process, &invocation, &start) {
                 Ok(client) => client,
-                Err(error) => return start.failed(&error.failure()),
+                Err(exit) => return exit,
             };
             let mut parsed = match cli::line::parse(
                 words,
@@ -190,7 +174,6 @@ fn run() -> ExitCode {
                     return cli::fail_with(process.output, invocation.json, &error.failure(), &[]);
                 }
             };
-            crate::client::remember_this_process(&process.environment);
             // An authored saved name is known to the daemon only; with the
             // daemon down the word stays a search, and the line fails as
             // every line does then.
@@ -228,6 +211,18 @@ impl Start {
     }
 }
 
+/// The client's configuration: paths, the archive and output settings.
+fn load_client(
+    process: &config::ProcessInputs,
+    invocation: &cli::invocation::Invocation,
+    start: &Start,
+) -> Result<config::Client, ExitCode> {
+    let client = config::Client::load(process, invocation.overrides.clone())
+        .map_err(|error| start.failed(&error.failure()))?;
+    crate::client::remember_this_process(&process.environment);
+    Ok(client)
+}
+
 /// The whole deployment, for the daemon and the commands that run the
 /// engine in this process.
 fn load_startup(
@@ -251,13 +246,12 @@ fn complete(
 ) -> ExitCode {
     client_pipe_signal();
     // Unfinished words complete with what the arguments so far select.
-    let archive = config::Client::load(process, invocation.overrides.clone())
-        .ok()
-        .map(|client| client.archive);
+    let client = config::Client::load(process, invocation.overrides.clone()).ok();
     cli::completion::capture(cli::completion::Context {
         arguments: completion.arguments.clone(),
         index: completion.index,
-        archive,
+        archive: client.as_ref().map(|client| client.archive.clone()),
+        paths: client.map(|client| client.paths),
         prefix: completion.prefix.clone(),
     });
     let basename = arguments
@@ -265,11 +259,7 @@ fn complete(
         .and_then(|argument| std::path::Path::new(argument).file_name())
         .unwrap_or(std::ffi::OsStr::new("polylogue"));
     let bin_name = basename.to_string_lossy().into_owned();
-    // Shell function names must distinguish '-' from '_' and other bytes.
-    let name = format!(
-        "polylogue_{}",
-        polylogue_model::hex(basename.as_encoded_bytes())
-    );
+    let name = cli::completion::function_name(&bin_name);
     clap_complete::CompleteEnv::with_factory(move || {
         cli::command().name(name.clone()).bin_name(bin_name.clone())
     })

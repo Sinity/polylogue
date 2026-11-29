@@ -1048,58 +1048,28 @@ fn status_lists_capture_faults_by_kind() {
     assert_eq!(status().unused_fields, 0);
 }
 
-/// The totals `status` reads, counted again from the rows once the
-/// session summaries, which message and tool call totals are summed from,
-/// have caught up.
-fn assert_totals_equal_a_recount(w: &TestArchive) {
+/// The totals `status` reads, once the session summaries, which message and
+/// tool call totals are summed from, have caught up: each chain's parse state
+/// and the unread `user.extra` field as the test's inputs make them, and the
+/// row totals counted again from the rows.
+fn assert_totals(w: &TestArchive, parse_states: &[(&str, u64)], unread: u64) {
     w.writer.derive().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     let status = r.status(&crate::fixture::synthetic_contracts()).unwrap();
     let count = |sql: &str| r.query(sql, &[]).unwrap()[0]["n"].as_u64().unwrap();
-    // Each chain shown by the rules of `docs/archive.md` (parse versions).
-    let parse_states: std::collections::BTreeMap<String, u64> = r
-        .query(
-            "SELECT CASE WHEN s.origin <> 'claude-code' THEN 'no_parser'
-                    WHEN p.input_pk IS NULL OR p.parser_version <> 'synthetic=1'
-                      OR p.parsed_to + p.waiting <> c.length THEN 'parsing'
-                    WHEN p.state = 'failed' AND p.failure_kind = 'refused' THEN 'refused'
-                    WHEN p.state = 'failed' THEN 'failed'
-                    WHEN p.waiting > 0 THEN 'waiting' ELSE 'done' END AS status,
-                count(*) AS n
-             FROM (SELECT input, chain, max(length) AS length FROM source_revision
-                   GROUP BY input, chain) c
-             JOIN source_input s ON s.id = c.input
-             LEFT JOIN input_ref i ON i.id = c.input
-             LEFT JOIN parse_state p ON p.input_pk = i.pk AND p.chain = c.chain
-             GROUP BY 1",
-            &[],
-        )
-        .unwrap()
-        .into_iter()
-        .map(|row| {
-            (
-                row["status"].as_str().unwrap().to_owned(),
-                row["n"].as_u64().unwrap(),
-            )
-        })
-        .collect();
-    let unused: Vec<(String, u64)> = r
-        .query(
-            "SELECT item, sum(count) AS n FROM unused WHERE item GLOB 'field:*'
-             GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item LIMIT 20",
-            &[],
-        )
-        .unwrap()
-        .into_iter()
-        .map(|row| {
-            (
-                row["item"].as_str().unwrap().to_owned(),
-                row["n"].as_u64().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(status.parse_states, parse_states);
+    assert_eq!(
+        status.parse_states,
+        parse_states
+            .iter()
+            .map(|(state, n)| ((*state).to_owned(), *n))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    );
+    let unused: Vec<(String, u64)> = if unread == 0 {
+        Vec::new()
+    } else {
+        vec![("field:user.extra".to_owned(), unread)]
+    };
     assert_eq!(status.unused, unused);
     assert_eq!(
         status.search_pending,
@@ -1124,6 +1094,7 @@ fn assert_totals_equal_a_recount(w: &TestArchive) {
 fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
     let w = test_archive();
     // First readings, with records set aside and fields left unread.
+    let mut stored = 0;
     for mut b in fixture(false) {
         b.parse[0].counts.records += 1;
         b.parse[0]
@@ -1140,7 +1111,15 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
         };
         w.store_reading(b, Some(bytes)).unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
-        assert_totals_equal_a_recount(&w);
+        // The two claude-code inputs have a parser; the browser capture and
+        // the export have none. Each first reading left `user.extra` unread.
+        stored += 1;
+        let parsed = stored.min(2);
+        let mut states = vec![("done", parsed)];
+        if stored > 2 {
+            states.push(("no_parser", stored - 2));
+        }
+        assert_totals(&w, &states, stored);
     }
     // A live append adds to its chain's counts.
     let mut append = batch(
@@ -1160,8 +1139,9 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
     append.parse[0].prepare();
     w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    assert_totals_equal_a_recount(&w);
+    assert_totals(&w, &[("done", 2), ("no_parser", 2)], 4);
     // Re-parses retract each chain's rows and counts and write the new reading's.
+    let mut replaced = 0;
     for mut b in fixture(true) {
         if b.input.id == "a-main-file" {
             let mut stale = Replacement::new().unwrap();
@@ -1170,7 +1150,7 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
                 w.writer.replace_chain(b.input.clone(), 1, b.length, stale),
                 Err(crate::StoreError::SourceChanged(_))
             ));
-            assert_totals_equal_a_recount(&w);
+            assert_totals(&w, &[("done", 2), ("no_parser", 2)], 4);
             // The new parser reads the append too and does not retain its message.
             let start = b.length;
             b.length += SOURCE_RECORD.len() as u64;
@@ -1191,10 +1171,18 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
         w.writer
             .replace_chain(b.input, 1, b.length, reading)
             .unwrap();
-        assert_totals_equal_a_recount(&w);
+        // Each new reading is of parser version 2, which the contract does
+        // not expect, and leaves no field unread.
+        replaced += 1;
+        let parsing = replaced.min(2);
+        let mut states = vec![("no_parser", 2), ("parsing", parsing)];
+        if parsing < 2 {
+            states.push(("done", 2 - parsing));
+        }
+        assert_totals(&w, &states, 4 - replaced);
     }
     w.writer.derive().unwrap();
-    assert_totals_equal_a_recount(&w);
+    assert_totals(&w, &[("no_parser", 2), ("parsing", 2)], 0);
 }
 
 /// Texts that no reading holds.

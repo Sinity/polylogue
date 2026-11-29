@@ -20,7 +20,7 @@ GitHub runs these jobs in parallel for pull requests, pushes to master and manua
 
 | Job | Command |
 |---|---|
-| `lint` | `cargo xtask fast` checks formatting, the workspace-hack crate and Clippy with and without the application's `sinex` feature. |
+| `lint` | `cargo xtask fast` checks formatting, the workspace-hack crate and Clippy. |
 | `test` | `cargo xtask test --partition hash:K/4` runs one of four nextest shards. |
 | `nix` | `cargo xtask nix` checks Nix formatting, settings rendering and module evaluation. |
 | `browser` | `npm --prefix extension run check` runs lint, manifest validation and the JavaScript suite, including generating and checking release archives. |
@@ -33,9 +33,9 @@ Read the test job summary for failed tests and tests taking at least 10 s. Logs 
 
 Use `cargo xtask check` locally to reproduce a hosted failure. It runs formatting, workspace-hack verification when unlinked, Nix checks, Clippy and Rust tests in sequence. Add `--changed` or `--base REF` to narrow the Nix checks and tests. With either flag a diff confined to Nix inputs selects the Nix checks in place of Clippy and Rust tests.
 
-Hosted Rust jobs use rustup and the flake's `check-tools` package for nextest, cargo-hakari, zsh, fish, zip and Node. Hosted builds use unpacked split debug information, including for tests. The local profile keeps debug information together because sccache does not store the split files. The development shell uses mold and compressed debug sections.
+Hosted Rust jobs use rustup and the flake's `check-tools` package for nextest, cargo-hakari, zsh, fish, zip, Node and mold. Hosted builds link with mold and use unpacked split debug information, including for tests. The local profile keeps debug information together because sccache does not store the split files. The development shell uses mold and compressed debug sections.
 
-Hosted jobs can reuse master's saved build for unchanged packages. Only `lint` on a master push saves it, after `cargo xtask test --no-run` builds the test binaries and `cargo xtask prune-build` removes artifacts unused by Clippy, tests and xtask. Use `cargo xtask warm` to prepare a target with both Clippy configurations and the test binaries.
+Hosted jobs can reuse master's saved build for unchanged packages. Only `lint` on a master push saves it, after `cargo xtask test --no-run` builds the test binaries and `cargo xtask prune-build` removes artifacts unused by Clippy, tests and xtask. Use `cargo xtask warm` to prepare a target with Clippy's results and the test binaries.
 
 ## Landing
 
@@ -104,7 +104,7 @@ Start shared changes in polylogue-sinex-common. Use `cargo xtask link-common PAT
 
 ## Package
 
-`nix build` builds the optimized release package with Sinex event kinds and standalone archive support. The runtime is stripped and keeps unwinding. A separate `debug` output keeps the symbol table and line tables from the same build. `polylogue --version` reports the package revision, and version and help work before deployment. `nix flake check` also checks extension packaging, Rust and Nix formatting, settings and both modules. Its `behavior` VM exercises the packaged daemon, CLI, MCP and native messaging. Its `services` VM exercises the Home Manager service and aliases, literal paths and Git discovery.
+`nix build` builds the optimized release package. The runtime is stripped and keeps unwinding. A separate `debug` output keeps the symbol table and line tables from the same build. `polylogue --version` reports the package revision, and version and help work before deployment. `nix flake check` also checks extension packaging, Rust and Nix formatting, settings and both modules. Its `behavior` VM exercises the packaged daemon, CLI, MCP and native messaging. Its `services` VM exercises the Home Manager service and aliases, literal paths and Git discovery.
 
 `nix build .#polylogue-extension` produces Chrome and Firefox archives and an unpacked Chrome extension. The overlay exports both packages. Standalone setups using the bare package need Git on `PATH` for repository identity and commit capture. For a local artifact use `npm --prefix extension run build -- --out DIR`, with `--version VERSION` after the separator to override the artifact version only. The builder strips development suffixes and validates the browser version. Output includes `build-manifest.json`. For a source release use `npm --prefix extension version VERSION --no-git-tag-version`, then update `extension/manifest.json` to the browser version and review it with the package and lock. Test the unpacked extension in a browser to qualify runtime behaviour.
 

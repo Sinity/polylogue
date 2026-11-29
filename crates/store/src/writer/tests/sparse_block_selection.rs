@@ -116,6 +116,7 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
                  blocks: block_selection,
                  committed: _,
                  ordinal: _,
+                 on_active_path: _,
              }| {
                 streamed.push((message, block_selection));
                 std::ops::ControlFlow::Continue(())

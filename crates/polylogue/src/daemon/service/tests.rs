@@ -355,7 +355,6 @@ fn an_old_daemon_handle_does_not_prevent_empty_archive_restart() {
     );
 }
 
-#[cfg(feature = "sinex")]
 #[test]
 fn standalone_start_does_not_read_the_sinex_configuration() {
     let dir = tempfile::tempdir().unwrap();
@@ -556,7 +555,6 @@ fn read_and_query_share_stored_titles() {
     assert_eq!(std::fs::read(source).unwrap(), original);
 }
 
-#[cfg(feature = "sinex")]
 mod mode;
 
 mod read_pages;

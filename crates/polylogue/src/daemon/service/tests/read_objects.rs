@@ -325,7 +325,7 @@ fn object_read_pages_past_its_budget() {
             kind: ItemKind::Other {
                 type_name: "authored".into(),
                 data: serde_json::json!({"record": record, "selection": AuthoredSelection {
-                    selected: reference, coverage: AuthoredCoverage::WholeRequest,
+                    selected: reference,
                 }}),
             },
         }

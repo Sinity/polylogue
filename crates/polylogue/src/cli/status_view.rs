@@ -516,7 +516,21 @@ fn index(status: &Answer, view: &View<'_>) -> Vec<String> {
         }
         lines.push(line);
     }
-    lines.push(String::new());
+    lines.extend(build_steps(build, progress, view));
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
+/// The build's steps (finished, current with its rate, to come), then the
+/// whole build's estimate and the writer's and workers' load.
+fn build_steps(
+    build: &polylogue_store::archive::index_build::IndexBuild,
+    progress: &polylogue_store::archive::build_progress::BuildProgress,
+    view: &View<'_>,
+) -> Vec<String> {
+    let mut lines = vec![String::new()];
     let width = progress
         .finished
         .iter()

@@ -28,7 +28,7 @@ pub(super) async fn answer(
 ) -> Result<CompleteResult, McpError> {
     let deadline = deadline_ms.map_or(command_surface::Deadline::Default, |deadline| {
         command_surface::Deadline::Milliseconds(
-            crate::daemon::execution::remaining(Some(deadline))
+            crate::daemon::execution::remaining(deadline)
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),

@@ -29,10 +29,14 @@ except Refused as error:
 integer precision and complete refusals survive. Regular calls keep the whole
 shared `outcome`/`value` envelope. Empty and degraded answers keep their payloads;
 refusals expose the complete error answer. Query cursors belong to query pages.
-Read continuations use `client.follow_read(request)` for generated `rows` and
-`attachment` actions, including previous pages. A listing is the `rows` reply with `kind: "listing"`. It preserves the original
-arguments, request ID, cursor and omitted-versus-null deadline/budget fields,
-and rejects unsupported operation kinds. The daemon checks request options against its declarations. A socket refusal has `returncode=None`; CLI refusals retain their process exit code.
+A listing is the `rows` reply with `kind: "listing"`.
+
+A read page's next and previous calls are generated `rows` requests;
+`client.follow_read(request)` sends one unchanged to the daemon socket, keeping
+its arguments, request ID, cursor and omitted-versus-null deadline and budget
+fields. Any other operation is refused with `ValueError`. The daemon checks the
+request's options against its declarations. A socket refusal has
+`returncode=None`; CLI refusals keep their process exit code.
 Use `client.read(identity, page_tokens=600)` to choose the number of tokens transferred in one page.
 
 `client.call(*arguments)` takes the same words as a CLI command, without

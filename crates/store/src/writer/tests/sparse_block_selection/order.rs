@@ -25,6 +25,7 @@ fn records(
                  blocks: _,
                  committed: _,
                  ordinal: order,
+                 on_active_path: _,
              }| {
                 out.push((message.id.to_string(), order));
                 std::ops::ControlFlow::Continue(())

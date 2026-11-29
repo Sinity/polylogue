@@ -130,8 +130,7 @@ impl MemoryBudget {
 
 /// An opened archive directory (`$XDG_DATA_HOME/polylogue`). A directory
 /// Polylogue creates has copy-on-write turned off on btrfs; an existing one
-/// keeps its own setting. Polylogue checks its own data with BLAKE3 for blobs. SQLite's checksum VFS is not wired in yet: it
-/// needs the `cksumvfs` extension, which the bundled build does not ship.
+/// keeps its own setting. Blobs are checked with BLAKE3.
 #[derive(Debug, Clone)]
 pub struct Archive {
     memory: MemoryBudget,
@@ -301,6 +300,7 @@ impl Archive {
         metadata::check(&archive)?;
         let lock = archive.lock()?;
         metadata::check(&archive)?;
+        check_existing_formats(&archive)?;
         metadata::create(&archive)?;
         fs::create_dir_all(archive.blobs_dir())?;
         step("opening the archive register");
@@ -419,6 +419,32 @@ impl Archive {
         }
         Ok(())
     }
+}
+
+/// Refuses an existing `archive.db` or `embeddings.db` of another format
+/// before any write connection opens it: a write connection sets the
+/// journal mode, which rewrites the file's header. The check connection
+/// reads only; a fresh or empty file is left to schema setup.
+fn check_existing_formats(archive: &Archive) -> Result<()> {
+    let checks: [(PathBuf, fn(&Connection) -> Result<()>); 2] = [
+        (archive.archive_db(), schema::check_archive),
+        (archive.embeddings_db(), schema::check_embeddings),
+    ];
+    for (path, check) in checks {
+        if !path.try_exists()? {
+            continue;
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "query_only", true)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        if schema::version(&conn)? != 0 {
+            check(&conn)?;
+        }
+    }
+    Ok(())
 }
 
 /// Deletes every entry in `dir`. Blob files are written there before they

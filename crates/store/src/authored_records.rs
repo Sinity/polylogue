@@ -6,19 +6,21 @@
 mod records;
 #[cfg(test)]
 pub(crate) use records::declared_rows;
-pub(crate) use records::{delivery_events_from, insert_kept};
+pub(crate) use records::{
+    capture, delivery_events_from, insert_delivery, insert_delivery_event, insert_kept,
+};
 
 use crate::source::Source;
 use crate::{OptionExt as _, ResultExt as _};
 use crate::{Result, StoreError};
-use polylogue_model::authored::{AuthoredEffect, PreparedRequest};
+use polylogue_model::authored::PreparedRequest;
 use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 /// A retry is the same request when its accepting machine and authored intent
 /// match; a retry timestamp does not change the committed request. Stored requests
 /// keep this hash, so its bytes carry no tag.
-pub fn request_hash(request: &UserRequest) -> Result<[u8; 32]> {
+pub(crate) fn request_hash(request: &UserRequest) -> Result<[u8; 32]> {
     let canonical = canonical_json::canonical_json(&(
         &request.machine,
         &request.authorship,
@@ -33,7 +35,7 @@ pub(crate) fn pack(value: &impl serde::Serialize) -> Result<Vec<u8>> {
 
 /// The stored request with its outcome and effect. A request whose outcome
 /// and effect were not yet written is incomplete.
-pub fn stored_request(conn: &Connection, id: &str) -> Result<Option<PreparedRequest>> {
+pub(crate) fn stored_request(conn: &Connection, id: &str) -> Result<Option<PreparedRequest>> {
     let source = Source::reading(conn)?;
     let stored = conn
         .query_row(
@@ -61,7 +63,10 @@ pub fn stored_request(conn: &Connection, id: &str) -> Result<Option<PreparedRequ
 }
 
 /// The existing request row owns the original outcome and immutable effect.
-pub fn known_request(conn: &Connection, request: &UserRequest) -> Result<Option<PreparedRequest>> {
+pub(crate) fn known_request(
+    conn: &Connection,
+    request: &UserRequest,
+) -> Result<Option<PreparedRequest>> {
     match stored_request(conn, &request.id)? {
         None => Ok(None),
         Some(prepared) => {
@@ -113,7 +118,7 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
                 "recorded Save must carry one kept effect",
             ));
         };
-        crate::kept::validate_body(&kept.id, &save.rows_json)?;
+        crate::selection::decode_kept_body(&kept.id, &save.rows_json)?;
         let rows: serde_json::Value = serde_json::from_str(&save.rows_json)?;
         if parts.request != prepared.request.id
             || parts.repeat
@@ -241,56 +246,6 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
     Ok(())
 }
 
-fn validate_live(prepared: &PreparedRequest) -> Result<()> {
-    validate(prepared)?;
-    if let UserWrite::Save(save) = &prepared.request.write {
-        let parts = save.outcomes.as_ref().expect("Save validated");
-        if parts.saved.is_some() != save.name.is_some() {
-            return Err(StoreError::internal(
-                "a new named Save accepts its question as well as its rows",
-            ));
-        }
-        if parts.saved_rows.result != format!("result:{}", prepared.request.id) {
-            return Err(StoreError::internal(
-                "a new Save keeps rows under its request identity",
-            ));
-        }
-        let created = parts
-            .saved
-            .iter()
-            .filter(|part| part.new_revision)
-            .map(|part| &part.id)
-            .chain(
-                parts
-                    .watch
-                    .iter()
-                    .filter(|part| part.new_rule)
-                    .map(|part| &part.id),
-            )
-            .collect::<Vec<_>>();
-        for (index, id) in created.iter().enumerate() {
-            if **id != authored::write_id(&prepared.request.id, index + 1, created.len()) {
-                return Err(StoreError::internal(
-                    "a new Save numbers its annotations within the request",
-                ));
-            }
-        }
-        if prepared.effect.annotations.len() != created.len() {
-            return Err(StoreError::internal(
-                "a new Save carries exactly its accepted annotation parts",
-            ));
-        }
-    }
-    if let Some(expected) = crate::user_writes::prepare_delivery(&prepared.request)
-        && prepared.effect != expected.effect
-    {
-        return Err(StoreError::internal(
-            "a new delivery carries events from other requests",
-        ));
-    }
-    Ok(())
-}
-
 /// A literal delivery's ID is new: it is checked before the request applies.
 pub(crate) fn require_new_delivery(conn: &Connection, id: &str) -> Result<()> {
     let source = Source::reading(conn)?;
@@ -303,9 +258,9 @@ pub(crate) fn require_new_delivery(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Apply recorded effects only. No request selection or domain precondition is
-/// run again for a prepared body.
-pub fn apply(tx: &Transaction<'_>, prepared: &PreparedRequest, counter: i64) -> Result<()> {
+/// Applies a prepared request's recorded effect as it is; no selection or
+/// domain precondition runs again. A repeat of a stored request changes nothing.
+pub(crate) fn apply(tx: &Transaction<'_>, prepared: &PreparedRequest, counter: i64) -> Result<()> {
     if let Some(known) = known_request(tx, &prepared.request)? {
         return if known == *prepared {
             Ok(())
@@ -316,14 +271,14 @@ pub fn apply(tx: &Transaction<'_>, prepared: &PreparedRequest, counter: i64) -> 
     if prepared.outcome.pending {
         return Err(StoreError::internal("pending is not a confirmed outcome"));
     }
-    validate_live(prepared)?;
+    validate(prepared)?;
     records::apply(tx, &prepared.effect, counter, false)?;
     insert_request(tx, prepared, counter)
 }
 
 /// Restores a request a bundle carried. Its records keep their author and
 /// state, and the actions among them never run on this host.
-pub fn restore(
+pub(crate) fn restore(
     tx: &Transaction<'_>,
     prepared: &PreparedRequest,
     counter: i64,
@@ -351,25 +306,8 @@ fn insert_request(conn: &Connection, prepared: &PreparedRequest, counter: i64) -
     Ok(())
 }
 
-pub(crate) fn store_delivery(
-    conn: &Connection,
-    value: &polylogue_model::authored::DeliveryRecord,
-    counter: i64,
-    historical: bool,
-) -> Result<()> {
-    records::insert_delivery(conn, value, counter, historical)
-}
-
-pub(crate) fn capture(
-    conn: &Connection,
-    request: &UserRequest,
-    counter: i64,
-) -> Result<AuthoredEffect> {
-    records::capture(conn, request, counter)
-}
-
 /// Streams stored requests in write order.
-pub fn visit(
+pub(crate) fn visit(
     conn: &Connection,
     accept: &mut dyn FnMut(&PreparedRequest) -> Result<()>,
 ) -> Result<()> {

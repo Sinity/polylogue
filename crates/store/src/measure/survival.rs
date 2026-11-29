@@ -38,7 +38,7 @@ pub struct Survival {
 }
 
 /// Kaplan-Meier over `(time, event)` pairs; `event = false` is censored.
-pub fn kaplan_meier(mut obs: Vec<(f64, bool)>) -> (Vec<Step>, Option<f64>) {
+fn kaplan_meier(mut obs: Vec<(f64, bool)>) -> (Vec<Step>, Option<f64>) {
     obs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut at_risk = obs.len() as u64;
     let (mut s, mut greenwood) = (1.0_f64, 0.0_f64);
@@ -78,11 +78,6 @@ pub fn kaplan_meier(mut obs: Vec<(f64, bool)>) -> (Vec<Step>, Option<f64>) {
     (curve, median)
 }
 
-/// A behind session is computed only for a single-session read.
-fn facts(reader: &Reader<'_>, selection: &Selection) -> Result<(Vec<super::time::Span>, u64)> {
-    super::time::selected_spans(reader, selection)
-}
-
 fn survival(
     event: &'static str,
     axis: &'static str,
@@ -115,7 +110,7 @@ fn survival(
 pub fn first_failure(reader: &Reader<'_>, selection: &Selection, turns: bool) -> Result<Survival> {
     let mut obs = vec![];
     let mut unmeasured = 0;
-    let (facts, pending) = facts(reader, selection)?;
+    let (facts, pending) = super::time::selected_spans(reader, selection)?;
     for f in facts {
         let (Some(first), Some(last)) = (f.first_at, f.last_at) else {
             unmeasured += 1;
@@ -166,7 +161,7 @@ pub const QUIET: i64 = 6 * 3_600_000;
 pub fn unanswered_end(reader: &Reader<'_>, selection: &Selection, now: i64) -> Result<Survival> {
     let mut obs = vec![];
     let mut unmeasured = 0;
-    let (facts, pending) = facts(reader, selection)?;
+    let (facts, pending) = super::time::selected_spans(reader, selection)?;
     for f in facts {
         let (Some(first), Some(last)) = (f.first_at, f.last_at) else {
             unmeasured += 1;

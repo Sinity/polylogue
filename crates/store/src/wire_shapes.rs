@@ -13,7 +13,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCHEMA: &str = include_str!("schema/wire_shapes.sql");
+#[cfg(test)]
+const SCHEMA: &str = include_str!("schema/wire_shapes.sql");
 
 /// The commit that confirmed the reading's source. Sequence is the archive
 /// commit order.
@@ -623,18 +624,16 @@ fn validate(shape: &WireShape) -> Result<()> {
         .chain(shape.expected.iter())
         .any(|kind| !TYPES.contains(&kind.as_str()))
     {
-        return Err(StoreError::stored_data(
-            "wire shape has an unknown JSON type",
-        ));
+        return Err(StoreError::internal("wire shape has an unknown JSON type"));
     }
     if !shape.path.is_empty() && !shape.path.starts_with('/') {
-        return Err(StoreError::stored_data("wire path is not canonical"));
+        return Err(StoreError::internal("wire path is not canonical"));
     }
     for part in shape.path.split('/').skip(1) {
         let mut chars = part.chars();
         while let Some(ch) = chars.next() {
             if ch == '~' && !matches!(chars.next(), Some('0' | '1' | '2' | '3')) {
-                return Err(StoreError::stored_data("wire path has an invalid escape"));
+                return Err(StoreError::internal("wire path has an invalid escape"));
             }
         }
     }

@@ -58,10 +58,9 @@ pub static MESSAGE_FIELDS: Fields = Fields::new(
             "isApiErrorMessage",
             Excluded("the <synthetic> model name already marks these"),
         ),
-        (
-            "promptSource",
-            Excluded("not read yet; written since 2.1.161"),
-        ),
+        // How the prompt reached the session; kept as the message attribute
+        // `prompt_source`.
+        ("promptSource", Read(T::String)),
         (
             "permissionMode",
             Excluded("mode changes arrive as permission-mode records"),

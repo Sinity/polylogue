@@ -226,13 +226,24 @@ pub fn with_alternates(
     Ok(request)
 }
 
+/// Stops a read whose client has gone, whose deadline has passed or whose
+/// access scope has changed. SQLite steps are interrupted by the store;
+/// this covers the work between them.
+pub(crate) fn still_wanted(reader: &Reader<'_>) -> Result<(), Error> {
+    reader.check()?;
+    if let Some(limit) = polylogue_store::read::limit::ReadLimit::current() {
+        limit.check()?;
+    }
+    Ok(())
+}
+
 /// The format, page limits and options digest a continuation cursor of a
 /// session or links page must match.
-fn page_terms(request: &ReadRequest) -> Result<(Format, PageBudget, String), Error> {
+fn page_terms(request: &ReadRequest) -> (Format, PageBudget, String) {
     let format = request.format;
     let limits = PageBudget::default().with_tokens(request.budget);
     let digest = options_digest(&(&request.options, format));
-    Ok((format, limits, digest))
+    (format, limits, digest)
 }
 
 fn cursor_seal(reader: &polylogue_store::Reader<'_>) -> Result<CursorSeal, Error> {
@@ -242,7 +253,7 @@ fn cursor_seal(reader: &polylogue_store::Reader<'_>) -> Result<CursorSeal, Error
     })
 }
 
-/// A cursor of an earlier generation is `stale_cursor`; a broken one, or
+/// A cursor from before an index rebuild or an update is `stale_cursor`; a broken one, or
 /// one of another reading, is `invalid_query` (docs/query.md, Paging).
 fn cursor_failure(error: CursorError) -> Error {
     match error {
@@ -352,21 +363,7 @@ fn prepared<T>(
             incomplete: selection.program().incomplete.clone(),
         };
         let (title, mut kind) = match selection.direct_target() {
-            Some(ReadTarget::Session(id)) => {
-                let session = reader
-                    .session(id)?
-                    .ok_or_else(|| Error::not_found(format!("no session {id}")))?;
-                let title = reader
-                    .display_title(id)?
-                    .map(ValueState::known)
-                    .unwrap_or_default();
-                (
-                    title,
-                    HeaderKind::Session {
-                        session: Box::new(session),
-                    },
-                )
-            }
+            Some(ReadTarget::Session(id)) => session::title_and_kind(reader, id)?,
             Some(target) => (
                 ValueState::NotApplicable,
                 HeaderKind::Record {
@@ -997,16 +994,15 @@ fn rows_page(
             }
         })
         .transpose()?;
-    let history_seed = if selected.history().is_some() {
-        match &opened {
-            Some((_, _, _, Some(seed))) => Some(*seed),
-            Some(_) => {
-                return Err(Error::stale_cursor(
-                    "the saved-query history cursor predates this reading layout",
-                ));
-            }
-            None => selected.history().map(|history| history.seed),
-        }
+    // A continuation of a saved-query history keeps the seed of its first
+    // page; a cursor from a reading without one is refused above as rewritten.
+    let history_seed = if let Some(history) = selected.history() {
+        Some(
+            opened
+                .as_ref()
+                .and_then(|(_, _, _, seed)| *seed)
+                .unwrap_or(history.seed),
+        )
     } else {
         if opened
             .as_ref()
@@ -1250,12 +1246,7 @@ fn rows_stream(
         object_facts,
         history_seed: selected.history().map(|history| history.seed),
     };
-    let scope = reader.scope_token();
-    let check = || {
-        scope.check()?;
-        reader.check()?;
-        Ok(())
-    };
+    let check = || still_wanted(reader);
     let header = ReadHeader {
         snapshot: Some(Box::new(snapshot)),
         options: Some(Box::new(reading.options.clone())),

@@ -50,16 +50,16 @@ pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
     let Some(me) = my_uid() else {
         return Err(io::Error::other("cannot read this uid"));
     };
-    match listener_owner(port) {
+    let host = match listener_owner(port) {
         None => return Err(io::Error::other("no reader listens on the recorded port")),
-        Some(owner) if owner != me => {
+        Some((owner, _)) if owner != me => {
             return Err(io::Error::other(
                 "another user owns the reader listener on the recorded port",
             ));
         }
-        Some(_) => {}
-    }
-    Ok(format!("http://127.0.0.1:{port}/auth#{}", token.trim()))
+        Some((_, host)) => host,
+    };
+    Ok(format!("http://{host}:{port}/auth#{}", token.trim()))
 }
 
 /// Whether a `Host` header names this listener.
@@ -128,19 +128,24 @@ pub fn socket_owner(peer: SocketAddr, server: SocketAddr) -> Option<u32> {
     })
 }
 
-/// The uid owning the socket listening on 127.0.0.1:`port`, the address
-/// the reader binds and its URL names, so a client never sends the token to
-/// another user's listener or to one on another address.
-pub fn listener_owner(port: u16) -> Option<u32> {
+/// The uid owning the socket listening on a loopback address at `port`,
+/// with that address as the reader's URL writes it (`127.0.0.1` or
+/// `[::1]`), so a client never sends the token to another user's listener
+/// or to one on another address.
+fn listener_owner(port: u16) -> Option<(u32, &'static str)> {
     let loopback = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
     // A dual-stack socket bound to the v4 address is listed as v4-mapped v6.
     let mapped = std::net::SocketAddrV6::new(loopback.ip().to_ipv6_mapped(), port, 0, 0);
+    let v6 = std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, port, 0, 0);
     [
-        ("/proc/net/tcp", v4_hex(loopback)),
-        ("/proc/net/tcp6", v6_hex(mapped)),
+        ("/proc/net/tcp", v4_hex(loopback), "127.0.0.1"),
+        ("/proc/net/tcp6", v6_hex(mapped), "127.0.0.1"),
+        ("/proc/net/tcp6", v6_hex(v6), "[::1]"),
     ]
     .iter()
-    .find_map(|(file, local)| listener_in(&fs::read_to_string(file).ok()?, local))
+    .find_map(|(file, local, host)| {
+        listener_in(&fs::read_to_string(file).ok()?, local).map(|uid| (uid, *host))
+    })
 }
 
 /// The uid of the socket listening on `local` in a `/proc/net/tcp` table.

@@ -111,13 +111,6 @@ pub struct ContextState {
 #[serde(deny_unknown_fields)]
 pub struct AuthoredSelection {
     pub selected: crate::Reference,
-    pub coverage: AuthoredCoverage,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthoredCoverage {
-    WholeRequest,
 }
 
 /// Evidence is per record/page, never an entire session required to produce

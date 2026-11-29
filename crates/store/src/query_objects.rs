@@ -1,4 +1,4 @@
-//! Questions and their executions, shared by the writer and the confirmed stream.
+//! Stored questions (query objects), their runs and run outcomes.
 
 use crate::ConnExt as _;
 use crate::{Reader, Result, StoreError, source::Source};
@@ -138,13 +138,6 @@ pub(crate) fn validate_run(run: &QueryRun) -> Result<()> {
             "a query run requires its accepting machine",
         ));
     }
-    if polylogue_model::ChangePosition::parse(&run.read_position.to_string()).as_ref()
-        != Some(&run.read_position)
-    {
-        return Err(crate::StoreError::internal(
-            "a query run has an invalid read position",
-        ));
-    }
     match &run.binding {
         RunBinding::Original { execution } => validate_execution(run, execution),
         RunBinding::OriginalObject { execution } => {
@@ -182,13 +175,6 @@ fn validate_execution(run: &QueryRun, execution: &ExecutionBinding) -> Result<()
             ));
         }
     }
-    if let Some(access) = execution.replay.context.versions.get("access")
-        && execution.replay.access_fingerprint.as_ref() != Some(access)
-    {
-        return Err(crate::StoreError::internal(
-            "a query run's replay context contradicts its read access",
-        ));
-    }
     execution
         .validate_presentation()
         .map_err(|error| crate::StoreError::internal(error.to_string()))?;
@@ -218,33 +204,19 @@ pub(crate) fn known_object(conn: &Connection, object: &QueryObject) -> Result<bo
     Ok(true)
 }
 
-/// The outcome stored for a run in `source`, checked against its recorded
-/// action and invocation hashes.
+/// The outcome stored for a run in `source`.
 fn stored_run_outcome(
     conn: &Connection,
     source: Source,
     id: &polylogue_model::RunId,
 ) -> Result<Option<QueryRunOutcome>> {
-    let stored:Option<(Vec<u8>,String,String)>=conn.query_row(
-        &source.sql("SELECT completion,binding_hash,run_hash FROM @source.query_run WHERE id=?1 AND completion IS NOT NULL"),
-        [id.as_str()],|row| <(_, _, _)>::try_from(row),
-    ).optional()?;
-    stored
-        .map(|(body, action, intent)| -> Result<QueryRunOutcome> {
-            let value: QueryRunOutcome = crate::encoding::unpack_json(&body)?;
-            check_outcome_integrity(&value, &action, &intent)?;
-            Ok(value)
-        })
+    let body: Option<Vec<u8>> = conn.scalar_optional(
+        &source
+            .sql("SELECT completion FROM @source.query_run WHERE id=?1 AND completion IS NOT NULL"),
+        [id.as_str()],
+    )?;
+    body.map(|body| crate::encoding::unpack_json(&body))
         .transpose()
-}
-
-fn check_outcome_integrity(value: &QueryRunOutcome, action: &str, intent: &str) -> Result<()> {
-    if value.binding_hash.to_string() != action || value.run_hash.to_string() != intent {
-        return Err(crate::StoreError::stored_data(
-            "stored run outcome failed its action or invocation integrity check",
-        ));
-    }
-    Ok(())
 }
 
 fn pack(value: &impl serde::Serialize) -> Result<Vec<u8>> {
@@ -445,29 +417,16 @@ pub(crate) fn lookup_run(
     source: Source,
     id: &polylogue_model::RunId,
 ) -> Result<Option<QueryRun>> {
-    let stored:Option<(Vec<u8>,String,String)>=conn.query_row(
-        &source.sql("SELECT run,binding_hash,run_hash FROM @source.query_run WHERE id=?1 AND run IS NOT NULL"),
-        [id.as_str()],|row| <(_, _, _)>::try_from(row),
-    ).optional()?;
-    let found = stored
-        .map(|(body, action, intent)| -> Result<QueryRun> {
-            let value: QueryRun = crate::encoding::unpack_json(&body)?;
-            if &value.id != id
-                || value.binding_hash()?.to_string() != action
-                || value.record_hash()?.to_string() != intent
-            {
-                return Err(crate::StoreError::stored_data(
-                    "stored run beginning failed its action or invocation integrity check",
-                ));
-            }
-            Ok(value)
-        })
-        .transpose()?;
-    Ok(found)
+    let body: Option<Vec<u8>> = conn.scalar_optional(
+        &source.sql("SELECT run FROM @source.query_run WHERE id=?1 AND run IS NOT NULL"),
+        [id.as_str()],
+    )?;
+    body.map(|body| crate::encoding::unpack_json(&body))
+        .transpose()
 }
 
-/// One lookup over the stored query objects serves readers and
-/// accepting original/scratch preparation. The caller keeps its scope guard.
+/// The stored query object whose hash starts with `key`, for readers and for
+/// a write that names a saved query. The caller keeps its scope guard.
 pub(crate) fn query_object_on(
     conn: &Connection,
     source: Source,
@@ -481,14 +440,7 @@ pub(crate) fn query_object_on(
     let bodies = statement.query_map([&key], |row| <(String, Vec<u8>)>::try_from(row))?;
     for body in bodies {
         let (stored, body) = body?;
-        let object: QueryObject = crate::encoding::unpack_json(&body)?;
-        validate_integrity(&object)?;
-        if object.id.to_string() != stored {
-            return Err(crate::StoreError::stored_data(
-                "saved query body disagrees with its stored identity",
-            ));
-        }
-        found.insert(object.id.to_string(), object);
+        found.insert(stored, crate::encoding::unpack_json(&body)?);
     }
     if found.len() > 1 {
         return Err(crate::StoreError::Ambiguous {
@@ -502,13 +454,13 @@ pub(crate) fn query_object_on(
 impl Reader<'_> {
     pub fn query_object(&self, key: &str) -> Result<Option<QueryObject>> {
         let found = query_object_on(self.conn()?, Source::Cache, key)?;
-        self.conn()?;
+        self.check()?;
         Ok(found)
     }
 
     pub fn query_run(&self, id: &polylogue_model::RunId) -> Result<Option<QueryRun>> {
         let found = lookup_run(self.conn()?, Source::Cache, id)?;
-        self.conn()?;
+        self.check()?;
         Ok(found)
     }
 
@@ -517,7 +469,7 @@ impl Reader<'_> {
         id: &polylogue_model::RunId,
     ) -> Result<Option<QueryRunOutcome>> {
         let found = stored_run_outcome(self.conn()?, Source::Cache, id)?;
-        self.conn()?;
+        self.check()?;
         Ok(found)
     }
 }

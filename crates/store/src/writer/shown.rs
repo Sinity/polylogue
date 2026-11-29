@@ -15,7 +15,7 @@ use super::identity::Identities;
 use super::readings::{self, Touched};
 use super::*;
 use crate::change_summary::ChangeSummary;
-use crate::encoding::Columns as _;
+use crate::row::Columns as _;
 use polylogue_model::{Completion, Document, FieldGroup, MessageId, Route};
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -156,6 +156,21 @@ fn in_content_order<T>(
         .map(|(id, row)| (id, row.value))
 }
 
+/// Keeps, of each input's readings of one item, those of the newest of its
+/// chains holding it; `key` gives a reading's input key and chain.
+fn keep_newest_chains<T>(readings: &mut Vec<T>, key: impl Fn(&T) -> (i64, i64)) {
+    let mut newest = BTreeMap::<i64, i64>::new();
+    for r in readings.iter() {
+        let (input, chain) = key(r);
+        let n = newest.entry(input).or_insert(chain);
+        *n = (*n).max(chain);
+    }
+    readings.retain(|r| {
+        let (input, chain) = key(r);
+        newest.get(&input) == Some(&chain)
+    });
+}
+
 /// Each input's reading of a shown message: that of the newest of its
 /// chains holding it, without a content-named message an input's newer
 /// chain, read to its end, no longer holds (`gone` says whether it does).
@@ -163,12 +178,7 @@ fn latest_readings(
     mut all: Vec<MessageReading>,
     mut gone: impl FnMut(&MessageReading) -> Result<bool>,
 ) -> Result<Vec<MessageReading>> {
-    let mut newest = BTreeMap::<i64, i64>::new();
-    for r in &all {
-        let chain = newest.entry(r.input_pk).or_insert(r.chain);
-        *chain = (*chain).max(r.chain);
-    }
-    all.retain(|r| newest.get(&r.input_pk) == Some(&r.chain));
+    keep_newest_chains(&mut all, |r| (r.input_pk, r.chain));
     let mut kept = Vec::with_capacity(all.len());
     for r in all {
         if r.content && gone(&r)? {
@@ -615,7 +625,8 @@ impl<'c> Work<'_, 'c> {
 
     /// A session exists while some reading states it, under its own ID or
     /// a copy's; it is a stub while only events name it. Its own columns
-    /// are derived from its readings' facts (derive/session.rs).
+    /// are computed from its readings' facts by its session summary
+    /// (`summary/session.rs`).
     fn settle_session(&mut self, session: &str) -> Result<()> {
         if let Some(stream) = &self.stream {
             let own = stream.own;
@@ -1431,11 +1442,15 @@ impl<'c> Work<'_, 'c> {
             };
             let background = self.background_outcome(&session, &call_id)?;
             let columns = Pairing::of(result, background.as_ref());
+            // An unanswered call keeps the reason its session summary gave it.
             let same = self.tx().exists(
-                "SELECT NOT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND call_id=?2 AND NOT (
-                     result_message_id IS ?3 AND result_position IS ?4 AND outcome IS ?5 AND outcome_reason IS ?6
-                     AND exit_code IS ?7 AND result_at IS ?8 AND reported_duration_ms IS ?9))",
-                params![session_pk, call_id, columns.message, columns.idx, columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration],
+                &format!(
+                    "SELECT NOT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND call_id=?2 AND NOT (
+                         result_message_id IS ?3 AND result_position IS ?4 AND outcome IS ?5
+                         AND outcome_reason IS {SUMMARY_REASON}
+                         AND exit_code IS ?7 AND result_at IS ?8 AND reported_duration_ms IS ?9))"
+                ),
+                params![session_pk, call_id, columns.message, columns.idx, columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration, columns.reason_from_summary()],
             )?;
             if same {
                 continue;
@@ -1445,12 +1460,24 @@ impl<'c> Work<'_, 'c> {
                 .call_result(self.tx(), session_pk, &call_id)?;
             self.context.changes.session(session_pk);
             self.tx()
-                .prepare_cached(
-                    "UPDATE tool_call SET result_message_id=?3,result_position=?4,outcome=?5,outcome_reason=?6,
+                .prepare_cached(&format!(
+                    "UPDATE tool_call SET result_message_id=?3,result_position=?4,outcome=?5,
+                         outcome_reason={SUMMARY_REASON},
                          exit_code=?7,result_at=?8,reported_duration_ms=?9
-                     WHERE session_pk=?1 AND call_id=?2",
-                )?
-                .execute(params![session_pk, call_id, columns.message, columns.idx, columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration])?;
+                     WHERE session_pk=?1 AND call_id=?2"
+                ))?
+                .execute(params![
+                    session_pk,
+                    call_id,
+                    columns.message,
+                    columns.idx,
+                    columns.outcome,
+                    columns.reason,
+                    columns.exit,
+                    columns.result_at,
+                    columns.duration,
+                    columns.reason_from_summary()
+                ])?;
         }
         Ok(())
     }
@@ -1503,21 +1530,14 @@ impl<'c> Work<'_, 'c> {
                 found.extend(rows);
             }
         }
-        let mut newest = BTreeMap::<i64, i64>::new();
-        for (input, chain, ..) in &found {
-            let n = newest.entry(*input).or_insert(*chain);
-            *n = (*n).max(*chain);
-        }
-        let best = found
-            .into_iter()
-            .filter(|(input, chain, ..)| newest.get(input) == Some(chain))
-            .min_by(|a, b| {
-                (FieldGroup::Content.rank(a.4), &a.3, std::cmp::Reverse(a.2)).cmp(&(
-                    FieldGroup::Content.rank(b.4),
-                    &b.3,
-                    std::cmp::Reverse(b.2),
-                ))
-            });
+        keep_newest_chains(&mut found, |o| (o.0, o.1));
+        let best = found.into_iter().min_by(|a, b| {
+            (FieldGroup::Content.rank(a.4), &a.3, std::cmp::Reverse(a.2)).cmp(&(
+                FieldGroup::Content.rank(b.4),
+                &b.3,
+                std::cmp::Reverse(b.2),
+            ))
+        });
         best.map(|(.., body)| Ok(serde_json::from_str(&body)?))
             .transpose()
     }
@@ -1638,12 +1658,7 @@ impl<'c> Work<'_, 'c> {
                 });
             }
         }
-        let mut newest = BTreeMap::<i64, i64>::new();
-        for r in &found {
-            let n = newest.entry(r.input_pk).or_insert(r.chain);
-            *n = (*n).max(r.chain);
-        }
-        found.retain(|r| newest.get(&r.input_pk) == Some(&r.chain));
+        keep_newest_chains(&mut found, |r| (r.input_pk, r.chain));
         found.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
         let stored: Option<(i64, Option<i64>, crate::content::Piece)> = if self.stream.is_some() {
             None
@@ -1780,16 +1795,7 @@ impl<'c> Work<'_, 'c> {
 
     /// Whether two stored pieces hold the same bytes, data included.
     fn same_bytes(&mut self, a: crate::content::Piece, b: crate::content::Piece) -> Result<bool> {
-        if (a.length, a.data_length) != (b.length, b.data_length) {
-            return Ok(false);
-        }
-        let whole = |p: crate::content::Piece| crate::content::Stretch {
-            group: p.group,
-            start: p.start,
-            length: p.length + p.data_length.unwrap_or(0),
-        };
-        let first = self.reader.bytes(self.tx(), whole(a))?.to_vec();
-        Ok(first == self.reader.bytes(self.tx(), whole(b))?)
+        readings::same_piece_bytes(self.context.tx, &mut self.reader, a, b)
     }
 
     /// The place in its input of the reading a shown message shows.
@@ -1875,12 +1881,7 @@ impl<'c> Work<'_, 'c> {
                 }
             }
         }
-        let mut newest = BTreeMap::<i64, i64>::new();
-        for (_, input, chain, ..) in &found {
-            let n = newest.entry(*input).or_insert(*chain);
-            *n = (*n).max(*chain);
-        }
-        found.retain(|(_, input, chain, ..)| newest.get(input) == Some(chain));
+        keep_newest_chains(&mut found, |r| (r.1, r.2));
         found.sort_by(|a, b| (&a.0, a.2).cmp(&(&b.0, b.2)));
         let (parent, child, kind, reason, at, call): (
             String,
@@ -2057,12 +2058,7 @@ impl<'c> Work<'_, 'c> {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut newest = BTreeMap::<i64, i64>::new();
-        for r in &found {
-            let n = newest.entry(r.1).or_insert(r.2);
-            *n = (*n).max(r.2);
-        }
-        found.retain(|r| newest.get(&r.1) == Some(&r.2));
+        keep_newest_chains(&mut found, |r| (r.1, r.2));
         let stored: Option<(i64, Vec<u8>)> = self
             .tx()
             .prepare_cached("SELECT pk,version_hash FROM document WHERE id=?1")?
@@ -2162,6 +2158,13 @@ impl<'c> Work<'_, 'c> {
     }
 }
 
+/// The reason a pairing gives a call's row: `?6`, or the stored reason when
+/// the pairing leaves it to the session summary (`?10`) and the summary has
+/// set one.
+const SUMMARY_REASON: &str =
+    "(CASE WHEN ?10 AND outcome_reason IN ('no_result','passed_without_result')
+     THEN outcome_reason ELSE ?6 END)";
+
 /// What a call's pairing with its result sets on its row.
 struct Pairing {
     message: Option<String>,
@@ -2174,13 +2177,15 @@ struct Pairing {
 }
 
 impl Pairing {
-    /// A call no result answers.
+    /// A call no result answers. Its reason is the session summary's
+    /// (`summary/tool_calls.rs`): whether the session went past the call
+    /// depends on the rows after it.
     fn unpaired() -> Self {
         Self {
             message: None,
             idx: None,
             outcome: "unknown".into(),
-            reason: Some("no_result".into()),
+            reason: None,
             exit: None,
             result_at: None,
             duration: None,
@@ -2195,6 +2200,7 @@ impl Pairing {
         background: Option<&polylogue_model::BackgroundUpdate>,
     ) -> Self {
         let mut columns = Self::unpaired();
+        let answered = result.is_some();
         if let Some((message, idx, outcome, at)) = result {
             columns.message = Some(message);
             columns.idx = Some(idx);
@@ -2216,7 +2222,21 @@ impl Pairing {
                 .reported_duration_ms
                 .and_then(|ms| i64::try_from(ms).ok());
         }
+        // A background outcome that says only "no result" leaves an
+        // unanswered call's reason to the session summary too.
+        if !answered
+            && columns.outcome == "unknown"
+            && columns.reason.as_deref() == Some("no_result")
+        {
+            columns.reason = None;
+        }
         columns
+    }
+
+    /// The call's reason is the session summary's, which composition keeps
+    /// as stored ([`Pairing::unpaired`]).
+    fn reason_from_summary(&self) -> bool {
+        self.message.is_none() && self.outcome == "unknown" && self.reason.is_none()
     }
 }
 

@@ -45,7 +45,10 @@ pub fn routes() -> Router<Arc<Web>> {
                     Ok((request, evidence)) => {
                         respond(&web, request, lifetime.caller(&evidence)).await
                     }
-                    Err(error) => refused(&web, error, unbuilt_in_body(c, &body)),
+                    Err(error) => json_answer(
+                        &web,
+                        crate::daemon::service::error(polylogue_model::Code::BadRequest, error),
+                    ),
                 }
             },
         )
@@ -64,36 +67,6 @@ pub fn routes() -> Router<Arc<Web>> {
         router = router.route(&c.http_path(), methods);
     }
     router.layer(axum::extract::DefaultBodyLimit::disable())
-}
-
-/// A refused request: `not_built` when it names an option on the list of
-/// what is designed and not built, else a bad request.
-fn refused(web: &Web, error: String, unbuilt: Option<command_surface::Failure>) -> HttpResponse {
-    match unbuilt {
-        Some(failure) => json_answer(web, command_surface::Answer::<Value>::error(failure)),
-        None => json_answer(
-            web,
-            crate::daemon::service::error(polylogue_model::Code::BadRequest, error),
-        ),
-    }
-}
-
-/// A listed option among a POST body's arguments.
-fn unbuilt_in_body(c: &Command, body: &str) -> Option<command_surface::Failure> {
-    let body: Value = serde_json::from_str(body).ok()?;
-    crate::unbuilt::in_arguments(c.name, body.get("arguments").unwrap_or(&body))
-}
-
-/// A listed option among a GET's query names, of the row or of its step.
-fn unbuilt_in_query(c: &Command, pairs: &[(String, String)]) -> Option<command_surface::Failure> {
-    let verb = pairs
-        .iter()
-        .find(|(name, _)| name == "steps")
-        .map(|(_, verb)| verb.as_str());
-    pairs.iter().find_map(|(name, _)| {
-        verb.and_then(|verb| crate::unbuilt::option(verb, name))
-            .or_else(|| crate::unbuilt::option(c.name, name))
-    })
 }
 
 /// A POST takes the shared request or the operation's arguments. The calling
@@ -158,9 +131,8 @@ pub(super) fn get_request(
     c: &Command,
     pairs: &[(String, String)],
 ) -> Result<command_surface::RunnableRequest, Failure> {
-    let request = query_request(c, pairs).map_err(|message| {
-        unbuilt_in_query(c, pairs).unwrap_or_else(|| Failure::new(FailureKind::BadRequest, message))
-    })?;
+    let request = query_request(c, pairs)
+        .map_err(|message| Failure::new(FailureKind::BadRequest, message))?;
     if request.operation != c.name {
         return Err(Failure::new(
             FailureKind::BadRequest,

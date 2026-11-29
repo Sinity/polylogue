@@ -3,7 +3,7 @@
 //! with-parents grains.
 use super::{Selection, hidden_sessions};
 use crate::ConnExt as _;
-use crate::encoding::Columns;
+use crate::row::Columns;
 use crate::{Reader, Result};
 use polylogue_model::money::Amount;
 use serde::Serialize;
@@ -188,7 +188,9 @@ fn row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Row> {
     })
 }
 
-pub(super) fn report(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure> {
+/// Tokens by kind and cost over the selection, at the own grain: each model
+/// response once, however many sessions show it.
+pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure> {
     let (cond, params) = selection.condition();
     let conn = reader.conn()?;
     let mut total = conn.query_row(
@@ -283,7 +285,7 @@ pub struct Totals {
 }
 
 /// Usage of each session in the selection (by session key), at both grains.
-pub(super) fn per_session(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionUsage>> {
+pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionUsage>> {
     let (cond, params) = selection.condition();
     let conn = reader.conn()?;
     let mut stmt = conn.prepare(&format!(

@@ -312,7 +312,7 @@ impl Rebuild {
     /// sessions are assembled: messages that name an asset find it then.
     pub fn import_assets(&mut self, staged: crate::export_items::ExportItems) -> Result<()> {
         let archive = crate::archive::open_read(&self.archive.archive_db())?;
-        crate::assets::install_at(&mut self.conn, &archive, staged, Some(self.position))
+        crate::assets::install(&mut self.conn, &archive, staged, Some(self.position))
     }
 
     /// Reads this build's sidecar list and the source revisions it covers.
@@ -635,7 +635,7 @@ impl Rebuild {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        crate::alternates::project_through(&tx, Some(self.position))?;
+        crate::alternates::project(&tx, Some(self.position))?;
         crate::meta_set(
             &tx,
             crate::index::file::ARCHIVE_POSITION,

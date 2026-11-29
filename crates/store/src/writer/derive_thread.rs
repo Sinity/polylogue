@@ -12,7 +12,7 @@ use std::sync::mpsc::{Sender, channel};
 
 /// Who waits for a derive pass.
 pub(super) enum Waiting {
-    /// [`WriterSender::derive`]: the pairs derived.
+    /// [`WriterSender::derive`]: the sessions summarized.
     Derive(SyncSender<Result<u64>>),
     /// A flush that also derives: its report, sent once the pass is done.
     Flush(SyncSender<Result<WriteReport>>, Box<WriteReport>),

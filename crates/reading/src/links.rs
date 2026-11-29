@@ -428,7 +428,7 @@ pub(super) fn page(
         cursor,
         ..
     } = request;
-    let (format, limits, digest) = super::page_terms(request)?;
+    let (format, limits, digest) = super::page_terms(request);
     let key = super::cursor_seal(reader)?;
     let graph_version = reader.lineage_version()?;
     let seed = &scope.session;

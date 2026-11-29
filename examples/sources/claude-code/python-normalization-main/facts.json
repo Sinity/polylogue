@@ -134,5 +134,15 @@
         "first_record": 13
       }
     }
-  ]
+  ],
+  "counts": {
+    "records": 13,
+    "used": {
+      "assistant": 4,
+      "queue-operation": 1,
+      "user": 8
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

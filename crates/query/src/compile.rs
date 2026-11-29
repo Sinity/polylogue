@@ -186,9 +186,7 @@ pub struct Column {
 fn parse_query(text: &str, opts: &Bindings) -> Result<Query, QueryError> {
     crate::parse::with_catalog(text, &source::catalog(opts))
 }
-fn not_built(what: &str) -> QueryError {
-    QueryError::NotBuilt { what: what.into() }
-}
+use crate::filter::not_built;
 fn value_text(value: &Value) -> Result<String, QueryError> {
     match value {
         Value::Scalar { text, .. } => Ok(text.clone()),
@@ -281,9 +279,6 @@ impl Bindings {
         ),
         QueryError,
     > {
-        for kept in self.kept.values() {
-            kept.validate_output_metadata()?;
-        }
         let (query, _) = source::expand(text, self)?;
         schema::output_metadata(&query, &self.catalog())
     }

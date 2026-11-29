@@ -16,24 +16,10 @@ fn answer() -> Value {
     })
 }
 
-fn text(format: Format) -> String {
+fn terminal(data: &Value) -> String {
     let mut out = vec![];
-    render(&answer(), format, &mut out).unwrap();
+    terminal_with_color(data, false, &mut out).unwrap();
     String::from_utf8(out).unwrap()
-}
-
-#[test]
-fn markdown_marks_matches_and_says_what_is_left() {
-    assert_eq!(
-        text(Format::Markdown),
-        "| id | cost | snippet |\n\
-         |---|---|---|\n\
-         | claude-code:a | $1.50 | let's use «chrono», not time |\n\
-         | codex:b | – |  |\n\
-         2 of 3 rows\n\
-         more: --cursor abc\n\
-         a note\n"
-    );
 }
 
 #[test]
@@ -41,13 +27,13 @@ fn html_escapes_and_marks() {
     let mut a = answer();
     a["rows"][1]["id"] = json!("<b>");
     let mut out = vec![];
-    render(&a, Format::Html, &mut out).unwrap();
+    linked_html(&a, &mut out, &|_, _| None).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "<table>\n\
+        "<table class=\"results\">\n\
          <thead><tr><th>id</th><th>cost</th><th>snippet</th></tr></thead><tbody>\n\
-         <tr><td>claude-code:a</td><td>$1.50</td><td>let's use <mark>chrono</mark>, not time</td></tr>\n\
-         <tr><td>&lt;b&gt;</td><td>–</td><td></td></tr>\n\
+         <tr class=\"hit\" tabindex=\"-1\"><td>claude-code:a</td><td>$1.50</td><td>let's use <mark>chrono</mark>, not time</td></tr>\n\
+         <tr class=\"hit\" tabindex=\"-1\"><td>&lt;b&gt;</td><td>–</td><td></td></tr>\n\
          </tbody></table>\n\
          <p>2 of 3 rows</p>\n\
          <p>more: --cursor abc</p>\n\
@@ -58,7 +44,7 @@ fn html_escapes_and_marks() {
 #[test]
 fn terminal_numbers_rows_and_indents_the_snippet() {
     assert_eq!(
-        text(Format::Terminal),
+        terminal(&answer()),
         "    id             cost\n\
          @1  claude-code:a  $1.50\n\
          \x20   let's use chrono, not time\n\
@@ -87,28 +73,14 @@ fn an_empty_answer_says_no_rows_unless_a_part_failed() {
         "notes": [], "incomplete": [],
         "why": [{"clause": "repo:other", "matches": 0, "of": 5}]
     });
-    let mut out = vec![];
-    render(&empty, Format::Markdown, &mut out).unwrap();
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "no rows\nrepo:other → 0 of 5\n"
-    );
+    assert_eq!(terminal(&empty), "no rows\nrepo:other → 0 of 5\n");
     // Nothing found while a part failed is not an empty answer.
     let mut incomplete = empty.clone();
     incomplete["incomplete"] = json!(["vectors"]);
-    let mut out = vec![];
-    render(&incomplete, Format::Markdown, &mut out).unwrap();
     assert_eq!(
-        String::from_utf8(out).unwrap(),
+        terminal(&incomplete),
         "0 rows\nvectors\nrepo:other → 0 of 5\n"
     );
-}
-
-#[test]
-fn json_is_the_answer_as_given() {
-    let t = text(Format::Json);
-    let back: Value = serde_json::from_str(&t).unwrap();
-    assert_eq!(back, answer());
 }
 
 #[test]
@@ -131,7 +103,7 @@ fn linked_html_escapes_targets_and_keeps_links_in_their_own_cells() {
 fn row_markup_stays_data_and_link_schemes_are_checked() {
     let data = json!({"columns":[{"name":"text"}],"rows":[{"text":"<script>stored()</script> [x](javascript:foo)"}],"count":1});
     let mut out = vec![];
-    render(&data, Format::Markdown, &mut out).unwrap();
+    linked_html(&data, &mut out, &|_, _| None).unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(!text.contains("<script>"));
     assert!(text.contains("&lt;script&gt;"));
@@ -144,9 +116,7 @@ fn row_markup_stays_data_and_link_schemes_are_checked() {
 fn a_deferred_count_does_not_hide_returned_rows() {
     let mut answer = answer();
     answer["count"] = Value::Null;
-    let mut out = Vec::new();
-    render(&answer, Format::Markdown, &mut out).unwrap();
-    let rendered = String::from_utf8(out).unwrap();
+    let rendered = terminal(&answer);
     assert!(
         rendered.contains("2 rows shown; count deferred"),
         "{rendered}"
@@ -158,10 +128,10 @@ fn a_deferred_count_does_not_hide_returned_rows() {
 fn money_cells_never_round_a_known_amount_to_zero() {
     let mut a = answer();
     a["rows"][1]["cost"] = serde_json::from_str("0.00001234").unwrap();
-    for format in [Format::Markdown, Format::Terminal] {
-        let mut out = vec![];
-        render(&a, format, &mut out).unwrap();
-        let t = String::from_utf8(out).unwrap();
-        assert!(t.contains("$0.0000123"), "{t}");
-    }
+    let t = terminal(&a);
+    assert!(t.contains("$0.0000123"), "{t}");
+    let mut out = vec![];
+    linked_html(&a, &mut out, &|_, _| None).unwrap();
+    let t = String::from_utf8(out).unwrap();
+    assert!(t.contains("$0.0000123"), "{t}");
 }

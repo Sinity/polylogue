@@ -1,4 +1,31 @@
 use super::*;
+
+fn hash(
+    original: &rusqlite::Connection,
+    authored: &rusqlite::Connection,
+    reference: &Reference,
+) -> Result<Option<BlobHash>> {
+    pinned(original)?;
+    match hash_source(|visit| {
+        ReferenceText::new(original, authored)
+            .reference_text(reference, visit)
+            .map(|present| {
+                if present {
+                    TextState::Present
+                } else {
+                    TextState::Missing
+                }
+            })
+    })? {
+        LinkHash::Text(hash) => Ok(Some(hash)),
+        LinkHash::Missing => Ok(None),
+        LinkHash::NotApplicable => Err(unavailable(
+            reference,
+            "this reference has no recorded text body",
+        )),
+    }
+}
+
 use crate::fixture::writer::{WriterArchive, message};
 use polylogue_model::Role;
 

@@ -229,16 +229,8 @@ fn output_and_grammar_inputs_need_no_deployment_or_machine_identity() {
         ("VOYAGE_API_KEY".into(), "synthetic-secret".into()),
     ]);
     assert_eq!(
-        environment
-            .caller_environment()
-            .get("CODEX_THREAD_ID")
-            .map(String::as_str),
+        environment.text("CODEX_THREAD_ID").unwrap(),
         Some("synthetic-thread")
-    );
-    assert!(
-        !environment
-            .caller_environment()
-            .contains_key("POLYLOGUE_AUTH_TOKEN_FILE")
     );
     assert!(!format!("{environment:?}").contains("synthetic-secret"));
 }

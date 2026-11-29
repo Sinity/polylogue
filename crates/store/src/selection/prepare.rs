@@ -94,10 +94,7 @@ pub(crate) fn prepare_query_plan_on(
                 })?;
         // Only the immutable question is reused. Lowering resolves time, here
         // and private reading marks with this invocation's execution options.
-        return Ok(polylogue_query::plan::replay(
-            &object,
-            polylogue_query::plan::catalog_fingerprint(),
-        )?);
+        return Ok(polylogue_query::plan::replay(&object)?);
     }
     let bindings = named_definitions(original, authored, text, &supplied.origins, provisional)?;
     Ok(polylogue_query::plan::prepare(

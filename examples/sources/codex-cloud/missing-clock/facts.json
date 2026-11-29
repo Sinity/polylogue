@@ -14,5 +14,13 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 1,
+    "used": {
+      "task": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

@@ -60,7 +60,7 @@ fn annotation(author: polylogue_model::Author) -> polylogue_model::annotation::A
 fn signal_annotation_claims_never_supply_an_active_author_or_revision_epoch() {
     use polylogue_model::{Author, Origin};
     let config = crate::config::SignalDeployment::default().rule_configuration();
-    let expected = rules::Definition {
+    let expected = Definition {
         family: "family".into(),
         rule: serde_json::from_value(json!({"name":"waiting","query":"sessions","interrupt":true}))
             .unwrap(),
@@ -75,7 +75,7 @@ fn signal_annotation_claims_never_supply_an_active_author_or_revision_epoch() {
         let mut candidate = annotation(author);
         candidate.commit_seq = 999;
         candidate.fact.id = "another-revision".into();
-        assert_eq!(rules::definition(&candidate, &config).unwrap(), expected);
+        assert_eq!(definition(&candidate, &config).unwrap(), expected);
     }
 }
 
@@ -84,8 +84,8 @@ fn signal_definition_uses_typed_fact_and_deployment_validation() {
     let config = crate::config::SignalDeployment::default().rule_configuration();
     let mut candidate = annotation(polylogue_model::Author::Operator);
     assert_eq!(
-        rules::definition(&candidate, &config).unwrap(),
-        rules::Definition {
+        definition(&candidate, &config).unwrap(),
+        Definition {
             family: "family".into(),
             rule: serde_json::from_value(
                 json!({"name":"waiting","query":"sessions","interrupt":true})
@@ -95,7 +95,7 @@ fn signal_definition_uses_typed_fact_and_deployment_validation() {
     );
     candidate.fact.key = Some("different-name".into());
     assert_eq!(
-        rules::definition(&candidate, &config).unwrap_err(),
+        definition(&candidate, &config).unwrap_err(),
         "invalid/signal: signal name must match its annotation key"
     );
     candidate.fact.key = Some("waiting".into());
@@ -103,13 +103,13 @@ fn signal_definition_uses_typed_fact_and_deployment_validation() {
         json!({"name":"waiting","query":"sessions","deliver":"action","command":"unconfigured"}),
     );
     assert_eq!(
-        rules::definition(&candidate, &config).unwrap_err(),
+        definition(&candidate, &config).unwrap_err(),
         "action command is not configured"
     );
     let mut with_command = config.clone();
     with_command.action_commands.insert("unconfigured".into());
     assert_eq!(
-        rules::definition(&candidate, &with_command)
+        definition(&candidate, &with_command)
             .unwrap()
             .rule
             .command
@@ -131,7 +131,7 @@ fn signal_definition_uses_typed_fact_and_deployment_validation() {
         });
     candidate.fact.validate().unwrap();
     assert_eq!(
-        rules::definition(&candidate, &config).unwrap_err(),
+        definition(&candidate, &config).unwrap_err(),
         "annotation is not a signal"
     );
 }

@@ -7,12 +7,27 @@ fn recognize(path: &std::path::Path, head: &[u8]) -> bool {
     super::recognize(path, &crate::document::Head::new(head))
 }
 
+/// The conversation's own page, as the extension records it: the provider's
+/// current host and conversation path with the session's ID.
+fn page_of(session: &Json) -> String {
+    let provider = session["provider"].as_str().unwrap_or("");
+    let id = session["provider_session_id"].as_str().unwrap_or("");
+    let web = crate::origin::by_extension_name(provider)
+        .and_then(|origin| origin.web.as_ref())
+        .expect("a provider with conversation pages");
+    format!("https://{}/{}/{id}", web.hosts[0], web.path)
+}
+
 fn capture(raw: Json, session: Json) -> Vec<u8> {
+    capture_from(&page_of(&session), raw, session)
+}
+
+fn capture_from(page: &str, raw: Json, session: Json) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "polylogue_capture_kind": "conversation",
         "schema_version": 1,
         "source": "browser-extension",
-        "provenance": {"source_url": "https://example.invalid/c/1",
+        "provenance": {"source_url": page,
                        "captured_at": "2026-02-01T00:00:00Z", "capture_mode": "auto"},
         "provider_meta": {},
         "raw_provider_payload": raw,
@@ -63,7 +78,7 @@ fn a_chatgpt_capture_reads_the_provider_json_under_the_export_ids() {
         event.data,
         json!({
             "schema_version": 1,
-            "provenance": {"source_url": "https://example.invalid/c/1",
+            "provenance": {"source_url": "https://chatgpt.com/c/c1",
                            "captured_at": "2026-02-01T00:00:00Z", "capture_mode": "auto"},
             "provider_meta": {},
             "attachments": [{"id": "file-Pic", "not_fetched": null}]
@@ -221,12 +236,13 @@ fn a_grok_capture_keeps_the_providers_ids_parents_and_files() {
     let assistant = &step.output.messages[1].message;
     assert_eq!(assistant.parent.as_ref().unwrap().to_string(), "grok:r1");
     assert_eq!(assistant.model.as_deref(), Some("grok-3"));
+    // The provider's JSON is read as the export reads it, not as page text.
+    assert!(step.output.messages.iter().all(|row| !row.page_text));
     assert_eq!(assistant.blocks.len(), 2);
     assert!(matches!(
         &assistant.blocks[1],
         Block::Other { type_name, data }
-            if type_name == "grok_step"
-                && *data == json!({"type": "grok_step", "step": {"text": ["step"]}})
+            if type_name == "grok_step" && *data == json!({"text": ["step"]})
     ));
     assert_eq!(step.output.blobs[0].bytes, b"hello");
     let read = files(&bytes).unwrap();
@@ -419,4 +435,74 @@ fn temporary_chat_is_marked() {
     );
     let standard = read("standard");
     assert_eq!(standard.output.sessions[0].mode, None);
+}
+
+/// An older extension labelled ordinary social pages as Grok chats, with
+/// posts by different people as alternating user and assistant turns. The
+/// page is not the conversation page Grok declares, so nothing is read.
+#[test]
+fn a_social_page_capture_makes_no_session() {
+    let session = json!({"provider": "grok", "provider_session_id": "profile-feed", "turns": [
+        {"role": "user", "text": "first post", "ordinal": 0},
+        {"role": "assistant", "text": "a reply by someone else", "ordinal": 1}
+    ]});
+    let bytes = capture_from(
+        "https://x.com/someone/status/1",
+        json!(null),
+        session.clone(),
+    );
+    let step = run_document(&Capture, &bytes).unwrap();
+    assert!(step.output.sessions.is_empty());
+    assert!(step.output.messages.is_empty());
+    assert!(step.output.events.is_empty());
+    assert_eq!(
+        step.counts.skipped.keys().collect::<Vec<_>>(),
+        ["session: the captured page x.com/someone is not this conversation's page"]
+    );
+    // The same turns on the conversation's own page are read.
+    let own = capture_from(
+        "https://grok.com/c/profile-feed?rid=1",
+        json!(null),
+        session,
+    );
+    let step = run_document(&Capture, &own).unwrap();
+    assert_eq!(step.output.sessions[0].id.to_string(), "grok:profile-feed");
+    assert_eq!(step.output.messages.len(), 2);
+}
+
+/// A Grok API capture of a forked conversation: both answers to one question
+/// keep the question as their parent.
+#[test]
+fn grok_capture_keeps_fork_parent_edges() {
+    let bytes = capture(
+        json!({
+            "conversation": {"conversationId": "fork", "title": "Fork"},
+            "responses": {"responses": [
+                {"responseId": "q", "sender": "human", "message": "question"},
+                {"responseId": "a1", "parentResponseId": "q", "sender": "assistant", "message": "first answer"},
+                {"responseId": "a2", "parentResponseId": "q", "sender": "assistant", "message": "regenerated answer"}
+            ]}
+        }),
+        json!({"provider": "grok", "provider_session_id": "fork", "turns": []}),
+    );
+    let step = run_document(&Capture, &bytes).unwrap();
+    let parents: Vec<(String, Option<String>)> = step
+        .output
+        .messages
+        .iter()
+        .map(|row| {
+            (
+                row.message.id.to_string(),
+                row.message.parent.as_ref().map(ToString::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        parents,
+        [
+            ("grok:q".to_owned(), None),
+            ("grok:a1".to_owned(), Some("grok:q".to_owned())),
+            ("grok:a2".to_owned(), Some("grok:q".to_owned())),
+        ]
+    );
 }

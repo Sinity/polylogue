@@ -110,18 +110,24 @@ fn projections_preserve_history_zero_elapsed_and_recent_spike() {
     spike[9] = 700;
     assert_eq!(projection(&spike, "trailing-7d-mean").projected, Some(2700));
     assert_eq!(projection(&spike, "linear").projected, Some(2100));
-    let mut a = Amounts::default();
-    for (i, n) in spike.iter().enumerate() {
-        a.add(i as i64 * DAY, Some(*n), 1, 0).unwrap();
-    }
-    assert_eq!(
-        project_with_tail(&a, 0, 10 * DAY, 30 * DAY, "trailing-7d-mean", 10)
-            .unwrap()
-            .projected,
-        Some(2100)
-    );
     assert!(validate_method("linear").is_ok());
     assert!(validate_method("trailing-7d-mean").is_ok());
+}
+
+/// Days without usage count as zero in the trailing mean: usage of 100 on
+/// days 1, 5 and 9 is 200 over the last seven days, not 300 over three.
+#[test]
+fn trailing_mean_counts_days_without_usage() {
+    let mut a = Amounts::default();
+    for day in [1, 5, 9] {
+        a.add(day * DAY, Some(100), 1, 0).unwrap();
+    }
+    let projection = project(&a, 0, 10 * DAY, 30 * DAY, "trailing-7d-mean").unwrap();
+    assert_eq!(projection.used, Some(300));
+    assert_eq!(projection.projected, Some(300 + 200 * 20 / 7));
+    // A segment younger than seven days averages over its own length.
+    let young = project(&a, 7 * DAY, 10 * DAY, 30 * DAY, "trailing-7d-mean").unwrap();
+    assert_eq!(young.projected, Some(300 + 100 * 20 / 3));
 }
 
 #[test]
@@ -332,6 +338,20 @@ fn a_plan_change_splits_the_cycle_and_prices_only_its_own_span() {
     assert_eq!(
         x.segments[1].subscription_price_share_nusd,
         Some(21_000_000_000)
+    );
+    // Subscription value: 1 and 2 nano-USD of API-equivalent cost against
+    // 10 and 21 USD of plan price.
+    assert_eq!(
+        x.segments[0].subscription_share,
+        Some(1.0 / 10_000_000_000.0)
+    );
+    assert_eq!(
+        x.segments[1].subscription_share,
+        Some(2.0 / 21_000_000_000.0)
+    );
+    assert_eq!(
+        x.segments[0].projected_subscription_share,
+        Some(1.0 / 10_000_000_000.0)
     );
     let earlier = outlook(&r, &Selection::default(), START + 5 * DAY, "example").unwrap();
     assert_eq!(earlier.segments.len(), 1);

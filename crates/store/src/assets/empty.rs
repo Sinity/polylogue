@@ -7,7 +7,7 @@ use polylogue_model::BlobHash;
 pub(crate) fn source(
     index: &Connection,
     conn: &Connection,
-    prefix: &str,
+    source: Source,
     input: &str,
     chain: i64,
     observation: Option<&str>,
@@ -16,14 +16,14 @@ pub(crate) fn source(
     if input.is_empty() || chain <= 0 {
         return Ok(None);
     }
-    let mut query = conn.prepare(&format!(
+    let mut query = conn.prepare(&source.sql(
         "SELECT o.id,o.machine,o.path_bytes,o.details_json,i.origin
-         FROM {prefix}observation o JOIN {prefix}input i ON i.id=o.input
-         LEFT JOIN {prefix}revision r ON r.input=o.input AND r.number=o.revision
+         FROM @source.observation o JOIN @source.input i ON i.id=o.input
+         LEFT JOIN @source.revision r ON r.input=o.input AND r.number=o.revision
          WHERE o.input=?1 AND o.commit_seq>0 AND coalesce(o.chain,r.chain)=?2 AND coalesce(o.length,r.length)=0
            AND (?3 IS NULL OR o.id=?3)
-           AND EXISTS(SELECT 1 FROM {prefix}revision v WHERE v.input=o.input AND v.chain=?2 AND v.length=0 AND v.commit_seq>0)
-         ORDER BY o.id DESC"
+           AND EXISTS(SELECT 1 FROM @source.revision v WHERE v.input=o.input AND v.chain=?2 AND v.length=0 AND v.commit_seq>0)
+         ORDER BY o.id DESC",
     ))?;
     let mut rows = query.query(params![input, chain, observation])?;
     while let Some(row) = rows.next()? {
@@ -75,7 +75,7 @@ pub(crate) fn source(
         }
         read_record.validate_for(&key)?;
         let descriptor: Option<Vec<u8>> = conn.scalar_optional(
-            &format!("SELECT storage FROM {prefix}blob WHERE hash=?1 AND size=0"),
+            &source.sql("SELECT storage FROM @source.blob WHERE hash=?1 AND size=0"),
             [&read_record.hash.0[..]],
         )?;
         let Some(descriptor) = descriptor else {

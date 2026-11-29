@@ -19,8 +19,23 @@ pub fn catalog_fingerprint() -> &'static str {
     static FINGERPRINT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         // Catalog has no arbitrary JSON maps; derived struct serialization has stable
         // field order even when serde_json's preserve_order feature is enabled.
-        let bytes =
-            serde_json::to_vec(&*built_in_catalog()).expect("built-in catalog is serializable");
+        // Help text does not change what a query means, so editing it must
+        // not stale stored runs.
+        let mut meaning = (*built_in_catalog()).clone();
+        for unit in &mut meaning.units {
+            unit.help.clear();
+            for field in &mut unit.fields {
+                field.help.clear();
+                field.read_as.clear();
+            }
+        }
+        for function in &mut meaning.functions {
+            function.help.clear();
+        }
+        for extension in &mut meaning.extensions {
+            extension.help.clear();
+        }
+        let bytes = serde_json::to_vec(&meaning).expect("built-in catalog is serializable");
         blake3::hash(&bytes).to_hex().to_string()
     });
     &FINGERPRINT
@@ -240,6 +255,26 @@ fn dependencies(edges: &[QueryEdge]) -> Vec<QuestionId> {
     }
     ids.into_values().collect()
 }
+/// An inline composition body saved as a definition, like a named input,
+/// unless one with its identity is already there.
+fn add_inline_definition(
+    query: &Query,
+    question: QuestionId,
+    catalog: &Catalog,
+    definitions: &mut Vec<SavedQueryDefinition>,
+) -> Result<(), QueryError> {
+    if definitions.iter().any(|node| node.query_id == question) {
+        return Ok(());
+    }
+    definitions.push(SavedQueryDefinition {
+        query_id: question,
+        normal_form: identity::normal_form(query, catalog).map_err(language)?,
+        parameters: BTreeMap::new(),
+        query: query.clone(),
+        source_outputs: capture_outputs(query, catalog)?,
+    });
+    Ok(())
+}
 pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
     if let Some(object) = &plan.saved_object {
         return Ok(object.clone());
@@ -257,21 +292,8 @@ pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
                 first = false;
                 return Ok(());
             }
-            let question = inline_identity(query, &plan.identity_catalog)?;
-            if !saved_definitions
-                .iter()
-                .any(|node| node.query_id == question)
-            {
-                saved_definitions.push(SavedQueryDefinition {
-                    query_id: question,
-                    normal_form: identity::normal_form(query, &plan.identity_catalog)
-                        .map_err(language)?,
-                    parameters: BTreeMap::new(),
-                    query: query.clone(),
-                    source_outputs: capture_outputs(query, &plan.identity_catalog)?,
-                });
-            }
-            Ok(())
+            let question = inline_identity(query, catalog)?;
+            add_inline_definition(query, question, catalog, &mut saved_definitions)
         },
         &mut |_| Ok(()),
     )?;
@@ -288,7 +310,6 @@ pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
         dependencies: dependencies(&edges),
         edges,
     };
-    validate_object(&object)?;
     Ok(object)
 }
 fn all_outputs(object: &QueryObject) -> Result<Vec<SourceOutput>, QueryError> {
@@ -345,7 +366,7 @@ pub fn saved_query_bindings(
 pub(super) fn root_definition(object: &QueryObject) -> SavedQueryDefinition {
     SavedQueryDefinition {
         query_id: object.id,
-        normal_form: object.normal_form.clone(),
+        normal_form: query_language::depth::json::clone(&object.normal_form),
         parameters: object.parameters.clone(),
         query: object.query.clone(),
         source_outputs: object.source_outputs.clone(),
@@ -491,8 +512,7 @@ fn replay_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, 
     Ok(bindings)
 }
 fn expand(query: &Query, catalog: &Catalog, bindings: &Bindings) -> Result<Query, QueryError> {
-    let text = query_language::format::format_query(query, catalog).map_err(language)?;
-    let (query, _) = crate::compile::source::expand_ast(query.clone(), &text, bindings)?;
+    let (query, _) = crate::compile::source::expand_ast(query.clone(), bindings)?;
     Ok(query_language::bind::bind(&query, catalog)
         .map_err(language)?
         .into_query())
@@ -506,13 +526,22 @@ fn check_node(
 ) -> Result<(), QueryError> {
     let catalog = catalog(outputs);
     let actual = identity::question_id_from_normal_form(form, parameters).map_err(language)?;
-    if actual != id || identity::normal_form(query, &catalog).map_err(language)? != *form {
+    // Normal forms are as deep as the query; the shared walkers compare and
+    // drop them without recursing on the stack.
+    use query_language::depth::json;
+    let written = identity::normal_form(query, &catalog).map_err(language)?;
+    let agrees = json::equal(&written, form);
+    json::drop(written);
+    if actual != id || !agrees {
         return Err(QueryError::invalid(
             "question identity, normal form and typed syntax disagree",
         ));
     }
     let bound = query_language::bind::bind(query, &catalog).map_err(language)?;
-    if identity::normal_form(bound.query(), &catalog).map_err(language)? != *form {
+    let rebound = identity::normal_form(bound.query(), &catalog).map_err(language)?;
+    let agrees = json::equal(&rebound, form);
+    json::drop(rebound);
+    if !agrees {
         return Err(QueryError::invalid(
             "saved question changes when bound to built-in declarations",
         ));
@@ -643,20 +672,10 @@ pub fn replay_binding(
             &mut query,
             &mut |query| {
                 let question = inline_identity(query, &catalog)?;
-                if question != binding.context.question
-                    && !definitions
-                        .iter()
-                        .any(|definition: &SavedQueryDefinition| definition.query_id == question)
-                {
-                    definitions.push(SavedQueryDefinition {
-                        query_id: question,
-                        normal_form: identity::normal_form(query, &catalog).map_err(language)?,
-                        parameters: BTreeMap::new(),
-                        query: query.clone(),
-                        source_outputs: capture_outputs(query, &catalog)?,
-                    });
+                if question == binding.context.question {
+                    return Ok(());
                 }
-                Ok(())
+                add_inline_definition(query, question, &catalog, &mut definitions)
             },
             &mut |_| Ok(()),
         )?;
@@ -678,7 +697,12 @@ pub fn replay_binding(
         .get("catalog")
         .map(String::as_str)
         .ok_or_else(|| QueryError::invalid("accepted execution has no catalog identity"))?;
-    let mut plan = replay(&object, expected)?;
+    if expected != catalog_fingerprint() {
+        return Err(QueryError::StaleCursor {
+            reason: "the query declarations changed since this run; run the query again".into(),
+        });
+    }
+    let mut plan = replay(&object)?;
     plan.text = binding.original_text.clone();
     plan.definitions = binding
         .definitions
@@ -694,13 +718,9 @@ pub fn replay_binding(
 }
 
 /// Reconstruct a pure plan without resolving current aliases or reading data.
-/// The caller obtains the expected version from its authenticated run context.
-pub fn replay(object: &QueryObject, expected_catalog: &str) -> Result<Plan, QueryError> {
-    if expected_catalog != catalog_fingerprint() {
-        return Err(QueryError::NotBuilt {
-            what: "the captured query catalog version".into(),
-        });
-    }
+/// The object is checked against the current declarations, which may have
+/// changed since it was stored.
+pub fn replay(object: &QueryObject) -> Result<Plan, QueryError> {
     validate_object(object)?;
     let catalog = runtime_catalog(object)?;
     let original = query_language::bind::bind(&object.query, &catalog).map_err(language)?;

@@ -369,7 +369,9 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
     );
     let plan = engine.stored_plan(&db).unwrap().unwrap();
     let mut parsed = Pass::default();
-    engine.execute(vec![plan], &mut parsed).unwrap();
+    engine
+        .execute_plans(vec![plan], &mut parsed, false)
+        .unwrap();
     assert!(parsed.errors.is_empty(), "{parsed:?}");
     let before = engine
         .reads

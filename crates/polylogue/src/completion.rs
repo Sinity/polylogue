@@ -338,7 +338,6 @@ fn kept_schema(
     Ok(bindings
         .kept
         .get(id)
-        .filter(|kept| kept.validate_output_metadata().is_ok())
         .filter(|kept| matches!(part, ResultPart::Rows) || !kept.match_columns.is_empty())
         .map(|kept| kept.output_schema(part)))
 }
@@ -429,8 +428,6 @@ pub(crate) fn settings(
                                     .collect::<Vec<_>>()
                                     .join(", ")
                             )
-                        } else if current.supplier == "sinex" {
-                            "current: owned by Sinex".into()
                         } else {
                             let value = current
                                 .value
@@ -449,12 +446,6 @@ pub(crate) fn settings(
                 return vec![];
             };
             let current = current(key);
-            if current
-                .as_ref()
-                .is_some_and(|current| current.supplier == "sinex")
-            {
-                return vec![];
-            }
             let mut choices: Vec<String> = declaration
                 .choices()
                 .iter()

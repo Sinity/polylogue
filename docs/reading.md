@@ -253,4 +253,4 @@ Matching input bytes identify other stored chains where the recorded prefix
 agreement reaches the cited range. The match describes the bytes at those
 offsets. A reader checkpoint requires separate evidence from an actual reading.
 
-It reads three derived data sets: the quote and paste origin index, file-line lineage and the record-to-bytes chain ([archive.md](archive.md#trace-data)). Where one is behind, the reading is degraded and names it.
+It reads the record-to-bytes chain ([archive.md](archive.md#trace-data)). The quote and paste origin index and file-line lineage it is designed to read do not exist yet. A trace of anything other than a message, span, block, tool call or file line is refused as an invalid query.

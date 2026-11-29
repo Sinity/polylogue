@@ -5,5 +5,14 @@
       "kind": "main",
       "messages": []
     }
-  ]
+  ],
+  "counts": {
+    "records": 2,
+    "used": {
+      "manifest": 1,
+      "session": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

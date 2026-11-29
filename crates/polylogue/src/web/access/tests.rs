@@ -126,6 +126,21 @@ fn reader_location_uses_the_written_port_and_requires_a_live_own_listener() {
 }
 
 #[test]
+fn reader_location_names_an_ipv6_loopback_listener() {
+    // A host without IPv6 loopback has nothing to check here.
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let port = listener.local_addr().unwrap().port();
+    write_access_files(dir.path(), "synthetic-reader-token", port).unwrap();
+    assert_eq!(
+        reader_url_in(dir.path()).unwrap(),
+        format!("http://[::1]:{port}/auth#synthetic-reader-token")
+    );
+}
+
+#[test]
 fn only_a_listener_on_127_0_0_1_counts() {
     let port = 0x1F4D;
     let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode

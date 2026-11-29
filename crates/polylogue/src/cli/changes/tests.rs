@@ -350,7 +350,12 @@ fn feed_refuses_query_page_and_field_flags_instead_of_ignoring_global_arguments(
         argv.extend(suffix);
         let matches = crate::cli::command().try_get_matches_from(&argv).unwrap();
         assert_eq!(
-            crate::cli::run(&matches, &startup.client),
+            crate::cli::run_command(
+                &matches,
+                startup.client.output,
+                || Ok(startup.client.clone()),
+                || panic!("dev feed needs no deployment"),
+            ),
             ExitCode::from(2),
             "{argv:?}"
         );

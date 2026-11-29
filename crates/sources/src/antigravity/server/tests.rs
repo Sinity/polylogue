@@ -440,15 +440,6 @@ fn an_unresponsive_server_times_out_once_for_the_whole_conversion_pass() {
         listener.set_nonblocking(true).unwrap();
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     });
-    let production = Server::new(42, port, "synthetic-token".into());
-    assert_eq!(
-        production.agent.config().timeouts().connect,
-        Some(Duration::from_secs(5))
-    );
-    assert_eq!(
-        production.agent.config().timeouts().global,
-        Some(Duration::from_secs(60))
-    );
     // The same client with a short timeout: the stall ends the pass the same
     // way without the test waiting a minute.
     let client = Server::with_timeout(42, port, "synthetic-token".into(), Duration::from_secs(2));

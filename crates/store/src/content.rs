@@ -76,7 +76,7 @@ impl Groups {
     pub(crate) fn get(&self, group: usize) -> Result<&Group> {
         self.0
             .get(group)
-            .ok_or_else(|| StoreError::Invalid("a prepared piece names no group".into()))
+            .ok_or_else(|| StoreError::internal("a prepared piece names no group"))
     }
 
     /// The bytes of a prepared piece.
@@ -87,7 +87,7 @@ impl Groups {
 }
 
 fn to_i64(n: u64) -> Result<i64> {
-    i64::try_from(n).map_err(|_| StoreError::Invalid("a piece lies beyond SQLite's range".into()))
+    i64::try_from(n).map_err(|_| StoreError::internal("a piece lies beyond SQLite's range"))
 }
 
 /// Lays pieces one after another into groups of about [`GROUP_BYTES`].
@@ -488,7 +488,7 @@ pub(crate) fn leave_stored(
     field: &polylogue_model::StoredField,
 ) -> Result<()> {
     let slot = value.pointer_mut(&field.field).ok_or_else(|| {
-        StoreError::Invalid(format!("a stored field names no value at {}", field.field))
+        StoreError::internal(format!("a stored field names no value at {}", field.field))
     })?;
     *slot = serde_json::Value::String(stored_marker(field));
     Ok(())
@@ -511,24 +511,15 @@ pub(crate) fn join_parts(parts: &[&[u8]]) -> Vec<u8> {
 /// Where each part of a piece made by [`join_parts`] lies in it.
 pub(crate) fn parts(piece: &[u8]) -> Result<Vec<Range<usize>>> {
     let bad = || StoreError::stored(0, "a stored piece's parts are malformed");
-    let mut at = 0usize;
+    let mut rest = piece;
     let mut varint = || -> Result<usize> {
-        let (mut value, mut shift) = (0u64, 0);
-        loop {
-            let byte = *piece.get(at).ok_or_else(bad)?;
-            at += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte < 0x80 {
-                return usize::try_from(value).map_err(|_| bad());
-            }
-            shift += 7;
-            if shift > 63 {
-                return Err(bad());
-            }
-        }
+        crate::row::take_varint(&mut rest)
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(bad)
     };
     let count = varint()?;
     let lengths = (0..count).map(|_| varint()).collect::<Result<Vec<_>>>()?;
+    let mut at = piece.len() - rest.len();
     let mut ranges = Vec::with_capacity(count);
     for length in lengths {
         let end = at.checked_add(length).ok_or_else(bad)?;

@@ -1,7 +1,7 @@
 //! ATOF runtime records: each becomes one event, with its run and scope IDs
 //! in the event data. An event names a session only when the record does.
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 parser_modules! {}
 
@@ -36,7 +36,8 @@ struct Atof;
 static FIELDS: Fields = Fields::new(
     "atof",
     &[
-        ("atof_version", Rule::Read(T::Number)),
+        // Written as a string ("0.1"); only that version is read.
+        ("atof_version", Rule::Read(T::String)),
         ("kind", Rule::Read(T::String)),
         ("uuid", Rule::Read(T::String)),
         ("parent_uuid", Rule::Read(T::String)),

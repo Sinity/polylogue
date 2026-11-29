@@ -88,3 +88,22 @@ fn identities_never_use_the_row_key() {
         }
     }
 }
+
+/// The published catalog describes the rows the store returns: the same
+/// columns, in the same order, of the same kinds.
+#[test]
+fn published_unit_columns_are_the_columns_the_store_returns() {
+    for unit in Unit::all() {
+        let published: Vec<_> = polylogue_query::units::spec(unit)
+            .columns
+            .iter()
+            .map(|column| (column.name, column.kind))
+            .collect();
+        let returned: Vec<_> = crate::query::units::spec(unit)
+            .columns
+            .iter()
+            .map(|(name, _, kind)| (*name, *kind))
+            .collect();
+        assert_eq!(published, returned, "{unit:?}");
+    }
+}

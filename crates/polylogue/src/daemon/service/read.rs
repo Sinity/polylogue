@@ -27,19 +27,9 @@ impl ReadServices for Daemon {
             reader,
             &self.warm,
             &self.config,
-            |embeddings, ranking_identity, near| {
-                let ask = crate::daemon::query::Ask {
-                    text: target,
-                    cursor: None,
-                    page_size: None,
-                    why: false,
-                    session: None,
-                    context: Arc::clone(operation),
-                    embeddings,
-                    ranking_identity: ranking_identity.clone(),
-                    near: Some(near),
-                    fields: &[],
-                };
+            |ranking_identity, near| {
+                let ask = crate::daemon::query::Ask::new(target, Arc::clone(operation))
+                    .ranked(ranking_identity.clone(), near);
                 let options = crate::daemon::query::execution_options(
                     reader,
                     &ask,

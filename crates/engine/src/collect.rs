@@ -62,22 +62,11 @@ fn collected() -> impl Iterator<Item = &'static OriginSpec> {
 pub use polylogue_model::capture::Classification as Class;
 use polylogue_model::capture::{Accessibility, Entry, RootCoverage};
 
-/// Aggregated during the discovery walk, without reopening source trees.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Coverage {
-    pub root: PathBuf,
-    pub class: Class,
-    pub pattern: String,
-    pub reason: Option<String>,
-    pub files: u64,
-    pub bytes: u64,
-    pub newest_mtime_ms: Option<u64>,
-}
-
 pub struct Scan {
     pub found: Vec<Found>,
     pub unreadable: Vec<PathBuf>,
-    pub coverage: Vec<Coverage>,
+    /// Each root's coverage, its entries aggregated during the walk
+    /// without reopening source trees.
     pub roots: Vec<RootCoverage>,
     pub errors: Vec<polylogue_model::Failure>,
 }
@@ -311,7 +300,6 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
     let mut scan = Scan {
         found: Vec::new(),
         unreadable: Vec::new(),
-        coverage: Vec::new(),
         roots: Vec::new(),
         errors: Vec::new(),
     };
@@ -401,8 +389,7 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
             {
                 let row = rows
                     .entry((root.clone(), class, pattern.clone(), reason.clone()))
-                    .or_insert(Coverage {
-                        root: root.clone(),
+                    .or_insert(Entry {
                         class,
                         pattern,
                         reason,
@@ -438,21 +425,13 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
     scan.found.dedup_by(|a, b| a.path == b.path);
     scan.unreadable.sort();
     scan.unreadable.dedup();
-    scan.coverage = rows.into_values().collect();
-    for row in &scan.coverage {
+    for ((root, ..), entry) in rows {
         if let Some(root) = scan
             .roots
             .iter_mut()
-            .find(|root| root.path_bytes == row.root.as_os_str().as_encoded_bytes())
+            .find(|covered| covered.path_bytes == root.as_os_str().as_encoded_bytes())
         {
-            root.entries.push(Entry {
-                class: row.class,
-                pattern: row.pattern.clone(),
-                reason: row.reason.clone(),
-                files: row.files,
-                bytes: row.bytes,
-                newest_mtime_ms: row.newest_mtime_ms,
-            });
+            root.entries.push(entry);
         }
     }
     scan

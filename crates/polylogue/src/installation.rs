@@ -11,6 +11,64 @@ pub(crate) fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Adds, replaces or removes Polylogue's block in a text file: the lines
+/// from `open` to `close`, which `block` holds with its own marker lines.
+/// Text outside the block is kept; markers that are missing, reversed or
+/// repeated are refused, naming `what` the block is.
+pub(crate) fn edit_marked_block(
+    current: &[u8],
+    open: &str,
+    close: &str,
+    block: &str,
+    remove: bool,
+    what: &str,
+) -> io::Result<Vec<u8>> {
+    let text = std::str::from_utf8(current)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let markers = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the Polylogue {what} block has incomplete, reversed or repeated markers"),
+        )
+    };
+    let (mut start, mut end) = (None, None);
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let marker = line.strip_suffix('\n').unwrap_or(line);
+        let marker = marker.strip_suffix('\r').unwrap_or(marker);
+        let repeated = if marker == open {
+            start.replace(at).is_some()
+        } else if marker == close {
+            end.replace(at + line.len()).is_some()
+        } else {
+            false
+        };
+        if repeated {
+            return Err(markers());
+        }
+        at += line.len();
+    }
+    let edited = match (start, end) {
+        (None, None) if remove => return Ok(current.to_vec()),
+        (None, None) => format!(
+            "{text}{}{block}",
+            if text.is_empty() || text.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            }
+        ),
+        (Some(from), Some(until)) if from < until => format!(
+            "{}{}{}",
+            &text[..from],
+            if remove { "" } else { block },
+            &text[until..]
+        ),
+        _ => return Err(markers()),
+    };
+    Ok(edited.into_bytes())
+}
+
 pub(crate) struct File {
     path: PathBuf,
     current: Option<Vec<u8>>,

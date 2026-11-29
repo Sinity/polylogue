@@ -1,11 +1,11 @@
 //! The common evaluator owns firing, occurrence consumption and host policy.
 //! This adapter owns archive transactions and deployment-selected effects.
 mod desktop;
-mod rules;
 
 use crate::daemon::service::Daemon;
 use polylogue_model::{
     LockExt as _,
+    annotation::{Annotation, AnnotationKind, values},
     authored::RunsHere,
     signal::{Checkpoint, Commit, Event, PendingDelivery},
     user::UserWrite,
@@ -13,6 +13,36 @@ use polylogue_model::{
 use serde_json::{Value, json};
 use shared_signals::{DayCalendar, Evaluator, HostPolicy, HostSettings, InterruptBudget};
 use std::sync::Arc;
+
+/// A signal annotation validated into a rule for the evaluator. Validated
+/// content is distinct from an active evaluator revision: neither a stated
+/// historical author nor a local index counter grants activation.
+#[derive(Debug, Clone, PartialEq)]
+struct Definition {
+    family: String,
+    rule: shared_signals::Rule,
+}
+
+fn definition(
+    annotation: &Annotation,
+    configuration: &shared_signals::Configuration,
+) -> Result<Definition, String> {
+    if annotation.fact.kind != AnnotationKind::Signal {
+        return Err("annotation is not a signal".into());
+    }
+    let values::Value::Signal(value) = annotation.fact.validate().map_err(|e| e.to_string())?
+    else {
+        return Err("signal annotation has another value shape".into());
+    };
+    value
+        .fields
+        .validate(configuration)
+        .map_err(|e| e.to_string())?;
+    Ok(Definition {
+        family: annotation.fact.root.clone(),
+        rule: value.fields,
+    })
+}
 
 pub fn duration(text: &str) -> Option<i64> {
     query_language::time::duration_ms(text).filter(|n| *n >= 0)
@@ -207,7 +237,7 @@ fn tick(d: &Daemon, context: Arc<polylogue_reading::operation::Context>) -> Resu
     let mut unusable = Vec::new();
     let mut held_rules = Vec::new();
     for annotation in annotations {
-        match rules::definition(&annotation, &d.config.signals.rule_configuration()) {
+        match definition(&annotation, &d.config.signals.rule_configuration()) {
             Ok(definition) => {
                 let id = format!("authored:{}", definition.family);
                 held_rules.push(held_rule(&id));

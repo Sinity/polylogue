@@ -149,7 +149,6 @@ pub enum StepAnswer {
     Streamed(Box<polylogue_model::read::ReadFooter>),
     /// The follow's events were delivered through these final marks.
     Followed(Box<super::follow::Marks>),
-    Picked(Vec<String>),
     Brief(Box<crate::brief::BriefReply>),
     Wrote(UserOutcome),
     WroteEach(AssertQueryOutcome),

@@ -93,7 +93,7 @@ fn consume(
                 position,
                 index_instance,
                 replacement,
-                index_instance_changed,
+                ..
             } => {
                 if begun.is_some() {
                     return Err(io::Error::new(
@@ -101,15 +101,7 @@ fn consume(
                         "the change feed repeated its header",
                     ));
                 }
-                let old = previous.and_then(ChangePosition::parse);
-                let changed = old
-                    .as_ref()
-                    .is_some_and(|p| p.index_instance != index_instance);
-                if position.as_deref() != previous
-                    || index_instance.is_empty()
-                    || index_instance_changed != changed
-                    || replacement != (old.is_none() || changed)
-                {
+                if position.as_deref() != previous || index_instance.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "the feed header does not continue the requested position",

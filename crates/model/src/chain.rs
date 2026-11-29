@@ -6,14 +6,6 @@
 use crate::{ChainFailure, ChainFailureKind, Json};
 use serde::{Deserialize, Serialize};
 
-/// One chain of one input, as the archive names it: the input's ID and the
-/// number of the revision that started the chain.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ChainKey {
-    pub input: String,
-    pub chain: i64,
-}
-
 /// What a parser carries from its last complete record to the next one,
 /// stored with the chain's state at the byte it stands after. `None` is a
 /// parser that carries nothing.

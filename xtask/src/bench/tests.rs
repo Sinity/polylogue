@@ -277,6 +277,18 @@ fn a_storage_other_than_disk_or_memory_is_refused_by_the_parser() {
     assert!(crate::Cli::try_parse_from(args).is_err());
 }
 
+#[test]
+fn memory_archives_of_two_benchmark_roots_are_separate() {
+    let first = memory_archive(Path::new("/a/bench"), "sample", "out-base");
+    let second = memory_archive(Path::new("/b/bench"), "sample", "out-base");
+    assert_ne!(first, second);
+    assert_eq!(
+        first,
+        memory_archive(Path::new("/a/bench"), "sample", "out-base")
+    );
+    assert!(first.starts_with("/dev/shm"));
+}
+
 /// A synthetic home's inputs and a stand-in `first_build` that lists them
 /// and, asked to build, prints a result with `cpu_ticks` CPU ticks.
 struct Synthetic {

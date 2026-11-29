@@ -249,7 +249,7 @@ fn context_writes_keep_the_read_phase_deadline() {
     .id("synthetic-context")
     .channel(command_surface::Via::Mcp);
     let policy = policy(&request);
-    assert!(policy.changes_archive && policy.bound == Bound::UntilHandOver);
+    assert!(policy.changes_archive && policy.bound == Bound::Whole);
     let response = request
         .within(&ReadLimit::new(Duration::ZERO, Default::default()))
         .answer(&daemon.daemon);

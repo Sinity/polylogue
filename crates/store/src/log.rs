@@ -15,7 +15,7 @@
 use polylogue_model::{LockExt as _, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 /// How many records the daemon keeps for `status`.
 pub const KEPT: usize = 200;
@@ -96,12 +96,16 @@ pub fn write_progress(text: std::fmt::Arguments<'_>) {
     eprintln!("{}", journal_line(Priority::Info, &text.to_string()));
 }
 
+static PERFORMANCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns detailed timing records on; the binary decides from its configuration.
+pub fn set_performance_enabled(enabled: bool) {
+    PERFORMANCE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Detailed timing records go only to the journal, without taking the recent log lock.
 pub fn performance_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("POLYLOGUE_LOG_PERFORMANCE").as_deref() == Some(std::ffi::OsStr::new("1"))
-    })
+    PERFORMANCE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn write_performance(text: std::fmt::Arguments<'_>) {

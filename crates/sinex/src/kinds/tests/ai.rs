@@ -25,7 +25,7 @@ fn sinex_ai_fields_bind_without_reading_the_product() {
         let path = path.into_iter().map(str::to_string).collect::<Vec<_>>();
         assert!(catalog.field(&path).is_some(), "{path:?}");
     }
-    let payload = products::payload(&message("input-a", 0), 0).unwrap();
+    let payload = products::payload(&message("input-a", 0)).unwrap();
     for field in payload.as_object().unwrap().keys() {
         assert!(
             declaration.payload_schema.as_ref().unwrap()["properties"]
@@ -120,7 +120,7 @@ fn source_time_quality_does_not_become_an_instant() {
                 imported: None,
             },
         ] {
-            let payload = products::payload(&product, 0).unwrap();
+            let payload = products::payload(&product).unwrap();
             assert_eq!(payload["at"], json!(timestamp));
             assert_eq!(payload["at_evidence"], json!(accuracy));
             assert_eq!(
@@ -156,7 +156,7 @@ fn session_identity_and_time_accuracy_are_declared() {
         reading: reading("input-a", 0),
         facts: session,
     };
-    let payload = products::payload(&product, 0).unwrap();
+    let payload = products::payload(&product).unwrap();
     let declaration = declaration("polylogue.session");
     jsonschema::validator_for(declaration.payload_schema.as_ref().unwrap())
         .unwrap()

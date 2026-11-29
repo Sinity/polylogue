@@ -2,7 +2,7 @@
 //! and record identities are metadata; message bodies are decoded one at a time.
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 parser_modules! {
     mod identity;
@@ -19,6 +19,7 @@ use crate::document::{Sink, message_id, session_id};
 use crate::export::{ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
 use crate::fields::{Fields, Rule};
 use crate::parse::{MessageRow, Output, Parse, Step};
+use crate::row_dump::{GONE_SKIPPED, Line};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Event, Json, Link, LinkKind, MessageId, Session, SessionId, SessionKind, TitleSource,
@@ -327,23 +328,20 @@ impl ExportParser for Database {
         *self = Self::default();
         let stats = lines(reader, |_, value, _| {
             self.rows_seen = true;
-            if value.get("schema").is_some() {
-                self.header(value);
-                return Ok(());
-            }
-            if value.get("gone") == Some(&Json::Bool(true)) {
-                return Ok(());
-            }
-            let Some(table) = value
-                .str("t")
-                .filter(|table| matches!(*table, "sessions" | "messages"))
-            else {
-                return Ok(());
+            let (table, row) = match Line::of(value) {
+                Ok(Line::Schema { .. }) => {
+                    self.header(value);
+                    return Ok(());
+                }
+                Ok(Line::Row {
+                    table: table @ ("sessions" | "messages"),
+                    row,
+                }) => (table, row),
+                _ => return Ok(()),
             };
             let Some(key) = key(value) else {
                 return Ok(());
             };
-            let row = &value["r"];
             let selected = if table == "sessions" {
                 if let Some(id) = native(row, "id") {
                     let config = decoded(row, "model_config").unwrap_or(Json::Null);
@@ -413,29 +411,44 @@ impl ExportParser for Database {
             .rewind()
             .map_err(|error| ScanError::Input(serde_json::Error::io(error)))?;
         lines(reader, |range, value, raw| {
-            let table = value.str("t");
             let row_key = key(value);
-            let positive = value.get("gone") != Some(&Json::Bool(true));
-            let known =
-                matches!(table, Some("sessions" | "messages")) && positive && row_key.is_some();
+            let line = Line::of(value);
+            let known = matches!(
+                line,
+                Ok(Line::Row {
+                    table: "sessions" | "messages",
+                    ..
+                })
+            ) && row_key.is_some();
             let mut order = Vec::new();
-            if value.get("schema").is_some() {
-                order.push(0);
-            } else if table == Some("sessions") && positive {
-                order.push(1);
-                let id = text(&value["r"], "id").unwrap_or_default();
-                order.extend_from_slice(&self.order.get(&id).copied().unwrap_or(0).to_be_bytes());
-                order.extend_from_slice(id.as_bytes());
-            } else if table == Some("messages") && positive {
-                order.push(2);
-                let sid = text(&value["r"], "session_id").unwrap_or_default();
-                order.extend_from_slice(&self.order.get(&sid).copied().unwrap_or(0).to_be_bytes());
-                order.extend_from_slice(&(sid.len() as u64).to_be_bytes());
-                order.extend_from_slice(sid.as_bytes());
-                let n = value["r"]["id"].as_i64().unwrap_or(i64::MAX);
-                order.extend_from_slice(&(n as u64 ^ (1u64 << 63)).to_be_bytes());
-            } else {
-                order.push(3);
+            match line {
+                Ok(Line::Schema { .. }) => order.push(0),
+                Ok(Line::Row {
+                    table: "sessions",
+                    row,
+                }) => {
+                    order.push(1);
+                    let id = text(row, "id").unwrap_or_default();
+                    order.extend_from_slice(
+                        &self.order.get(&id).copied().unwrap_or(0).to_be_bytes(),
+                    );
+                    order.extend_from_slice(id.as_bytes());
+                }
+                Ok(Line::Row {
+                    table: "messages",
+                    row,
+                }) => {
+                    order.push(2);
+                    let sid = text(row, "session_id").unwrap_or_default();
+                    order.extend_from_slice(
+                        &self.order.get(&sid).copied().unwrap_or(0).to_be_bytes(),
+                    );
+                    order.extend_from_slice(&(sid.len() as u64).to_be_bytes());
+                    order.extend_from_slice(sid.as_bytes());
+                    let n = row["id"].as_i64().unwrap_or(i64::MAX);
+                    order.extend_from_slice(&(n as u64 ^ (1u64 << 63)).to_be_bytes());
+                }
+                _ => order.push(3),
             }
             items.push(
                 range,
@@ -472,25 +485,27 @@ impl ExportParser for Database {
         _: &mut dyn ExportState,
     ) -> Result<(), String> {
         let value: Json = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-        let table = value.str("t").unwrap_or("?");
+        let kind = value.str("t").unwrap_or("?");
         if let Some(reason) = &self.refusal {
-            sink.records.record(table, &RecordOutcome::skipped(reason));
+            sink.records.record(kind, &RecordOutcome::skipped(reason));
             return Ok(());
         }
-        if value.get("schema").is_some() {
-            sink.records.record("schema", &RecordOutcome::Used);
-            return Ok(());
-        }
-        if value.get("gone") == Some(&Json::Bool(true)) {
-            sink.records.record(
-                table,
-                &RecordOutcome::skipped(
-                    "provider deleted the row; its last known positive value is kept",
-                ),
-            );
-            return Ok(());
-        }
-        let row = &value["r"];
+        let (table, row) = match Line::read(&value, sink.records) {
+            Err(outcome) => {
+                sink.records.record(kind, &outcome);
+                return Ok(());
+            }
+            Ok(Line::Schema { .. }) => {
+                sink.records.record("schema", &RecordOutcome::Used);
+                return Ok(());
+            }
+            Ok(Line::Gone { table }) => {
+                sink.records
+                    .record(table, &RecordOutcome::skipped(GONE_SKIPPED));
+                return Ok(());
+            }
+            Ok(Line::Row { table, row }) => (table, row),
+        };
         match table {
             "sessions" => {
                 let Some(raw) = native(row, "id") else {

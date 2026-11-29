@@ -2,7 +2,8 @@
 use super::*;
 use crate::annotations::{SavedInput, SavedResolver, WriteContext, single_named_current};
 use polylogue_model::Reason;
-use polylogue_model::user::{KeptPart, SaveReport, SavedPart, WatchPart};
+use polylogue_model::saved_queries::KeptSummary;
+use polylogue_model::user::{SaveReport, SavedPart, WatchPart};
 use polylogue_model::{
     Reference, RevisionReference,
     annotation::{Annotation, AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink, values},
@@ -105,8 +106,7 @@ pub(super) fn apply(
     {
         return Err(Reason::WatchDuration { text: hold.clone() }.into());
     }
-    crate::kept::validate_body(&request.id, &save.rows_json)?;
-    crate::selection::check_kept_body(conn, &request.id, &save.rows_json)?;
+    crate::selection::decode_kept_body(&request.id, &save.rows_json)?;
     let body: serde_json::Value = serde_json::from_str(&save.rows_json)?;
     let rows = body["rows"]
         .as_array()
@@ -270,7 +270,7 @@ pub(super) fn apply(
     Ok(SaveReport {
         request: request.id.clone(),
         saved: saved_part,
-        saved_rows: KeptPart {
+        saved_rows: KeptSummary {
             result: format!("result:{}", request.id),
             rows,
             at: request.at,

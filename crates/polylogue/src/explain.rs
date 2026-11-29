@@ -1,16 +1,17 @@
-//! Introspection from the declarations used by commands and query execution.
+//! `help`: its topics, read from the declarations used by commands and
+//! query execution.
 
 use crate::commands::{self, COMMANDS};
 use crate::daemon::Failure;
 use polylogue_query::{ast::Unit, fields, units};
-use serde::Serialize;
+use serde::{Deserialize as _, Serialize};
 use serde_json::{Value, json};
 
 const SYNTAX: &str = "FIELD:VALUE matches by the field's kind; * includes every value, including unknown; unknown matches missing values. Comparisons use = != < <= > >=. Adjacent conditions and uppercase AND mean both, OR means either, NOT or - negates; parentheses group conditions. exists UNIT(CONDITION) tests related rows; count(UNIT where CONDITION) compares their count. seq(CONDITION -> CONDITION) follows tool calls. FIELD in (QUERY) matches a grouped query's values. Pipe transforms sort by, group by, agg, count, limit, offset, distinct and matches shape rows; a unit transform selects related rows; union, intersect, except and fuse combine queries; measure ends a sessions query.";
 
 /// The line `polylogue help WORD` prints for a word that left the surface:
 /// the row of the "Removed words" table in docs/vocabulary.md naming it.
-pub fn removed_word(word: &str) -> Option<String> {
+fn removed_word(word: &str) -> Option<String> {
     const VOCABULARY: &str = include_str!("../../../docs/vocabulary.md");
     let table = VOCABULARY.split_once("\n## Removed words\n")?.1;
     let table = table.split("\n## ").next().unwrap_or(table);
@@ -40,6 +41,144 @@ pub fn removed_word(word: &str) -> Option<String> {
     })
 }
 
+/// What `help` answers, from the declarations alone. The command line
+/// answers it in its own process, without the daemon; MCP and HTTP reach the
+/// same function through the daemon's operation.
+pub fn help(arguments: &Value, cursor: Option<&str>) -> Result<Value, Failure> {
+    let arguments = crate::protocol::help::Arguments::deserialize(arguments)
+        .map_err(|error| Failure::bad_request(error.to_string()))?;
+    if arguments.all {
+        return Ok(json!({"manual": crate::manual::text()}));
+    }
+    let Some(topic) = arguments.topic.as_deref() else {
+        return Ok(json!({"manual": summary()}));
+    };
+    let subject = match topic {
+        "units" | "fields" | "transforms" | "capabilities" => topic,
+        "query" => "syntax",
+        "views" | "kinds" | "keys" | "saved" => {
+            return Err(
+                crate::protocol::not_built(&format!("help {topic}"), "terminal.md#help").into(),
+            );
+        }
+        _ => {
+            let steps = crate::daemon::verbs::declarations();
+            if let Some(verb) = steps.verbs().iter().find(|verb| verb.verb() == topic) {
+                return Ok(json!({
+                    "verb": topic,
+                    "signature": verb.signature(),
+                    "arguments": verb.arguments(),
+                    "fields": verb.input_schema()["properties"],
+                }));
+            }
+            if let Some(line) = removed_word(topic) {
+                return Ok(json!({ "manual": line }));
+            }
+            if commands::is_cli_command(topic) {
+                return Err(crate::protocol::not_built(
+                    &format!("help {topic} (help for a command)"),
+                    "terminal.md#help",
+                )
+                .into());
+            }
+            return Err(Failure::bad_value(format!(
+                "help {topic}: no such topic, verb or command; topics: query, units, fields, transforms, capabilities"
+            )));
+        }
+    };
+    answer(
+        subject,
+        arguments.unit.as_deref(),
+        arguments.page_size,
+        cursor,
+    )
+}
+
+/// `help` with no topic: the line's form, each command with its one line,
+/// and each verb's signature.
+fn summary() -> String {
+    use crate::commands::ToolAccess;
+    // The cheatsheet of docs/terminal.md#help: one screen, the verbs grouped
+    // by what they do (a verb only a person runs, `pick`, looks), the
+    // commands and shipped saved queries from their tables.
+    let offered = crate::daemon::verbs::offered_over_mcp();
+    let verbs = crate::daemon::verbs::declarations();
+    let group = |access: ToolAccess| {
+        verbs
+            .verbs()
+            .iter()
+            .filter(|verb| {
+                offered
+                    .iter()
+                    .find(|(name, _)| *name == verb.verb())
+                    .map_or(ToolAccess::Read, |(_, needed)| *needed)
+                    == access
+            })
+            .map(|verb| verb.signature())
+            .collect::<Vec<_>>()
+            .join("   ")
+    };
+    let commands = COMMANDS
+        .iter()
+        .filter(|command| command.cli == commands::Cli::Subcommand)
+        .map(|command| command.name.split(' ').next().unwrap_or(command.name))
+        .fold(Vec::<&str>::new(), |mut names, name| {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+            names
+        })
+        .join(" · ");
+    let saved = polylogue_model::saved_queries::SHIPPED_QUERIES
+        .iter()
+        .map(|query| query.name)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    [
+        "polylogue 'QUERY' [VERB …]   the quotes hold which rows; the words after say what to do".to_owned(),
+        "polylogue REF [VERB …]       one thing: @3  latest  self  here  7f3a2c10  a chat URL  query:NAME  result:ID".to_owned(),
+        "polylogue read · resume      pick from recent sessions, or from sessions that ended open".to_owned(),
+        "polylogue brief              what to know here; SESSION brief: take it over; 'words' brief: recall".to_owned(),
+        format!("look      {}", group(ToolAccess::Read)),
+        format!("annotate  {}", group(ToolAccess::Write)),
+        format!("act       {}", group(ToolAccess::Act)),
+        "queries   'rate limit'   'repo:sinex since:7d'   'tool_calls where outcome:error | group by tool | count'".to_owned(),
+        format!("saved     {saved}"),
+        format!("commands  {commands}"),
+        "rows      @3  @2-5  @1,4  @all   (this terminal)     a plain word searches; Tab completes everything".to_owned(),
+        "any line  --explain (how it is read, runs nothing) · --dry-run (what it would do) · --all (every matched row)".to_owned(),
+        "words     a word that is also a command runs the command; inner quotes search for it: polylogue '\"status\"'".to_owned(),
+        "try       polylogue 'repo:polylogue since:7d'  ·  polylogue @1 note 'jittered backoff' --as decision".to_owned(),
+        "more      polylogue help VERB · help query · help fields · help units · help transforms · help capabilities · help --all".to_owned(),
+    ]
+    .join("\n")
+        + "\n"
+}
+
+/// A help answer as text: a manual or a line as it is; a verb as its
+/// signature and listed options; a page of declarations as JSON.
+pub fn print(value: &Value, style: command_surface::TextStyle) -> String {
+    if let Some(manual) = value.get("manual").and_then(Value::as_str) {
+        return polylogue_render::terminal::escape(manual);
+    }
+    if let (Some(signature), Some(arguments)) = (
+        value.get("signature").and_then(Value::as_str),
+        value.get("arguments").and_then(Value::as_array),
+    ) {
+        let mut text = format!("{signature}\n");
+        for argument in arguments {
+            if argument.get("listed") == Some(&Value::Bool(false)) {
+                continue;
+            }
+            let name = argument["name"].as_str().unwrap_or_default();
+            let help = argument["help"].as_str().unwrap_or_default();
+            text.push_str(&format!("  {}  {help}\n", name.replace('_', "-")));
+        }
+        return polylogue_render::terminal::escape(&text);
+    }
+    crate::cli::print::json(value, style)
+}
+
 #[derive(Serialize)]
 struct Page {
     subject: String,
@@ -49,7 +188,7 @@ struct Page {
     next: Option<String>,
 }
 
-pub fn answer(
+fn answer(
     subject: &str,
     unit: Option<&str>,
     page_size: Option<u64>,

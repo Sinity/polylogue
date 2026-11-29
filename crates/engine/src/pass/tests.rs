@@ -10,6 +10,21 @@ mod tool_captures;
 mod unreadable;
 use super::*;
 use polylogue_testkit::{ClaudeHome, claude_user};
+
+impl Engine {
+    /// One pass, with its phases and writer work recorded as the loop's are.
+    fn one_pass(
+        &mut self,
+        discover: bool,
+        paths: &std::collections::BTreeSet<PathBuf>,
+    ) -> Result<(Pass, HashSet<PathBuf>), EngineError> {
+        let mut progress = PassProgress::new();
+        let (mut pass, seen) = self.one_pass_with_progress(discover, paths, &mut progress)?;
+        progress.finish(&mut pass);
+        self.finish_writer_work(&mut pass, "completed");
+        Ok((pass, seen))
+    }
+}
 use std::io::Read;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
@@ -171,7 +186,7 @@ fn failed_rewrite_then_growth(edit_tail: bool) {
     std::fs::rename(&path, &aside).unwrap();
     let mut failed = Pass::default();
     engine
-        .execute_pool(vec![plan], Vec::new(), &[], &mut failed)
+        .execute_pool(vec![plan], Vec::new(), &[], &mut failed, false, &mut None)
         .unwrap();
     assert_eq!(failed.errors.len(), 1, "{failed:?}");
     assert_eq!(
@@ -432,7 +447,7 @@ fn first_byte_read_failure_retries_after_restart() {
     let held = home.dir.path().join("held-original");
     std::fs::rename(&path, &held).unwrap();
     let mut failed = Pass::default();
-    let executed = engine.execute_pool(vec![plan], Vec::new(), &[], &mut failed);
+    let executed = engine.execute_pool(vec![plan], Vec::new(), &[], &mut failed, false, &mut None);
     std::fs::rename(&held, &path).unwrap();
     executed.unwrap();
     assert!(!failed.errors.is_empty(), "{failed:?}");

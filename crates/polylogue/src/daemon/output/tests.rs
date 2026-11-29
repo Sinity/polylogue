@@ -43,8 +43,8 @@ fn a_slow_client_gets_every_byte_in_order_without_a_write_waiting() {
         sent.extend_from_slice(piece.as_bytes());
     }
     assert!(sent.len() > MEMORY, "the reply outgrows the memory share");
-    assert_eq!(spill.sink().waited, 0, "no write waited for the client");
-    assert_eq!(spill.sink().received.len(), 10);
+    assert_eq!(spill.sink.waited, 0, "no write waited for the client");
+    assert_eq!(spill.sink.received.len(), 10);
     let client = spill.finish().unwrap();
     assert_eq!(client.received, sent);
 }
@@ -63,7 +63,7 @@ fn a_client_that_keeps_up_takes_each_write_at_once() {
     );
     spill.write(b"begin").unwrap();
     spill.write(b"record").unwrap();
-    assert_eq!(spill.sink().received, b"beginrecord");
+    assert_eq!(spill.sink.received, b"beginrecord");
     let client = spill.finish().unwrap();
     assert_eq!(
         (client.received.as_slice(), client.waited),

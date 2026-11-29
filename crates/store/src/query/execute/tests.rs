@@ -9,25 +9,10 @@ mod shared_rules;
 
 fn options() -> crate::query::Options {
     crate::query::Options {
-        clock: query_language::time::Clock::new(
-            "2026-10-29T12:00:00Z".parse().unwrap(),
-            query_language::time::DaySetting::new(
-                jiff::tz::TimeZone::get("Etc/UTC").unwrap(),
-                jiff::civil::time(0, 0, 0, 0),
-            )
-            .unwrap(),
-        ),
-        origins: vec!["test".into()],
         page_size: Some(1),
         random_seed: Some(7),
-        embeddings: false,
-        self_session: None,
-        here: None,
-        seen_marks_of: None,
-        saved: Default::default(),
         fields: vec!["id".into(), "at".into()],
-        kept: Default::default(),
-        provider_catalog: None,
+        ..crate::fixture::options::query_options("2026-10-29T12:00:00Z", "Etc/UTC", 0, &["test"])
     }
 }
 

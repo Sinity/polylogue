@@ -14,15 +14,14 @@ use crate::plan::Plan;
 use crate::{Engine, EngineError, LoopMsg, Pass, has_reading, pool};
 use crossbeam_channel::{Receiver, Select, Sender, TryRecvError, TrySendError};
 use polylogue_model::{Cause, Caused as _, LockExt as _};
+use polylogue_store::Change;
 use polylogue_store::archive::build_progress::{CountUnit, RebuildMeasurements, StepCount};
 use polylogue_store::cancellation::{Cancellation, CancellationWake};
 use polylogue_store::index::rebuild::{
     LocalFileScan, ParseCheckpoints, ParseGroup, Rebuild, RebuildStage, StageRecord,
 };
 use polylogue_store::parse::{ParsePart, ParseSink as _};
-use polylogue_store::{Change, InputKey};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -94,11 +93,6 @@ impl Admission {
             admission: self,
             bytes,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn held(&self) -> u64 {
-        *self.held.lock().unwrap()
     }
 }
 
@@ -347,15 +341,7 @@ impl Engine {
     /// stages' records.
     pub(crate) fn build_index(&mut self) -> Result<(Pass, Vec<StageRecord>), EngineError> {
         let mut pass = Pass::default();
-        let versions = crate::reading_contracts()
-            .into_iter()
-            .filter_map(|contract| match contract {
-                polylogue_store::ReadingContract::Expected { origin, version } => {
-                    Some((origin, version))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let versions = crate::parser_versions();
         let writer = self.writer.sender();
         let checkpoints = ParseCheckpoints::open(
             &self.archive,
@@ -809,26 +795,12 @@ impl Engine {
         else {
             return Ok(None);
         };
-        let path = {
-            use std::os::unix::ffi::OsStringExt;
-            c.source
-                .path_bytes
-                .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)))
-                .or_else(|| c.source.path.map(PathBuf::from))
-        };
-        let Some(path) = path.filter(|path| crate::pass::unread_path(origin, path).is_none())
+        let Some(path) = crate::pass::recorded_path(&c.source)
+            .filter(|path| crate::pass::unread_path(origin, path).is_none())
         else {
             return Ok(None);
         };
-        let input = InputKey {
-            id: c.input,
-            format: origin.name.into(),
-            route: if c.imported {
-                origin.route.imported()
-            } else {
-                origin.route
-            },
-        };
+        let input = crate::plan::input_key(c.input, origin, c.imported);
         let mut plan = self.reparse_plan(
             path,
             origin,

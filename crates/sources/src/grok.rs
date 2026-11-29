@@ -1,9 +1,11 @@
-//! Grok account exports. One stored conversation is decoded at a time;
-//! response order stays as supplied, independently of derived identity hashing.
+//! Grok conversations: the account export, one stored conversation decoded at
+//! a time, and the same conversation JSON a browser capture carries (see
+//! `browser_capture`). Response order stays as supplied, independently of
+//! derived identity hashing.
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 parser_modules! {
     mod identity;
@@ -16,22 +18,37 @@ use crate::fields::{Fields, Rule};
 use crate::parse::{MessageRow, Output, Parse, Step};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
-    Block, Event, Json, Message, PromptKind, Role, Session, SessionKind, TitleSource,
+    Attachment, AttachmentDirection, Block, Event, Json, Message, PromptKind, Role, Session,
+    SessionKind, TitleSource,
 };
 use std::collections::HashMap;
 use std::path::Path;
 
 pub const ORIGIN: &str = "grok";
 
-/// Recognize the import framework's short prefix, or the account export's
-/// standard filename. Metadata before the signature can require that filename.
+/// The account export. Read whole (an import), its structure decides
+/// whatever the file is called: a top-level `conversations` array whose first
+/// element holds a `conversation` object and a `responses` array. Under the
+/// export's own name an empty `conversations` array is enough. From its first
+/// bytes alone (a found file), only the export's name and an object qualify.
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
     use crate::document::{Kind, ShapeKey};
-    path.file_name().is_some_and(|name| name == EXPORT)
-        && match head.shape {
-            Some(_) => head.holds(ShapeKey::Conversations, Kind::Array),
-            None => head.top() == Some(Kind::Object),
+    let named = path.file_name().is_some_and(|name| name == EXPORT);
+    match head.shape {
+        Some(_) => {
+            let grok_conversation = head.first_element_holds(
+                ShapeKey::Conversations,
+                ShapeKey::Conversation,
+                Kind::Object,
+            ) && head.first_element_holds(
+                ShapeKey::Conversations,
+                ShapeKey::Responses,
+                Kind::Array,
+            );
+            head.holds(ShapeKey::Conversations, Kind::Array) && (named || grok_conversation)
         }
+        None => named && head.top() == Some(Kind::Object),
+    }
 }
 
 /// The account export's one file.
@@ -69,6 +86,21 @@ static RESPONSE_FIELDS: Fields = Fields::new(
         ("createTime", Rule::Read(T::StringOrNumber)),
         ("model", Rule::Read(T::String)),
         ("parentResponseId", Rule::Read(T::String)),
+        ("fileAttachmentsMetadata", Rule::Read(T::Array)),
+        (
+            "fileAttachmentsMetadata[].fileMetadataId",
+            Rule::Read(T::String),
+        ),
+        ("fileAttachmentsMetadata[].fileName", Rule::Read(T::String)),
+        (
+            "fileAttachmentsMetadata[].fileMimeType",
+            Rule::Read(T::String),
+        ),
+        ("fileAttachmentsMetadata[].fileUri", Rule::Read(T::String)),
+        ("imageAttachments", Rule::Read(T::Array)),
+        ("imageAttachments[]", Rule::Read(T::StringOrObject)),
+        ("imageAttachments[].url", Rule::Read(T::String)),
+        ("steps", Rule::ReadWhole("one grok_step block per step")),
     ],
 );
 static WRAPPER_FIELDS: Fields = Fields::new(
@@ -174,7 +206,6 @@ impl Export {
                     );
                 }
                 *n += 1;
-                warnings.push("content-derived conversation: filename and ordering are stable, but append/edit continuity is unproved".to_owned());
                 id
             }
             Err(reason) => {
@@ -220,9 +251,6 @@ impl Export {
                     "response",
                     &RecordOutcome::unreadable("Grok response is not an object"),
                 );
-                warnings.push(
-                    "a response is not an object; original bytes stay in the stored input".into(),
-                );
                 continue;
             };
             let role = match fields
@@ -239,10 +267,6 @@ impl Export {
                             "unrecognized Grok sender; authorship was not assigned",
                         ),
                     );
-                    warnings.push(
-                        "unrecognized response sender; original bytes stay in the stored input"
-                            .into(),
-                    );
                     continue;
                 }
             };
@@ -251,12 +275,22 @@ impl Export {
                     "response",
                     &RecordOutcome::unreadable("Grok message is not a supplied string"),
                 );
-                warnings.push("missing, null or structured message is not read as text; original bytes stay in the stored input".into());
                 continue;
             };
-            let blocks = vec![Block::Text {
+            let mut blocks = vec![Block::Text {
                 text: text.to_owned(),
             }];
+            blocks.extend(attachments(fields, role));
+            blocks.extend(
+                fields
+                    .array("steps")
+                    .into_iter()
+                    .flatten()
+                    .map(|step| Block::Other {
+                        type_name: "grok_step".into(),
+                        data: step.clone(),
+                    }),
+            );
             let offset = sink.position();
             // A response without an ID is named by what it says
             // (`crate::content_ids`), so equal responses settle by order.
@@ -269,7 +303,6 @@ impl Export {
                 Err(reason) => {
                     sink.records
                         .record("response", &RecordOutcome::unreadable(reason));
-                    warnings.push(reason.into());
                     continue;
                 }
             };
@@ -346,6 +379,78 @@ impl Export {
             });
         }
     }
+}
+
+/// The conversation a browser capture's provider payload holds: the page's
+/// `conversation` and `responses` replies, each possibly wrapped once more
+/// under its own name. `session` is the capture's session, whose
+/// `provider_session_id` names a conversation whose metadata states no ID.
+pub(crate) fn capture(raw: &Json, session: &Json, sink: &mut Sink<'_>) {
+    let mut conversation = raw
+        .get("conversation")
+        .map(|value| value.get("conversation").unwrap_or(value))
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| Json::Object(Default::default()));
+    if conversation.get("id").is_none()
+        && conversation.get("conversationId").is_none()
+        && let Some(id) = session.get("provider_session_id")
+    {
+        conversation["conversationId"] = id.clone();
+    }
+    let responses = raw
+        .get("responses")
+        .map(|value| value.get("responses").unwrap_or(value))
+        .cloned()
+        .unwrap_or(Json::Null);
+    Export::default().conversation(
+        &serde_json::json!({"conversation": conversation, "responses": responses}),
+        sink,
+    );
+}
+
+/// The files a response names: uploads by their Grok file ID, and images by
+/// their URL.
+fn attachments(response: &Json, role: Role) -> Vec<Block> {
+    let direction = if role == Role::User {
+        AttachmentDirection::Input
+    } else {
+        AttachmentDirection::Output
+    };
+    let text =
+        |value: &Json, key: &str| value.str(key).filter(|s| !s.is_empty()).map(str::to_owned);
+    let files = response
+        .array("fileAttachmentsMetadata")
+        .into_iter()
+        .flatten()
+        .map(|file| {
+            Block::File(Attachment {
+                source_id: text(file, "fileMetadataId"),
+                name: text(file, "fileName"),
+                media_type: text(file, "fileMimeType"),
+                url: text(file, "fileUri"),
+                direction,
+                ..Attachment::default()
+            })
+        });
+    let images = response
+        .array("imageAttachments")
+        .into_iter()
+        .flatten()
+        .filter_map(|image| {
+            let url = image
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| text(image, "url"))?;
+            Some(Block::Image(Attachment {
+                source_id: Some(url.clone()),
+                url: Some(url),
+                direction,
+                ..Attachment::default()
+            }))
+        });
+    files.chain(images).collect()
 }
 
 fn time(fields: &Json, warnings: &mut Vec<String>) -> Option<crate::time::SourceTime> {

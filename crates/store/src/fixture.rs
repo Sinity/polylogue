@@ -9,6 +9,7 @@
 //!   tests of what the writer and the derive step make of parsed records.
 
 pub mod authored;
+pub mod options;
 pub mod signals;
 pub mod writer;
 
@@ -862,7 +863,7 @@ impl Fixture {
 
     /// A kept result, as the writer stores one.
     pub fn kept_result(&mut self, id: &str, query: &str, rows_json: &str) -> Result<()> {
-        crate::kept::validate_body(id, rows_json)?;
+        crate::selection::decode_kept_body(id, rows_json)?;
         self.archive_conn.execute(
             "INSERT INTO saved_rows(id, query, ran_at, read_position, rows_json) VALUES (?1, ?2, 0, '{}', ?3)",
             params![id, query, rows_json],

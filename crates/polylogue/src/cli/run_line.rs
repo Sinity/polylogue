@@ -53,6 +53,91 @@ impl Drop for OutputState {
     }
 }
 
+/// How the line parser read a line, in words; it needs no daemon. The
+/// daemon's reading of the selection and each step's effect follow it.
+pub(crate) fn explain(parsed: &ParsedLine) -> String {
+    let (number, rule) = first_word_rule(&parsed.first);
+    let mut text = format!("first word: {rule}, rule {number}\n");
+    match &parsed.selection {
+        Some(SelectionWord::Text(selection)) => {
+            text.push_str(&format!(
+                "selection:  {}\n",
+                polylogue_render::shell_quote(selection)
+            ));
+        }
+        Some(SelectionWord::References(references)) => {
+            text.push_str(&format!("selection:  {}\n", references.join(" ")));
+        }
+        Some(SelectionWord::Stdin) => {
+            text.push_str("selection:  references read from standard input\n")
+        }
+        None => {}
+    }
+    for (index, step) in parsed.steps.iter().enumerate() {
+        let mut words = vec![step.verb.to_owned()];
+        if let Some(fields) = step.step.as_object() {
+            for (name, value) in fields {
+                if name == "verb" || value.is_null() || *value == Value::Bool(false) {
+                    continue;
+                }
+                let option = format!("--{}", name.replace('_', "-"));
+                match value {
+                    Value::Bool(true) => words.push(option),
+                    Value::String(text) => {
+                        words.extend([option, polylogue_render::shell_quote(text)]);
+                    }
+                    other => words.extend([option, other.to_string()]),
+                }
+            }
+        }
+        text.push_str(&format!("step {}:     {}\n", index + 1, words.join(" ")));
+    }
+    let line = &parsed.line;
+    let mut options: Vec<String> = [
+        ("--all", line.all),
+        ("--dry-run", line.dry_run),
+        ("--fresh", line.fresh),
+    ]
+    .into_iter()
+    .filter(|(_, set)| *set)
+    .map(|(name, _)| name.to_owned())
+    .collect();
+    for (name, value) in [
+        ("--deadline", &line.deadline),
+        ("--request-id", &line.request_id),
+        ("--wait", &line.wait),
+    ] {
+        if let Some(value) = value {
+            options.push(format!("{name} {value}"));
+        }
+    }
+    if !options.is_empty() {
+        text.push_str(&format!("line:       {}\n", options.join(" ")));
+    }
+    text
+}
+
+/// The daemon's reading of a line: what each step would do, and the
+/// selection's plan.
+fn explained(
+    explained: &crate::protocol::line::LineExplanation,
+    style: command_surface::TextStyle,
+) -> String {
+    let mut text = String::new();
+    for (index, step) in explained.steps.iter().enumerate() {
+        text.push_str(&format!(
+            "step {}:     would {} ({})\n",
+            index + 1,
+            polylogue_render::terminal::escape(&step.would),
+            step.access.as_str()
+        ));
+    }
+    if let Some(plan) = &explained.plan {
+        text.push_str(&format!("plan:\n{}\n", super::print::json(plan, style)));
+    }
+    text
+}
+
 pub(crate) fn terminal() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
@@ -133,7 +218,7 @@ fn call(
 }
 fn client_failure(error: io::Error) -> command_surface::Failure {
     crate::protocol::failure(
-        if super::is_down(&error) {
+        if crate::client::is_down(&error) {
             Code::DaemonRequired
         } else {
             Code::Io
@@ -163,80 +248,108 @@ fn decoded(answer: &Answer<Value>) -> Result<LineAnswer, command_surface::Failur
 pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> ExitCode {
     let json = parsed.line.json;
     if parsed.first == FirstWord::Nothing {
-        let words = vec!["polylogue", "status"];
-        let matches = super::command()
-            .try_get_matches_from(words)
-            .expect("status command");
-        return super::run(&matches, client);
+        return super::bare_status(&parsed.line, client);
     }
     if parsed.line.explain && !json {
-        println!(
-            "first word: {:?}, rule {}\nselection: {:?}",
-            parsed.first,
-            parsed.first.rule(),
-            parsed.selection
-        );
-        for step in &parsed.steps {
-            println!("{}: {}", step.verb, step.step);
-        }
-        println!("line options: {:?}", parsed.line);
+        print!("{}", explain(&parsed));
     }
-    if parsed.first == FirstWord::RowNumbers {
-        let shown = match crate::row_numbers::last_listing(&client.paths, &client.archive) {
-            Ok(shown) => shown,
-            Err(error) => return refusal(Refusal::new(Code::BadRequest, error), client, json),
-        };
-        let Some(SelectionWord::Text(selection)) = &parsed.selection else {
-            unreachable!()
-        };
-        let references = match crate::row_numbers::select(selection, &shown) {
-            Ok(references) => references,
-            Err(error) => return refusal(Refusal::new(Code::BadRequest, error), client, json),
-        };
-        if parsed
-            .steps
-            .iter()
-            .any(|step| !matches!(step.verb, "read" | "brief" | "pick"))
-            && !parsed.line.explain
-        {
-            let minutes = (client.clock.now().as_millisecond() - shown.shown_at).max(0) / 60_000;
-            eprintln!(
-                "rows of '{}' shown {minutes} min ago",
-                polylogue_render::terminal::escape(&shown.question)
-            );
-        }
-        parsed.selection = Some(SelectionWord::References(references));
+    if parsed.first == FirstWord::RowNumbers
+        && let Err(error) = resolve_row_numbers(&mut parsed, client)
+    {
+        return refusal(error, client, json);
     }
     if let Err(error) = read_stdin(&mut parsed, &mut io::stdin().lock()) {
         return super::fail(client.output, json, Code::Io, &error.to_string());
     }
-    for step in &mut parsed.steps {
-        if step.verb == "read" {
-            let displayed = if json {
-                io::stdout().is_terminal()
-            } else {
-                match step.to.as_ref() {
-                    None | Some(Destination::Stdout) => io::stdout().is_terminal(),
-                    Some(Destination::Pager) => true,
-                    _ => false,
-                }
-            };
-            if displayed {
-                step.step["displayed"] = serde_json::Value::Bool(true);
-            } else {
-                step.step
-                    .as_object_mut()
-                    .expect("a parsed step is an object")
-                    .remove("displayed");
-            }
-        }
-    }
+    mark_displayed(&mut parsed);
     let mut request = match request(&parsed) {
         Ok(request) => request,
         Err(error) => return refusal(error, client, json),
     };
-    let archive = Archive::at(&client.archive);
     let mut output_state = OutputState::default();
+    if let std::ops::ControlFlow::Break(exit) =
+        choose_in_picker(&mut parsed, &mut request, client, &mut output_state)
+    {
+        return exit;
+    }
+    deliver(&parsed, &request, client, &mut output_state)
+}
+
+/// Replaces row numbers in the selection with the references of the last
+/// list shown on this terminal.
+fn resolve_row_numbers(
+    parsed: &mut ParsedLine,
+    client: &crate::config::Client,
+) -> Result<(), Refusal> {
+    let shown = crate::row_numbers::last_listing(&client.paths, &client.archive)
+        .map_err(|error| Refusal::new(Code::BadRequest, error))?;
+    let Some(SelectionWord::Text(selection)) = &parsed.selection else {
+        unreachable!("row numbers are a text selection")
+    };
+    let references = crate::row_numbers::select(selection, &shown)
+        .map_err(|error| Refusal::new(Code::BadRequest, error))?;
+    if parsed
+        .steps
+        .iter()
+        .any(|step| !matches!(step.verb, "read" | "brief" | "pick"))
+        && !parsed.line.explain
+    {
+        let minutes = (client.clock.now().as_millisecond() - shown.shown_at).max(0) / 60_000;
+        eprintln!(
+            "rows of '{}' shown {minutes} min ago",
+            polylogue_render::terminal::escape(&shown.question)
+        );
+    }
+    parsed.selection = Some(SelectionWord::References(references));
+    Ok(())
+}
+
+/// Marks each read whose output a person sees on a terminal.
+fn mark_displayed(parsed: &mut ParsedLine) {
+    let json = parsed.line.json;
+    for step in &mut parsed.steps {
+        if step.verb != "read" {
+            continue;
+        }
+        let displayed = if json {
+            io::stdout().is_terminal()
+        } else {
+            match step.to.as_ref() {
+                None | Some(Destination::Stdout) => io::stdout().is_terminal(),
+                Some(Destination::Pager) => true,
+                _ => false,
+            }
+        };
+        if displayed {
+            step.step["displayed"] = serde_json::Value::Bool(true);
+        } else {
+            step.step
+                .as_object_mut()
+                .expect("a parsed step is an object")
+                .remove("displayed");
+        }
+    }
+}
+
+/// Whether a read step streams: to a file or directory, as a stream or
+/// bundle, or following live events.
+fn streams(step: &ParsedStep) -> bool {
+    step.verb == "read"
+        && (matches!(step.to, Some(Destination::File(_) | Destination::Dir(_)))
+            || matches!(step.step["delivery"].as_str(), Some("stream" | "bundle")))
+}
+
+/// Opens the picker for `pick` or a verb with no selection, and narrows the
+/// request to the chosen rows. `Break` ends the line with its exit.
+fn choose_in_picker(
+    parsed: &mut ParsedLine,
+    request: &mut RunnableRequest,
+    client: &crate::config::Client,
+    output_state: &mut OutputState,
+) -> std::ops::ControlFlow<ExitCode> {
+    use std::ops::ControlFlow::{Break, Continue};
+    let json = parsed.line.json;
+    let archive = Archive::at(&client.archive);
     let needs_choice = parsed.selection.is_none()
         && matches!(
             parsed.steps.first().map(|step| step.verb),
@@ -285,44 +398,43 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
                 "references"
             })
             .to_owned();
+        let failed = |error: &command_surface::Failure| {
+            Break(super::fail_with(client.output, json, error, &[]))
+        };
         let mut choices = if frozen {
-            let streamed = parsed.steps[..split].iter().any(|step| {
-                step.verb == "read"
-                    && (matches!(step.to, Some(Destination::File(_) | Destination::Dir(_)))
-                        || matches!(step.step["delivery"].as_str(), Some("stream" | "bundle")))
-            });
+            let streamed = parsed.steps[..split].iter().any(streams);
             let code = if streamed {
-                super::write_out::line_stream(client, &before, &parsed, &mut output_state)
+                super::write_out::line_stream(client, &before, parsed, output_state)
             } else {
                 let answer = match call(&archive, &before) {
                     Ok(answer) => answer,
-                    Err(error) => return super::fail_with(client.output, json, &error, &[]),
+                    Err(error) => return failed(&error),
                 };
                 if answer.is_error() {
-                    return super::fail_answer(client.output, json, &answer);
+                    return Break(super::fail_answer(client.output, json, &answer));
                 }
                 let line = match decoded(&answer) {
                     Ok(line) => line,
-                    Err(error) => return super::fail_with(client.output, json, &error, &[]),
+                    Err(error) => return failed(&error),
                 };
-                output(&parsed, &line, &answer, client, &mut output_state)
+                output(parsed, &line, &answer, client, output_state)
             };
             if output_state.failed.is_some() || !matches!(code, 0 | 1 | 5) {
                 for step in &parsed.steps[split..] {
                     eprintln!("{} not run", step.verb);
                 }
-                return ExitCode::from(code);
+                return Break(ExitCode::from(code));
             }
             let Some(population) = output_state.population.take() else {
-                return super::fail(
+                return Break(super::fail(
                     client.output,
                     json,
                     Code::DaemonProtocolMismatch,
                     "the line omitted its requested population",
-                );
+                ));
             };
             if let Outcome::Error(error) = &population.outcome {
-                return super::fail_with(client.output, json, error, &[]);
+                return failed(error);
             }
             match population
                 .value()
@@ -330,16 +442,16 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
                 .and_then(query_candidates)
             {
                 Ok(page) => page,
-                Err(error) => return super::fail_with(client.output, json, &error, &[]),
+                Err(error) => return failed(&error),
             }
         } else {
             let first = match call(&archive, &before) {
                 Ok(answer) => answer,
-                Err(error) => return super::fail_with(client.output, json, &error, &[]),
+                Err(error) => return failed(&error),
             };
             match candidates(&first) {
                 Ok(page) => page,
-                Err(error) => return super::fail_with(client.output, json, &error, &[]),
+                Err(error) => return failed(&error),
             }
         };
         let one = choices.rows.len() == 1 && choices.next.is_none();
@@ -369,7 +481,7 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
                     "polylogue SESSION read".into(),
                 ]);
             }
-            return self::refusal(refusal, client, json);
+            return Break(self::refusal(refusal, client, json));
         }
         let chosen = if one {
             vec![choices.rows[0].reference.clone()]
@@ -407,12 +519,16 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
                 Ok(picker::Choice::Empty) => {
                     let answer =
                         Answer::empty(Value::Null).with_note("no rows match the selection");
-                    return super::fail_answer(client.output, json, &answer);
+                    return Break(super::fail_answer(client.output, json, &answer));
                 }
                 Ok(picker::Choice::Cancelled) => {
-                    return ExitCode::from(if output_state.exit_code() == 5 { 5 } else { 0 });
+                    return Break(ExitCode::from(if output_state.exit_code() == 5 {
+                        5
+                    } else {
+                        0
+                    }));
                 }
-                Err(error) => return super::fail_with(client.output, json, &error.error, &[]),
+                Err(error) => return failed(&error.error),
             }
         };
         let after = split + usize::from(pick.is_some());
@@ -420,7 +536,7 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
             for reference in chosen {
                 println!("{reference}");
             }
-            return ExitCode::SUCCESS;
+            return Break(ExitCode::SUCCESS);
         }
         request.arguments["selection"] = Value::Null;
         request.arguments["references"] = json!(chosen);
@@ -434,9 +550,22 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
         output_state.offset = 0;
         request.request_id = format!("{}-pick-suffix", request.request_id);
     }
+    Continue(())
+}
+
+/// Sends the line and delivers its replies: an attachment's bytes, a
+/// streamed read, or one answer printed step by step.
+fn deliver(
+    parsed: &ParsedLine,
+    request: &RunnableRequest,
+    client: &crate::config::Client,
+    output_state: &mut OutputState,
+) -> ExitCode {
+    let json = parsed.line.json;
+    let archive = Archive::at(&client.archive);
     if !parsed.line.dry_run
         && !parsed.line.explain
-        && super::attachment::reads_attachment(&request)
+        && super::attachment::reads_attachment(request)
         && let Some(destination) = parsed
             .steps
             .first()
@@ -444,7 +573,7 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
             .filter(|destination| **destination != Destination::Stdout)
     {
         return match destination {
-            Destination::File(path) => super::attachment::write_to(client, &request, path, json),
+            Destination::File(path) => super::attachment::write_to(client, request, path, json),
             _ => super::fail(
                 client.output,
                 json,
@@ -453,23 +582,33 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
             ),
         };
     }
-    if parsed.steps.iter().any(|step| {
-        step.verb == "read"
-            && (matches!(step.to, Some(Destination::File(_) | Destination::Dir(_)))
-                || matches!(step.step["delivery"].as_str(), Some("stream" | "bundle"))
-                || step.step["follow"] == true)
-    }) && !parsed.line.dry_run
+    if parsed
+        .steps
+        .iter()
+        .any(|step| streams(step) || (step.verb == "read" && step.step["follow"] == true))
+        && !parsed.line.dry_run
         && !parsed.line.explain
     {
         return ExitCode::from(super::write_out::line_stream(
             client,
-            &request,
-            &parsed,
-            &mut output_state,
+            request,
+            parsed,
+            output_state,
         ));
     }
-    let answer = match call(&archive, &request) {
+    let answer = match call(&archive, request) {
         Ok(answer) => answer,
+        // The grammar part of `--explain` was printed without the daemon.
+        Err(error)
+            if parsed.line.explain
+                && !json
+                && error.code.as_deref() == Some(Code::DaemonRequired.as_str()) =>
+        {
+            eprintln!(
+                "note: no daemon is running, so the selection is not read back and the steps' effects are not shown"
+            );
+            return ExitCode::SUCCESS;
+        }
         Err(error) => return super::fail_with(client.output, json, &error, &[]),
     };
     if json {
@@ -489,7 +628,7 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
         Ok(line) => line,
         Err(error) => return super::fail_with(client.output, json, &error, &[]),
     };
-    ExitCode::from(output(&parsed, &line, &answer, client, &mut output_state))
+    ExitCode::from(output(parsed, &line, &answer, client, output_state))
 }
 fn failed_code(answer: &Answer<Value>) -> Option<u8> {
     let line = decoded(answer).ok()?;
@@ -529,10 +668,9 @@ fn output(
                 return *state.failed.get_or_insert(error.kind.exit_code());
             }
         }
-        LineAnswer::Explained(explained) => println!(
-            "{}",
-            super::print::json(explained, super::style(client.output))
-        ),
+        LineAnswer::Explained(explanation) => {
+            print!("{}", explained(explanation, super::style(client.output)));
+        }
         LineAnswer::Steps(steps) => {
             if let Some(population) = steps
                 .resolved
@@ -657,23 +795,32 @@ fn text_output(
                 "a text reply needs a file destination",
             ));
         }
-        Some(Destination::Pager) => {
-            let mut child = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&client.pager)
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|error| crate::protocol::failure(Code::Io, error.to_string()))?;
-            child
-                .stdin
-                .take()
-                .expect("piped stdin")
-                .write_all(text.as_bytes())
-                .and_then(|()| child.wait().map(|_| ()))
+        Some(Destination::Pager) => through_pager(text, client),
+        // On a terminal, output longer than the screen goes to the pager.
+        None if client.output.stdout_terminal && longer_than_screen(text) => {
+            through_pager(text, client)
         }
         _ => io::stdout().write_all(text.as_bytes()),
     }
     .map_err(|error| crate::protocol::failure(Code::Io, error.to_string()))
+}
+
+/// Writes `text` into the pager and waits for the reader to leave it.
+fn through_pager(text: &str, client: &crate::config::Client) -> io::Result<()> {
+    let (mut pager, mut input) = super::write_out::start_pager(client)?;
+    // A pager closed before the end has shown what its reader wanted.
+    match input.write_all(text.as_bytes()) {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => return Err(error),
+        _ => {}
+    }
+    drop(input);
+    pager.wait().map(drop)
+}
+
+/// Whether `text` has more lines than the terminal shows at once.
+fn longer_than_screen(text: &str) -> bool {
+    let rows = crossterm::terminal::size().map_or(24, |(_, rows)| usize::from(rows.max(1)));
+    text.lines().count() >= rows
 }
 fn remember(client: &crate::config::Client, question: &str, rows: &crate::protocol::query::Rows) {
     let native = rows.references.as_deref().unwrap_or_default();
@@ -694,6 +841,10 @@ fn remember(client: &crate::config::Client, question: &str, rows: &crate::protoc
                 crate::row_numbers::Row {
                     reference: reference.to_string(),
                     hits,
+                    title: value
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                 }
             })
             .collect(),
@@ -850,16 +1001,14 @@ impl picker::Source for Source {
         }
     }
     fn act(&self, action: picker::Action, references: &[String]) -> picker::Result<()> {
-        if action == picker::Action::Enter {
-            return Ok(());
-        }
-        let unbuilt = match action {
-            picker::Action::Browser => Some("Ctrl-o (open in the browser)"),
-            picker::Action::Copy => Some("Ctrl-y (copy the reference)"),
-            picker::Action::Enter | picker::Action::Read => None,
+        let not_built = match action {
+            picker::Action::Enter => return Ok(()),
+            picker::Action::Read => None,
+            picker::Action::Browser => Some("pick Ctrl-o (open in the browser)"),
+            picker::Action::Copy => Some("pick Ctrl-y (copy the reference)"),
         };
-        if let Some(use_) = unbuilt {
-            return Err(crate::unbuilt::refusal("pick", use_).into());
+        if let Some(what) = not_built {
+            return Err(crate::protocol::not_built(what, "terminal.md#the-picker").into());
         }
         let call = crate::client::request(
             "rows",
@@ -889,50 +1038,13 @@ impl picker::Source for Source {
                     .map(|row| crate::row_numbers::Row {
                         reference: row.reference.clone(),
                         hits: vec![],
+                        title: (!row.title.is_empty()).then(|| row.title.clone()),
                     })
                     .collect(),
             },
         );
         Ok(())
     }
-}
-
-/// Commands and verb signatures are available while the daemon is down.
-pub(crate) fn help(words: &[String]) -> bool {
-    let declarations = crate::daemon::verbs::declarations();
-    if words.is_empty() {
-        println!(
-            "polylogue SELECTION [VERB [WORD] [OPTIONS]]…\nA query is one quoted argument; a single word searches it.\n"
-        );
-        for command in crate::commands::COMMANDS
-            .iter()
-            .filter(|command| command.cli == crate::commands::Cli::Subcommand)
-        {
-            println!("  {:24} {}", command.name, command.help);
-        }
-        println!();
-        for verb in declarations.verbs() {
-            println!("  {}", verb.signature());
-        }
-        return true;
-    }
-    if words == ["unbuilt"] {
-        print!("{}", crate::unbuilt::text());
-        return true;
-    }
-    if words.len() == 1
-        && let Some(verb) = declarations
-            .verbs()
-            .iter()
-            .find(|verb| verb.verb() == words[0])
-    {
-        println!("{}", verb.signature());
-        for field in verb.arguments().iter().filter(|field| field.listed) {
-            println!("  {}  {}", field.name.replace('_', "-"), field.help);
-        }
-        return true;
-    }
-    false
 }
 
 /// Render one ordered stream batch at its declared step positions.

@@ -225,8 +225,6 @@ impl Engine {
                 prepared: member.bytes,
                 member: None,
                 container: None,
-                #[cfg(test)]
-                head: Vec::new(),
             };
             hashes.insert(index, captured.prepared.hash().to_string());
             captured.member = Some(import_member(
@@ -350,7 +348,7 @@ impl Engine {
                     .iter()
                     .any(|plan| plan.input.id == input.id || plan.path == at)
             {
-                self.execute(std::mem::take(&mut lines), &mut report.pass)?;
+                self.execute_plans(std::mem::take(&mut lines), &mut report.pass, false)?;
             }
             let stored = match outcome {
                 Ok(stored) => stored,
@@ -376,18 +374,18 @@ impl Engine {
                 stored,
             });
             if plan.is_err() {
-                self.execute(std::mem::take(&mut lines), &mut report.pass)?;
+                self.execute_plans(std::mem::take(&mut lines), &mut report.pass, false)?;
             }
             if let Some(plan) = plan? {
                 executed.insert(plan.input.id.clone());
                 if batch_lines {
                     lines.push(plan);
                 } else {
-                    self.execute(vec![plan], &mut report.pass)?;
+                    self.execute_plans(vec![plan], &mut report.pass, false)?;
                 }
             }
         }
-        self.execute(lines, &mut report.pass)?;
+        self.execute_plans(lines, &mut report.pass, false)?;
         Ok((executed, accepted))
     }
 
@@ -479,54 +477,6 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn import_captured(
-        &mut self,
-        path: &Path,
-        origin: &'static OriginSpec,
-        captured: Captured,
-        facts: Option<FileFacts>,
-        report: &mut ImportReport,
-    ) -> Result<(), EngineError> {
-        if let Some(plan) = self.import_plan(path, origin, captured, facts, report)? {
-            self.execute(vec![plan], &mut report.pass)?;
-        }
-        Ok(())
-    }
-
-    /// Stores the complete import once, then plans its reading from stored bytes.
-    #[cfg(test)]
-    fn import_plan(
-        &mut self,
-        path: &Path,
-        origin: &'static OriginSpec,
-        captured: Captured,
-        facts: Option<FileFacts>,
-        report: &mut ImportReport,
-    ) -> Result<Option<Plan>, EngineError> {
-        let size = captured.prepared.len();
-        let hash = captured.prepared.hash();
-        let batch = self.import_batch(path, origin, captured.member, facts, hash, size);
-        let input = batch.input.clone();
-        let stored = match self.writer.store_bytes(captured.prepared, batch) {
-            Ok(stored) => stored,
-            Err(error) => {
-                report
-                    .pass
-                    .errors
-                    .push(polylogue_model::Failure::new(path.display(), &error));
-                return Ok(None);
-            }
-        };
-        if stored.already_stored {
-            report.already_stored.push(path.to_path_buf());
-        } else {
-            report.imported.push(path.to_path_buf());
-            report.pass.bytes_stored += size;
-        }
-        self.stored_import_plan(path, origin, input, &stored, facts)
-    }
-
     fn import_batch(
         &self,
         path: &Path,
@@ -541,35 +491,27 @@ impl Engine {
             member.format = Some(origin.name.into());
             member
         });
-        polylogue_store::Batch {
-            input: InputKey {
-                id: hash.to_string(),
-                format: origin.name.into(),
-                route: origin.route.imported(),
-            },
-            change: Change::First,
-            observation: Some(observation),
-            continues: false,
-            new_blob: None,
-            blobs: Vec::new(),
-            length: size,
-            parse: Vec::new(),
-            capture_read: Some(
-                self.source_read_context(
-                    path,
-                    origin.name,
-                    polylogue_store::capture_read::ReadRoute::ExplicitImport,
-                )
-                .finish(
-                    polylogue_store::capture_read::RawRange {
-                        start: 0,
-                        end: size,
-                    },
-                    hash,
-                ),
+        let mut batch = crate::plan::batch(
+            crate::plan::input_key(hash.to_string(), origin, true),
+            Change::First,
+            size,
+        );
+        batch.observation = Some(observation);
+        batch.capture_read = Some(
+            self.source_read_context(
+                path,
+                origin.name,
+                polylogue_store::capture_read::ReadRoute::ExplicitImport,
+            )
+            .finish(
+                polylogue_store::capture_read::RawRange {
+                    start: 0,
+                    end: size,
+                },
+                hash,
             ),
-            release: Default::default(),
-        }
+        );
+        batch
     }
 
     fn stored_import_plan(
@@ -761,51 +703,11 @@ fn unchanged(file: &std::fs::File, before: FileFacts, length: u64) -> std::io::R
     Ok(())
 }
 
-/// A completed import: its bytes hashed and compressed into a private
-/// file, with their first bytes for recognition.
+/// A completed import: its bytes hashed and compressed into a private file.
 struct Captured {
     prepared: polylogue_store::staging::PreparedBytes,
-    #[cfg(test)]
-    head: Vec<u8>,
     member: Option<polylogue_store::ImportMember>,
     container: Option<polylogue_store::InContainer>,
-}
-
-impl Captured {
-    /// Bytes that can be read only once, inspected through their encoded preparation.
-    #[cfg(test)]
-    fn stream(archive: &Archive, reader: impl std::io::Read) -> polylogue_store::Result<Self> {
-        let mut reader = CaptureReader {
-            reader,
-            size: 0,
-            head: Vec::new(),
-        };
-        let prepared = archive.prepare_bytes(&mut reader)?;
-        Ok(Self {
-            prepared,
-            head: reader.head,
-            member: None,
-            container: None,
-        })
-    }
-}
-
-#[cfg(test)]
-struct CaptureReader<R> {
-    reader: R,
-    size: u64,
-    head: Vec<u8>,
-}
-
-#[cfg(test)]
-impl<R: std::io::Read> std::io::Read for CaptureReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.reader.read(buf)?;
-        self.size += n as u64;
-        let take = n.min(64 - self.head.len());
-        self.head.extend_from_slice(&buf[..take]);
-        Ok(n)
-    }
 }
 
 /// The bytes a zip file starts with.

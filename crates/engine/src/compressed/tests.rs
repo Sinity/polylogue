@@ -3,6 +3,31 @@ use crate::import::tests::engine;
 use polylogue_testkit::ClaudeHome;
 use std::io::Write;
 
+impl Engine {
+    /// Captures a rollout on this thread, as the pass does on a worker.
+    pub(crate) fn capture_rollout(
+        &mut self,
+        found: &collect::Found,
+        facts: FileFacts,
+        pass: &mut Pass,
+    ) -> Result<Option<Plan>, EngineError> {
+        match self.rollout_step(found, facts, pool::Priority::Bulk)? {
+            RolloutStep::Planned(plan) => Ok(plan.map(|plan| *plan)),
+            RolloutStep::Capture(capture) => {
+                let read_memory = self.config.reader_memory_per_connection()?;
+                let mut captured = capture.run(
+                    &self.archive,
+                    &self.blobs,
+                    &self.writer.sender(),
+                    read_memory,
+                );
+                captured.answered();
+                self.captured_rollout(captured, pass)
+            }
+        }
+    }
+}
+
 pub(super) fn rollout(session_id: &str) -> String {
     format!(
         "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session_id}\"}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"id\":\"m1\",\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"independent payload\"}}]}}}}\n"
@@ -860,7 +885,7 @@ fn a_moving_rollout_retries_after_other_queued_rollouts() {
     assert!(pass.capture_pending);
     // Change the file before retrying so the next pass must sample it again.
     std::fs::write(&moving.path, &moving_bytes).unwrap();
-    engine.execute(vec![], &mut pass).unwrap();
+    engine.execute_plans(vec![], &mut pass, false).unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
         captured(&engine, "codex:rollout:other@test-machine"),

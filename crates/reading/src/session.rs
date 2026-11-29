@@ -12,11 +12,10 @@
 //! the rewrite version of every composed session, so appends never stale it
 //! and rewrites always do. Nothing is written.
 use super::{ReadRequest, layout_facts, output};
-use crate::{Error, ReadServices};
+use crate::{Error, ReadServices, still_wanted};
 use polylogue_model::Reason;
 use polylogue_model::{MessageId, Reference, SessionId, bundle::Record, read::*};
 use polylogue_store::Reader;
-use polylogue_store::read::limit::ReadLimit;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -129,13 +128,24 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
     })
 }
 
-/// Stops a read whose client has gone or whose deadline has passed. SQLite
-/// steps are interrupted by the store; this covers the work between them.
-fn still_wanted() -> Result<(), Error> {
-    if let Some(limit) = ReadLimit::current() {
-        limit.check()?;
-    }
-    Ok(())
+/// A stored session's display title and header kind.
+pub(super) fn title_and_kind(
+    reader: &Reader<'_>,
+    session: &SessionId,
+) -> Result<(ValueState<String>, HeaderKind), Error> {
+    let stored = reader
+        .session(session)?
+        .ok_or_else(|| Error::not_found(format!("no session {session}")))?;
+    let title = reader
+        .display_title(session)?
+        .map(ValueState::known)
+        .unwrap_or_default();
+    Ok((
+        title,
+        HeaderKind::Session {
+            session: Box::new(stored),
+        },
+    ))
 }
 
 pub(super) fn header(
@@ -144,20 +154,12 @@ pub(super) fn header(
     target: &str,
     options: &ReadOptions,
 ) -> Result<ReadHeader, Error> {
-    let stored = reader
-        .session(session)?
-        .ok_or_else(|| Error::not_found(format!("no session {session}")))?;
-    let title = reader
-        .display_title(session)?
-        .map(ValueState::known)
-        .unwrap_or_default();
+    let (title, kind) = title_and_kind(reader, session)?;
     Ok(ReadHeader {
         target: target.to_owned(),
         view: options.view,
         title,
-        kind: HeaderKind::Session {
-            session: Box::new(stored),
-        },
+        kind,
         figures: Vec::new(),
         zone: None,
         snapshot: None,
@@ -237,7 +239,7 @@ impl Reading {
             None
         };
         bind::trim_start(reader, &accepted, &mut composed)?;
-        still_wanted()?;
+        still_wanted(reader)?;
         let layout = (inherited_from && !options.inherited()).then(|| {
             let mut options = options.clone();
             options.hide.retain(|item| item != "inherited");
@@ -247,7 +249,7 @@ impl Reading {
         let options = layout.as_ref().unwrap_or(options);
         let mut runs = compose::runs(reader, &composed, options)?;
         let omission = window::apply(reader, &composed, &mut runs, &mut accepted, &scope.session)?;
-        still_wanted()?;
+        still_wanted(reader)?;
         let read_session = reader
             .session(&scope.session)?
             .ok_or_else(|| Error::not_found(format!("no session {}", scope.session)))?;
@@ -382,7 +384,7 @@ impl Reading {
             self.request.start.uses_seen(),
             originals,
         )?;
-        still_wanted()?;
+        still_wanted(reader)?;
         lay_out::decorate(
             services,
             reader,
@@ -405,7 +407,7 @@ impl Reading {
                 }
             }
         }
-        still_wanted()?;
+        still_wanted(reader)?;
         Ok(laid)
     }
 }
@@ -471,7 +473,7 @@ pub(super) fn page(
     operation: &Arc<crate::operation::Context>,
     scope: Scope,
 ) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>), Error> {
-    let (_, _, digest) = super::page_terms(request)?;
+    let (_, _, digest) = super::page_terms(request);
     let key = super::cursor_seal(reader)?;
     let opened = request
         .cursor
@@ -502,12 +504,7 @@ pub(super) fn stream(
 ) -> Result<ReadFooter, Error> {
     let reading = Reading::open(reader, request, operation, scope, None)?;
     let shown = reading.shown(reader)?;
-    let token = reader.scope_token();
-    let check = || {
-        token.check()?;
-        reader.check()?;
-        still_wanted()
-    };
+    let check = || still_wanted(reader);
     let mut header = reading.header.clone();
     header.snapshot = Some(Box::new(snapshot));
     header.options = Some(Box::new(request.options.clone()));

@@ -2,14 +2,13 @@
 //! attachment's bytes. Its next pages are `rows` calls carrying the same
 //! step with the next cursor, so a reading continues in the grammar it
 //! started in.
-use super::{Given, RowRule, Selection, StepCall, StepDone, Verb};
+use super::{Given, RowRule, Selection, StepDone, Verb};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::Daemon;
 use crate::protocol::line::{Rows, Step, StepAnswer};
 use crate::protocol::steps::ReadStep;
-use crate::unbuilt;
 use command_surface::{Answer, Deadline, RunnableRequest};
 use polylogue_model::read::{Format, HeaderKind, ReadBudget, ReadFooter, ReadPage, ReadyCall};
 use polylogue_model::{Reason, Reference};
@@ -23,11 +22,7 @@ impl Verb for Read {
     const NAME: &'static str = "read";
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Read;
-    fn run(
-        step: ReadStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure> {
+    fn run(step: ReadStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         if step.follow {
             return Err(Reason::FollowStreams {}.into());
         }
@@ -41,11 +36,11 @@ impl Verb for Read {
         }
         let displayed = step.displayed;
         let request = request(step, selection)?;
-        Ok(page(request, displayed, &call.call)?
+        Ok(page(request, displayed, call)?
             .map(|page| StepAnswer::Read(Box::new(page)))
             .into())
     }
-    fn would(step: &ReadStep, selection: &Selection, _: &StepCall<'_>) -> Result<String, Failure> {
+    fn would(step: &ReadStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         check(step)?;
         Ok(format!(
             "would read {} in the {} view",
@@ -62,7 +57,7 @@ fn bytes(
     message: &polylogue_model::MessageId,
     block: u64,
     attachment: u64,
-    call: &StepCall<'_>,
+    call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
     let ReadStep {
         format,
@@ -108,7 +103,7 @@ fn bytes(
             length,
             cursor,
         },
-        call.call.daemon,
+        call.daemon,
     )
     .map(|page| StepAnswer::Attachment(Box::new(page)))
     .into())
@@ -153,7 +148,11 @@ fn check(step: &ReadStep) -> Result<Option<Format>, Failure> {
         .as_deref()
         .map(|name| {
             Format::parse(name).ok_or_else(|| match name {
-                "citation" => unbuilt::refusal("read", "--format citation").into(),
+                "citation" => crate::protocol::not_built(
+                    "read --format citation",
+                    "page-text.md#citation-lines",
+                )
+                .into(),
                 "bytes" => Failure::bad_value(
                     "--format bytes reads an attachment's bytes: select attachment:MESSAGE#N",
                 ),
@@ -231,7 +230,7 @@ pub(crate) fn page(
     let (page, marks) = polylogue_reading::page(&reader, services, &request, &context, history)
         .map_err(|error| failure(error, &request))?;
     if displayed {
-        crate::daemon::seen::record(call.daemon, call.invocation, marks);
+        record_seen(call.daemon, call.invocation, marks);
     }
     let freshness = page.snapshot.freshness.clone();
     let missing = page.snapshot.incomplete.clone();
@@ -264,6 +263,33 @@ pub(crate) fn page(
         answer.envelope.notes.push("no rows matched".into());
     }
     Ok(answer)
+}
+
+/// Records a displayed page's seen marks through the ordinary authored
+/// writer, without waiting for the commit.
+fn record_seen(
+    daemon: &Daemon,
+    invocation: &polylogue_reading::operation::Invocation,
+    marks: Vec<polylogue_model::user::SeenMark>,
+) {
+    use polylogue_store::writer::Queued;
+    if marks.is_empty() {
+        return;
+    }
+    let Some(writes) = &daemon.writes else {
+        polylogue_store::log!(warning, "seen marks: writer is unavailable");
+        return;
+    };
+    let request = invocation.request(
+        polylogue_store::user_writes::new_request_id(),
+        polylogue_model::user::UserWrite::MarkSeen { marks },
+    );
+    match writes.archive().try_submit(request) {
+        // A dropped receiver leaves commit ownership with the writer, which records a failure.
+        Ok(Queued::Committing(_)) => {}
+        Ok(Queued::Full(_)) => polylogue_store::log!(warning, "seen marks: writer queue is full"),
+        Err(error) => polylogue_store::log!(error, "seen marks: {error}"),
+    }
 }
 
 /// A read as a stream of events; `services` make its ready calls.

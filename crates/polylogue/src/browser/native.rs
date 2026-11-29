@@ -184,11 +184,7 @@ pub fn serve(
 }
 
 /// The command Chrome runs for an extension allowed by the host manifest.
-pub fn run(
-    config: &polylogue_engine::Config,
-    archive: &polylogue_store::Archive,
-    _paths: &crate::config::Paths,
-) -> ExitCode {
+pub fn run(config: &polylogue_engine::Config, archive: &polylogue_store::Archive) -> ExitCode {
     let host = match BrowserHost::at(config, archive) {
         Ok(host) => Arc::new(host),
         Err(error) => {

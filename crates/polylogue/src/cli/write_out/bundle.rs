@@ -4,7 +4,7 @@ use polylogue_model::{BlobHash, SessionId, bundle::*, read::*};
 use polylogue_store::export_items::{ExportItems, Order};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -316,6 +316,30 @@ impl Bundle {
     }
     fn write_members(&mut self, footer: &ReadFooter) -> std::result::Result<Counts, String> {
         let mut inventory = File::create(self.staging.join("members.jsonl")).map_err(string)?;
+        let counts = self.write_blob_members(&mut inventory)?;
+        let mut manifest = Manifest::from_snapshot(
+            self.snapshot.clone(),
+            counts.clone(),
+            Flags {
+                format: self.format,
+                with_blobs: self.with_blobs,
+                read: self.options.clone(),
+            },
+            None,
+        );
+        manifest.coverage = footer.coverage.clone();
+        if matches!(self.format, Format::Markdown | Format::Html) {
+            self.write_records_member(&mut inventory)?;
+        }
+        if self.format != Format::Jsonl {
+            self.write_grouped_members(&mut inventory, footer)?;
+        }
+        self.finish_members(inventory, manifest, counts)
+    }
+
+    /// Counts the records and checks each blob's bytes against its
+    /// descriptor, listing each blob in the inventory.
+    fn write_blob_members(&mut self, inventory: &mut File) -> std::result::Result<Counts, String> {
         let mut counts = Counts::default();
         self.items
             .as_mut()
@@ -339,7 +363,7 @@ impl Bundle {
                     return Err("blob bytes do not match descriptor".into());
                 }
                 line(
-                    &mut inventory,
+                    inventory,
                     &InventoryRecord {
                         kind: MemberKind::Blob,
                         reference: Some(blob.reference.clone()),
@@ -369,42 +393,41 @@ impl Bundle {
                 }
             }
         }
-        let mut manifest = Manifest::from_snapshot(
-            self.snapshot.clone(),
-            counts,
-            Flags {
-                format: self.format,
-                with_blobs: self.with_blobs,
-                read: self.options.clone(),
-            },
-            None,
-        );
-        manifest.coverage = footer.coverage.clone();
-        if matches!(self.format, Format::Markdown | Format::Html) {
-            let mut records = File::create(self.staging.join("records.jsonl")).map_err(string)?;
-            self.items
-                .as_mut()
-                .expect("open staging")
-                .reset(Order::Primary)
-                .map_err(string)?;
-            while let Some(item) = self.next()? {
-                if let Some(record) = item.record() {
-                    line(&mut records, record)?;
-                }
-            }
-            records.sync_all().map_err(string)?;
-            if self.format != Format::Jsonl {
-                line(
-                    &mut inventory,
-                    &InventoryRecord {
-                        kind: MemberKind::Records,
-                        reference: None,
-                        file: describe(&self.staging, "records.jsonl")?,
-                    },
-                )?;
+        Ok(counts)
+    }
+
+    /// `records.jsonl` beside a rendered bundle's pages.
+    fn write_records_member(&mut self, inventory: &mut File) -> std::result::Result<(), String> {
+        let mut records = File::create(self.staging.join("records.jsonl")).map_err(string)?;
+        self.items
+            .as_mut()
+            .expect("open staging")
+            .reset(Order::Primary)
+            .map_err(string)?;
+        while let Some(item) = self.next()? {
+            if let Some(record) = item.record() {
+                line(&mut records, record)?;
             }
         }
-        if self.format != Format::Jsonl {
+        records.sync_all().map_err(string)?;
+        line(
+            inventory,
+            &InventoryRecord {
+                kind: MemberKind::Records,
+                reference: None,
+                file: describe(&self.staging, "records.jsonl")?,
+            },
+        )
+    }
+
+    /// One member per session or group: its records as JSON, or its page as
+    /// Markdown or HTML with an index page linking them.
+    fn write_grouped_members(
+        &mut self,
+        inventory: &mut File,
+        footer: &ReadFooter,
+    ) -> std::result::Result<(), String> {
+        {
             self.items
                 .as_mut()
                 .expect("open staging")
@@ -559,7 +582,7 @@ impl Bundle {
                     file.write_all(b"]\n").map_err(string)?;
                     file.sync_all().map_err(string)?;
                     line(
-                        &mut inventory,
+                        inventory,
                         &InventoryRecord {
                             kind: MemberKind::Records,
                             reference: None,
@@ -578,7 +601,7 @@ impl Bundle {
                         }
                     );
                     line(
-                        &mut inventory,
+                        inventory,
                         &InventoryRecord {
                             kind: MemberKind::Rendered,
                             reference: Some(header.target.clone()),
@@ -604,7 +627,7 @@ impl Bundle {
                 };
                 index.sync_all().map_err(string)?;
                 line(
-                    &mut inventory,
+                    inventory,
                     &InventoryRecord {
                         kind: MemberKind::Rendered,
                         reference: None,
@@ -613,6 +636,17 @@ impl Bundle {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    /// The inventory and the primary member: `manifest.json`, or for JSON
+    /// lines `records.jsonl` with the manifest first.
+    fn finish_members(
+        &mut self,
+        inventory: File,
+        mut manifest: Manifest,
+        counts: Counts,
+    ) -> std::result::Result<Counts, String> {
         inventory.sync_all().map_err(string)?;
         manifest.inventory = Some(describe(&self.staging, "members.jsonl")?);
         manifest.validate().map_err(string)?;
@@ -636,7 +670,6 @@ impl Bundle {
             }
         }
         primary.sync_all().map_err(string)?;
-        validate_inventory(&self.staging)?;
         sync_directories(&self.staging)?;
         Ok(counts)
     }
@@ -759,20 +792,6 @@ fn describe(root: &Path, path: &str) -> std::result::Result<FileDescriptor, Stri
         size,
     })
 }
-fn validate_inventory(root: &Path) -> std::result::Result<(), String> {
-    let reader = BufReader::new(File::open(root.join("members.jsonl")).map_err(string)?);
-    for line in reader.lines() {
-        let item: InventoryRecord = serde_json::from_str(&line.map_err(string)?).map_err(string)?;
-        item.file.validate().map_err(string)?;
-        if item.file.path == "members.jsonl" || item.file.path == "manifest.json" {
-            return Err("recursive inventory member".into());
-        }
-        if describe(root, &item.file.path)? != item.file {
-            return Err("inventory content mismatch".into());
-        }
-    }
-    Ok(())
-}
 fn sync_directories(root: &Path) -> std::result::Result<(), String> {
     for entry in fs::read_dir(root).map_err(string)? {
         let entry = entry.map_err(string)?;
@@ -810,5 +829,4 @@ fn check_destination(path: &Path) -> std::result::Result<(), String> {
 }
 
 #[cfg(test)]
-#[path = "bundle/tests.rs"]
 mod tests;

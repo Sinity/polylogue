@@ -88,9 +88,7 @@ fn accepting_preparation_uses_original_rows() {
     )
     .unwrap();
     assert_eq!(by_hash.definitions()[0].question_id, unnamed.id);
-    let restored =
-        polylogue_query::plan::replay(&unnamed, polylogue_query::plan::catalog_fingerprint())
-            .unwrap();
+    let restored = polylogue_query::plan::replay(&unnamed).unwrap();
     assert_eq!(
         by_hash.expanded_query().query(),
         restored.expanded_query().query()

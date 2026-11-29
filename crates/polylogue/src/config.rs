@@ -120,29 +120,6 @@ impl EnvSnapshot {
             })
             .transpose()
     }
-    #[cfg(test)]
-    pub fn caller_environment(&self) -> BTreeMap<String, String> {
-        [
-            "CLAUDE_CODE_SESSION_ID",
-            "CLAUDE_PID",
-            "CLAUDECODE",
-            "CODEX_THREAD_ID",
-            "CODEX_TOOL_CALL_ID",
-            "HERMES_SESSION_ID",
-            "GEMINI_CLI",
-            "HOME",
-            "HERMES_HOME",
-            "KITTY_PID",
-            "KITTY_WINDOW_ID",
-        ]
-        .into_iter()
-        .filter_map(|key| {
-            self.get_os(key)
-                .and_then(OsStr::to_str)
-                .map(|value| (key.into(), value.into()))
-        })
-        .collect()
-    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputConfig {
@@ -771,9 +748,9 @@ impl Startup {
 }
 
 /// The mode `sinex.toml` asks for. Primary mode is not built in this version
-/// (`docs/primary-mode.md`): with the `sinex` feature a configuration asking
-/// for it is refused at start; without it the archive is blocked, readable
-/// with writes paused.
+/// (`docs/primary-mode.md`), so a configuration asking for it is refused at
+/// start. One that cannot be read leaves the archive blocked, readable with
+/// writes paused.
 pub(crate) fn archive_mode(path: &Path) -> crate::daemon::service::ArchiveMode {
     use crate::daemon::service::ArchiveMode;
     #[derive(Deserialize)]
@@ -787,12 +764,7 @@ pub(crate) fn archive_mode(path: &Path) -> crate::daemon::service::ArchiveMode {
                 toml::from_str(&text).map_err(|error| Error::Invalid(error.to_string()))?;
             match header.mode.as_str() {
                 "standalone" => Ok(ArchiveMode::Standalone),
-                #[cfg(feature = "sinex")]
                 "primary" => Ok(ArchiveMode::Primary),
-                #[cfg(not(feature = "sinex"))]
-                "primary" => Err(Error::Invalid(
-                    "this build has no primary-mode support".into(),
-                )),
                 mode => Err(Error::Invalid(format!("unknown archive mode {mode:?}"))),
             }
         }

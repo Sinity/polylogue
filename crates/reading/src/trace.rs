@@ -5,7 +5,7 @@ use polylogue_model::{BlobHash, Reference};
 
 fn not_built(target: &str) -> Error {
     let mut failure = command_surface::Failure::new(
-        command_surface::FailureKind::NotYetAvailable,
+        command_surface::FailureKind::NotBuilt,
         format!(
             "trace of {target} is not built yet; record-to-bytes tracing supports messages, blocks, tool calls and text spans"
         ),
@@ -34,7 +34,9 @@ fn prepare(
         _ => false,
     };
     if !supported {
-        return Err(not_built(&item.to_string()));
+        return Err(Error::invalid_query(format!(
+            "trace reads a message, block, tool call, text span or file line, not {item}"
+        )));
     }
     let card = reader
         .record_chain(&item)?

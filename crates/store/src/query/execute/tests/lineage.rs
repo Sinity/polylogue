@@ -94,3 +94,60 @@ fn root_and_depth_queries_use_current_explicit_lineage_before_and_after_derivati
         vec!["test:reference", "test:root"]
     );
 }
+
+/// From a subagent, one query lists its parent and its siblings: never the
+/// subagent itself, never another parent's children, never a mention.
+#[test]
+fn family_lists_a_subagents_parent_and_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::new(dir.path()).unwrap();
+    for (id, kind) in [
+        ("test:main", "main"),
+        ("test:a1", "subagent"),
+        ("test:a2", "subagent"),
+        ("test:a3", "subagent"),
+        ("test:other", "main"),
+        ("test:b1", "subagent"),
+        ("test:mentioned", "main"),
+    ] {
+        f.session(SessionFacts {
+            id,
+            kind,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    for child in ["test:a1", "test:a2", "test:a3"] {
+        f.link("test:main", child, "spawn", None).unwrap();
+    }
+    f.link("test:other", "test:b1", "spawn", None).unwrap();
+    // A mention from the parent is not a child of it.
+    f.link("test:main", "test:mentioned", "reference", Some("mention"))
+        .unwrap();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let ids = |query: &str, me: Option<&str>| {
+        let mut opts = options();
+        opts.page_size = Some(20);
+        opts.self_session = me.map(str::to_owned);
+        let program = crate::query::compile(query, &opts).unwrap();
+        reader
+            .query_page(&program, None)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let family = vec!["test:a2", "test:a3", "test:main"];
+    assert_eq!(
+        ids("sessions where family:test:a1 | sort by id", None),
+        family
+    );
+    assert_eq!(
+        ids("sessions where family:self | sort by id", Some("test:a1")),
+        family
+    );
+    // A main session with no parent has no family.
+    assert!(ids("sessions where family:test:main", None).is_empty());
+}

@@ -67,7 +67,7 @@ pub fn named(
 
 /// [`named`] for a message's blocks. Normalized indexing text repeats the
 /// original tool arguments and does not change message identity.
-pub fn named_blocks(
+pub(crate) fn named_blocks(
     session: &SessionId,
     role: Role,
     blocks: &mut [polylogue_model::Block],
@@ -92,7 +92,7 @@ pub fn named_blocks(
 
 /// A message ID as a parser writes it for a content-named message: its
 /// content name and its record's position. `None` for any other ID.
-pub fn as_written(id: &MessageId) -> Option<(&str, u64)> {
+pub(crate) fn as_written(id: &MessageId) -> Option<(&str, u64)> {
     let (name, position) = id.native().as_str().rsplit_once('@')?;
     let position = position.parse().ok()?;
     is_content_name(name).then_some((name, position))
@@ -100,7 +100,7 @@ pub fn as_written(id: &MessageId) -> Option<(&str, u64)> {
 
 /// The settled ID: the content name and how many earlier messages of the
 /// chain have it.
-pub fn numbered(origin: &str, name: &str, number: u64) -> Option<MessageId> {
+pub(crate) fn numbered(origin: &str, name: &str, number: u64) -> Option<MessageId> {
     crate::document::message_id(origin, &format!("{name}-{number}"))
 }
 

@@ -22,8 +22,16 @@ pub fn home(status: &Value, sessions: &Value) -> String {
             format!("Totals could not be read: {error}")
         } else if !status["index_build"].is_null() {
             "The index is being rebuilt.".to_owned()
-        } else if status["warming"].as_bool() == Some(true) {
-            "The index is catching up.".to_owned()
+        } else if let Some(words) = serde_json::from_value::<crate::protocol::status::AnswersFrom>(
+            status["answers_from"].clone(),
+        )
+        .ok()
+        .and_then(|from| from.words())
+        {
+            // The status reply's own wording, as the CLI view and --line show it.
+            let mut message = words.to_owned();
+            message[..1].make_ascii_uppercase();
+            format!("{message}.")
         } else {
             "Archive totals are unavailable.".to_owned()
         };

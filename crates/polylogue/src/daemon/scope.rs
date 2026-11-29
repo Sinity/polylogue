@@ -184,14 +184,6 @@ impl ScopeWorker {
         })
     }
 
-    /// An exit nobody asked for, a panic included, is a failure.
-    pub(crate) fn worker_failure(&self) -> Option<&'static str> {
-        (self.thread.as_ref().is_some_and(JoinHandle::is_finished)
-            && !self.stop.load(Ordering::Acquire)
-            && !self.expected_exit.load(Ordering::Acquire))
-        .then_some(TERMINATED)
-    }
-
     /// Stops and joins the worker.
     pub(crate) fn shutdown(&mut self) -> std::io::Result<()> {
         self.stop.store(true, Ordering::Release);

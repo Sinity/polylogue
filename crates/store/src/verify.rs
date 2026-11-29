@@ -249,7 +249,8 @@ pub struct BlobCheck {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DatabaseCheck {
-    /// The schema name on the reader: `main` is the index, `a` the archive.
+    /// The schema name on the reader: `main` is the index, `a` the archive;
+    /// `embeddings` is `embeddings.db`, checked on a connection of its own.
     pub schema: String,
     pub file: String,
     /// `["ok"]`, or SQLite's messages.
@@ -344,7 +345,7 @@ pub fn verify(
     );
     let pages_started = Instant::now();
     pace(&|| ())?;
-    databases(pool, &mut found)?;
+    databases(pool, blobs.root(), &mut found)?;
     found.timings.databases_ms = elapsed_ms(pages_started);
     let blobs_started = Instant::now();
     blob_bytes(pool, blobs.root(), last_blob, &mut found, pace)?;
@@ -447,52 +448,91 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
     conn.scalar("SELECT max(rowid) FROM source_blob", [])
 }
 
-/// SQLite's `quick_check` of every attached database but the temporary one.
-fn databases(pool: &ReadPool, found: &mut Verification) -> Result<()> {
-    let reader = pool.reader()?;
-    let conn = reader.conn()?;
-    for DatabaseFile {
-        name: schema, file, ..
-    } in conn.all(&DatabaseFile::ALL, [])?
+/// SQLite's `quick_check` of every attached database but the temporary one,
+/// and of `embeddings.db`, which holds paid vectors and is not attached to
+/// readers.
+fn databases(pool: &ReadPool, root: &Path, found: &mut Verification) -> Result<()> {
     {
-        if schema == "temp"
-            || !schema
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        let reader = pool.reader()?;
+        let conn = reader.conn()?;
+        for DatabaseFile {
+            name: schema, file, ..
+        } in conn.all(&DatabaseFile::ALL, [])?
         {
-            continue;
+            if schema == "temp"
+                || !schema
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            quick_check(conn, &schema, schema.clone(), file, found)?;
         }
-        let _checking = crate::activity::doing_on("checking database pages", schema.clone());
-        let started = Instant::now();
-        let attached;
-        let statement = if schema == "main" {
-            &QuickCheck::MAIN
-        } else {
-            attached = Statement::built(format!("PRAGMA \"{schema}\".quick_check"));
-            &attached
-        };
-        let result: Vec<String> = conn
-            .all(statement, [])?
-            .into_iter()
-            .map(|row| row.quick_check)
-            .collect();
-        if result != ["ok"] {
-            found.problem(ProblemKind::Database, &file, result.join("; "));
-        }
-        let elapsed_ms = elapsed_ms(started);
-        crate::log!(info, "checked {schema} database pages in {elapsed_ms} ms");
-        found.databases.push(DatabaseCheck {
-            elapsed_ms,
-            schema,
-            file,
-            result,
-        });
+    }
+    let embeddings = root.join("embeddings.db");
+    if embeddings.try_exists()? {
+        let conn = rusqlite::Connection::open_with_flags(
+            &embeddings,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+        quick_check(
+            &conn,
+            "main",
+            "embeddings".to_owned(),
+            embeddings.display().to_string(),
+            found,
+        )?;
     }
     Ok(())
 }
 
+/// The `quick_check` of `conn`'s database `attached`, reported under
+/// `schema` and `file`. Pages SQLite cannot read are that database's problem.
+fn quick_check(
+    conn: &rusqlite::Connection,
+    attached: &str,
+    schema: String,
+    file: String,
+    found: &mut Verification,
+) -> Result<()> {
+    let _checking = crate::activity::doing_on("checking database pages", schema.clone());
+    let started = Instant::now();
+    let built;
+    let statement = if attached == "main" {
+        &QuickCheck::MAIN
+    } else {
+        built = Statement::built(format!("PRAGMA \"{attached}\".quick_check"));
+        &built
+    };
+    let result: Vec<String> = match conn.all(statement, []) {
+        Ok(rows) => rows.into_iter().map(|row| row.quick_check).collect(),
+        Err(StoreError::Sqlite(error))
+            if matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+            ) =>
+        {
+            vec![error.to_string()]
+        }
+        Err(error) => return Err(error),
+    };
+    if result != ["ok"] {
+        found.problem(ProblemKind::Database, &file, result.join("; "));
+    }
+    let elapsed_ms = elapsed_ms(started);
+    crate::log!(info, "checked {schema} database pages in {elapsed_ms} ms");
+    found.databases.push(DatabaseCheck {
+        elapsed_ms,
+        schema,
+        file,
+        result,
+    });
+    Ok(())
+}
+
 /// Reads the initial catalog in append order, sorting each page by segment and
-/// offset for archives whose catalog was reconstructed. Checks each stored
+/// offset so each segment is read forward. Checks each stored
 /// descriptor against the catalog's sizes, its encoded bytes against the
 /// committed digest and, for a plain blob, its decoded bytes against its name.
 fn blob_bytes(

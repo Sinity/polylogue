@@ -270,7 +270,7 @@ fn hiding_never_changes_a_usage_figure() {
         o.tools[0]
             .windows
             .iter()
-            .find(|w| w.window_minutes == quota::FIVE_HOURS)
+            .find(|w| w.window_minutes == quota::tests::FIVE_HOURS)
             .unwrap()
             .usage
             .clone()
@@ -340,7 +340,7 @@ fn quota_reads_reported_windows_and_projects_exhaustion() {
     let week = cc
         .windows
         .iter()
-        .find(|w| w.window_minutes == quota::WEEK)
+        .find(|w| w.window_minutes == quota::tests::WEEK)
         .unwrap();
     assert_eq!(week.source, quota::WindowSource::Reported);
     assert_eq!(week.status.as_deref(), Some("rejected"));
@@ -348,7 +348,7 @@ fn quota_reads_reported_windows_and_projects_exhaustion() {
     let five = cc
         .windows
         .iter()
-        .find(|w| w.window_minutes == quota::FIVE_HOURS)
+        .find(|w| w.window_minutes == quota::tests::FIVE_HOURS)
         .unwrap();
     assert_eq!(five.source, quota::WindowSource::Inferred);
     assert_eq!(five.used_percent, None, "nothing reported: unknown, not 0");
@@ -383,7 +383,7 @@ fn the_five_hour_block_phase_follows_the_chain_start() {
     let five = o.tools[0]
         .windows
         .iter()
-        .find(|w| w.window_minutes == quota::FIVE_HOURS)
+        .find(|w| w.window_minutes == quota::tests::FIVE_HOURS)
         .unwrap();
     assert_eq!(five.source, quota::WindowSource::Inferred);
     assert_eq!(
@@ -885,7 +885,7 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
         },
     );
     assert_eq!(
-        quota::current(&r, T0 + hour, KNOWN).unwrap(),
+        quota::current_cached(&r, T0 + hour, KNOWN, &mut Default::default()).unwrap(),
         vec![
             five_hour.clone(),
             seven_day.clone(),
@@ -903,7 +903,7 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
         ]
     );
     assert_eq!(
-        quota::current(&r, T0 + 3 * hour, KNOWN).unwrap(),
+        quota::current_cached(&r, T0 + 3 * hour, KNOWN, &mut Default::default()).unwrap(),
         vec![
             five_hour,
             seven_day,
@@ -919,7 +919,7 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
     );
     // Eight days on, nothing is within the longest window.
     assert_eq!(
-        quota::current(&r, T0 + 8 * DAY, KNOWN)
+        quota::current_cached(&r, T0 + 8 * DAY, KNOWN, &mut Default::default())
             .unwrap()
             .into_iter()
             .map(|window| (window.tool, window.limit, window.state))

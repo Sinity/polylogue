@@ -754,7 +754,7 @@ fn the_index_names_threads_and_the_history_keeps_prompts() {
     );
     let history =
         jsonl(&[json!({"session_id": THREAD, "ts": 1_772_359_200, "text": "run the tests"})]);
-    let mut parser_state = index::NoState::default();
+    let mut parser_state = crate::lines::NoState::default();
     let step = run(&index::History, &mut parser_state, &history, 0).unwrap();
     let [e] = step.output.events.as_slice() else {
         panic!()

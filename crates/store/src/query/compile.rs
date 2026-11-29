@@ -17,6 +17,25 @@ pub use polylogue_query::{
 };
 use serde::Serialize;
 
+/// Moves what one part of a query recorded beside its SQL into another,
+/// each item kept once: notes, parts that could not run, the ID checks and
+/// index-generation and annotation-history requirements verified before
+/// reading, and the definitions used. Compilers and programs hold these
+/// lists under the same names; resolved times and snippet terms are merged
+/// where a part's own rules say.
+macro_rules! merge_recorded {
+    ($into:expr, $from:expr) => {{
+        use $crate::query::compile::combine::join;
+        let (into, from) = (&mut $into, &mut $from);
+        join(&mut into.notes, &mut from.notes);
+        join(&mut into.incomplete, &mut from.incomplete);
+        join(&mut into.id_checks, &mut from.id_checks);
+        join(&mut into.change_generations, &mut from.change_generations);
+        join(&mut into.annotation_cutoffs, &mut from.annotation_cutoffs);
+        join(&mut into.definitions, &mut from.definitions);
+    }};
+}
+
 mod combine;
 mod conditions;
 pub(crate) mod custom_fields;
@@ -343,7 +362,6 @@ pub fn lower_bound(
         let current = opts.kept.get(id).ok_or_else(|| QueryError::Unavailable {
             reason: format!("kept result {id:?} is absent from this read"),
         })?;
-        current.validate_output_metadata()?;
         if [ResultPart::Rows, ResultPart::Matches]
             .into_iter()
             .any(|part| kept.output_schema(part) != current.output_schema(part))
@@ -383,6 +401,25 @@ pub fn lower_bound(
             }),
     );
     join(&mut program.definitions, &mut used);
+    // An attached list and a column share the output row's names.
+    if let Some(attached) = program.attach.iter().find(|attached| {
+        program
+            .columns
+            .iter()
+            .any(|column| column.name == attached.name)
+            || program
+                .column_slots
+                .values()
+                .any(|slot| *slot == attached.name)
+    }) {
+        return Err(QueryError::Invalid {
+            message: format!(
+                "the column {:?} has the name of the attached {} list; name the column differently",
+                attached.name, attached.name
+            ),
+            position: 0,
+        });
+    }
     program.query = plan.text().to_owned();
     Ok(program)
 }
@@ -482,12 +519,7 @@ impl<'a> Compiler<'a> {
     /// Takes over what a compiler of one part of this query recorded:
     /// notes, checks, definitions and resolved times.
     fn absorb(&mut self, mut part: Compiler<'_>) {
-        join(&mut self.notes, &mut part.notes);
-        join(&mut self.incomplete, &mut part.incomplete);
-        join(&mut self.id_checks, &mut part.id_checks);
-        join(&mut self.change_generations, &mut part.change_generations);
-        join(&mut self.annotation_cutoffs, &mut part.annotation_cutoffs);
-        join(&mut self.definitions, &mut part.definitions);
+        merge_recorded!(*self, part);
         let mut resolved = self.resolved_times.borrow_mut();
         for time in part.resolved_times.into_inner() {
             if !resolved.contains(&time) {
@@ -606,26 +638,6 @@ fn relation_sql(template: &str, a: &Aliases, n: &Aliases, target: Unit, cond: &s
         .replace("{previous}", &units::adjacent_call(a, true))
         .replace("{from}", &base_from(target, n))
         .replace("{cond}", cond)
-}
-
-fn parse_pr(v: &str) -> Option<(Option<String>, i64)> {
-    if let Ok(n) = v.parse::<i64>() {
-        return Some((None, n));
-    }
-    // https://github.com/owner/name/pull/42, with any path, query or fragment after the number
-    if let Some((_, rest)) = v.split_once("github.com/") {
-        let path = rest.split(['?', '#']).next().unwrap_or(rest);
-        let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() >= 4 && parts[2] == "pull" {
-            return Some((
-                Some(format!("{}/{}", parts[0], parts[1])),
-                parts[3].parse().ok()?,
-            ));
-        }
-        return None;
-    }
-    let (repo, n) = v.rsplit_once('#')?;
-    Some((Some(repo.to_owned()), n.parse().ok()?))
 }
 
 #[cfg(test)]

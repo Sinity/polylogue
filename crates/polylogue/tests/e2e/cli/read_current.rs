@@ -1,4 +1,4 @@
-//! Real typed read delivery, independent of the retired rendered-session wire.
+//! Real typed read delivery through the CLI.
 use super::*;
 use polylogue_model::BlobHash;
 use polylogue_model::read::{ItemKind, ReadItem, ReadPage, SelectionLocator};

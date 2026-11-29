@@ -1,7 +1,7 @@
 //! `resume`: one session's resume command through its own tool, the open
 //! sessions here when there is no selection, or with `--in` its work
 //! continued in a new session of another harness.
-use super::{Given, RowRule, Selection, StepCall, StepDone, Verb, sessions};
+use super::{Given, RowRule, Selection, StepDone, Verb, sessions};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
@@ -25,35 +25,27 @@ impl Verb for Resume {
     const NAME: &'static str = "resume";
     const ROWS: RowRule = RowRule::One;
     const ACCESS: ToolAccess = ToolAccess::Act;
-    fn run(
-        step: ResumeStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure> {
+    fn run(step: ResumeStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let session = session(&step, selection, call)?;
         match (&step.harness, session) {
-            (None, session) => Ok(resume(session, &call.call)?
+            (None, session) => Ok(resume(session, call)?
                 .map(|found| StepAnswer::Resume(Box::new(found)))
                 .into()),
             (Some(_), None) => Err(Reason::ResumeInNeedsSession {}.into()),
             (Some(harness), Some(session)) => Ok(acts::resume_in(
-                call.call.daemon,
-                call.call.invocation,
-                &continuation(&step, harness, &session, &call.call),
+                call.daemon,
+                call.invocation,
+                &continuation(&step, harness, &session, call),
             )?
             .map(|continued| StepAnswer::Acted(vec![Acted::Continued(Box::new(continued))]))
             .into()),
         }
     }
-    fn would(
-        step: &ResumeStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<String, Failure> {
+    fn would(step: &ResumeStep, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
         let session = session(step, selection, call)?;
         match (&step.harness, session) {
             (None, session) => {
-                let answer = resume(session, &call.call)?;
+                let answer = resume(session, call)?;
                 let found = match answer.outcome {
                     command_surface::Outcome::Error(error) => return Err(error.into()),
                     command_surface::Outcome::Ok(found)
@@ -88,9 +80,9 @@ impl Verb for Resume {
             (Some(_), None) => Err(Reason::ResumeInNeedsSession {}.into()),
             (Some(harness), Some(session)) => {
                 let briefing = acts::briefing(
-                    call.call.daemon,
-                    call.call.invocation,
-                    &continuation(step, harness, &session, &call.call),
+                    call.daemon,
+                    call.invocation,
+                    &continuation(step, harness, &session, call),
                 )?;
                 let tokens = polylogue_model::read::estimate_tokens(&briefing.text);
                 Ok(format!(
@@ -142,7 +134,7 @@ fn continuation<'a>(
 fn session(
     step: &ResumeStep,
     selection: &Selection,
-    call: &StepCall<'_>,
+    call: &Call<'_>,
 ) -> Result<Option<SessionId>, Failure> {
     if step.harness.is_none() && (step.at.is_some() || step.cwd.is_some() || step.stop_source) {
         return Err(Reason::ResumeOptionsNeedIn {}.into());
@@ -156,7 +148,7 @@ fn session(
         )),
         [session] => {
             if step.harness.is_none() {
-                acts::refuse_running_resume(call.call.daemon, session)?;
+                acts::refuse_running_resume(call.daemon, session)?;
             }
             Ok(Some(session.clone()))
         }

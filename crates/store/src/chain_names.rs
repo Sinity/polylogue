@@ -32,7 +32,7 @@ impl ChainRows {
     ) -> Result<Option<Self>> {
         let conn = archive.open_index_read()?;
         let cursor = i64::try_from(cursor)
-            .map_err(|_| StoreError::Invalid("a cursor exceeds SQLite's integer range".into()))?;
+            .map_err(|_| StoreError::internal("a cursor exceeds SQLite's integer range"))?;
         let input_pk = conn
             .query_row(
                 "SELECT i.pk FROM input_ref i JOIN parse_state p ON p.input_pk=i.pk
@@ -67,7 +67,7 @@ impl ChainRows {
             return Ok(None);
         };
         let (message, _) = crate::writer::read_message(&self.conn, self.input_pk, self.chain, &id)?
-            .ok_or_else(|| StoreError::Invalid("a response's reading is absent".into()))?;
+            .ok_or_else(|| StoreError::internal("a response's reading is absent"))?;
         let position = |value: i64| {
             u64::try_from(value).map_err(|_| StoreError::stored(0, "negative source position"))
         };
@@ -110,7 +110,7 @@ impl ChainRows {
         target
             .map(|target| {
                 target
-                    .map(|target| MessageId::parse(&target).map_err(StoreError::invalid))
+                    .map(|target| MessageId::parse(&target).map_err(StoreError::stored_data))
                     .transpose()
             })
             .transpose()
@@ -141,7 +141,7 @@ impl ChainRows {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        id.map(|id| MessageId::parse(&id).map_err(StoreError::invalid))
+        id.map(|id| MessageId::parse(&id).map_err(StoreError::stored_data))
             .transpose()
     }
 
@@ -158,7 +158,7 @@ impl ChainRows {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        id.map(|id| SessionId::parse(&id).map_err(StoreError::invalid))
+        id.map(|id| SessionId::parse(&id).map_err(StoreError::stored_data))
             .transpose()
     }
 
@@ -209,5 +209,5 @@ pub(crate) fn resolved_message(conn: &Connection, id: &MessageId) -> Result<Mess
         &format!("SELECT {expression}"),
         rusqlite::params_from_iter(params),
     )?;
-    MessageId::parse(&value).map_err(StoreError::invalid)
+    MessageId::parse(&value).map_err(StoreError::stored_data)
 }

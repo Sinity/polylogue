@@ -3,13 +3,14 @@ mod answers;
 mod start;
 mod state;
 mod status;
+mod wait;
 
 use crate::daemon::Failure;
 pub(crate) use answers::*;
 pub use start::{ArchiveMode, Runtime, start};
 pub use state::Daemon;
 use state::ModeState;
-pub(crate) use state::Running;
+pub(crate) use state::{Running, STOP_WAIT};
 
 pub(crate) mod browser;
 pub(crate) mod handlers;

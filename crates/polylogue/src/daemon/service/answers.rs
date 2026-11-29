@@ -28,37 +28,16 @@ pub(crate) fn query_outcome(
     value.read_position_mut().freshness = Some(freshness.clone());
     let mut notes = notes;
     notes.extend(freshness.notes());
-    let degraded = !freshness.up_to_date() || outcome == crate::daemon::query::Outcome::Incomplete;
-    if degraded {
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Degraded {
-                value,
-                missing: notes,
-            },
-            envelope: command_surface::Envelope {
-                next: vec![],
-                ..Default::default()
-            },
-        }
-    } else if outcome == crate::daemon::query::Outcome::Empty {
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Empty(value),
-            envelope: command_surface::Envelope {
-                notes,
-                next: vec![],
-                ..Default::default()
-            },
-        }
-    } else {
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Ok(value),
-            envelope: command_surface::Envelope {
-                notes,
-                next: vec![],
-                ..Default::default()
-            },
-        }
+    if !freshness.up_to_date() || outcome == crate::daemon::query::Outcome::Incomplete {
+        return Answer::degraded(value, notes);
     }
+    let mut answer = if outcome == crate::daemon::query::Outcome::Empty {
+        Answer::empty(value)
+    } else {
+        Answer::ok(value)
+    };
+    answer.envelope.notes = notes;
+    answer
 }
 
 pub(crate) fn import_answer(
@@ -205,22 +184,15 @@ pub(crate) fn context(
 ) -> Answer<crate::brief::BriefReply> {
     use polylogue_store::read::limit::ReadLimit;
     let is_advisory = matches!(ask, Ask::Advisory { .. });
-    let mut cooldown = if let Ask::Advisory { session, .. } = ask {
+    // One advisory at a time per recipient session, and none within its
+    // cooldown; other sessions' advisories go on beside it.
+    let reservation = if let Ask::Advisory { session, .. } = ask {
         match d
             .advisories
-            .available(session, operation.clock.now.as_millisecond())
+            .reserve(session, operation.clock.now.as_millisecond())
         {
-            Some(cooldown) => Some(cooldown),
-            None => {
-                return crate::protocol::written(
-                    crate::brief::BriefReply {
-                        delivery: None,
-                        prepared: crate::advisory::empty(),
-                        coverage: None,
-                    },
-                    false,
-                );
-            }
+            Some(reservation) => Some(reservation),
+            None => return advisory_silence(),
         }
     } else {
         None
@@ -396,21 +368,12 @@ pub(crate) fn context(
         // Queued without the caller's lifetime: the text has been handed
         // over, so its record is written even when the caller has gone.
         let request = operation.request(request_id.clone(), write);
-        if is_advisory {
-            let session = ask.recipient().expect("advisory recipient");
-            cooldown
-                .as_mut()
-                .expect("advisory cooldown held")
-                .insert(session.to_string(), operation.clock.now.as_millisecond());
-        }
         match writes.archive().accept_delivery(request) {
             Ok(written) => d.acts.watch_delivery(&request_id, written),
-            Err(error) => {
-                if let Some(recent) = &mut cooldown {
-                    recent.remove(&ask.recipient().expect("advisory recipient").to_string());
-                }
-                return store_error(&error);
-            }
+            Err(error) => return store_error(&error),
+        }
+        if let Some(reservation) = &reservation {
+            reservation.delivered(operation.clock.now.as_millisecond());
         }
         delivery = Some(request_id);
     }
@@ -645,74 +608,54 @@ pub(crate) fn query_targets_in(
     container: Option<&polylogue_model::Reference>,
 ) -> Result<Vec<polylogue_model::Reference>, Failure> {
     use polylogue_model::query_objects::{ExecutionPresentation, QueryRun, RunBinding};
-    crate::daemon::query::with_ranking(
-        reader,
-        &d.warm,
-        &d.config,
-        |embeddings, ranking_identity, near| {
-            let operation = d.resolve_operation_context(invocation.clone())?;
-            let ask = crate::daemon::query::Ask {
-                text: query,
-                cursor: None,
-                page_size: None,
-                why: false,
-                session: None,
-                context: Arc::clone(&operation),
-                embeddings,
-                ranking_identity: ranking_identity.clone(),
-                near: Some(near),
-                fields: &[],
-            };
-            let options = crate::daemon::query::execution_options(
-                reader,
-                &ask,
-                uuid::Uuid::new_v4().as_u128() as u64,
-            )?;
-            let selection = reader.prepare_query_selection(query, &options)?;
-            if selection.program().shape != polylogue_query::Shape::Rows {
-                return Err(Failure::bad_request(
-                    "annotations require identifiable rows, not a grouped or aggregate population",
-                ));
-            }
-            let object = selection.query_object()?;
-            let query_options = polylogue_store::query::execute::options_snapshot(
-                &options,
-                false,
-                ranking_identity,
-            )?;
-            let accepted = operation
-                .accepted_request()
-                .map(serde_json::to_value)
-                .transpose()
-                .map_err(Failure::internal)?;
-            let mut binding = selection.execution_binding(
-                query_options,
-                ExecutionPresentation::Query,
-                accepted,
-            )?;
-            binding
-                .replay
-                .context
-                .versions
-                .extend(operation.cursor_versions());
-            let run = QueryRun {
-                id: polylogue_reading::operation::new_run_id(),
-                query_id: Some(selection.question_id()),
-                at: operation.ran_at,
-                read_position: reader.change_position()?,
-                machine: operation.machine.clone(),
-                authorship: operation.authorship.clone(),
-                binding: RunBinding::Original {
-                    execution: Box::new(binding),
-                },
-            };
-            let hash = run.binding_hash().map_err(Failure::internal)?;
-            let writes = writer(d)?;
-            operation.check_parent_lifetime()?;
-            writes
-                .archive()
-                .query_object(object, operation.parent_lifetime())?;
-            polylogue_reading::execution::record(
+    crate::daemon::query::with_ranking(reader, &d.warm, &d.config, |ranking_identity, near| {
+        let operation = d.resolve_operation_context(invocation.clone())?;
+        let ask = crate::daemon::query::Ask::new(query, Arc::clone(&operation))
+            .ranked(ranking_identity.clone(), near);
+        let options = crate::daemon::query::execution_options(
+            reader,
+            &ask,
+            uuid::Uuid::new_v4().as_u128() as u64,
+        )?;
+        let selection = reader.prepare_query_selection(query, &options)?;
+        if selection.program().shape != polylogue_query::Shape::Rows {
+            return Err(Failure::bad_request(
+                "annotations require identifiable rows, not a grouped or aggregate population",
+            ));
+        }
+        let object = selection.query_object()?;
+        let query_options =
+            polylogue_store::query::execute::options_snapshot(&options, false, ranking_identity)?;
+        let accepted = operation
+            .accepted_request()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(Failure::internal)?;
+        let mut binding =
+            selection.execution_binding(query_options, ExecutionPresentation::Query, accepted)?;
+        binding
+            .replay
+            .context
+            .versions
+            .extend(operation.cursor_versions());
+        let run = QueryRun {
+            id: polylogue_reading::operation::new_run_id(),
+            query_id: Some(selection.question_id()),
+            at: operation.ran_at,
+            read_position: reader.change_position()?,
+            machine: operation.machine.clone(),
+            authorship: operation.authorship.clone(),
+            binding: RunBinding::Original {
+                execution: Box::new(binding),
+            },
+        };
+        let hash = run.binding_hash().map_err(Failure::internal)?;
+        let writes = writer(d)?;
+        operation.check_parent_lifetime()?;
+        writes
+            .archive()
+            .query_object(object, operation.parent_lifetime())?;
+        polylogue_reading::execution::record(
                 writes,
                 operation.parent_lifetime(),
                 run,
@@ -787,6 +730,5 @@ pub(crate) fn query_targets_in(
                     })
                 })().map_err(|failure: Failure| polylogue_reading::Error::Operation(failure.error)),
             ).map_err(Failure::from)
-        },
-    )
+    })
 }

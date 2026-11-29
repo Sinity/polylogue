@@ -75,7 +75,7 @@ impl std::fmt::Display for SourceTime {
     }
 }
 
-pub fn parts(time: Option<SourceTime>) -> (Option<Timestamp>, TimeAccuracy) {
+pub(crate) fn parts(time: Option<SourceTime>) -> (Option<Timestamp>, TimeAccuracy) {
     time.map_or((None, TimeAccuracy::UNKNOWN), |time| {
         (Some(time.at), time.accuracy)
     })

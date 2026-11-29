@@ -205,39 +205,6 @@ pub const COMPARE: Construct = Construct {
     figures: &[],
 };
 
-/// The checked-in reference is generated from these declarations.
-pub fn markdown(products: &[Construct]) -> String {
-    let mut out = String::from(
-        "# Derived data\n\nGenerated from the product declarations. Session products read parsed rows; read-time products may read settings, notes and the query clock.\n",
-    );
-    for p in products {
-        out.push_str(&format!("\n## {} ({})\n\n{}\n\nKind: {:?}. Unit: {}. Denominator: {}.\n\nUnknown: {}.\n\nReads: {}.\n",p.name,p.catalog,p.represents,p.validity,p.unit,p.denominator.unwrap_or("none"),p.unknown,p.reads.join(", ")));
-        for param in p.parameters {
-            out.push_str(&format!(
-                "\nParameter: {} = {} {}.\n",
-                param.name, param.value, param.unit
-            ));
-        }
-        out.push_str(&format!("\nTests: {}.\n", p.tests.join(", ")));
-        for figure in p.figures {
-            out.push_str(&format!("\nEvidence: {figure}.\n"));
-        }
-    }
-    out
-}
-
-pub fn all() -> Vec<Construct> {
-    vec![
-        SESSION_LINEAGE,
-        SESSION_COUNTS,
-        SESSION_SPAN,
-        SESSION_TIME,
-        OUTLOOK,
-        FACETS,
-        COMPARE,
-    ]
-}
-
 /// Query names and stored columns of the session count construct.
 pub const COUNT_FIELDS: &[(&str, &str)] = &[
     ("messages", "message_count"),
@@ -272,3 +239,6 @@ pub const SESSION_LINEAGE: Construct = Construct {
     tests: &["arrival_order_permutation_oracle", "depth_cycle_reported"],
     figures: &[],
 };
+
+#[cfg(test)]
+mod tests;

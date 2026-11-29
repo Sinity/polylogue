@@ -8,10 +8,10 @@ fn status() -> command_surface::RunnableRequest {
 fn a_missing_daemon_is_down_to_the_client() {
     let dir = tempfile::tempdir().unwrap();
     let err = crate::client::call(&dir.path().join("daemon.sock"), &status()).unwrap_err();
-    assert!(is_down(&err));
+    assert!(crate::client::is_down(&err));
     assert!(!Archive::at(dir.path()).lock_held());
     let err = crate::client::call_ready(&Archive::at(dir.path()), &status()).unwrap_err();
-    assert!(is_down(&err));
+    assert!(crate::client::is_down(&err));
 }
 
 #[test]
@@ -452,4 +452,51 @@ fn resume_exec_failure_exits_4() {
             4
         );
     }
+}
+
+#[test]
+fn explain_reads_the_line_back_in_words_without_the_daemon() {
+    let args = ["repo:sinex since:7d", "tag", "needs-tests", "--all"].map(String::from);
+    let parsed = line::parse(&args, &line::SavedNames::default(), true).unwrap();
+    let text = run_line::explain(&parsed);
+    assert!(
+        text.starts_with("first word: query text, rule 8\n"),
+        "{text}"
+    );
+    assert!(text.contains("selection:  'repo:sinex since:7d'"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("step 1:     tag") && line.contains("needs-tests")),
+        "{text}"
+    );
+    assert!(text.contains("line:       --all"), "{text}");
+}
+
+#[test]
+fn help_without_a_topic_answers_without_the_daemon() {
+    let answer = crate::explain::help(&serde_json::json!({}), None).unwrap();
+    let text = crate::explain::print(&answer, TextStyle::Plain);
+    // The cheatsheet: one screen of at most 24 lines (docs/terminal.md#help).
+    assert!(text.starts_with("polylogue 'QUERY' [VERB …]"), "{text}");
+    assert!(text.lines().count() <= 24, "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("commands") && line.contains("status")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("annotate") && line.contains("tag")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("look") && line.contains("pick")),
+        "{text}"
+    );
+    let verb = crate::explain::help(&serde_json::json!({"topic": "tag"}), None).unwrap();
+    assert!(
+        crate::explain::print(&verb, TextStyle::Plain).starts_with("tag "),
+        "{verb}"
+    );
 }

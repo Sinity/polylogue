@@ -173,6 +173,7 @@ fn task_and_turn_metadata_are_kept_as_events_and_attributes() {
         "pr_42"
     );
     assert_eq!(messages[1].message.attrs["turn_status"], "completed");
+    assert_eq!(messages[1].message.attrs["pull_request_status"], "open");
     let task: Vec<_> = step
         .output
         .events
@@ -181,15 +182,8 @@ fn task_and_turn_metadata_are_kept_as_events_and_attributes() {
         .collect();
     assert_eq!(task.len(), 1);
     assert_eq!(task[0].data["archived"], false);
-    let turns: Vec<_> = step
-        .output
-        .events
-        .iter()
-        .filter(|e| e.kind == "codex_cloud_turn")
-        .collect();
-    assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0].after.as_ref(), Some(&messages[1].message.id));
-    assert_eq!(turns[0].data["pull_request_status"], "open");
+    // A turn's metadata is kept once, on its message.
+    assert_eq!(step.output.events.len(), 1);
 }
 
 #[test]

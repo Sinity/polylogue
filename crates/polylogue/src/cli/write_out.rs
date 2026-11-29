@@ -256,14 +256,9 @@ fn through_pager(
     format: polylogue_render::Format,
 ) -> Result<u8, OutputError> {
     let first = page_of(&answer)?;
-    let mut pager = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&client.pager)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("starting the pager `{}`: {e}", client.pager))?;
+    let (mut pager, out) = start_pager(client).map_err(|e| e.to_string())?;
     let mut input = BoldFirstLine {
-        out: pager.stdin.take().expect("piped pager input"),
+        out,
         state: if format == polylogue_render::Format::Terminal && client.output.stdout_color() {
             Bold::Before
         } else {
@@ -322,6 +317,26 @@ fn through_pager(
     drop(input);
     pager.wait().map_err(|e| e.to_string())?;
     shown.map(|()| code)
+}
+
+/// Starts the configured pager (`$PAGER`, default `less -FRX`) with its
+/// standard input piped.
+pub(crate) fn start_pager(
+    client: &crate::config::Client,
+) -> io::Result<(std::process::Child, std::process::ChildStdin)> {
+    let mut pager = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&client.pager)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("starting the pager `{}`: {e}", client.pager),
+            )
+        })?;
+    let input = pager.stdin.take().expect("piped pager input");
+    Ok((pager, input))
 }
 
 /// Where a stream is in bolding its first line.
@@ -483,23 +498,16 @@ fn write_read_stream(
                 };
                 completed = false;
                 if sink.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the read repeated its header".to_string(),
-                    ));
+                    return Err(invalid("the read repeated its header"));
                 }
-                let header: ReadHeader = serde_json::from_str(&frame.data).map_err(|error| {
-                    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                })?;
+                let header: ReadHeader =
+                    serde_json::from_str(&frame.data).map_err(|error| invalid(error))?;
                 let (Some(snapshot), Some(options)) = (&header.snapshot, &header.options) else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the read stream's header has no snapshot or options".to_string(),
+                    return Err(invalid(
+                        "the read stream's header has no snapshot or options",
                     ));
                 };
-                options.validate().map_err(|error| {
-                    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                })?;
+                options.validate().map_err(|error| invalid(error))?;
                 if !snapshot.incomplete.is_empty()
                     || (!snapshot.freshness.up_to_date()
                         && !snapshot.freshness.only_parsing_coverage_pending())
@@ -509,49 +517,32 @@ fn write_read_stream(
                 sink = Some(if directory {
                     Sink::Directory(Box::new(
                         bundle::Bundle::new(
-                            destination.ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "directory destination missing".to_string(),
-                                )
-                            })?,
+                            destination.ok_or_else(|| invalid("directory destination missing"))?,
                             header,
-                            package_format.ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "directory format missing".to_string(),
-                                )
-                            })?,
+                            package_format.ok_or_else(|| invalid("directory format missing"))?,
                             true,
                         )
-                        .map_err(|error| {
-                            io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                        })?,
+                        .map_err(|error| invalid(error))?,
                     ))
                 } else {
                     Sink::Encoded {
                         header: Box::new(header),
-                        items: Box::new(ExportItems::new().map_err(|error| {
-                            io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                        })?),
+                        items: Box::new(ExportItems::new().map_err(|error| invalid(error))?),
                         received: Counts::default(),
                         ordinal: 0,
                     }
                 });
             }
             "record" => {
-                let record: ReadRecord = serde_json::from_str(&frame.data).map_err(|error| {
-                    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                })?;
-                match sink.as_mut().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the read omitted its header".to_string(),
-                    )
-                })? {
-                    Sink::Directory(bundle) => bundle.push(record).map_err(|error| {
-                        io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                    })?,
+                let record: ReadRecord =
+                    serde_json::from_str(&frame.data).map_err(|error| invalid(error))?;
+                match sink
+                    .as_mut()
+                    .ok_or_else(|| invalid("the read omitted its header"))?
+                {
+                    Sink::Directory(bundle) => {
+                        bundle.push(record).map_err(|error| invalid(error))?
+                    }
                     Sink::Encoded {
                         items,
                         received,
@@ -559,9 +550,7 @@ fn write_read_stream(
                         ..
                     } => {
                         if let Some(record) = record.record() {
-                            record.validate().map_err(|error| {
-                                io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                            })?;
+                            record.validate().map_err(|error| invalid(error))?;
                             count_record(received, record)?;
                         }
                         items
@@ -571,67 +560,46 @@ fn write_read_stream(
                                 None,
                                 frame.data.as_bytes(),
                             )
-                            .map_err(|error| {
-                                io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                            })?;
-                        *ordinal = ordinal.checked_add(1).ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "read transfer count overflow".to_string(),
-                            )
-                        })?;
+                            .map_err(|error| invalid(error))?;
+                        *ordinal = ordinal
+                            .checked_add(1)
+                            .ok_or_else(|| invalid("read transfer count overflow"))?;
                     }
                 }
             }
             "blob" => {
-                let chunk: ReadBlobChunk = serde_json::from_str(&frame.data).map_err(|error| {
-                    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                })?;
+                let chunk: ReadBlobChunk =
+                    serde_json::from_str(&frame.data).map_err(|error| invalid(error))?;
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(chunk.base64)
-                    .map_err(|error| {
-                        io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                    })?;
-                match sink.as_mut().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "blob preceded the read header".to_string(),
-                    )
-                })? {
+                    .map_err(|error| invalid(error))?;
+                match sink
+                    .as_mut()
+                    .ok_or_else(|| invalid("blob preceded the read header"))?
+                {
                     Sink::Directory(bundle) => bundle
                         .blob_chunk(chunk.hash, chunk.offset, &bytes)
-                        .map_err(|error| {
-                            io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                        })?,
+                        .map_err(|error| invalid(error))?,
                     Sink::Encoded { .. } => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "blob transfer requires directory delivery".to_string(),
-                        ));
+                        return Err(invalid("blob transfer requires directory delivery"));
                     }
                 }
             }
             "complete" => {
-                let footer: ReadFooter = serde_json::from_str(&frame.data).map_err(|error| {
-                    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                })?;
+                let footer: ReadFooter =
+                    serde_json::from_str(&frame.data).map_err(|error| invalid(error))?;
                 if footer.coverage.iter().any(|coverage| coverage.omitted > 0) {
                     code = 5;
                 }
                 if code == 0 && footer.shown == 0 && footer.counts.is_empty() {
                     code = 1;
                 }
-                let finished_sink = sink.take().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the read completed before its header".to_string(),
-                    )
-                })?;
+                let finished_sink = sink
+                    .take()
+                    .ok_or_else(|| invalid("the read completed before its header"))?;
                 match finished_sink {
                     Sink::Directory(bundle) => {
-                        let summary = bundle.finish(footer).map_err(|error| {
-                            io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                        })?;
+                        let summary = bundle.finish(footer).map_err(|error| invalid(error))?;
                         if json {
                             written(
                                 serde_json::json!({"written":summary.destination,"counts":summary.counts,"previous":summary.previous}),
@@ -650,9 +618,8 @@ fn write_read_stream(
                         ..
                     } => {
                         if footer.counts != received {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "read completion counts disagree with its records".to_string(),
+                            return Err(invalid(
+                                "read completion counts disagree with its records",
                             ));
                         }
                         if let Some(path) = destination {
@@ -680,10 +647,7 @@ fn write_read_stream(
                 return Ok(false);
             }
             _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unknown read stream event".to_string(),
-                ));
+                return Err(invalid("unknown read stream event"));
             }
         }
         Ok(false)
@@ -828,14 +792,10 @@ fn encode(
         },
         output,
     )?;
-    while let Some(mut item) = items
-        .next_item()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?
-    {
+    while let Some(mut item) = items.next_item().map_err(|error| invalid(error))? {
         let mut raw = Vec::new();
         item.reader.read_to_end(&mut raw)?;
-        let record: ReadRecord = serde_json::from_slice(&raw)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        let record: ReadRecord = serde_json::from_slice(&raw).map_err(|error| invalid(error))?;
         for part in record.parts() {
             if let ReadPart::Item(item) = part {
                 encoder.push(item)?;
@@ -843,6 +803,11 @@ fn encode(
         }
     }
     encoder.finish(&footer)
+}
+
+/// A stream that does not hold what the read promised.
+fn invalid(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
 fn count_record(counts: &mut Counts, record: &polylogue_model::bundle::Record) -> io::Result<()> {
@@ -860,17 +825,11 @@ fn count_record(counts: &mut Counts, record: &polylogue_model::bundle::Record) -
         Record::TextFragment(_) => &mut counts.text_fragments,
         Record::Blob(_) => &mut counts.blobs,
         Record::Manifest(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "a read cannot contain an embedded manifest".to_string(),
-            ));
+            return Err(invalid("a read cannot contain an embedded manifest"));
         }
     };
-    *value = value.checked_add(1).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "read count overflow".to_string(),
-        )
-    })?;
+    *value = value
+        .checked_add(1)
+        .ok_or_else(|| invalid("read count overflow"))?;
     Ok(())
 }

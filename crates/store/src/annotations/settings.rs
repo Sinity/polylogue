@@ -162,7 +162,6 @@ impl crate::Reader<'_> {
             key: key.into(),
             kind: spec.kind,
             scope: spec.scope,
-            supplier: "polylogue".into(),
             default,
             value,
             authored,

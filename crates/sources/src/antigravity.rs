@@ -70,7 +70,7 @@ impl DocumentParser for ConversationFile {
         records.record("conversation_file", &RecordOutcome::Used);
     }
 }
-pub struct Antigravity;
+pub(crate) struct Antigravity;
 static FIELDS: Fields = Fields::new(
     "record",
     &[

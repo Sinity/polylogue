@@ -137,12 +137,9 @@ struct Clients {
     panicked: std::sync::atomic::AtomicBool,
 }
 
-/// How long complete requests may still answer at shutdown before their
-/// connections are hung up.
-const DRAIN_RESPONSES: Duration = Duration::from_millis(4_500);
-/// The whole socket drain, within the daemon's 5 s stop
-/// (docs/operations.md).
-const DRAIN_BUDGET: Duration = Duration::from_secs(5);
+/// The part of the stop's deadline kept, after complete requests stop being
+/// let answer, for hung-up connections to close.
+const HANG_UP_MARGIN: Duration = Duration::from_millis(500);
 
 impl Clients {
     /// Stops new input, lets complete requests answer for `responses`, then
@@ -237,13 +234,6 @@ fn verified_directory(physical: PathBuf, logical: Option<PathBuf>) -> PathBuf {
         .unwrap_or(physical)
 }
 
-/// The socket peer's working directory, against which relative paths in its
-/// requests resolve.
-fn working_directory(stream: &UnixStream) -> std::io::Result<PathBuf> {
-    let credentials = rustix::net::sockopt::socket_peercred(stream)?;
-    std::fs::read_link(format!("/proc/{}/cwd", credentials.pid.as_raw_pid()))
-}
-
 /// How a peer process reached the daemon, from its command line as the
 /// command line's own scan reads it.
 fn via_of_command_line(arguments: &[std::ffi::OsString]) -> command_surface::Via {
@@ -320,18 +310,26 @@ fn serve_client(stream: UnixStream, shared: &Shared) {
             caller,
             parent_deadline_ms,
         } = incoming;
-        let (evidence, via, cwd) = peer(&out, &caller).unwrap_or_else(|_| {
-            (
-                Default::default(),
-                command_surface::Via::Cli,
-                working_directory(&out).ok(),
-            )
-        });
+        // Authorship comes from the inspected peer (docs/authorship.md): a
+        // peer that cannot be inspected (it has exited, or /proc hides it)
+        // is refused, never taken for the operator's command line.
+        let (evidence, via, cwd) = match peer(&out, &caller) {
+            Ok(peer) => peer,
+            Err(error) => {
+                let answer = super::Failure::refused(format!(
+                    "the calling process could not be inspected ({error}), so its request cannot be attributed"
+                ))
+                .answer();
+                if !write_answer(&mut out, &answer) {
+                    return;
+                }
+                continue;
+            }
+        };
         let mut caller = Caller::from_peer(&d.callers, &evidence, via, cancellation.child());
         caller.cwd = cwd;
-        caller.outer_deadline = parent_deadline_ms.and_then(|deadline| {
-            Instant::now().checked_add(super::execution::remaining(Some(deadline)))
-        });
+        caller.outer_deadline = parent_deadline_ms
+            .and_then(|deadline| Instant::now().checked_add(super::execution::remaining(deadline)));
         let mut reply = Reply::new(&mut out, d.archive.staging_dir());
         super::handler::answer(d, &request, &caller, &mut reply);
         if !reply.sent {
@@ -365,9 +363,6 @@ pub struct Run {
     pub lifetime: polylogue_engine::Lifetime,
 }
 
-/// Serves the archive until a signal or, for a run until idle, until the
-/// loop has no work; then returns what the loop did in a run until idle.
-/// Each transport is dropped before the application workers and archive lock.
 /// Why `serve` failed: before the daemon served its socket, or while it ran.
 #[derive(Debug)]
 pub enum Failed {
@@ -387,6 +382,9 @@ impl std::fmt::Display for Failed {
     }
 }
 
+/// Serves the archive until a signal or, for a run until idle, until the
+/// loop has no work; then returns what the loop did in a run until idle.
+/// Each transport is dropped before the application workers and archive lock.
 pub fn serve(
     startup: &crate::config::Startup,
     run: Run,
@@ -453,7 +451,9 @@ pub struct Server {
 
 impl Server {
     pub fn start(daemon: Arc<Daemon>) -> std::io::Result<Self> {
-        let listener = bind(&daemon)?;
+        // A socket file nobody answers on is left from a stopped daemon; the
+        // archive lock `daemon` holds proves no other daemon owns this archive.
+        let listener = crate::socket::bind(&daemon.archive.socket())?;
         let (stop, stopped) = UnixStream::pair()?;
         let (stopped_sender, listener_stopped) = tokio::sync::oneshot::channel();
         let shared = Arc::new(Shared {
@@ -520,13 +520,6 @@ impl Drop for Server {
     }
 }
 
-/// Binds the archive's socket. A socket file nobody answers on is left
-/// from a stopped daemon; the archive lock held by `daemon` proves no
-/// other daemon owns this archive.
-pub fn bind(daemon: &Daemon) -> std::io::Result<UnixListener> {
-    crate::socket::bind(&daemon.archive.socket())
-}
-
 /// The listener and the stop signal the accept thread blocks on.
 struct Accept {
     listener: UnixListener,
@@ -586,7 +579,17 @@ fn listen(
     drop(accept);
     let _ = stopped_sender.send(());
     let clients = &shared.clients;
-    let left = clients.drain(DRAIN_RESPONSES, DRAIN_BUDGET);
+    // The drain ends by the stop's one deadline, which the wait for running
+    // requests shares (docs/operations.md); a listener stopped without the
+    // daemon stopping gets the same length from now.
+    let budget = shared
+        .daemon
+        .requests
+        .stop_deadline()
+        .map_or(super::service::STOP_WAIT, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+    let left = clients.drain(budget.saturating_sub(HANG_UP_MARGIN), budget);
     if left > 0 {
         polylogue_store::log!(
             warning,

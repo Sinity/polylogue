@@ -66,5 +66,14 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 3,
+    "used": {
+      "chat": 1,
+      "execute_tool": 2
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

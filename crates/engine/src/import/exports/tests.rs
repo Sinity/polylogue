@@ -395,7 +395,7 @@ fn pending_live_input_commits_before_bulk_array_delivery() {
     )
     .unwrap();
     let mut pass = Pass::default();
-    e.execute(plans, &mut pass).unwrap();
+    e.execute_plans(plans, &mut pass, false).unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let rows = e
         .reads

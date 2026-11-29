@@ -82,6 +82,36 @@ fn reasoning_joins_the_next_answer_and_messages_are_named_by_content() {
 }
 
 #[test]
+fn reasoning_of_a_run_stopped_before_its_answer_is_kept() {
+    let input = lines(&history()[..3]);
+    let step =
+        crate::chain_names::tests::settled(&[
+            run(&grok(), &mut ParserState::default(), &input, 0).unwrap()
+        ])
+        .remove(0);
+    let last = &step.output.messages.last().unwrap().message;
+    assert_eq!(step.output.messages.len(), 3);
+    assert_eq!(last.role, Role::Assistant);
+    assert!(
+        matches!(&last.blocks[..], [Block::Thinking { text: Some(t), .. }] if t == "look first")
+    );
+}
+
+#[test]
+fn a_backend_tool_call_is_a_known_kind() {
+    let input = lines(&[json!({"type": "backend_tool_call", "kind": {"web_search": {}}})]);
+    let step = run(&grok(), &mut ParserState::default(), &input, 0).unwrap();
+    assert_eq!(step.output.events.len(), 1);
+    let shape = step
+        .counts
+        .wire_shapes
+        .values()
+        .find(|shape| shape.path == "/type")
+        .unwrap();
+    assert_eq!(shape.unknown_kind_count, 0);
+}
+
+#[test]
 fn appending_bytes_gives_the_same_messages() {
     let input = lines(&history());
     let whole = run(&grok(), &mut ParserState::default(), &input, 0).unwrap();

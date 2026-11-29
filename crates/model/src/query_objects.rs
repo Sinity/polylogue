@@ -45,24 +45,6 @@ pub struct QueryObject {
     pub edges: Vec<QueryEdge>,
 }
 
-impl QueryObject {
-    /// The kept results the object reads: those named by its own source
-    /// outputs and by each dependency definition's.
-    pub fn result_references(&self) -> impl Iterator<Item = &str> {
-        self.source_outputs
-            .iter()
-            .chain(
-                self.definitions
-                    .iter()
-                    .flat_map(|node| &node.source_outputs),
-            )
-            .filter_map(|output| match &output.source {
-                OutputSource::Result { reference, .. } => Some(reference.as_str()),
-                _ => None,
-            })
-    }
-}
-
 /// The complete semantic body of a dependency, addressed by its own hash.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -239,8 +221,9 @@ impl ReadSpanBinding {
     }
 }
 
-/// Resolver-produced coordinates kept in acknowledged Run custody. Source
-/// identity is retained metadata, never a claim that all source text was read.
+/// Span coordinates the resolver produced, stored with the run that read
+/// them. The source identity is metadata, never a claim that all source
+/// text was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NormalizedReadSpan {

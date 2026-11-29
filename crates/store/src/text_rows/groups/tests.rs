@@ -21,7 +21,7 @@ fn count(conn: &Connection, table: &str) -> i64 {
 /// Every prepared text, read back from its group as the writer stores it.
 fn read_back(prepared: &PreparedTexts, text: &str) -> String {
     let found = prepared.get(&hash(text)).unwrap();
-    slice(
+    crate::content::text(
         &found.group.body,
         found.text.start as i64,
         found.text.length as i64,

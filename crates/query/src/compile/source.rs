@@ -27,23 +27,21 @@ pub(crate) fn expand(
     text: &str,
     options: &Bindings,
 ) -> Result<(Query, Vec<Definition>), QueryError> {
-    expand_ast(parse_query(text, options)?, text, options)
+    expand_ast(parse_query(text, options)?, options)
 }
 
-/// Expand the already parsed question; text is kept only for diagnostics.
+/// Expand the already parsed question.
 pub(crate) fn expand_ast(
     mut query: Query,
-    text: &str,
     options: &Bindings,
 ) -> Result<(Query, Vec<Definition>), QueryError> {
     let mut definitions = vec![];
-    expand_query(&mut query, text, options, &mut vec![], &mut definitions)?;
+    expand_query(&mut query, options, &mut vec![], &mut definitions)?;
     Ok((query, definitions))
 }
 
 fn expand_query(
     query: &mut Query,
-    text: &str,
     options: &Bindings,
     stack: &mut Vec<String>,
     definitions: &mut Vec<Definition>,
@@ -56,23 +54,10 @@ fn expand_query(
             ..
         } = query.source.clone()
         {
-            let (mut base, definition) = saved_body(
-                &name,
-                &arguments,
-                text,
-                0,
-                options,
-                &catalog(options),
-                stack,
-            )?;
+            let (mut base, definition) =
+                saved_body(&name, &arguments, 0, options, &catalog(options), stack)?;
             stack.push(name.clone());
-            expand_query(
-                &mut base,
-                definition.executable_text()?,
-                options,
-                stack,
-                definitions,
-            )?;
+            expand_query(&mut base, options, stack, definitions)?;
             stack.pop();
             if let Some(condition) = condition {
                 if !base.transforms.is_empty() || !base.attach.is_empty() {
@@ -129,13 +114,13 @@ fn expand_query(
             | Source::Result {
                 condition: Some(condition),
                 ..
-            } => expand_condition(condition, text, options, stack, definitions)?,
+            } => expand_condition(condition, options, stack, definitions)?,
             _ => {}
         }
         for attachment in &mut query.attach {
             for window in &mut attachment.windows {
                 if let Window::Where(condition) = window {
-                    expand_condition(condition, text, options, stack, definitions)?;
+                    expand_condition(condition, options, stack, definitions)?;
                 }
             }
         }
@@ -145,14 +130,14 @@ fn expand_query(
                 | TransformKind::Scope {
                     condition: Some(condition),
                     ..
-                } => expand_condition(condition, text, options, stack, definitions)?,
+                } => expand_condition(condition, options, stack, definitions)?,
                 TransformKind::Combine { query, .. }
                 | TransformKind::Join { query, .. }
                 | TransformKind::Diff { query } => {
-                    expand_query(query, text, options, stack, definitions)?
+                    expand_query(query, options, stack, definitions)?
                 }
                 TransformKind::Extension { arguments, .. } => {
-                    expand_extensions(arguments, text, options, stack, definitions)?
+                    expand_extensions(arguments, options, stack, definitions)?
                 }
                 _ => {}
             }
@@ -163,7 +148,6 @@ fn expand_query(
 
 fn expand_condition(
     condition: &mut Condition,
-    text: &str,
     options: &Bindings,
     stack: &mut Vec<String>,
     definitions: &mut Vec<Definition>,
@@ -176,7 +160,7 @@ fn expand_condition(
                 steps: conditions, ..
             } => {
                 for condition in conditions {
-                    expand_condition(condition, text, options, stack, definitions)?;
+                    expand_condition(condition, options, stack, definitions)?;
                 }
             }
             ConditionKind::Not { condition }
@@ -187,12 +171,12 @@ fn expand_condition(
             | ConditionKind::Count {
                 condition: Some(condition),
                 ..
-            } => expand_condition(condition, text, options, stack, definitions)?,
+            } => expand_condition(condition, options, stack, definitions)?,
             ConditionKind::In { query, .. } | ConditionKind::Order { query, .. } => {
-                expand_query(query, text, options, stack, definitions)?
+                expand_query(query, options, stack, definitions)?
             }
             ConditionKind::Extension { arguments, .. } => {
-                expand_extensions(arguments, text, options, stack, definitions)?
+                expand_extensions(arguments, options, stack, definitions)?
             }
             _ => {}
         }
@@ -201,7 +185,6 @@ fn expand_condition(
 }
 fn expand_extensions(
     arguments: &mut [ExtensionArgument],
-    text: &str,
     options: &Bindings,
     stack: &mut Vec<String>,
     definitions: &mut Vec<Definition>,
@@ -210,13 +193,13 @@ fn expand_extensions(
         for argument in arguments {
             match argument {
                 ExtensionArgument::Query(query) => {
-                    expand_query(query, text, options, stack, definitions)?
+                    expand_query(query, options, stack, definitions)?
                 }
                 ExtensionArgument::Condition(condition) => {
-                    expand_condition(condition, text, options, stack, definitions)?
+                    expand_condition(condition, options, stack, definitions)?
                 }
                 ExtensionArgument::Optional(arguments) | ExtensionArgument::List(arguments) => {
-                    expand_extensions(arguments, text, options, stack, definitions)?
+                    expand_extensions(arguments, options, stack, definitions)?
                 }
                 _ => {}
             }
@@ -252,14 +235,13 @@ pub(crate) fn refuse_cycle(
 pub(crate) fn saved_body<'o>(
     name: &str,
     arguments: &[Argument],
-    text: &str,
     position: usize,
     definitions: &'o impl Definitions,
     catalog: &Catalog,
     expanding: &[String],
 ) -> Result<(Query, &'o SavedQuery), QueryError> {
     refuse_cycle(name, expanding, position)?;
-    let definition = saved::saved_definition(text, position, name, definitions)?;
+    let definition = saved::saved_definition(name, definitions)?;
     let mut body = match &definition.body {
         crate::SavedQueryBody::Available {
             object: Some(object),

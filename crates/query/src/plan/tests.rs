@@ -39,7 +39,7 @@ fn origin_prefixed_session_reference_replays_as_a_canonical_reference() {
     assert_eq!(compact.question_id(), typed.question_id());
 
     let stored = compact.query_object().unwrap();
-    let replayed = replay(&stored, catalog_fingerprint()).unwrap();
+    let replayed = replay(&stored).unwrap();
     assert_eq!(replayed.question_id(), typed.question_id());
 }
 
@@ -66,16 +66,12 @@ fn saved_object_replays_names_and_shapes_without_a_clock() {
             .collect::<Vec<_>>(),
         ["origin", "count"]
     );
-    let restored = replay(&object, catalog_fingerprint()).unwrap();
+    let restored = replay(&object).unwrap();
     assert_eq!(restored.question_id(), plan.question_id());
     assert_eq!(
         identity::normal_form(restored.expanded_query().query(), restored.catalog()).unwrap(),
         identity::normal_form(plan.expanded_query().query(), plan.catalog()).unwrap()
     );
-    assert!(matches!(
-        replay(&object, "retired-registry"),
-        Err(QueryError::NotBuilt { .. })
-    ));
     let bytes = serde_json::to_vec(&object).unwrap();
     let decoded: polylogue_model::query_objects::QueryObject =
         serde_json::from_slice(&bytes).unwrap();
@@ -192,7 +188,7 @@ fn inline_composition_has_complete_saved_bodies() {
         let plan = prepare(text, &Bindings::default(), |_| Ok(())).unwrap();
         let object = plan.query_object().unwrap();
         assert_eq!(object.definitions.len(), 1, "{text}");
-        replay(&object, catalog_fingerprint()).unwrap();
+        replay(&object).unwrap();
     }
 }
 #[test]
@@ -244,7 +240,7 @@ fn kept_replay_keeps_its_typed_columns() {
     );
     let plan = prepare("result:kept-one | where ready:true", &bindings, |_| Ok(())).unwrap();
     let object = plan.query_object().unwrap();
-    let restored = replay(&object, catalog_fingerprint()).unwrap();
+    let restored = replay(&object).unwrap();
     // The saved object stores the schema the rows were read with; a kept
     // result without a declaration reads with its physical column types, so
     // replay restores that schema as the declaration.
@@ -269,12 +265,7 @@ fn typed_addresses_bind_in_their_row_domains() {
         };
         assert_eq!(unit, expected);
         let object = plan.query_object().unwrap();
-        assert_eq!(
-            replay(&object, catalog_fingerprint())
-                .unwrap()
-                .question_id(),
-            plan.question_id()
-        );
+        assert_eq!(replay(&object).unwrap().question_id(), plan.question_id());
     }
     let plan = prepare(
         "deliveries where event:session_start",
@@ -449,7 +440,7 @@ fn recorded_definitions_do_not_reinterpret_live_search_words() {
         serde_json::from_str(include_str!("tests/fixtures/recorded-unit-objects.json")).unwrap();
     let object: polylogue_model::query_objects::QueryObject =
         serde_json::from_str(fixture["objects"][0]["original_json"].as_str().unwrap()).unwrap();
-    let old = replay(&object, catalog_fingerprint()).unwrap();
+    let old = replay(&object).unwrap();
     let mut loaded = Bindings::default();
     loaded
         .add_saved("recorded", &old, "revision", "root")
@@ -504,11 +495,11 @@ fn an_original_authored_binding_keeps_identity_across_catalog_changes() {
     let stale = replay_binding(&execution.replay).unwrap_err();
     assert_eq!(
         stale,
-        QueryError::NotBuilt {
-            what: "the captured query catalog version".into()
+        QueryError::StaleCursor {
+            reason: "the query declarations changed since this run; run the query again".into()
         }
     );
-    let restored = replay(&object, catalog_fingerprint()).unwrap();
+    let restored = replay(&object).unwrap();
     assert_eq!(restored.query_object().unwrap(), object);
     assert_eq!(
         serde_json::to_value(&execution).unwrap(),
@@ -560,7 +551,7 @@ fn human_reference_spellings_bind_the_existing_stored_question_identity() {
             query_language::identity::question_id(&old, &catalog, &BTreeMap::new()).unwrap();
         assert_eq!(plan.question_id(), expected, "{surface}");
         let object = plan.query_object().unwrap();
-        let restored = replay(&object, catalog_fingerprint()).unwrap();
+        let restored = replay(&object).unwrap();
         assert_eq!(restored.query_object().unwrap(), object);
     }
     let plan = prepare(

@@ -114,25 +114,9 @@ fn fractional_compiled_since_until_and_comparisons_keep_index_boundaries_exclusi
             .unwrap();
     }
     let options = polylogue_query::Options {
-        clock: Clock::new(
-            "2026-10-07T10:00:00Z".parse().unwrap(),
-            query_language::time::DaySetting::new(
-                jiff::tz::TimeZone::UTC,
-                jiff::civil::Time::midnight(),
-            )
-            .unwrap(),
-        ),
-        origins: vec!["test".into()],
-        page_size: None,
         random_seed: Some(1),
-        embeddings: false,
-        self_session: None,
-        here: None,
-        seen_marks_of: None,
-        saved: Default::default(),
-        kept: Default::default(),
         fields: vec!["id".into()],
-        provider_catalog: None,
+        ..crate::fixture::options::query_options("2026-10-07T10:00:00Z", "UTC", 0, &["test"])
     };
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -185,25 +169,9 @@ fn started_minute_matches_minute() {
             .unwrap();
     }
     let options = polylogue_query::Options {
-        clock: Clock::new(
-            "2026-10-07T12:00:00Z".parse().unwrap(),
-            query_language::time::DaySetting::new(
-                jiff::tz::TimeZone::UTC,
-                jiff::civil::Time::midnight(),
-            )
-            .unwrap(),
-        ),
-        origins: vec!["test".into()],
-        page_size: None,
         random_seed: Some(1),
-        embeddings: false,
-        self_session: None,
-        here: None,
-        seen_marks_of: None,
-        saved: Default::default(),
-        kept: Default::default(),
         fields: vec!["id".into()],
-        provider_catalog: None,
+        ..crate::fixture::options::query_options("2026-10-07T12:00:00Z", "UTC", 0, &["test"])
     };
     let program =
         crate::query::compile("sessions where started:2026-10-07T10:00", &options).unwrap();

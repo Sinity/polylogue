@@ -15,10 +15,9 @@ async fn connect(d: &Daemon) -> Option<zbus::Connection> {
 
 async fn persist_update(d: &Daemon, update: &NotificationUpdate) -> Result<bool, Held> {
     let context = d
-        .operation_context_async(&polylogue_reading::operation::Context::worker_authorship(
-            "polylogue-signals",
+        .resolve_operation_context(d.invocation(
+            &polylogue_reading::operation::Context::worker_authorship("polylogue-signals"),
         ))
-        .await
         .map_err(Held::from)?;
     let reader = d.reads.reader()?;
     let (prior, mut checkpoint) = load_or_initial(d, &reader, &context)?;
@@ -82,7 +81,7 @@ pub(super) async fn run(d: Arc<Daemon>, stop: CancellationToken) -> Result<(), H
             // A tick reads the rule set, the attention settings and its own
             // checkpoint, all authored records. A rule's query reads
             // content, but every rule is held until all its dependencies are confirmed
-            // (`rules::definition`), so while none runs, a commit of content
+            // (`signals::definition`), so while none runs, a commit of content
             // or of a read's run record changes nothing a tick reads.
             // Installing a built index is a content commit, but it is the
             // first commit after which a tick can read anything.
@@ -174,10 +173,10 @@ async fn drive(
             due = now.saturating_add(30_000);
             let authorship =
                 polylogue_reading::operation::Context::worker_authorship("polylogue-signals");
-            let context = tokio::select! {
-                _ = stop.cancelled() => break,
-                context = d.operation_context_async(&authorship) => context,
-            };
+            if stop.is_cancelled() {
+                break;
+            }
+            let context = d.resolve_operation_context(d.invocation(&authorship));
             match context
                 .map_err(Held::from)
                 .and_then(|context| tick(d, context))

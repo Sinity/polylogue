@@ -105,19 +105,12 @@ fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
         for_session: None,
         cursor: None,
     };
-    let p = prepare(
-        crate::brief::BriefContext {
-            reader: &reader,
-            pending_deliveries: &[],
-            coverage: None,
-            delivery_id: "d1",
-            context: &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
-            ranking_identity: None,
-            near: None,
-        },
+    let p = brief_of(
+        &reader,
         &SharedScopeIndex::default(),
-        &[],
         &ask,
+        "d1",
+        &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
         Default::default(),
     )
     .unwrap();
@@ -171,24 +164,17 @@ fn recall_with_no_exact_hit_says_semantic_search_is_off() {
         .unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let brief = prepare(
-        BriefContext {
-            reader: &reader,
-            pending_deliveries: &[],
-            coverage: None,
-            delivery_id: "d1",
-            context: &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
-            ranking_identity: None,
-            near: None,
-        },
+    let brief = brief_of(
+        &reader,
         &SharedScopeIndex::default(),
-        &[],
         &Ask::Words {
             text: "wombat".into(),
             cwd: None,
             for_session: None,
             cursor: None,
         },
+        "d1",
+        &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
         Default::default(),
     )
     .unwrap();
@@ -368,19 +354,12 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
     };
     let now = Timestamp::from_unix_ms(T0 + 3_600_000).unwrap();
     let start = |budget| {
-        prepare(
-            crate::brief::BriefContext {
-                reader: &reader,
-                pending_deliveries: &[],
-                coverage: None,
-                delivery_id: "d1",
-                context: &fixture_context(now),
-                ranking_identity: None,
-                near: None,
-            },
+        brief_of(
+            &reader,
             &scope_of(&reader),
-            &[],
             &ask,
+            "d1",
+            &fixture_context(now),
             budget,
         )
     };
@@ -509,19 +488,12 @@ fn recall_pages_continue_by_cursor() {
             for_session: None,
             cursor: cursor.clone(),
         };
-        let p = prepare(
-            crate::brief::BriefContext {
-                reader: &reader,
-                pending_deliveries: &[],
-                coverage: None,
-                delivery_id: "d",
-                context: &fixture_context(now),
-                ranking_identity: None,
-                near: None,
-            },
+        let p = brief_of(
+            &reader,
             &SharedScopeIndex::default(),
-            &[],
             &ask,
+            "d",
+            &fixture_context(now),
             Default::default(),
         )
         .unwrap();
@@ -547,23 +519,43 @@ fn recall_pages_continue_by_cursor() {
         cursor: first_next,
     };
     assert!(
-        prepare(
-            crate::brief::BriefContext {
-                reader: &reader,
-                pending_deliveries: &[],
-                coverage: None,
-                delivery_id: "d",
-                context: &fixture_context(now),
-                ranking_identity: None,
-                near: None
-            },
+        brief_of(
+            &reader,
             &SharedScopeIndex::default(),
-            &[],
             &ask,
-            Default::default()
+            "d",
+            &fixture_context(now),
+            Default::default(),
         )
         .is_err()
     );
+}
+
+/// The brief `ask` gets from `reader`, with nothing pending, no coverage,
+/// no ranking identity and no vectors.
+fn brief_of(
+    reader: &Reader<'_>,
+    scope: &SharedScopeIndex,
+    ask: &Ask,
+    delivery_id: &str,
+    context: &std::sync::Arc<polylogue_reading::operation::Context>,
+    budget: command_surface::TokenBudget,
+) -> Result<Prepared, StoreError> {
+    prepare(
+        BriefContext {
+            reader,
+            pending_deliveries: &[],
+            coverage: None,
+            delivery_id,
+            context,
+            ranking_identity: None,
+            near: None,
+        },
+        scope,
+        &[],
+        ask,
+        budget,
+    )
 }
 
 /// The scope index over everything `reader` sees.
@@ -684,23 +676,16 @@ fn briefs_at_each_directory(
             let pool = f.reads().unwrap();
             let reader = pool.reader().unwrap();
             reader.take_page_reads().unwrap();
-            let p = prepare(
-                crate::brief::BriefContext {
-                    reader: &reader,
-                    pending_deliveries: &[],
-                    coverage: None,
-                    delivery_id: "d1",
-                    context: &fixture_context(now),
-                    ranking_identity: None,
-                    near: None,
-                },
+            let p = brief_of(
+                &reader,
                 &scope,
-                &[],
                 &Ask::SessionStart {
                     cwd: cwd.into(),
                     session: None,
                     source: StartSource::Startup,
                 },
+                "d1",
+                &fixture_context(now),
                 Default::default(),
             )
             .unwrap();
@@ -718,29 +703,20 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
     let (_dir, f) = worked_directory();
     let pool = f.reads().unwrap();
     let scope = scope_of(&pool.reader().unwrap());
-    let limit = ReadLimit::new(std::time::Duration::from_millis(200), Default::default());
+    // A limit that has already passed: every section that needs a read is late.
+    let limit = ReadLimit::new(std::time::Duration::ZERO, Default::default());
     let p = limit.scope(|| {
         let reader = pool.reader().unwrap();
-        while limit.check().is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        prepare(
-            crate::brief::BriefContext {
-                reader: &reader,
-                pending_deliveries: &[],
-                coverage: None,
-                delivery_id: "d1",
-                context: &fixture_context(Timestamp::from_unix_ms(T0 + 3_600_000).unwrap()),
-                ranking_identity: None,
-                near: None,
-            },
+        brief_of(
+            &reader,
             &scope,
-            &[],
             &Ask::SessionStart {
                 cwd: "/home/op/proj".into(),
                 session: None,
                 source: StartSource::Startup,
             },
+            "d1",
+            &fixture_context(Timestamp::from_unix_ms(T0 + 3_600_000).unwrap()),
             Default::default(),
         )
         .unwrap()
@@ -848,22 +824,15 @@ fn takeover_prompt_times_match_records() {
         fixture_context(Timestamp::parse_rfc3339("2030-01-01T12:00:00Z").unwrap()).invocation(),
         day,
     ));
-    let prepared = prepare(
-        BriefContext {
-            reader: &reader,
-            pending_deliveries: &[],
-            coverage: None,
-            delivery_id: "synthetic-takeover-times",
-            context: &context,
-            ranking_identity: None,
-            near: None,
-        },
+    let prepared = brief_of(
+        &reader,
         &SharedScopeIndex::default(),
-        &[],
         &Ask::Session {
             session: SessionId::parse("codex:synthetic-takeover").unwrap(),
             for_session: None,
         },
+        "synthetic-takeover-times",
+        &context,
         Default::default(),
     )
     .unwrap();
@@ -897,7 +866,7 @@ fn takeover_prompt_times_match_records() {
             prompt["attribution"]
                 .as_str()
                 .unwrap()
-                .contains(&format!("message:{id}; at:{at};"))
+                .ends_with(&format!("message:{id}; at:{at}"))
         );
         assert_eq!(prompt["source"].as_str().unwrap().trim(), text);
     }
@@ -922,19 +891,12 @@ fn named_context_default_budgets_and_tight_budgets_fit() {
         .default_budget_tokens(),
         10000
     );
-    let prepared = prepare(
-        crate::brief::BriefContext {
-            reader: &reader,
-            pending_deliveries: &[],
-            coverage: None,
-            delivery_id: "tight",
-            context: &fixture_context(Timestamp::from_unix_ms(T0 + 3_600_000).unwrap()),
-            ranking_identity: None,
-            near: None,
-        },
+    let prepared = brief_of(
+        &reader,
         &scope_of(&reader),
-        &[],
         &ask,
+        "tight",
+        &fixture_context(Timestamp::from_unix_ms(T0 + 3_600_000).unwrap()),
         command_surface::TokenBudget::Tokens(400),
     )
     .unwrap();
@@ -986,19 +948,12 @@ fn numeric_default_and_unlimited_budgets_keep_distinct_meanings() {
     };
     let scope = scope_of(&reader);
     let prepared = |budget| {
-        prepare(
-            crate::brief::BriefContext {
-                reader: &reader,
-                pending_deliveries: &[],
-                coverage: None,
-                delivery_id: "budget-example",
-                context: &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
-                ranking_identity: None,
-                near: None,
-            },
+        brief_of(
+            &reader,
             &scope,
-            &[],
             &ask,
+            "budget-example",
+            &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
             budget,
         )
         .unwrap()
@@ -1102,23 +1057,16 @@ fn startup_manual_and_compaction_prompts_fit_whole() {
         StartSource::Compact,
         StartSource::Resume,
     ] {
-        let p = prepare(
-            crate::brief::BriefContext {
-                reader: &reader,
-                pending_deliveries: &[],
-                coverage: None,
-                delivery_id: "protected",
-                context: &fixture_context(Timestamp::from_unix_ms(T0 + 3600000).unwrap()),
-                ranking_identity: None,
-                near: None,
-            },
+        let p = brief_of(
+            &reader,
             &scope,
-            &[],
             &Ask::SessionStart {
                 cwd: "/home/op/proj".into(),
                 session: Some(polylogue_model::SessionId::parse("claude-code:protected").unwrap()),
                 source,
             },
+            "protected",
+            &fixture_context(Timestamp::from_unix_ms(T0 + 3600000).unwrap()),
             command_surface::TokenBudget::Tokens(budget),
         )
         .unwrap();
@@ -1149,23 +1097,16 @@ fn older_observed_claims_remain_visible_without_claiming_external_state() {
     let (_dir, f) = worked_directory();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let p = prepare(
-        crate::brief::BriefContext {
-            reader: &reader,
-            pending_deliveries: &[],
-            coverage: None,
-            delivery_id: "old-claim",
-            context: &fixture_context(Timestamp::from_unix_ms(T0 + 40 * 86400000).unwrap()),
-            ranking_identity: None,
-            near: None,
-        },
+    let p = brief_of(
+        &reader,
         &scope_of(&reader),
-        &[],
         &Ask::SessionStart {
             cwd: "/home/op/proj".into(),
             session: None,
             source: StartSource::Resume,
         },
+        "old-claim",
+        &fixture_context(Timestamp::from_unix_ms(T0 + 40 * 86400000).unwrap()),
         Default::default(),
     )
     .unwrap();
@@ -1374,23 +1315,16 @@ fn latest_human_correction_is_shown_before_the_older_model_answer() {
             .as_deref(),
         Some(stale)
     );
-    let prepared = prepare(
-        crate::brief::BriefContext {
-            reader: &reader,
-            pending_deliveries: &[],
-            coverage: None,
-            delivery_id: "latest-request",
-            context: &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
-            ranking_identity: None,
-            near: None,
-        },
+    let prepared = brief_of(
+        &reader,
         &scope_of(&reader),
-        &[],
         &Ask::SessionStart {
             cwd: "/work/corrected".into(),
             session: None,
             source: StartSource::Resume,
         },
+        "latest-request",
+        &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
         command_surface::TokenBudget::Tokens(1000),
     )
     .unwrap();
@@ -1599,19 +1533,12 @@ fn a_morrow_brief_names_an_unloaded_scope_and_an_unrecorded_directory() {
             "No session is recorded for this directory: /an/unrecorded/dir.",
         ),
     ] {
-        let prepared = prepare(
-            BriefContext {
-                reader: &reader,
-                pending_deliveries: &[],
-                coverage: None,
-                delivery_id: "d1",
-                context: &context,
-                ranking_identity: None,
-                near: None,
-            },
+        let prepared = brief_of(
+            &reader,
             &scope,
-            &[],
             &ask,
+            "d1",
+            &context,
             command_surface::TokenBudget::Unlimited,
         )
         .unwrap();
@@ -1644,60 +1571,5 @@ fn a_morrow_brief_names_an_unloaded_scope_and_an_unrecorded_directory() {
             .find(|line| line.starts_with("No session is recorded")),
         Some("No session is recorded for this directory: /an/unrecorded/dir.")
     );
-    runtime.shutdown().unwrap();
-}
-
-#[test]
-fn a_morrow_takeover_keeps_its_prompts_when_open_items_cannot_be_read() {
-    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
-    let session = polylogue_testkit::session(1);
-    let mut runtime = crate::test_daemon::start_runtime(
-        &archive.root,
-        archive.config(),
-        crate::daemon::service::ArchiveMode::Standalone,
-    )
-    .unwrap();
-    // A malformed stored JSON value makes this section's real SQLite read fail.
-    let index = polylogue_store::archive::open_write(&archive.root.join("index.db"), 1).unwrap();
-    index
-        .execute(
-            "UPDATE session SET live_facts='{' WHERE id=?1",
-            [session.to_string()],
-        )
-        .unwrap();
-    drop(index);
-    let pool = archive.reads();
-    let reader = pool.reader().unwrap();
-    let prompts = reader.prompts(&session.to_string()).unwrap();
-    let reply = crate::test_answers::step(crate::test_daemon::call(
-        &runtime.daemon,
-        "rows",
-        serde_json::json!({"selection":format!("session:{session}"), "steps":[{"verb":"brief"}]}),
-    ));
-    let crate::protocol::line::StepAnswer::Brief(reply) = reply else {
-        panic!("expected a brief");
-    };
-    let prepared = reply.prepared;
-    assert!(!prepared.empty);
-    assert_eq!(
-        prepared
-            .left_out
-            .iter()
-            .find(|item| item.item == "open items")
-            .map(|item| item.reason.as_str()),
-        Some("not available (malformed JSON)")
-    );
-    assert_eq!(
-        prepared
-            .text
-            .lines()
-            .find(|line| line.starts_with("- open items:")),
-        Some("- open items: not available (malformed JSON)")
-    );
-    let visible = visible_context(&prepared.text);
-    for prompt in prompts {
-        assert!(visible.contains(&prompt.text), "{visible}");
-    }
-    assert!(prepared.text.contains("Its last answer:"));
     runtime.shutdown().unwrap();
 }

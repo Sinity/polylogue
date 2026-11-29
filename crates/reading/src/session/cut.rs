@@ -20,7 +20,7 @@ pub(super) fn page(
     opened: Option<PageCursor>,
     key: CursorSeal,
 ) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>), Error> {
-    let (format, limits, digest) = crate::page_terms(original)?;
+    let (format, limits, digest) = crate::page_terms(original);
     let target = &original.target;
     let request = &reading.request;
     let continuation = &reading.continuation;
@@ -33,9 +33,9 @@ pub(super) fn page(
             "this session or one of its linked sessions changed since this page was issued",
         ));
     }
-    still_wanted()?;
+    still_wanted(reader)?;
     let shown = reading.shown(reader)?;
-    still_wanted()?;
+    still_wanted(reader)?;
     // Where a key sits in the reading: the first part that holds it.
     let locate = |key: &EntryKey| -> Result<Option<(usize, usize)>, Error> {
         for (at, (part, index)) in composed.parts.iter().zip(&composed.indexes).enumerate() {
@@ -107,7 +107,7 @@ pub(super) fn page(
             }
         }
     };
-    still_wanted()?;
+    still_wanted(reader)?;
     let start = match page_entries.first().or(next_entry.as_ref()) {
         Some(first) => shown.position(first.place())?,
         None => shown.len(),

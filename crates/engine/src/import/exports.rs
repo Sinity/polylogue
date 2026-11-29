@@ -4,7 +4,7 @@ use polylogue_model::batch::{ExportCursor, ExportDelivery, ExportDeliverySource}
 use polylogue_model::{BlobHash, Output, RecordCounts};
 use polylogue_sources::chain_names::{Formed, NoEarlierRows, settle};
 use polylogue_sources::export::{self, ExportParser, ExportState};
-use polylogue_store::{Batch, ParsePart, export_items::ExportItems};
+use polylogue_store::{ParsePart, export_items::ExportItems};
 
 struct Counted<F, R> {
     open: F,
@@ -205,25 +205,14 @@ impl Engine {
             },
             prepared.hash(),
         );
-        self.writer.store_bytes(
-            prepared,
-            Batch {
-                input: plan.input.clone(),
-                change: plan.change.clone(),
-                observation: Some(
-                    plan.observation
-                        .take()
-                        .unwrap_or_else(|| self.observation(&plan.path, plan.facts)),
-                ),
-                continues: false,
-                new_blob: None,
-                blobs: Vec::new(),
-                length: plan.size,
-                parse: Vec::new(),
-                capture_read: Some(source_read),
-                release: Default::default(),
-            },
-        )?;
+        let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
+        batch.observation = Some(
+            plan.observation
+                .take()
+                .unwrap_or_else(|| self.observation(&plan.path, plan.facts)),
+        );
+        batch.capture_read = Some(source_read);
+        self.writer.store_bytes(prepared, batch)?;
         let written = self.flush_writes()?;
         let failure = written.failed();
         pass.record_writes(written);
@@ -323,18 +312,9 @@ impl Engine {
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
         self.export_batch_committed(pass)?;
-        let batch = Batch {
-            input: plan.input.clone(),
-            change: plan.change.clone(),
-            observation: None,
-            continues: false,
-            new_blob: None,
-            blobs: pending.blobs,
-            length: plan.size,
-            parse: pending.steps,
-            capture_read: None,
-            release: Default::default(),
-        };
+        let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
+        batch.blobs = pending.blobs;
+        batch.parse = pending.steps;
         if pending.files.is_empty() {
             self.writer.send(batch)?;
         } else {

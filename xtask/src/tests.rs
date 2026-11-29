@@ -49,7 +49,6 @@ fn workspace() -> selection::Workspace {
         (
             "polylogue",
             &[
-                "polylogue-sinex",
                 "polylogue-model",
                 "polylogue-sources",
                 "polylogue-store",
@@ -316,8 +315,8 @@ fn selections_build_their_packages_with_their_test_features() {
         ),
         (
             "polylogue",
-            "[features]\nsinex=[]\n[dependencies]\npolylogue-store={path='../polylogue-store'}\npolylogue-engine={path='../polylogue-engine'}\n",
-            "#[test] fn application_runs_in_primary_mode() { assert!(cfg!(feature=\"sinex\")); }\n",
+            "[dependencies]\npolylogue-store={path='../polylogue-store'}\npolylogue-engine={path='../polylogue-engine'}\n",
+            "#[test] fn application_test() {}\n",
         ),
         (
             "helper",
@@ -397,12 +396,12 @@ fn selections_build_their_packages_with_their_test_features() {
         ("selected_read", "passed"),
         ("selected_write", "passed"),
     ];
-    // Every package's tests run with the fault, fixture and Sinex features.
+    // Every package's tests run with the fault and fixture features.
     let (run, result) = execute(&[]);
     result.unwrap();
     let mut all = expected(&store);
     all.extend(expected(&[
-        ("application_runs_in_primary_mode", "passed"),
+        ("application_test", "passed"),
         ("engine_test", "passed"),
         ("helper_test", "passed"),
         ("sinex_kinds", "passed"),
@@ -419,7 +418,7 @@ fn selections_build_their_packages_with_their_test_features() {
     result.unwrap();
     assert_eq!(
         unfiltered(&run),
-        expected(&[("application_runs_in_primary_mode", "passed")])
+        expected(&[("application_test", "passed")])
     );
 
     let (run, result) = execute(&["-p", "polylogue-store", "-p", "polylogue-engine"]);
@@ -521,7 +520,7 @@ fn selections_build_their_packages_with_their_test_features() {
     .unwrap();
     fs::write(
         root.join("polylogue/src/main.rs"),
-        "fn main() {}\n#[test] fn named_application_target() { assert!(cfg!(feature=\"sinex\")); }\n",
+        "fn main() {}\n#[test] fn named_application_target() {}\n",
     )
     .unwrap();
     let (run, result) = execute(&["-p", "polylogue", "--bin", "polylogue"]);

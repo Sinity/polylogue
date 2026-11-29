@@ -1,6 +1,6 @@
 //! Recorded clocks and interval calculations. No notes, settings or clock reads.
 use super::Selection;
-use crate::encoding::Columns as _;
+use crate::row::Columns as _;
 use crate::session_sql;
 use crate::{Reader, Result};
 use polylogue_model::derived::CLUSTER_GAP_MS;

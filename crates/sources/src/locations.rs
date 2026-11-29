@@ -276,19 +276,8 @@ pub static TOOLS: &[Tool] = &[
             ("*.lock", "tool lock"),
         ],
     },
-    Tool {
-        name: "pi",
-        profiles: None,
-        user_projects: false,
-        parsed_by: None,
-        compressed: None,
-        root: Root {
-            env: None,
-            default: ".pi/agent",
-        },
-        locations: &["sessions/**/*.jsonl"],
-        ignored: &[],
-    },
+    // `logs.db` itself is the `llm` origin's location; this entry holds the
+    // home's ignored list.
     Tool {
         name: "llm",
         profiles: None,
@@ -299,7 +288,7 @@ pub static TOOLS: &[Tool] = &[
             env: None,
             default: ".config/io.datasette.llm",
         },
-        locations: &["logs.db"],
+        locations: &[],
         ignored: &[("logs.db-*", "database sidecar")],
     },
     Tool {

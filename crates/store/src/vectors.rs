@@ -230,7 +230,7 @@ impl ProseRow {
             .body
             .as_deref()
             .ok_or_else(|| StoreError::stored(2, "a text row has no group"))?;
-        crate::text_rows::slice(body, self.start, self.length).map_err(|error| match error {
+        crate::content::text(body, self.start, self.length).map_err(|error| match error {
             StoreError::StoredValue { reason, .. } => StoreError::stored(2, reason),
             other => other,
         })
@@ -576,16 +576,6 @@ impl Vectors {
 
     /// A text the provider permanently rejected, with its error as given.
     pub fn fail(
-        &self,
-        key: &str,
-        text_hash: &[u8],
-        error: &str,
-        clock: &polylogue_model::WallClock,
-    ) -> Result<()> {
-        self.record_failure(key, text_hash, error, clock)
-    }
-
-    fn record_failure(
         &self,
         key: &str,
         text_hash: &[u8],

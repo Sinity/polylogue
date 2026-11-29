@@ -367,7 +367,8 @@ impl ShowProfile {
 
     /// The estimated tokens of an entry in this reading; `None` when the
     /// reading hides it. A header's cost counts only when one of its blocks
-    /// is shown; [`visible_entries`] applies that rule.
+    /// is shown, or the view shows headers alone; [`ShowProfile::shows`]
+    /// applies that rule.
     pub fn cost(&self, entry: &IndexEntry) -> Option<u64> {
         if !self.keeps_message(entry) {
             return None;
@@ -469,91 +470,6 @@ impl ShowProfile {
             .div_ceil(entry.output_lines)
             .saturating_add(CALL_LINE)
     }
-}
-
-/// One shown entry: its place in the composed sequence and its cost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Shown {
-    pub segment: usize,
-    pub entry: usize,
-    pub cost: u64,
-}
-
-/// The shown entries of a composed reading, in order, with running sums.
-/// `sums[i]` is the total cost of the first `i` shown entries.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RunningSums {
-    pub shown: Vec<Shown>,
-    pub sums: Vec<u64>,
-}
-impl RunningSums {
-    pub fn total(&self) -> u64 {
-        self.sums.last().copied().unwrap_or(0)
-    }
-    pub fn len(&self) -> usize {
-        self.shown.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.shown.is_empty()
-    }
-}
-
-/// A run of one session's entries inside a composed reading.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Segment<'a> {
-    pub entries: &'a [IndexEntry],
-    pub inherited: bool,
-}
-
-/// The shown entries of a composition under one profile. A header counts
-/// only when the profile shows at least one of the message's blocks, or the
-/// view shows headers without blocks (transcript and context).
-pub fn visible_entries(segments: &[Segment<'_>], profile: &ShowProfile) -> RunningSums {
-    let mut out = RunningSums {
-        shown: Vec::new(),
-        sums: vec![0],
-    };
-    let headers_alone = matches!(profile.view, View::Transcript | View::Context | View::Raw);
-    for (segment_at, segment) in segments.iter().enumerate() {
-        let entries = segment.entries;
-        let mut at = 0;
-        while at < entries.len() {
-            let entry = &entries[at];
-            if entry.kind != EntryKind::Header {
-                if let Some(cost) = profile.cost(entry) {
-                    push(&mut out, segment_at, at, cost);
-                }
-                at += 1;
-                continue;
-            }
-            let end = entries[at + 1..]
-                .iter()
-                .position(|next| next.kind == EntryKind::Header || next.kind == EntryKind::Event)
-                .map_or(entries.len(), |offset| at + 1 + offset);
-            if let Some(header_cost) = profile.cost(entry) {
-                let blocks: Vec<(usize, u64)> = (at + 1..end)
-                    .filter_map(|index| profile.cost(&entries[index]).map(|cost| (index, cost)))
-                    .collect();
-                if headers_alone || !blocks.is_empty() {
-                    push(&mut out, segment_at, at, header_cost);
-                    for (index, cost) in blocks {
-                        push(&mut out, segment_at, index, cost);
-                    }
-                }
-            }
-            at = end;
-        }
-    }
-    out
-}
-fn push(out: &mut RunningSums, segment: usize, entry: usize, cost: u64) {
-    let total = out.total().saturating_add(cost);
-    out.shown.push(Shown {
-        segment,
-        entry,
-        cost,
-    });
-    out.sums.push(total);
 }
 
 #[cfg(test)]

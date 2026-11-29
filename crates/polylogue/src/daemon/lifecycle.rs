@@ -646,9 +646,6 @@ async fn monitor(
     if idle.borrow_and_update().is_some() {
         return Stop::Idle;
     }
-    if let Some(failure) = app.runtime.worker_failure() {
-        return Stop::Failed(io::Error::other(failure));
-    }
     if let Some(notifications) = notifications {
         notifications.report("STATUS=Opening: waiting for the socket to answer");
         let responsive = tokio::select! { biased;
@@ -664,7 +661,7 @@ async fn monitor(
                 "daemon socket did not answer the readiness probe",
             ));
         }
-        if let Some(failure) = app.runtime.worker_failure() {
+        if let Some(failure) = *workers.borrow_and_update() {
             return Stop::Failed(io::Error::other(failure));
         }
         if let Err(error) = notifications.send(b"READY=1") {
@@ -696,7 +693,6 @@ async fn monitor(
             changed = workers.changed() => return worker_stop(changed, &mut workers),
             _ = idle.changed() => return Stop::Idle,
             responsive = pulse => {
-                if let Some(failure) = app.runtime.worker_failure() { return Stop::Failed(io::Error::other(failure)); }
                 if responsive && let Some(notifications) = notifications && let Err(error) = notifications.send(b"WATCHDOG=1") { return Stop::Failed(error); }
             }
             () = report_serving(&mut status, &app.runtime.daemon.archive) => {}

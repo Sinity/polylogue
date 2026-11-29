@@ -99,7 +99,7 @@ fn texts(archive: &Archive, hashes: &[&[u8]]) {
     let index =
         crate::archive::open_write(&archive.index_db(), crate::archive::cache::SETUP).unwrap();
     for hash in hashes {
-        crate::text_rows::insert_alone(&index, None, hash, hash, "\0", 0);
+        crate::text_rows::tests::insert_alone(&index, None, hash, hash, "\0", 0);
     }
 }
 
@@ -547,25 +547,14 @@ fn put_refuses_different_vector() {
 /// Options for compiling a ranked query over a fixture archive.
 fn ranked_options() -> crate::query::Options {
     crate::query::Options {
-        clock: query_language::time::Clock::new(
-            "2026-10-29T12:00:00Z".parse().unwrap(),
-            query_language::time::DaySetting::new(
-                jiff::tz::TimeZone::get("Europe/Warsaw").unwrap(),
-                jiff::civil::time(4, 0, 0, 0),
-            )
-            .unwrap(),
-        ),
-        origins: vec!["test".into()],
-        page_size: None,
         random_seed: Some(7),
         embeddings: true,
-        self_session: None,
-        here: None,
-        seen_marks_of: None,
-        saved: Default::default(),
-        fields: vec![],
-        kept: Default::default(),
-        provider_catalog: None,
+        ..crate::fixture::options::query_options(
+            "2026-10-29T12:00:00Z",
+            "Europe/Warsaw",
+            4,
+            &["test"],
+        )
     }
 }
 

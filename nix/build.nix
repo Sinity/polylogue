@@ -46,7 +46,7 @@ let
   # The dependency build compiles exactly the graph the package consumes
   # (its package, features and profile, no test targets), so a change to
   # Polylogue's own source recompiles only workspace crates.
-  packageArgs = "--locked -p polylogue --features polylogue/sinex";
+  packageArgs = "--locked -p polylogue";
   packageArtifacts = craneLib.buildDepsOnly (
     common
     // {
@@ -186,9 +186,9 @@ in
       # Where the host names a compiler cache, compilations go through
       # sccache, with one server per checkout on a socket under the runtime
       # directory. A job lasts until its last process exits, so a server
-      # started by a compilation stops 10 s after its last one; xtask starts
-      # and stops its own around a run. A server that is gone costs the next
-      # compilation a cache lookup, not a failure.
+      # started by a compilation stops 10 s after its last one; xtask runs
+      # share it and never replace or stop it. A server that is gone costs
+      # the next compilation a cache lookup, not a failure.
       if [ -n "''${SCCACHE_DIR:-}" ] && [ -z "''${RUSTC_WRAPPER:-}" ] && [ -n "''${XDG_RUNTIME_DIR:-}" ]; then
         export RUSTC_WRAPPER=${sccacheRustc}
         export SCCACHE_IGNORE_SERVER_IO_ERROR=1

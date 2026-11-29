@@ -277,7 +277,7 @@ impl ReplacedEvents {
         for (id, mut after) in event_facts(tx, input_pk, chain)? {
             if let Some(before) = self.events.remove(&id) {
                 if before.content != after.content
-                    && same_event_content(tx, &mut reader, before.content, after.content)?
+                    && same_piece_bytes(tx, &mut reader, before.content, after.content)?
                 {
                     // Keep the piece the shown row already names even when
                     // the new reading packed the same event in another group.
@@ -335,7 +335,8 @@ fn event_facts(tx: &Connection, input_pk: i64, chain: i64) -> Result<BTreeMap<St
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn same_event_content(
+/// Whether two stored pieces hold the same bytes, data included.
+pub(crate) fn same_piece_bytes(
     tx: &Connection,
     reader: &mut crate::content::Reader,
     before: crate::content::Piece,

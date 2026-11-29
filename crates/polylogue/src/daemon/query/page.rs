@@ -12,8 +12,64 @@ use std::collections::BTreeMap;
 
 const COMPILER_VERSION: &str = "shared-query-v5";
 
-fn stale(message: &str) -> Failure {
-    Failure::stale_cursor(format!("{message}; run the query again without its cursor"))
+/// The versions of what a query reads besides its text and definitions:
+/// the operation's settings, the query catalog and the ranking provider.
+pub(super) fn operation_versions(
+    context: &polylogue_reading::operation::Context,
+    ranking_identity: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut versions = context.cursor_versions();
+    versions.insert(
+        "catalog".into(),
+        polylogue_query::plan::catalog_fingerprint().to_owned(),
+    );
+    if let Some(identity) = ranking_identity {
+        versions.insert(
+            "ranking_identity".into(),
+            blake3::hash(identity.as_bytes()).to_hex().to_string(),
+        );
+    }
+    versions
+}
+
+/// A continuation or waiting listing goes on only under the operation
+/// versions it began with.
+pub(super) fn same_operation(
+    previous: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+) -> Result<(), Failure> {
+    for key in ["operation_context", "catalog", "ranking_identity"] {
+        if previous.get(key) != current.get(key) {
+            return Err(Failure::stale_cursor(
+                "the settings or data used by this query changed",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Seals whether a semantic ranking was available for a listing's first
+/// page. A continuation goes on only in the same state: rows scored after a
+/// degraded page could otherwise move before its cursor and never be shown.
+pub(super) fn ranking_state(
+    context: &mut CursorContext,
+    ranks: bool,
+    ranked: bool,
+) -> Result<(), Failure> {
+    if !ranks {
+        return Ok(());
+    }
+    let now = if ranked { "ranked" } else { "unranked" };
+    match context.versions.get("ranking_state") {
+        Some(sealed) if sealed != now => Err(Failure::stale_cursor(
+            "the semantic ranking became available or unavailable since the first page",
+        )),
+        Some(_) => Ok(()),
+        None => {
+            context.versions.insert("ranking_state".into(), now.into());
+            Ok(())
+        }
+    }
 }
 
 fn invalid(message: &str) -> Failure {
@@ -65,11 +121,6 @@ pub(super) struct Paging<'a> {
     pub context: CursorContext,
 }
 
-#[cfg(test)]
-pub(super) fn identity(text: &str, options: &Options) -> Result<QuestionId, Failure> {
-    Ok(polylogue_query::compile(text, options)?.question_id())
-}
-
 pub(super) fn open(
     text: &str,
     seal: &CursorSeal,
@@ -89,7 +140,7 @@ pub(super) fn open(
             } else {
                 Err(Error::new(
                     ErrorKind::StaleCursor,
-                    "the configured query zone changed; run the query again without its cursor",
+                    "the configured query zone changed",
                     0,
                 ))
             }
@@ -182,7 +233,9 @@ pub(super) fn check(
     if cursor.context.versions.get("compiler").map(String::as_str) != Some(COMPILER_VERSION)
         || cursor.context.versions.get("definitions") != Some(&definitions(program)?)
     {
-        return Err(stale("the query compiler or saved definitions changed"));
+        return Err(Failure::stale_cursor(
+            "the query compiler or saved definitions changed",
+        ));
     }
     polylogue_store::query::continuation::check_resolved_times(
         &cursor.context,

@@ -297,52 +297,10 @@ impl Operation for Help {
             ..Policy::READ
         })
     }
-    const PRINT: fn(&Value, TextStyle) -> String = |value, style| {
-        value.get("manual").and_then(Value::as_str).map_or_else(
-            || print::json(value, style),
-            polylogue_render::terminal::escape,
-        )
-    };
+    const PRINT: fn(&Value, TextStyle) -> String = crate::explain::print;
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Value>, Failure> {
-        if arguments.all {
-            return Ok(ok(serde_json::json!({"manual": crate::manual::text()})));
-        }
-        let topic = arguments.topic.as_deref().unwrap_or("");
-        let subject = match topic {
-            "units" | "fields" | "transforms" | "capabilities" => topic,
-            "query" => "syntax",
-            "unbuilt" => return Ok(ok(serde_json::json!({"manual": crate::unbuilt::text()}))),
-            "views" | "kinds" | "keys" | "saved" => {
-                return Err(crate::unbuilt::refusal("help", topic).into());
-            }
-            _ => {
-                let steps = crate::daemon::verbs::declarations();
-                if let Some(verb) = steps.verbs().iter().find(|verb| verb.verb() == topic) {
-                    return Ok(ok(serde_json::json!({
-                        "verb": topic,
-                        "signature": verb.signature(),
-                        "arguments": verb.arguments(),
-                        "fields": verb.input_schema()["properties"],
-                    })));
-                }
-                if let Some(line) = crate::explain::removed_word(topic) {
-                    return Ok(ok(serde_json::json!({ "manual": line })));
-                }
-                if crate::commands::is_cli_command(topic) {
-                    return Err(crate::unbuilt::refusal("help", "COMMAND").into());
-                }
-                return Err(Failure::bad_value(format!(
-                    "help {topic}: no such topic, verb or command; topics: query, units, fields, transforms, capabilities, unbuilt"
-                )));
-            }
-        };
-        crate::explain::answer(
-            subject,
-            arguments.unit.as_deref(),
-            arguments.page_size,
-            call.cursor,
-        )
-        .map(ok)
+        let arguments = serde_json::to_value(arguments).map_err(Failure::internal)?;
+        crate::explain::help(&arguments, call.cursor).map(ok)
     }
 }
 
@@ -481,11 +439,8 @@ fn import_files(
     if let Some(origin) = &arguments.origin
         && origin != "python-vectors"
     {
-        use polylogue_sources::origin::{ORIGINS, Support};
-        let importable = ORIGINS.iter().filter(|spec| {
-            spec.support == Support::Parsed
-                || (spec.support == Support::NoParser && !spec.capture.is_row_dump())
-        });
+        use polylogue_sources::origin::ORIGINS;
+        let importable = ORIGINS.iter().filter(|spec| spec.importable());
         if !importable.clone().any(|spec| spec.name == origin.as_str()) {
             let known = importable
                 .map(|spec| spec.name)
@@ -591,23 +546,10 @@ pub(crate) fn save_selection(
         Ok(None) => {}
     }
     let context = call.context()?;
-    let kept = super::super::query::with_ranking(
-        &reader,
-        &d.warm,
-        &d.config,
-        |embeddings, ranking_identity, near| {
-            let ask = super::super::query::Ask {
-                text: &save.query,
-                cursor: None,
-                page_size: None,
-                why: false,
-                session: None,
-                context,
-                embeddings,
-                ranking_identity,
-                near: Some(near),
-                fields: &[],
-            };
+    let kept =
+        super::super::query::with_ranking(&reader, &d.warm, &d.config, |ranking_identity, near| {
+            let ask =
+                super::super::query::Ask::new(&save.query, context).ranked(ranking_identity, near);
             super::super::query::save_selected(
                 &reader,
                 ask,
@@ -617,8 +559,7 @@ pub(crate) fn save_selection(
                     .ok_or_else(|| Failure::internal("Save ran without its accepted selection"))?,
                 selection.resolved.as_deref(),
             )
-        },
-    );
+        });
     let mut kept = kept?;
     if let Some(run) = selection
         .retained
@@ -672,9 +613,6 @@ impl Operation for Setting {
                     "a value requires a setting key",
                 ));
             };
-            if let Some(hint) = polylogue_model::settings::historical_hint(&key) {
-                return Ok(error(polylogue_model::Code::BadValue, hint));
-            }
             call.reader()?;
             return Ok(write(
                 call.daemon,
@@ -699,14 +637,7 @@ impl Operation for Setting {
                 return Ok(error(polylogue_model::Code::BadValue, e));
             }
             return Ok(match reader.setting_details(&key, selected) {
-                Ok(current) => {
-                    let mut answer =
-                        Answer::ok(protocol::setting::Answer::Current(Box::new(current)));
-                    if let Some(hint) = polylogue_model::settings::historical_hint(&key) {
-                        answer.envelope.notes.push(hint.into());
-                    }
-                    answer
-                }
+                Ok(current) => Answer::ok(protocol::setting::Answer::Current(Box::new(current))),
                 Err(e) => store_error(&e),
             });
         }
@@ -772,8 +703,7 @@ impl Operation for Embed {
 fn context_policy(channel: Channel) -> Policy {
     if crate::operation::sender(channel).is_some() {
         Policy {
-            access: ToolAccess::Read,
-            bound: Bound::UntilHandOver,
+            bound: Bound::Whole,
             ..Policy::write(ToolAccess::Read)
         }
     } else {
@@ -882,7 +812,7 @@ impl Operation for SelectionNote {
     type Reply = polylogue_model::user::UserOutcome;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            bound: Bound::UntilHandOver,
+            bound: Bound::Whole,
             ..Policy::write(ToolAccess::Write)
         })
     }

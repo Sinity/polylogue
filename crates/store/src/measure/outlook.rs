@@ -55,6 +55,11 @@ pub struct Segment {
     pub setting_at: i64,
     pub active: bool,
     pub subscription_price_share_nusd: Option<i64>,
+    /// The API-equivalent cost of the segment's responses so far against
+    /// its share of the plan price; `None` without a price or a known cost.
+    pub subscription_share: Option<f64>,
+    /// The same with the projected API-equivalent cost.
+    pub projected_subscription_share: Option<f64>,
     pub responses: BTreeMap<String, Projection>,
     pub recorded_reports: BTreeMap<String, Projection>,
     pub unknown_boundary_items: u64,
@@ -194,6 +199,8 @@ pub fn outlook(
             setting_at: *at,
             active,
             subscription_price_share_nusd: price,
+            subscription_share: None,
+            projected_subscription_share: None,
             responses: BTreeMap::new(),
             recorded_reports: BTreeMap::new(),
             unknown_boundary_items: 0,
@@ -359,6 +366,15 @@ pub fn outlook(
                 Population::RecordedReports => segment.recorded_reports = projections,
             }
         }
+        // API-equivalent cost against the plan price (docs/measures.md,
+        // subscription value).
+        let price = segment
+            .subscription_price_share_nusd
+            .filter(|price| *price > 0);
+        let api = segment.responses.get(API_UNIT);
+        let share = |cost: Option<i64>| Some(cost? as f64 / price? as f64);
+        segment.subscription_share = share(api.and_then(|p| p.used));
+        segment.projected_subscription_share = share(api.and_then(|p| p.projected));
     }
     answer.window = Some(window);
     Ok(answer)
@@ -398,17 +414,13 @@ impl Amounts {
         Ok(())
     }
 }
+/// The plan unit of API-equivalent cost.
+const API_UNIT: &str = PLAN_UNITS[0];
+
+/// How far back `trailing-7d-mean` looks.
+const TRAILING: i64 = 7 * DAY;
+
 fn project(amounts: &Amounts, from: i64, now: i64, end: i64, method: &str) -> Result<Projection> {
-    project_with_tail(amounts, from, now, end, method, 7)
-}
-fn project_with_tail(
-    amounts: &Amounts,
-    from: i64,
-    now: i64,
-    end: i64,
-    method: &str,
-    tail_days: usize,
-) -> Result<Projection> {
     let used = amounts.days.values().try_fold(None, |sum, n| {
         Ok::<_, StoreError>(Some(add(sum.unwrap_or(0), *n)?))
     })?;
@@ -422,18 +434,16 @@ fn project_with_tail(
                 return Ok(used);
             }
             if method == "trailing-7d-mean" {
-                let tail: Vec<_> = amounts
+                // The mean over the last seven calendar days (or since the
+                // segment began, if later): a day without usage counts as 0,
+                // and `days` holds only days with usage, keyed by the day's
+                // start, so the day holding `since` counts from its key.
+                let since = from.max(now - TRAILING);
+                let sum = amounts
                     .days
-                    .values()
-                    .rev()
-                    .take(tail_days)
-                    .copied()
-                    .collect();
-                let sum = tail.iter().try_fold(0, |a, b| add(a, *b))?;
-                add(
-                    used,
-                    ratio(sum, (end - now).max(0), tail.len() as i64 * DAY)?,
-                )
+                    .range(since - DAY + 1..)
+                    .try_fold(0, |a, (_, b)| add(a, *b))?;
+                add(used, ratio(sum, (end - now).max(0), now - since)?)
             } else {
                 ratio(used, end - from, elapsed)
             }

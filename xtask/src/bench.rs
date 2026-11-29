@@ -721,6 +721,14 @@ fn retain_failed_build(
     Ok(dir)
 }
 
+/// Where a run with `--storage memory` keeps one build's archive. The
+/// benchmark root is part of the name, so runs under two roots never share
+/// or remove each other's archive; runs under one root hold its lock.
+fn memory_archive(root: &Path, sample: &str, out: &str) -> PathBuf {
+    let root = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
+    PathBuf::from("/dev/shm").join(format!("polylogue-bench-{}-{sample}-{out}", &root[..16]))
+}
+
 /// Measures each build's first build over the sample `repetitions` times,
 /// in turn, each in a fresh archive, and records the result. A single build
 /// keeps its last archive in `<sample>/out` for `bench tails`; builds of a
@@ -744,9 +752,7 @@ fn measure_builds(
             };
             match conditions.storage {
                 Storage::Disk => drawn.dir().join(name),
-                Storage::Memory => {
-                    PathBuf::from("/dev/shm").join(format!("polylogue-bench-{}-{name}", drawn.name))
-                }
+                Storage::Memory => memory_archive(root, &drawn.name, &name),
             }
         })
         .collect();

@@ -326,12 +326,6 @@ async fn answer_call(
         return Err(bad_request(&format!("unknown operation {operation}")));
     };
     let home = command.tool.expect("tool operation");
-    if let Some(unbuilt) = arguments
-        .get("arguments")
-        .and_then(|given| crate::unbuilt::in_arguments(command.name, given))
-    {
-        return Ok(refusal(unbuilt, None));
-    }
     let caller = crate::client::this_process();
     let author = command_surface::author_of(&caller, command_surface::Via::Mcp, None).author;
     let mut arguments = Value::Object(arguments);
@@ -352,6 +346,8 @@ async fn answer_call(
             )));
         }
     }
+    // The row's typed arguments are checked here, as the daemon checks them,
+    // so a malformed call is refused without a daemon.
     let access = match crate::daemon::handler::policy(
         command,
         &request.arguments,
@@ -393,16 +389,9 @@ async fn run(
 ) -> Result<(String, Value, bool), String> {
     let command = crate::commands::command(&request.operation)
         .ok_or_else(|| bad_request(&format!("unknown operation {}", request.operation)))?;
-    // The row's typed arguments are checked here, as the daemon checks them,
-    // so a malformed call is refused without a daemon.
+    // A tool call's arguments were checked against the row's policy in
+    // `answer_call`; completion builds its arguments from the typed struct.
     if command.operation().is_some() {
-        if let Err(failure) = crate::daemon::handler::policy(
-            command,
-            &request.arguments,
-            polylogue_model::authorship::Channel::Mcp,
-        ) {
-            return Ok(refusal(failure.error, None));
-        }
         let paged = match command
             .operation()
             .map(|row| row.without_stream(&request.arguments))

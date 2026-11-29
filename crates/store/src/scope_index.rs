@@ -11,7 +11,7 @@
 //! generation is read in full again. Nothing here looks at the clock: live
 //! states are computed for the `now` a caller passes.
 
-use crate::encoding::Columns;
+use crate::row::Columns;
 use crate::{Reader, Result};
 use polylogue_model::{ChangePosition, SessionId, SessionKind, Timestamp};
 use serde::Serialize;

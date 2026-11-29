@@ -131,7 +131,7 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
         ]
     );
     assert_eq!(page.position().unwrap().selection, position(7, 2));
-    let page = page.finish(ReadFooter::default()).unwrap();
+    let page = page.finish_with(|_| Ok(ReadFooter::default())).unwrap();
     assert_eq!(page.items, vec![expected(&id, 0, "first")]);
     let mut visited = 0;
     let refusal = super::super::records::reference(
@@ -209,7 +209,7 @@ fn document_after_and_before_seek_original_blocks_and_keep_full_item_digest_chec
             )
             .unwrap()
         );
-        let document = page.finish(ReadFooter::default()).unwrap();
+        let document = page.finish_with(|_| Ok(ReadFooter::default())).unwrap();
         assert_eq!(
             document.items,
             vec![if backwards {

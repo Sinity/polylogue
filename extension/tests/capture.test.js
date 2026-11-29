@@ -476,9 +476,11 @@ describe("a capture", () => {
     const before = start(chrome, { indexedDB });
     expect((await before.captureTab(1, "changed")).outcome).toBe("waiting");
     expect(await before.outbox.count()).toBe(1);
-    expect((await before.popup(1)).waiting).toBe(1);
+    const shown = await before.popup(1);
+    expect(shown.waiting).toBe(1);
+    // The refusal reaches the operator through the popup's problems.
+    expect(shown.problems.some((problem) => problem.text.startsWith("Could not store a chatgpt capture"))).toBe(true);
     const [waiting] = await before.outbox.all();
-    expect(waiting.last_error).toBe("write_failed");
     const held = await waiting.body.text();
 
     // A new version of the extension starts over the same browser storage.
@@ -490,6 +492,26 @@ describe("a capture", () => {
     await until(async () => (await after.outbox.count()) === 0, "an empty outbox");
     // The capture the old version held, byte for byte.
     expect(host.stored[0]).toBe(held);
+  });
+
+  it("sets aside a capture the host refuses for good and delivers the ones behind it", async () => {
+    const host = storingHost();
+    const store = host.operations["capture"];
+    host.operations["capture"] = (body) => (new TextDecoder().decode(body) === "unstorable"
+      ? { status: 400, json: { error: "bad_request", message: "the capture is not JSON", reason: { name: "capture_not_json", fields: {} } } }
+      : store(body));
+    const chrome = fakeChrome({ operations: host.operations, pages: {}, tabs: [] });
+    const extension = start(chrome, { indexedDB: new IDBFactory() });
+    await extension.outbox.add({ provider: "chatgpt", conversation: "c1", body: new Blob(["unstorable"]) });
+    await extension.outbox.add({ provider: "chatgpt", conversation: "c2", body: new Blob(['{"later":true}']) });
+    expect(await extension.capturer.deliver()).toBe(true);
+    expect(host.stored).toHaveLength(1);
+    expect(await extension.outbox.count()).toBe(0);
+    const [refused] = await extension.outbox.refused();
+    expect(refused.conversation).toBe("c1");
+    expect(refused.error).toMatch(/^capture_not_json: /);
+    expect(await extension.outbox.refusedText(refused.key)).toBe("unstorable");
+    expect((await extension.popup(null)).refused).toHaveLength(1);
   });
 
   it("is sent again when the host stored it but its answer was lost; the host keeps one copy", async () => {

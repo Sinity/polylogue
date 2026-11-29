@@ -262,10 +262,7 @@ fn failing_text(data: &Value, zone: &jiff::tz::TimeZone) -> String {
     // is the identity; repositories that share a display name stay apart.
     let mut groups: Vec<(&str, &str, Vec<String>)> = Vec::new();
     for u in items {
-        let identity = u["repository"]
-            .as_str()
-            .or(u["repo"].as_str())
-            .unwrap_or("?");
+        let identity = u["repository"].as_str().unwrap_or("?");
         let label = u["repo"].as_str().unwrap_or(identity);
         let exit = u["exit_code"]
             .as_i64()

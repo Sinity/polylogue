@@ -1,10 +1,10 @@
-//! Alternate rows, current revisions and typed reads. Confirmation applies
-//! prepared records unchanged through the same codec as standalone writes.
+//! Alternate rows, current revisions and typed reads. Restored records are
+//! applied through the same row codec as new writes.
 mod rows;
 mod search;
 mod sql;
-pub(crate) use search::project_through;
-pub use search::{AlternateMatch, SCHEMA, project};
+pub(crate) use search::project;
+pub use search::{AlternateMatch, SCHEMA};
 pub(crate) use sql::{current_sql, withdrawn_sql};
 #[cfg(test)]
 mod tests;
@@ -183,7 +183,7 @@ pub fn capture(conn: &Connection, _request: &UserRequest, counter: i64) -> Resul
     })?;
     Ok(effect)
 }
-/// No selector or stale-base check runs during confirmed application.
+/// Stores recorded alternates as they are; no stale-base check runs again.
 pub fn apply(conn: &Connection, effect: &AlternateEffect, counter: i64) -> Result<()> {
     for v in &effect.alternates {
         rows::insert(conn, v, counter)?;

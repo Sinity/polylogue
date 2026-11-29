@@ -45,16 +45,13 @@ use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 
 /// The directory beside `index.db` that holds a rebuild.
-pub const DIR: &str = "index-rebuild";
+pub(crate) const DIR: &str = "index-rebuild";
 
 /// The index's meta key holding the identity of the archive it was built from.
 pub(crate) const ARCHIVE_ID: &str = "archive_id";
 
 /// The index's meta key holding the record position it has taken in.
 pub(crate) const ARCHIVE_POSITION: &str = "archive_position";
-
-/// The checked archive cut carried by an index reused offline.
-pub const REUSED_FROM: &str = "reused_from";
 
 /// The index's meta key holding why it replaced the index before it.
 const REBUILD: &str = "index_rebuild";
@@ -245,7 +242,7 @@ pub struct IndexFiles {
 
 /// A change to the index files ([`IndexFiles::step`]).
 #[derive(Debug, Clone)]
-pub enum Transition {
+pub(crate) enum Transition {
     /// Writes `reason.json`, then clears any earlier attempt's `build.db`
     /// and sorted files: a rebuild starts, or starts again.
     Start(IndexRebuild),
@@ -258,7 +255,7 @@ pub enum Transition {
 impl IndexFiles {
     /// The index files under `root`, beside the archive `archive` at record
     /// `position`.
-    pub fn at(root: &Path, archive: &ArchiveId, position: Position) -> Result<Self> {
+    pub(crate) fn at(root: &Path, archive: &ArchiveId, position: Position) -> Result<Self> {
         Self::inspect(root, archive, position, |_| {}).map(|(files, _)| files)
     }
 
@@ -309,18 +306,15 @@ impl IndexFiles {
         Ok((files, index))
     }
 
-    /// [`Self::at`] for a process that does not hold the archive: the
-    /// archive's identity and position are read from `archive.db` first.
-    pub fn read(root: &Path) -> Result<Self> {
-        Self::read_files(root, true)
-    }
-
     /// Resolves paths for readers outside the archive holder. Their
     /// connections check the full-text files when opened.
     pub(crate) fn read_paths(root: &Path) -> Result<Self> {
         Self::read_files(root, false)
     }
 
+    /// [`Self::at`] for a process that does not hold the archive: the
+    /// archive's identity and position are read from `archive.db` first.
+    /// `full` also checks the installed full-text files.
     fn read_files(root: &Path, full: bool) -> Result<Self> {
         let archive = root.join("archive.db");
         if !archive.try_exists()? {
@@ -355,7 +349,7 @@ impl IndexFiles {
 
     /// Moves the files under `root` to the next state. Each transition syncs
     /// what it renamed or wrote before it returns.
-    pub fn step(&mut self, root: &Path, to: Transition) -> Result<()> {
+    pub(crate) fn step(&mut self, root: &Path, to: Transition) -> Result<()> {
         let paths = Paths::of(root);
         match (to, &self.rebuilding) {
             (Transition::Start(record), Rebuilding::No | Rebuilding::Writing { .. }) => {

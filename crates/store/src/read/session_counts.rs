@@ -2,22 +2,16 @@
 //! The base counts follow shown membership and ancestry. Visibility is read
 //! from the same snapshot's hidden notes without inspecting every session.
 
-use super::{Reader, scope};
+use super::Reader;
 use crate::{ConnExt as _, Result, StoreError, query::fields};
-use polylogue_model::LockExt as _;
 use rusqlite::Connection;
 use std::sync::LazyLock;
 
 pub(crate) const LINKS_REVISION: &str = "session_ancestry_revision";
 
-pub(super) struct CachedCounts {
-    scope: scope::ReadScopeToken,
-    index_instance: String,
-    linked: Count,
-}
-
+/// The count of linked sessions at the ancestry revision `revision`.
 #[derive(Clone, Copy)]
-struct Count {
+pub(super) struct Count {
     revision: i64,
     value: u64,
 }
@@ -73,32 +67,22 @@ impl Reader<'_> {
         let scope = self.scope_token();
         let index_instance = self.change_position()?.index_instance;
         let cache = &self.pool.session_counts;
-        let current =
-            |held: &CachedCounts| held.scope.same(&scope) && held.index_instance == index_instance;
-        if let Some(linked) = cache
-            .locked()
-            .as_ref()
-            .filter(|held| current(held))
-            .and_then(|held| held.linked.at(links_revision))
-        {
+        if let Some(linked) = cache.with(&scope, &index_instance, |held| {
+            held.and_then(|held| held.at(links_revision))
+        }) {
             return Ok(linked);
         }
         let linked_total = count_linked(conn)?;
         self.check()?;
-        let mut held = cache.locked();
-        if !held
-            .as_ref()
-            .is_some_and(|held| current(held) && held.linked.revision >= links_revision)
-        {
-            *held = Some(CachedCounts {
-                scope,
-                index_instance,
-                linked: Count {
-                    revision: links_revision,
-                    value: linked_total,
-                },
-            });
-        }
+        cache.store(
+            scope,
+            index_instance,
+            Count {
+                revision: links_revision,
+                value: linked_total,
+            },
+            |held| held.revision >= links_revision,
+        );
         Ok(linked_total)
     }
 }

@@ -35,6 +35,22 @@ pub(crate) fn decode(
     Ok(keep(decode_bytes(data)?, blobs))
 }
 
+/// Fills an attachment from a claimed inline value: its blob and size, or
+/// why the bytes did not decode.
+pub(crate) fn attach(
+    attachment: &mut polylogue_model::Attachment,
+    data: Option<&str>,
+    blobs: &mut Vec<ExtractedBlob>,
+) {
+    match decode(data, blobs) {
+        Ok((hash, size)) => {
+            attachment.blob = Some(hash);
+            attachment.size = Some(size);
+        }
+        Err(failure) => attachment.failure = Some(failure),
+    }
+}
+
 pub(crate) fn keep(bytes: Vec<u8>, blobs: &mut Vec<ExtractedBlob>) -> (BlobHash, u64) {
     let hash = BlobHash::of(&bytes);
     let size = bytes.len() as u64;

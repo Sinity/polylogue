@@ -174,7 +174,10 @@ fn only_valid_installs_probe_the_version_and_keep_confirmed_events() {
         .unwrap();
         assert_eq!(probed.get(), on);
         let settings: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        for (event, _) in CONFIRMED_FROM {
+        for (event, _) in polylogue_model::live::channel::harness("claude-code")
+            .unwrap()
+            .hook_events_from
+        {
             assert_eq!(settings["hooks"].get(*event).is_some(), on);
         }
     }

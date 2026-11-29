@@ -6,10 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-# Polylogue's Sinex event kinds. Primary mode is not built in this version:
-# with the feature, a primary archive or configuration is refused at start.
-sinex = ["dep:polylogue-sinex"]
+# Documentation outside the package that named tests read: a change to one
+# of these files selects those tests in a changed-file test run.
+[package.metadata.devkit.read-by-tests]
+"../../README.md" = ["readme_examples_run_against_morrow"]
+"../../docs/agents.md" = ["the_tools_as_they_ship_equal_the_page"]
+"../../docs/agent-manual.md" = ["normal_cli_instructions_use_captured_harness_homes_and_remove_exactly"]
 
 [dependencies]
 crossbeam-channel.workspace = true
@@ -21,7 +23,6 @@ maud = "0.27"
 
 rustix.workspace = true
 mimalloc.workspace = true
-polylogue-sinex = { workspace = true, optional = true }
 polylogue-model.workspace = true
 polylogue-sources.workspace = true
 polylogue-store.workspace = true

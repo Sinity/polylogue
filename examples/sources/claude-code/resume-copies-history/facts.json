@@ -40,5 +40,15 @@
       "parent": "claude-code:s2",
       "child": "claude-code:s3"
     }
-  ]
+  ],
+  "counts": {
+    "records": 4,
+    "used": {
+      "assistant": 1,
+      "continued-in": 1,
+      "user": 2
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

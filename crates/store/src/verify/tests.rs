@@ -213,7 +213,36 @@ fn a_consistent_archive_has_no_problems_and_counts_every_class() {
         schemas.contains(&("a", vec!["ok".to_string()])),
         "{schemas:?}"
     );
+    assert!(
+        schemas.contains(&("embeddings", vec!["ok".to_string()])),
+        "{schemas:?}"
+    );
     assert_eq!(found.manifest, None);
+}
+
+#[test]
+fn unreadable_vector_pages_under_an_intact_schema_are_reported() {
+    let stored = two_inputs();
+    let path = stored.archive.embeddings_db();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+    }
+    // Page 1 holds the schema; the pages after it hold the tables.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let page = 4096;
+    assert!(bytes.len() > 2 * page, "{} bytes", bytes.len());
+    bytes[page..2 * page].fill(0xff);
+    std::fs::write(&path, &bytes).unwrap();
+    let found = stored.verify(None);
+    assert!(kinds(&found).contains(&ProblemKind::Database), "{found:?}");
+    let embeddings = found
+        .databases
+        .iter()
+        .find(|database| database.schema == "embeddings")
+        .unwrap();
+    assert_ne!(embeddings.result, ["ok"]);
 }
 
 #[test]

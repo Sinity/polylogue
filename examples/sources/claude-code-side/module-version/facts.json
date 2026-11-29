@@ -6,5 +6,13 @@
       "kind": "todo_list",
       "at": null
     }
-  ]
+  ],
+  "counts": {
+    "records": 1,
+    "used": {
+      "todos": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

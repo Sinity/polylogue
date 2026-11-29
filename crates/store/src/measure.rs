@@ -30,6 +30,7 @@ pub(crate) use usage::{RESPONSE_ROWS, cost_of, own_responses_sum, responses_quer
 
 pub use usage::{
     ModelUsage, Money, RecordedUsage, SessionUsage, TokenCount, TokensByKind, Totals, UsageMeasure,
+    sessions, usage,
 };
 
 use crate::ConnExt as _;
@@ -131,17 +132,6 @@ impl Selection {
             });
         }
     }
-}
-
-/// Tokens by kind and cost over the selection, at the own grain: each model
-/// response once, however many sessions show it.
-pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure> {
-    usage::report(reader, selection)
-}
-
-/// Each session's usage in the selection, own and with parents.
-pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionUsage>> {
-    usage::per_session(reader, selection)
 }
 
 /// Sessions in `selection` that a current `hidden` note hides. They stay in

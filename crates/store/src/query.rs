@@ -1,4 +1,5 @@
-//! The one product SQL lowering backend and execution vocabulary.
+//! Lowering a bound query to SQL over the index, and running it: paging,
+//! counts, snippets, attached rows and `--why`.
 pub mod compile;
 pub mod continuation;
 pub mod execute;

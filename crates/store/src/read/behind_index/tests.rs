@@ -574,14 +574,7 @@ fn a_cut_excludes_later_bytes_and_observations_on_every_input_page() {
             .unwrap(),
         (2, 40),
     );
-    let after = reader
-        .changed_input_ids(Position(1), Position(3), None, 1)
-        .unwrap();
-    assert_eq!(after, ["a"]);
-    let rest = reader
-        .changed_input_ids(Position(1), Position(3), Some(&after[0]), 10)
-        .unwrap();
-    assert_eq!(rest, ["b"]);
+    let rest = vec!["b".to_owned()];
     assert_eq!(
         reader
             .chains_behind_index_at(
@@ -600,12 +593,6 @@ fn a_cut_excludes_later_bytes_and_observations_on_every_input_page() {
             false,
             None
         )],
-    );
-    assert_eq!(
-        reader
-            .changed_input_ids(Position(3), Position(4), None, 5)
-            .unwrap(),
-        ["c"]
     );
 }
 

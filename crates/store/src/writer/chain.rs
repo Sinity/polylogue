@@ -22,7 +22,7 @@ struct Target {
 }
 
 impl Replacement {
-    pub fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let (file, path) = tempfile::NamedTempFile::new()?.into_parts();
         Ok(Self {
             file: Some(BufWriter::new(file)),
@@ -54,19 +54,7 @@ impl Replacement {
         Ok((replacement, wait))
     }
     pub fn push(&mut self, step: &mut ParsePart) -> Result<()> {
-        if step.prepared != Default::default() {
-            return Err(StoreError::Invalid(
-                "a chain reading needs complete parsed values".into(),
-            ));
-        }
-        if !step.output.blobs.is_empty() {
-            return Err(StoreError::Invalid(
-                "decoded bytes must be stored before their chain reading".into(),
-            ));
-        }
-        step.counts.check()?;
-        step.reset = self.first;
-        step.prepare();
+        step.start_chain_part(self.first)?;
         write_step(
             self.file.as_mut().ok_or_else(|| {
                 StoreError::Invalid("a completed reading cannot be extended".into())
@@ -242,62 +230,37 @@ impl Inner {
     ) -> Result<u64> {
         let file = std::fs::File::open(&reading.path)?;
         let mut reader = BufReader::new(file);
-        let mut all_replayed = true;
+        let mut all_applied = true;
         let mut has_step = false;
         while let Some(step) = read_step(&mut reader)? {
             has_step = true;
-            if step.delivery.is_none()
-                || crate::wire_shapes::admit_export(
-                    self.index.get()?,
-                    &input.id,
-                    chain,
-                    length,
-                    &step,
-                )?
-            {
-                all_replayed = false;
+            if !self.export_applied(&input.id, chain, length, &step)? {
+                all_applied = false;
                 break;
             }
         }
-        if has_step && all_replayed {
+        if has_step && all_applied {
             return Ok(0);
         }
         drop(reader);
-        let scope = self.location.scope_token().ok();
-        let tx = self
-            .index
-            .get_mut()?
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        crate::fault::check("write.replay_rows", "")?;
-        let previous = crate::read::completeness::parsing_commit(&tx)?;
-        let counter = bump_counter(&tx)?;
-        let changes = crate::change_summary::ChangeSummary::start(&tx)?;
-        let mut touched = super::readings::Touched::default();
-        write_reading(
-            &tx,
-            ReadingWrite {
-                register: &self.archive,
-                changes: &changes,
+        self.commit_parse_rows(
+            &[input.id.as_str()],
+            Some(&input.id),
+            |tx, archive, changes, touched| {
+                write_reading(
+                    tx,
+                    ReadingWrite {
+                        register: archive,
+                        changes,
+                    },
+                    &input,
+                    chain,
+                    length,
+                    &reading,
+                    touched,
+                )
             },
-            &input,
-            chain,
-            length,
-            &reading,
-            &mut touched,
-        )?;
-        let written = rows::finish(&tx, touched, &changes, counter)?;
-        crate::fault::check("write.index_commit", "")?;
-        crate::fault::check("reparse.commit", &input.id)?;
-        crate::timing::time(crate::timing::Stage::Commit, || tx.commit())?;
-        if let Some(scope) = scope {
-            self.census
-                .parsing_committed(scope, previous, counter, [input.id.as_str()]);
-        }
-        self.commits
-            .committed(crate::completion::Committed::CONTENT);
-        self.search.wake();
-        self.report.transactions += 1;
-        Ok(written)
+        )
     }
 }
 

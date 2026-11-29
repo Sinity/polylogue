@@ -5,14 +5,10 @@ fn answer(f: &Fixture, text: &str) -> Vec<Value> {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let prepared = reader.prepare_selection(text, &options()).unwrap();
-    let mut values = vec![];
-    reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
-            values.push(row.values);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
-    values
+    all_rows(&reader, &prepared)
+        .into_iter()
+        .map(|row| row.values)
+        .collect()
 }
 
 #[test]
@@ -155,13 +151,10 @@ fn duplicate_kept_items_get_distinct_stable_cursors() {
         .unwrap();
     assert_eq!(identities.len(), 2);
     assert_ne!(identities[0], identities[1]);
-    let mut repeated = vec![];
-    reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
-            repeated.push(row.identity);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let repeated: Vec<_> = all_rows(&reader, &prepared)
+        .into_iter()
+        .map(|row| row.identity)
+        .collect();
     assert_eq!(identities, repeated);
 }
 

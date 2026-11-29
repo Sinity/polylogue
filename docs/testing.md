@@ -21,7 +21,7 @@ Morrow is a synthetic archive: a week of work (2026-10-01 to 10-07) on a fiction
 
 A golden is the expected parse of an input, written by hand from knowledge of the format, never produced by running the parser and saving its output, and never re-blessed when the parser changes. A changed format gets a new input and a new golden; the old pair stays, since old formats stay readable. End-to-end goldens of CLI and MCP replies follow the same rule.
 
-A parser fixture's `expected.json` checks its full output and record counts. Its `facts.json`, when present, checks the source facts independently of that snapshot. Write these from the input and the format rules. State sessions and links, messages in source order with roles, text, times and parents, and tool calls with the results named by their call IDs. Use `null` for a content-named message ID and its one-based position when another message names it as parent. Include documents, events or repository lookups when the fixture states them. `parser_outputs_match_the_hand_written_facts` compares the parse with each supplied fact file and names the differing fields.
+Each parser fixture in `examples/sources/<origin>/<case>/` holds its input, the path it would have under a home directory, and a hand-written `facts.json`. Write the facts from the input and the format rules. State sessions and links, messages in source order with roles, text, times and parents, and tool calls with the results named by their call IDs. Use `null` for a content-named message ID and its one-based position when another message names it as parent. Include documents, events or repository lookups when the fixture states them, and the record accounting under `counts`: the number of records and, by record kind, those used, skipped (with the reason) and unreadable. `parser_outputs_match_the_hand_written_facts` parses each input whole, requires every byte consumed, compares the parse with its facts and names the differing fields. There is no snapshot of the full parser output.
 
 For an export whose session ID is the content address of the complete file, use `null` for the session ID. The test computes the expected name directly from the input bytes.
 
@@ -45,7 +45,7 @@ These properties are required for every input; named tests identify existing cov
 - Appending to an input in steps gives the same rows as reading it whole (`append_equivalence`).
 - The order in which inputs arrive does not change the result (`order_independence`, `session_facts_do_not_depend_on_arrival_order`).
 - A crash after each of append, sync and commit leaves only a state the open path resumes (it truncates an uncommitted segment tail), with no repair step (`crash_leaves_only_a_tail_at_each_product_commit_boundary`).
-- Rebuilding the index from stored bytes gives the same replies (`a_deliberate_index_rebuild_keeps_authored_rows_and_vectors`; in primary mode `the_morrow_example_rebuilt_from_sinex_gives_the_same_answers`).
+- Rebuilding the index from stored bytes gives the same replies (`a_deliberate_index_rebuild_keeps_authored_rows_and_vectors`).
 - An export imported into a fresh archive gives the same sessions, IDs and user state (`an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_state`, `read_to_bundle_import_round_trip_preserves_structured_values_and_unknown_tool_fields`).
 - The current revision of an authored record is a pure function of its revision links (`current_revisions`, `annotation_revision_state`).
 - Budgeted pages concatenate to the whole read (`fused_pages_concatenate_to_the_whole_reply`).
@@ -69,25 +69,7 @@ One end-to-end harness: the real `polylogue` binary runs as a daemon over a temp
 
 **Isolation.** A run over synthetic data finds its inputs under a synthetic home and nowhere else, because discovery roots come from `HOME` and the tools' own root variables (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `HERMES_HOME`, `XDG_STATE_HOME`, and whichever the origins declare). The run command sets them, never its caller: every daemon and CLI a scenario, `cargo xtask run` or `bench tails` spawns runs in the testkit's sandbox, which clears the environment, points `HOME`, the XDG directories, every declared root variable and `TMPDIR` under its root, and names a free web port ([development](development.md#a-daemon-to-probe)). `polylogue demo` and the first-build bench construct their engine configuration with the synthetic home and no root overrides, so the environment is not consulted (the bench's sample listing alone reads the root variables, to find the real inputs). The `sandbox` cases check it through the real binary: under a parent whose `HOME`, XDG directories, tool variables and `POLYLOGUE_LISTEN` point at a marker directory full of the tools' files, the daemon records only the sandbox's session and leaves the marker untouched, also while the default web port is taken, where its web reader listens on the sandbox's port; and `cargo xtask run` answers `status` from its scratch archive and leaves no process once stopped.
 
-**Primary mode** uses a real Sinex stack (PostgreSQL with TimescaleDB, NATS and
-`sinexd` at the revision Polylogue pins). Morrow converged in primary mode
-must reply as standalone does, and again after rebuilding from the confirmed
-stream; backup and restore must preserve the same observations
-([primary-mode.md](primary-mode.md)). A result shows these laws hold only when
-those real-stack cases ran. Test selection and service preparation belong to
-[development](development.md); generated command help describes the available
-runner options.
-
-The native binary-recovery case uses `SINEXD` and `SINEXD_BEFORE`, with
-`SINEXD_REVISION` and `SINEXD_BEFORE_REVISION` naming their verified source
-revisions. It keeps one seeded PostgreSQL database, NATS server and content
-store through normal stops and starts. It checks the older binary's explicit
-refusal of a new declaration, then the newer binary's ordinary reads and
-producer admission over the same originals. Its event payload and material
-identity/hash/length checks do not alone verify original-byte retrieval.
-PostgreSQL runs with fsync,
-synchronous commits and full-page writes enabled. This is a normal-restart
-recovery check; it does not establish crash or full-corpus restore behavior.
+**Primary mode** is not built in this version, so no test runs against Sinex. The daemon tests check that start refuses a primary configuration or archive (`primary_mode_is_not_built_until_its_parts_land`), and `crates/sinex` tests its kind declarations and event encoders. When primary mode is built, its tests run Morrow against a real Sinex stack: the replies must equal standalone's, again after a rebuild from Sinex, and through backup and restore ([primary-mode.md](primary-mode.md)).
 
 ## Fuzzing
 

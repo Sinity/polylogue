@@ -116,6 +116,62 @@ fn separate_calls_keep_their_outputs_when_they_repeat_the_same_input() {
 }
 
 #[test]
+fn usage_goes_on_the_first_stored_output_when_an_earlier_output_is_empty() {
+    let user = json!({"role": "user", "parts": [{"type": "text", "content": "hi"}]});
+    let empty = json!({"role": "assistant", "parts": [{"content": "no type"}]});
+    let reply = json!({"role": "assistant", "parts": [{"type": "text", "content": "hello"}]});
+    let span = chat_span(
+        "a",
+        1_000_000_000_000,
+        json!([user]),
+        json!([empty, reply]),
+        (10, 4),
+    );
+    let doc = json!({"resourceSpans": [{"resource": {"attributes": []},
+        "scopeSpans": [{"scope": {"name": "s"}, "spans": [span]}]}]});
+    let step = parse(&serde_json::to_vec(&doc).unwrap());
+    let msgs: Vec<&Message> = step.output.messages.iter().map(|r| &r.message).collect();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1].text(), "hello");
+    assert_eq!(msgs[1].usage.input, Some(10));
+    assert_eq!(msgs[1].usage.output, Some(4));
+}
+
+#[test]
+fn unreadable_messages_and_missing_roles_are_said_not_guessed() {
+    let user = json!({"role": "user", "parts": [{"type": "text", "content": "hi"}]});
+    let anonymous = json!({"parts": [{"type": "text", "content": "who wrote this"}]});
+    let mut span = chat_span(
+        "a",
+        1_000_000_000_000,
+        json!([user]),
+        json!([anonymous]),
+        (10, 4),
+    );
+    let attributes = span["attributes"].as_array_mut().unwrap();
+    for attribute in attributes.iter_mut() {
+        if attribute["key"] == "gen_ai.input.messages" {
+            attribute["value"] = json!({"stringValue": "not json"});
+        }
+    }
+    let doc = json!({"resourceSpans": [{"resource": {"attributes": []},
+        "scopeSpans": [{"scope": {"name": "s"}, "spans": [span]}]}]});
+    let step = parse(&serde_json::to_vec(&doc).unwrap());
+    assert!(step.output.messages.is_empty());
+    let diagnostics: Vec<&Json> = step
+        .output
+        .events
+        .iter()
+        .filter(|e| e.kind == "otel_span_diagnostic")
+        .map(|e| &e.data)
+        .collect();
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(diagnostics[0]["attribute"], "gen_ai.input.messages");
+    assert_eq!(diagnostics[1]["attribute"], "gen_ai.output.messages");
+    assert_eq!(diagnostics[1]["position"], 0);
+}
+
+#[test]
 fn cached_above_input_leaves_input_unknown() {
     let user = json!({"role": "user", "parts": [{"type": "text", "content": "hi"}]});
     let reply = json!({"role": "assistant", "parts": [{"type": "text", "content": "hello"}]});

@@ -292,8 +292,8 @@ impl InputRows {
                 seq
             ])?;
             if written == 0 {
-                return Err(crate::StoreError::Invalid(
-                    "a stored extent cannot be replaced".into(),
+                return Err(crate::StoreError::internal(
+                    "a stored extent cannot be replaced",
                 ));
             }
         }

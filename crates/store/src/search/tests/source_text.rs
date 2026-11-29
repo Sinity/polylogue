@@ -102,7 +102,7 @@ fn chosen_hit_batches_preserve_source_text_and_ignore_unselected_corruption() {
             |r| r.get(0),
         )
         .unwrap();
-    crate::text_rows::replace_text(&write, header_text, "ordinary header");
+    crate::text_rows::tests::replace_text(&write, header_text, "ordinary header");
     let fresh = pool.reader().unwrap();
     let changed = fresh.snippets(&queries, &scopes).unwrap();
     assert_eq!(changed, snippets);

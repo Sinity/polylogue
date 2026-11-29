@@ -125,7 +125,7 @@ fn fixture(dir: &std::path::Path) -> crate::Fixture {
 }
 fn capture(id: &str, text: &str) -> serde_json::Value {
     serde_json::json!({"schema_version":1,"polylogue_capture_kind":"browser_llm_session",
-        "provenance":{"captured_at":"2026-10-24T00:00:00Z","source_url":"https://chatgpt.com/c/example"},
+        "provenance":{"captured_at":"2026-10-24T00:00:00Z","source_url":format!("https://chatgpt.com/c/{id}")},
         "session":{"provider":"chatgpt","provider_session_id":id,"turns":[{"provider_turn_id":"m1","role":"user","text":text}]}})
 }
 

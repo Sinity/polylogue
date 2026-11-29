@@ -36,15 +36,22 @@ pub struct Daemon {
     pub(super) started: Instant,
     /// The signal rules in force and the ones refused, for `status`.
     pub(crate) signals: Mutex<serde_json::Value>,
-    pub(in crate::daemon) idle_gate: crate::daemon::schema::IdleGate,
+    pub(in crate::daemon) idle_gate: crate::daemon::idle::IdleGate,
 }
 
+/// How long a stop gives running requests, from the moment new ones are
+/// refused; the socket drain and the wait for requests share it
+/// (docs/operations.md).
+pub(crate) const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How many requests are being answered. Stopping refuses new ones and
-/// waits a bounded time for these.
+/// waits for these until [`STOP_WAIT`] after the refusal.
 #[derive(Default)]
 pub(crate) struct Requests {
     running: Mutex<usize>,
     stopping: AtomicBool,
+    /// When running requests stop being waited for: set by the first refusal.
+    stop_deadline: std::sync::OnceLock<Instant>,
     ended: std::sync::Condvar,
 }
 
@@ -62,10 +69,17 @@ impl Requests {
         Ok(Running(self))
     }
 
-    /// Refuses requests from now on.
+    /// Refuses requests from now on, and starts the stop's one deadline.
     pub(crate) fn refuse(&self) {
         let _running = self.running.locked();
+        self.stop_deadline
+            .get_or_init(|| Instant::now() + STOP_WAIT);
         self.stopping.store(true, Ordering::Release);
+    }
+
+    /// When a stop stops waiting for running requests; none before a stop.
+    pub(crate) fn stop_deadline(&self) -> Option<Instant> {
+        self.stop_deadline.get().copied()
     }
 
     /// How many requests are being answered now.
@@ -74,9 +88,10 @@ impl Requests {
         *self.running.locked()
     }
 
-    /// Waits up to `bound` for running requests to end; how many did not.
-    pub(crate) fn wait(&self, bound: std::time::Duration) -> usize {
-        let until = Instant::now() + bound;
+    /// Waits until the stop's deadline for running requests to end; how
+    /// many did not.
+    pub(crate) fn wait(&self) -> usize {
+        let until = self.stop_deadline().unwrap_or_else(Instant::now);
         let mut running = self.running.locked();
         while *running > 0 {
             let left = until.saturating_duration_since(Instant::now());
@@ -131,14 +146,6 @@ impl Daemon {
             }
         };
         Ok(Arc::new(context))
-    }
-
-    pub(crate) async fn operation_context_async(
-        &self,
-        authorship: &polylogue_model::authorship::Authorship,
-    ) -> Result<Arc<polylogue_reading::operation::Context>, Failure> {
-        let invocation = self.invocation(authorship);
-        self.resolve_operation_context(invocation)
     }
 
     pub(crate) fn ready_call(
@@ -221,7 +228,7 @@ impl Daemon {
         self.mode.write_refusal()
     }
     /// Holds idle-priority jobs back while an ordinary request runs.
-    pub(in crate::daemon) fn foreground(&self) -> crate::daemon::schema::Foreground<'_> {
+    pub(in crate::daemon) fn foreground(&self) -> crate::daemon::idle::Foreground<'_> {
         self.idle_gate.foreground()
     }
 }

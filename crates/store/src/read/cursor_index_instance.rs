@@ -5,6 +5,7 @@
 //! JSON continuation, and a 32-byte keyed signature. An index instance read here is
 //! unauthenticated and only distinguishes a cursor sealed by an earlier index
 //! instance from one that was never a cursor.
+use polylogue_model::unhex;
 use query_language::cursor::{
     AuthenticatedCursor, Continuation, CursorContext, CursorSeal, SealedCursor,
 };
@@ -64,19 +65,4 @@ fn sealed_index_instance(cursor: &SealedCursor) -> Option<String> {
         .read_positions
         .get("index_instance")
         .cloned()
-}
-
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    text.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[high, low]| {
-            let digit = |byte: u8| (byte as char).to_digit(16);
-            Some(((digit(high)? << 4) | digit(low)?) as u8)
-        })
-        .collect()
 }

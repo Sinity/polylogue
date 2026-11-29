@@ -61,7 +61,12 @@ impl Reader<'_> {
             return Ok(None);
         };
         // A document reading has a byte range: its commit is the archive's.
-        self.source_commit(&source.input, source.chain, Some(source.source_end))
+        crate::source::Source::committed_through(
+            self.conn()?,
+            &source.input,
+            source.chain,
+            source.source_end,
+        )
     }
 
     /// Greatest commit position among the stored link facts.

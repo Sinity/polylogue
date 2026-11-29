@@ -153,7 +153,7 @@ pub(crate) fn column(row: &rusqlite::Row<'_>, at: usize) -> Result<Option<String
     else {
         return Ok(None);
     };
-    slice(body, row.get(at + 1)?, row.get(at + 2)?)
+    crate::content::text(body, row.get(at + 1)?, row.get(at + 2)?)
         .map(Some)
         .map_err(|error| match error {
             // The error names the column the text was read from.
@@ -183,17 +183,7 @@ row! {
 /// One stored text.
 pub(crate) fn read(conn: &Connection, id: i64) -> Result<String> {
     let text = conn.one(&StoredText::OF_ID, [id])?;
-    slice(&text.body, text.start, text.length)
-}
-
-/// The text at `start..start + length` of the group `body`. Consecutive reads
-/// from one group decode it once.
-pub(crate) fn slice(body: &[u8], start: i64, length: i64) -> Result<String> {
-    crate::content::text(body, start, length)
-}
-
-pub(super) fn decode(body: &[u8]) -> Result<Vec<u8>> {
-    crate::content::decode(body)
+    crate::content::text(&text.body, text.start, text.length)
 }
 
 pub(super) fn slice_decoded(group: &[u8], start: i64, length: i64) -> Result<String> {

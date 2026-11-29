@@ -448,7 +448,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
             revision: 2,
             new_revision: true,
         }),
-        saved_rows: polylogue_model::user::KeptPart {
+        saved_rows: polylogue_model::saved_queries::KeptSummary {
             result: "result:resolved".into(),
             rows: 0,
             at: recorded.at,

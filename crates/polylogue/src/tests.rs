@@ -51,7 +51,6 @@ fn every_catalog_key_changes_an_output() {
                     polylogue_model::settings::parse(key, text, SettingMode::Standalone).unwrap()
                 }),
                 scope: declaration.scope,
-                supplier: "polylogue".into(),
                 value: current(key, stored, SettingMode::Standalone).unwrap(),
                 authored: None,
                 conflicts: vec![],

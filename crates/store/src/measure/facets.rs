@@ -5,7 +5,7 @@ use crate::{Reader, Result};
 use serde::Serialize;
 use serde_json::Value;
 
-pub const BASIC: &[&str] = &[
+const BASIC: &[&str] = &[
     "origins",
     "models",
     "repositories",
@@ -13,7 +13,7 @@ pub const BASIC: &[&str] = &[
     "months",
     "ends_with",
 ];
-pub const DEEP: &[&str] = &["roles", "written_by", "block_kinds", "actions", "flags"];
+const DEEP: &[&str] = &["roles", "written_by", "block_kinds", "actions", "flags"];
 
 pub(super) fn tags_sql() -> String {
     format!("SELECT DISTINCT s.pk,lower(CASE WHEN json_extract(n.value,'$.value') IS NULL THEN n.key ELSE n.key||':'||json_extract(n.value,'$.value') END) AS value

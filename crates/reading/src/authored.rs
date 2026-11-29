@@ -3,7 +3,7 @@ use crate::Error;
 use polylogue_model::{
     Reference, RevisionReference,
     bundle::Record,
-    read::{AuthoredCoverage, AuthoredSelection, LayoutFacts},
+    read::{AuthoredSelection, LayoutFacts},
 };
 use polylogue_store::{
     Reader,
@@ -21,10 +21,7 @@ pub(super) fn reference(
         Some(AuthoredRead::Local { selected, record }) => visit(
             Record::Authored(record),
             LayoutFacts {
-                authored: Some(AuthoredSelection {
-                    selected,
-                    coverage: AuthoredCoverage::WholeRequest,
-                }),
+                authored: Some(AuthoredSelection { selected }),
                 ..Default::default()
             },
         ),

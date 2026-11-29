@@ -8,7 +8,7 @@ fn failure(answer: &command_surface::Answer<serde_json::Value>) -> &command_surf
 #[test]
 fn verify_through_the_daemon_checks_the_archive_and_writes_a_new_manifest() {
     let daemon = crate::test_daemon::start("words to verify");
-    let manifest = daemon._dir.path().join("manifest.tsv");
+    let manifest = daemon.dir.path().join("manifest.tsv");
     let request = crate::client::request(
         "status",
         serde_json::json!({"verify": true, "manifest": manifest}),
@@ -52,7 +52,7 @@ fn verify_through_the_daemon_checks_the_archive_and_writes_a_new_manifest() {
     let again = crate::client::call(&socket, &request).unwrap();
     assert!(again.value().is_none(), "{again:?}");
     assert_eq!(std::fs::read_to_string(&manifest).unwrap(), text);
-    let left: Vec<_> = std::fs::read_dir(daemon._dir.path())
+    let left: Vec<_> = std::fs::read_dir(daemon.dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with(".polylogue-manifest-"))
@@ -63,7 +63,7 @@ fn verify_through_the_daemon_checks_the_archive_and_writes_a_new_manifest() {
 #[test]
 fn verification_is_cli_only_and_manifest_requires_verification() {
     let daemon = crate::test_daemon::start("words to verify");
-    let manifest = daemon._dir.path().join("not-created.tsv");
+    let manifest = daemon.dir.path().join("not-created.tsv");
     for surface in [
         command_surface::Via::Mcp,
         command_surface::Via::Web,

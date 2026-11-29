@@ -54,19 +54,11 @@ fn validate_value(
         .map_err(|error| Reason::BadAnnotationLinks {
             problem: error.to_string(),
         })?;
-    let mut value = if live_value {
-        values::decode_live(
-            statement.kind,
-            statement.key.as_deref(),
-            statement.value.as_ref(),
-        )
-    } else {
-        values::decode(
-            statement.kind,
-            statement.key.as_deref(),
-            statement.value.as_ref(),
-        )
-    }
+    let mut value = values::decode(
+        statement.kind,
+        statement.key.as_deref(),
+        statement.value.as_ref(),
+    )
     .map_err(|error| Reason::BadAnnotationValue {
         kind: statement.kind.as_str().into(),
         problem: error.to_string(),
@@ -241,37 +233,6 @@ fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
         .into(),
         Refusal::Links(error) => error,
     }
-}
-
-#[cfg(test)]
-fn unavailable_saved(_: SavedInput<'_>) -> Result<values::SavedQuery> {
-    Err(StoreError::ReferenceUnavailable {
-        reference: "saved query text".into(),
-        reason: "trusted query preparation context is missing".into(),
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn write(
-    conn: &Connection,
-    request: &UserRequest,
-    statements: &[NewAnnotation],
-    counter: i64,
-    hash: &Hash<'_>,
-    mode: SettingMode,
-) -> Result<UserOutcome> {
-    write_preparing(
-        conn,
-        statements,
-        WriteContext {
-            request,
-            counter,
-            hash,
-            quote: &|_| Ok(None),
-            mode,
-        },
-        &mut unavailable_saved,
-    )
 }
 
 /// Writes statements as one request. A tag about several targets is one
@@ -607,31 +568,6 @@ fn accept(
         },
         parts,
     ))
-}
-
-#[cfg(test)]
-pub(crate) fn revise(
-    conn: &Connection,
-    request: &UserRequest,
-    bases: &[RevisionReference],
-    patch: &AnnotationPatch,
-    counter: i64,
-    hash: &Hash<'_>,
-    mode: SettingMode,
-) -> Result<UserOutcome> {
-    revise_preparing(
-        conn,
-        bases,
-        patch,
-        WriteContext {
-            request,
-            counter,
-            hash,
-            quote: &|_| Ok(None),
-            mode,
-        },
-        &mut unavailable_saved,
-    )
 }
 
 pub(crate) fn revise_preparing(

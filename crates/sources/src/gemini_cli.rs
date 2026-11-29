@@ -54,7 +54,7 @@ pub fn open(path: &Path) -> Option<Parse> {
 }
 
 #[derive(Default)]
-pub struct GeminiCli {
+pub(crate) struct GeminiCli {
     state: SessionState,
 }
 
@@ -366,20 +366,6 @@ fn action(tool: &str) -> ToolAction {
     }
 }
 
-fn content_text(content: &Json) -> Option<String> {
-    let text = match content {
-        Json::String(text) => text.clone(),
-        Json::Array(parts) => parts
-            .iter()
-            .filter_map(|part| part.as_str().or_else(|| part.str("text")))
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => return None,
-    };
-    (!text.is_empty()).then_some(text)
-}
-
 fn blocks(m: &Json) -> Vec<Block> {
     let mut out = Vec::new();
     for t in m.array("thoughts").into_iter().flatten() {
@@ -396,7 +382,7 @@ fn blocks(m: &Json) -> Vec<Block> {
             redacted: false,
         });
     }
-    if let Some(text) = m.get("content").and_then(content_text) {
+    if let Some(text) = crate::document::text_of(m.get("content")) {
         out.push(Block::Text { text });
     }
     for call in m.array("toolCalls").into_iter().flatten() {

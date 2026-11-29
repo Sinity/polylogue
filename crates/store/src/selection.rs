@@ -130,6 +130,21 @@ impl PreparedSelection<'_> {
     pub fn scope_token(&self) -> ReadScopeToken {
         self.scope.clone()
     }
+
+    /// The selection is read by the reader, and in the access scope, that
+    /// prepared it, and that scope still holds.
+    fn check_owner(&self, reader: &Reader<'_>) -> Result<(), SelectionError> {
+        self.scope.check()?;
+        if self.reader != std::ptr::from_ref(reader).cast::<()>() as usize
+            || !self.scope.same(&reader.scope_token())
+        {
+            return Err(SelectionError::invalid(
+                polylogue_model::Code::ScopeChanged,
+                "selection belongs to another reader or access scope",
+            ));
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone)]
 pub struct SelectionRow {
@@ -150,41 +165,33 @@ pub enum RowIdentity {
 }
 impl RowIdentity {
     fn from_row(program: &Program, row: &Value) -> Option<Self> {
+        // Each slot's value under the output name it holds.
+        let named = |columns: &[String]| -> BTreeMap<String, Value> {
+            columns
+                .iter()
+                .map(|column| {
+                    (
+                        program
+                            .column_slots
+                            .iter()
+                            .find_map(|(name, slot)| (slot == column).then(|| name.clone()))
+                            .unwrap_or_else(|| column.clone()),
+                        row[column].clone(),
+                    )
+                })
+                .collect()
+        };
         Some(match &program.row_kind {
             RowKind::UnitRows { unit, columns } => Self::Entity {
                 unit: *unit,
                 key: columns.iter().map(|column| row[column].clone()).collect(),
             },
             RowKind::Group { columns } => Self::Group {
-                keys: columns
-                    .iter()
-                    .map(|column| {
-                        (
-                            program
-                                .column_slots
-                                .iter()
-                                .find_map(|(name, slot)| (slot == column).then(|| name.clone()))
-                                .unwrap_or_else(|| column.clone()),
-                            row[column].clone(),
-                        )
-                    })
-                    .collect(),
+                keys: named(columns),
             },
             RowKind::Summary => Self::Summary,
             RowKind::Distinct { columns } if !program.ranked => Self::Distinct {
-                values: columns
-                    .iter()
-                    .map(|column| {
-                        (
-                            program
-                                .column_slots
-                                .iter()
-                                .find_map(|(name, slot)| (slot == column).then(|| name.clone()))
-                                .unwrap_or_else(|| column.clone()),
-                            row[column].clone(),
-                        )
-                    })
-                    .collect(),
+                values: named(columns),
             },
             _ => return None,
         })
@@ -281,28 +288,30 @@ impl Reader<'_> {
                 ));
             }
         }
-        let text = direct
-            .as_ref()
-            .map(reference_query)
-            .unwrap_or_else(|| target.to_owned());
-        let mut program = crate::query::compile(&text, &options)?;
-        self.validate_selection(&program)?;
-        let identity_text = if let Some(reference) = &direct {
-            format!(
-                "{} where {}",
-                program.unit.name(),
-                reference_atom(reference)
-            )
-        } else {
-            target.to_owned()
+        let prepare_plan = |text: &str| {
+            polylogue_query::plan::prepare(text, &options.bindings(), |condition| {
+                prepare::resolve_reference(condition, options.self_session.as_deref())
+            })
         };
-        let plan =
-            polylogue_query::plan::prepare(&identity_text, &options.bindings(), |condition| {
-                self.resolve_question_reference(condition, &options)
-            })?;
-        if direct.is_none() {
-            program = crate::query::lower(&plan, &options)?;
-        }
+        // Each selection is compiled once: a direct reference as the query
+        // over its unit, anything else from its prepared plan.
+        let (plan, mut program) = match &direct {
+            Some(reference) => {
+                let program = crate::query::compile(&reference_query(reference), &options)?;
+                let identity_text = format!(
+                    "{} where {}",
+                    program.unit.name(),
+                    reference_atom(reference)
+                );
+                (prepare_plan(&identity_text)?, program)
+            }
+            None => {
+                let plan = prepare_plan(target)?;
+                let program = crate::query::lower(&plan, &options)?;
+                (plan, program)
+            }
+        };
+        self.validate_selection(&program)?;
         program.query = target.to_owned();
         self.finish_selection(plan, program, direct, &options)
     }
@@ -418,17 +427,7 @@ impl Reader<'_> {
         E: From<SelectionError>,
     {
         if let Some(fixed) = &selection.fixed {
-            selection
-                .scope
-                .check()
-                .map_err(SelectionError::from)
-                .map_err(E::from)?;
-            if selection.reader != std::ptr::from_ref(self).cast::<()>() as usize {
-                return Err(E::from(SelectionError::invalid(
-                    polylogue_model::Code::ScopeChanged,
-                    "selection belongs to another reader",
-                )));
-            }
+            selection.check_owner(self).map_err(E::from)?;
             use crate::read::VisitFrom;
             let position = match &from {
                 VisitFrom::At(at) | VisitFrom::After(at) | VisitFrom::Before(at) => {
@@ -530,20 +529,7 @@ impl Reader<'_> {
             previous: selection.visiting.replace(true),
             cell: &selection.visiting,
         };
-        selection
-            .scope
-            .check()
-            .map_err(SelectionError::from)
-            .map_err(E::from)?;
-        let current = self.scope_token();
-        if !selection.scope.same(&current)
-            || selection.reader != std::ptr::from_ref(self).cast::<()>() as usize
-        {
-            return Err(E::from(SelectionError::invalid(
-                polylogue_model::Code::ScopeChanged,
-                "selection belongs to another access scope",
-            )));
-        }
+        selection.check_owner(self).map_err(E::from)?;
         // The enclosing selection context has validated the program once.
         let program = &selection.program;
         self.visit_page(program, after, reverse, -1, |mut row| {
@@ -601,19 +587,7 @@ impl Reader<'_> {
     where
         E: From<SelectionError>,
     {
-        selection
-            .scope
-            .check()
-            .map_err(SelectionError::from)
-            .map_err(E::from)?;
-        if selection.reader != std::ptr::from_ref(self).cast::<()>() as usize
-            || !selection.scope.same(&self.scope_token())
-        {
-            return Err(E::from(SelectionError::invalid(
-                polylogue_model::Code::ScopeChanged,
-                "selection belongs to another access scope",
-            )));
-        }
+        selection.check_owner(self).map_err(E::from)?;
         self.validate_selection(&selection.program)
             .map_err(E::from)?;
         self.with_query_context(&selection.program, near, || {
@@ -677,13 +651,7 @@ impl Reader<'_> {
         selection: &PreparedSelection<'_>,
         reference: &Reference,
     ) -> Result<bool, SelectionError> {
-        selection.scope.check()?;
-        if selection.reader != std::ptr::from_ref(self).cast::<()>() as usize {
-            return Err(SelectionError::invalid(
-                polylogue_model::Code::ScopeChanged,
-                "selection belongs to another reader",
-            ));
-        }
+        selection.check_owner(self)?;
         if let Some(fixed) = &selection.fixed {
             for target in fixed {
                 let outer = target.reference();
@@ -794,14 +762,6 @@ impl Reader<'_> {
         }
         Ok(())
     }
-    fn resolve_question_reference(
-        &self,
-        condition: &mut ConditionKind,
-        options: &Options,
-    ) -> Result<(), QueryError> {
-        prepare::resolve_reference(condition, options.self_session.as_deref())
-    }
-
     /// The saved queries and kept results `text` names, read from this
     /// pinned snapshot, and nothing else (see [`prepare::named_definitions`]).
     pub fn selection_definitions(
@@ -841,96 +801,95 @@ pub(crate) fn kept_results_named<'a>(
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let sql = source.sql(&kept_sql(
+    let mut statement = conn.prepare_cached(&source.sql(
         "SELECT id,rows_json FROM @source.saved_rows WHERE id IN (SELECT value FROM json_each(?1))",
-    ));
-    let mut statement = conn.prepare_cached(&sql)?;
-    decode_kept(statement.query([serde_json::to_string(&ids)?])?).map_err(|error| match error {
-        StoreError::Refused(reason) => StoreError::stored_data(reason),
-        error => error,
-    })
-}
-
-/// Refuses a kept body that [`kept_results_named`] cannot decode, so a stored kept
-/// result can always be read back by every later preparation.
-pub(crate) fn check_kept_body(
-    conn: &rusqlite::Connection,
-    id: &str,
-    rows_json: &str,
-) -> crate::Result<()> {
-    let mut statement = conn.prepare_cached(&kept_sql("SELECT ?1 AS id,?2 AS rows_json"))?;
-    decode_kept(statement.query(rusqlite::params![id, rows_json])?).map(drop)
-}
-
-/// The kept-column query over `stored`, which yields `id` and `rows_json`.
-fn kept_sql(stored: &str) -> String {
-    format!(
-        "WITH stored AS ({stored}), kept AS (SELECT id,json_valid(rows_json) AS valid,CASE WHEN json_valid(rows_json) THEN rows_json ELSE '{{}}' END AS body FROM stored) SELECT id,json_extract(body,'$.unit'),json_extract(body,'$.columns'),json_extract(body,'$.match_columns'),json_type(body,'$.match_columns'),valid,json_extract(body,'$.shape'),json_type(body,'$.identities'),json_extract(body,'$.output_metadata') FROM kept"
-    )
-}
-
-fn decode_kept(
-    mut rows: rusqlite::Rows<'_>,
-) -> crate::Result<BTreeMap<String, polylogue_query::Kept>> {
+    ))?;
+    let mut rows = statement.query([serde_json::to_string(&ids)?])?;
     let mut values = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
+        let body: String = row.get(1)?;
         // A body that does not decode is refused at write; read back, the
         // reader reports it as stored data.
-        let damaged = |field: &str, message: &dyn std::fmt::Display| {
-            StoreError::from(polylogue_model::Reason::BadKeptResult {
-                id: id.clone(),
-                field: field.into(),
-                problem: message.to_string(),
-            })
-        };
-        if !row.get::<_, bool>(5)? {
-            return Err(damaged("rows_json", &"invalid JSON"));
-        }
-        let unit: String = row.get(1).map_err(|error| damaged("unit", &error))?;
-        let columns: String = row.get(2).map_err(|error| damaged("columns", &error))?;
-        let columns = serde_json::from_str(&columns).map_err(|error| damaged("columns", &error))?;
-        let kind: Option<String> = row
-            .get(4)
-            .map_err(|error| damaged("match_columns", &error))?;
-        let match_columns = if kind.is_none() {
-            Vec::new()
-        } else {
-            let text: String = row
-                .get(3)
-                .map_err(|error| damaged("match_columns", &error))?;
-            serde_json::from_str(&text).map_err(|error| damaged("match_columns", &error))?
-        };
-        let shape: Option<String> = row.get(6).map_err(|error| damaged("shape", &error))?;
-        let shape = shape
-            .map(|value| serde_json::from_value(serde_json::Value::String(value)))
-            .transpose()
-            .map_err(|error| damaged("shape", &error))?;
-        let identity_kind: Option<String> =
-            row.get(7).map_err(|error| damaged("identities", &error))?;
-        let row_identity = matches!(shape, Some(polylogue_query::Shape::Rows))
-            && identity_kind.as_deref() == Some("array");
-        let metadata: Option<String> = row
-            .get(8)
-            .map_err(|error| damaged("output_metadata", &error))?;
-        let output_metadata = metadata
-            .map(|metadata| serde_json::from_str(&metadata))
-            .transpose()
-            .map_err(|error| damaged("output_metadata", &error))?
-            .unwrap_or_default();
-        let kept = polylogue_query::Kept {
-            output_metadata,
-            shape,
-            row_identity,
-            unit,
-            columns,
-            match_columns,
-        };
-        kept.validate_output_metadata()
-            .map_err(|error| damaged("output_metadata", &error))?;
+        let kept = decode_kept_body(&id, &body).map_err(|error| match error {
+            StoreError::Refused(reason) => StoreError::stored_data(reason),
+            error => error,
+        })?;
         values.insert(id, kept);
     }
     Ok(values)
+}
+
+/// The parts of a kept body that preparation reads; its rows are skipped
+/// without being decoded.
+#[derive(serde::Deserialize)]
+struct KeptBody<'a> {
+    #[serde(borrow)]
+    unit: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    columns: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    match_columns: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    shape: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    identities: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    output_metadata: Option<&'a serde_json::value::RawValue>,
+}
+
+/// The one decoder of a kept result's stored body (`rows_json`), shared by
+/// the writers, which refuse a body it cannot read, and every later
+/// preparation, which reads the body back.
+pub(crate) fn decode_kept_body(id: &str, body: &str) -> crate::Result<polylogue_query::Kept> {
+    let damaged = |field: &str, message: &dyn std::fmt::Display| {
+        StoreError::from(polylogue_model::Reason::BadKeptResult {
+            id: id.to_owned(),
+            field: field.into(),
+            problem: message.to_string(),
+        })
+    };
+    if !body.trim_start().starts_with('{') {
+        return Err(damaged("rows_json", &"a kept body must be an object"));
+    }
+    let mut parser = serde_json::Deserializer::from_str(body);
+    parser.disable_recursion_limit();
+    let parts = <KeptBody<'_> as serde::Deserialize>::deserialize(&mut parser)
+        .and_then(|parts| parser.end().map(|()| parts))
+        .map_err(|error| damaged("rows_json", &error))?;
+    fn part<T: serde::de::DeserializeOwned>(
+        value: Option<&serde_json::value::RawValue>,
+    ) -> Result<Option<T>, serde_json::Error> {
+        value
+            .map(|value| serde_json::from_str(value.get()))
+            .transpose()
+    }
+    let unit: String = part(parts.unit)
+        .map_err(|error| damaged("unit", &error))?
+        .ok_or_else(|| damaged("unit", &"missing"))?;
+    let columns = part(parts.columns)
+        .map_err(|error| damaged("columns", &error))?
+        .ok_or_else(|| damaged("columns", &"missing"))?;
+    let match_columns = part(parts.match_columns)
+        .map_err(|error| damaged("match_columns", &error))?
+        .unwrap_or_default();
+    let shape: Option<polylogue_query::Shape> =
+        part(parts.shape).map_err(|error| damaged("shape", &error))?;
+    let row_identity = matches!(shape, Some(polylogue_query::Shape::Rows))
+        && parts
+            .identities
+            .is_some_and(|identities| identities.get().starts_with('['));
+    let output_metadata = part(parts.output_metadata)
+        .map_err(|error| damaged("output_metadata", &error))?
+        .unwrap_or_default();
+    Ok(polylogue_query::Kept {
+        output_metadata,
+        shape,
+        row_identity,
+        unit,
+        columns,
+        match_columns,
+    })
 }
 struct VisitGuard<'a> {
     previous: bool,

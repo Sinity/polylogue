@@ -74,5 +74,19 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 9,
+    "used": {
+      "conversation": 1,
+      "execution_output": 1,
+      "multimodal_text": 2,
+      "reasoning_recap": 1,
+      "text": 2,
+      "thoughts": 1,
+      "user_editable_context": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

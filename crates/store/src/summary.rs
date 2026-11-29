@@ -55,15 +55,13 @@ mod tool_calls;
 pub(crate) mod values;
 
 pub(crate) use active_path::is_marker as is_path_marker;
-pub use fold::Key;
+pub(crate) use fold::Key;
 #[cfg(any(test, feature = "fixture"))]
 pub use fold::rows_folded;
 
 /// Sessions taken per round, so one of the writer's summary transactions
 /// stays short.
 const SESSIONS_PER_ROUND: usize = 200;
-const MARK_DEPENDENCIES: &str = "row_mark_dependencies";
-const MARK_DEPENDENCIES_VERSION: &str = "1";
 
 /// One declared summary.
 #[derive(Clone, Copy)]
@@ -231,7 +229,8 @@ pub(crate) struct Output {
 }
 
 /// Declared stored products, in their summary order.
-pub fn products() -> Vec<polylogue_model::derived::Construct> {
+#[cfg(test)]
+pub(crate) fn products() -> Vec<polylogue_model::derived::Construct> {
     ALL.iter()
         .flat_map(|d| d.products.iter().copied())
         .collect()
@@ -298,11 +297,14 @@ pub(crate) fn mark_every_session(conn: &Connection) -> Result<()> {
 /// Computes every due session's summaries on `index` alone, reading and
 /// writing through the one connection; returns the number of sessions
 /// done. The writer's summary worker runs the same pass with its own read
-/// connection and the writer's [`apply`].
-pub fn run(index: &mut Connection) -> Result<u64> {
+/// connection and the writer's [`apply`]; this one serves tests and the
+/// fixture builder.
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) fn run(index: &mut Connection) -> Result<u64> {
     run_with_catalog(index, Catalog::builtin())
 }
 
+#[cfg(any(test, feature = "fixture"))]
 pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Result<u64> {
     let pass = Pass::start(index, catalog)?;
     let index: &Connection = index;
@@ -406,7 +408,7 @@ impl<'a> Pass<'a> {
         } else {
             self::versions(catalog)?
         };
-        let mut current: BTreeMap<&str, &str> = ALL
+        let current: BTreeMap<&str, &str> = ALL
             .iter()
             .zip(&versions)
             .map(|(d, v)| (d.name, v.as_str()))
@@ -423,37 +425,20 @@ impl<'a> Pass<'a> {
                 (previous != Some(version)).then_some((name, previous, version))
             })
             .collect();
-        let mark_dependencies_moved =
-            stored.get(MARK_DEPENDENCIES).map(String::as_str) != Some(MARK_DEPENDENCIES_VERSION);
-        current.insert(MARK_DEPENDENCIES, MARK_DEPENDENCIES_VERSION);
-        if !moved.is_empty() || mark_dependencies_moved {
+        if !moved.is_empty() {
             let started = std::time::Instant::now();
             let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if mark_dependencies_moved {
-                // Pending marks written before the writer tracked these
-                // dependencies can contain changes to either summary.
-                tx.execute(
-                    "DELETE FROM summary_state WHERE name IN (?1,?2)
-                     AND session_pk IN (SELECT session_pk FROM summary_due)",
-                    params![duplicates::SUMMARY.name, active_path::SUMMARY.name],
-                )?;
-            }
-            let planned = if moved.is_empty() {
-                None
-            } else {
-                let queued = tx.execute(
-                    "INSERT INTO summary_due(session_pk, from_order) SELECT pk, X'FF' FROM session WHERE true
-                     ON CONFLICT(session_pk) DO NOTHING",
-                    [],
-                )?;
-                // The insert reports only new marks. The whole population
-                // is due under the new rules, including already marked sessions.
-                let sessions: u64 = tx.scalar("SELECT count(*) FROM session", [])?;
-                (sessions > 0).then_some((sessions, queued))
-            };
+            let queued = tx.execute(
+                "INSERT INTO summary_due(session_pk, from_order) SELECT pk, X'FF' FROM session WHERE true
+                 ON CONFLICT(session_pk) DO NOTHING",
+                [],
+            )?;
+            // The insert reports only new marks. The whole population is due
+            // under the new rules, including already marked sessions.
+            let sessions: u64 = tx.scalar("SELECT count(*) FROM session", [])?;
             crate::meta_set(&tx, "summary_versions", serde_json::to_string(&current)?)?;
             tx.commit()?;
-            if let Some((sessions, queued)) = planned {
+            if sessions > 0 {
                 let seconds = started.elapsed().as_secs_f64();
                 let changes = moved
                     .iter()
@@ -1082,9 +1067,10 @@ pub(crate) fn caught_up(conn: &Connection) -> Result<bool> {
     let Some(stored) = stored else {
         return Ok(false);
     };
-    let mut stored: BTreeMap<String, String> = serde_json::from_str(&stored)?;
-    stored.remove(MARK_DEPENDENCIES);
-    Ok(stored == current_versions()?)
+    let stored: BTreeMap<String, String> = serde_json::from_str(&stored)?;
+    Ok(current_versions()?
+        .iter()
+        .all(|(name, version)| stored.get(name) == Some(version)))
 }
 
 #[cfg(test)]

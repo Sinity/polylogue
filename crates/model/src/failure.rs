@@ -392,6 +392,9 @@ reasons! {
         "archive {archive} is {recorded}, but configuration requests {requested}; select its recorded mode or another archive";
     ArchiveModeMissing "archive_mode_missing" => Refused { archive: String }
         "archive {archive} has no recorded mode; fix its configuration before creating it";
+    /// Stored bytes whose record (`archive.db`) is missing.
+    ArchiveRecordMissing "archive_record_missing" => Refused { archive: String }
+        "archive {archive} has a segment log but no archive.db; put archive.db back from the backup it was taken with";
     /// A storage mode this version of Polylogue does not build.
     ModeNotBuilt "mode_not_built" => NotBuilt { mode: String }
         "{mode} mode is not built in this version of Polylogue";

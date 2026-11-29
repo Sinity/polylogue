@@ -549,7 +549,7 @@ pub fn contains_order(condition: &Condition) -> bool {
 }
 
 /// `latest`: the newest session, resolved inside the query.
-pub fn newest_word(condition: &Condition) -> bool {
+fn newest_word(condition: &Condition) -> bool {
     match &condition.kind {
         ConditionKind::Reference { reference } => matches!(reference.as_str(), "latest"),
         ConditionKind::Text {

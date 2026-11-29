@@ -6,6 +6,71 @@ fn count(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
+/// A group body holding only `text`.
+fn alone(text: &str) -> Vec<u8> {
+    zstd::bulk::compress(text.as_bytes(), 1).unwrap()
+}
+
+/// The group holding only `text`, stored once.
+fn alone_group(conn: &Connection, text: &str) -> i64 {
+    let body = alone(text);
+    let hash = blake3::hash(&body);
+    conn.execute(
+        "INSERT INTO content_group(hash,body) VALUES (?1,?2) ON CONFLICT(hash) DO NOTHING",
+        params![hash.as_bytes().as_slice(), body],
+    )
+    .unwrap();
+    crate::ConnExt::scalar(
+        conn,
+        "SELECT id FROM content_group WHERE hash=?1",
+        [hash.as_bytes().as_slice()],
+    )
+    .unwrap()
+}
+
+/// Inserts a text row, under the hashes given, holding `text` in a group of
+/// its own.
+pub(crate) fn insert_alone(
+    conn: &Connection,
+    id: Option<i64>,
+    hash: &[u8],
+    normalized_hash: &[u8],
+    text: &str,
+    indexed: i64,
+) -> i64 {
+    let group = alone_group(conn, text);
+    conn.execute(
+        "INSERT INTO text(id,hash,normalized_hash,indexed,group_id,start,length)
+         VALUES (?1,?2,?3,?4,?5,0,?6)",
+        params![id, hash, normalized_hash, indexed, group, text.len() as i64],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+/// Points text `id` at a new group holding only `text`, leaving its hashes.
+pub(crate) fn replace_text(conn: &Connection, id: i64, text: &str) {
+    let group = alone_group(conn, text);
+    let changed = conn
+        .execute(
+            "UPDATE text SET group_id=?2, start=0, length=?3 WHERE id=?1",
+            params![id, group, text.len() as i64],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// Replaces the body of the group holding text `id`.
+fn replace_group_body(conn: &Connection, id: i64, body: &[u8]) {
+    let changed = conn
+        .execute(
+            "UPDATE content_group SET body=?2 WHERE id=(SELECT group_id FROM text WHERE id=?1)",
+            params![id, body],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
 fn index_of(table: &str) -> crate::search::SnippetIndex {
     match table {
         "text_fts" => crate::search::SnippetIndex::Prose,

@@ -1,6 +1,17 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+impl HostedStdio {
+    fn connect(
+        socket: &Path,
+        protocol: HostProtocol,
+        protocol_session: String,
+    ) -> std::io::Result<Self> {
+        Self::connected(crate::socket::connect(socket)?, protocol, protocol_session)
+            .map(|(hosted, _)| hosted)
+    }
+}
+
 /// A fixture ACP agent: answers `initialize` and `session/new`, and for
 /// each prompt counts it in `prompts`, asks a permission, and finishes the
 /// prompt once the permission is answered. `polylogue_test/quit` exits.
@@ -219,6 +230,7 @@ fn a_stopped_host_appends_neither_late_status_nor_a_late_retry() {
         tracker: Tracker::new(config.protocol),
         session: Some(session.clone()),
         spool: crate::live_events::PendingLines::new("registry", "host", Default::default()),
+        boot: "synthetic-boot".into(),
         stopping: Arc::new(AtomicBool::new(false)),
     });
     std::fs::write(&config.spool, b"blocked").unwrap();
@@ -453,11 +465,10 @@ impl Hosting {
     }
 }
 
-fn record(hosting: &Hosting) -> Record {
+fn record() -> Record {
     Record {
         session: "gemini-cli:s1".into(),
         protocol: HostProtocol::Acp,
-        socket: Some(hosting.config.socket.clone()),
         protocol_session: Some("s1".into()),
     }
 }
@@ -499,7 +510,7 @@ fn finish_prompt(first_succeeds: bool, reattach: bool) {
     wait_until("the permission request", || first.request().is_some());
     let second = if reattach {
         drop(first);
-        let (second, submitted) = HostedStdio::reattach(&record(&hosting)).unwrap();
+        let (second, submitted) = HostedStdio::reattach(&hosting.config.socket, &record()).unwrap();
         assert_eq!(submitted, ["first-delivery"]);
         second
     } else {
@@ -797,12 +808,14 @@ done
             == 2
     });
 
-    let (second, submitted) = HostedStdio::reattach(&Record {
-        session: format!("claude-code:{id}"),
-        protocol: HostProtocol::ClaudeStreamJson,
-        socket: Some(hosting.config.socket.clone()),
-        protocol_session: None,
-    })
+    let (second, submitted) = HostedStdio::reattach(
+        &hosting.config.socket,
+        &Record {
+            session: format!("claude-code:{id}"),
+            protocol: HostProtocol::ClaudeStreamJson,
+            protocol_session: None,
+        },
+    )
     .unwrap();
     assert!(submitted.is_empty());
     assert_eq!(second.request().as_deref(), Some("r2"));
@@ -852,7 +865,6 @@ fn records_list_every_hosted_session() {
     let codex = Record {
         session: "codex:t1".into(),
         protocol: HostProtocol::CodexAppServer,
-        socket: None,
         protocol_session: Some("t1".into()),
     };
     write_record(dir.path(), "codex-t1", &codex).unwrap();
@@ -860,7 +872,6 @@ fn records_list_every_hosted_session() {
     let hermes = Record {
         session: "hermes:x".into(),
         protocol: HostProtocol::Acp,
-        socket: Some(dir.path().join("hermes-x.sock")),
         protocol_session: Some("x".into()),
     };
     write_record(dir.path(), "hermes-x", &hermes).unwrap();

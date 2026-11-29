@@ -112,5 +112,14 @@
       "parent": "claude-code:two-sidechains",
       "child": "claude-code:two-sidechains~side-22222222-2222-4222-8222-222222222222"
     }
-  ]
+  ],
+  "counts": {
+    "records": 10,
+    "used": {
+      "assistant": 5,
+      "user": 5
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

@@ -30,7 +30,6 @@ pub fn decode_source(
 pub fn kind(product: &Product) -> &'static str {
     match product {
         Product::Interpreted { .. } => "polylogue.interpreted",
-        Product::AttachmentBinding { .. } => "polylogue.attachment_binding",
         Product::Input { .. } => crate::kinds::INPUT_KIND,
         Product::Blob(_) => "polylogue.blob",
         Product::Session { .. } => "polylogue.session",
@@ -73,10 +72,9 @@ pub fn kind(product: &Product) -> &'static str {
 
 /// Source copies remain separate readings of one natural record. This keeps
 /// every source rank and provider attribute when another copy arrives.
-pub fn key(product: &Product, _occurrence: u64) -> Result<String> {
+pub fn key(product: &Product) -> Result<String> {
     let natural = match product {
         Product::Interpreted { record, .. } => json!([record.reference, record.value_hash]),
-        Product::AttachmentBinding { record } => json!([record.selection()]),
         Product::Input { rows, .. } => json!([
             rows.input,
             rows.revision,
@@ -132,7 +130,7 @@ pub fn key(product: &Product, _occurrence: u64) -> Result<String> {
 }
 
 /// A Sinex event payload carries its declared domain values whatever the local index holds.
-pub fn payload(product: &Product, occurrence: u64) -> Result<Value> {
+pub fn payload(product: &Product) -> Result<Value> {
     let mut payload = match product {
         Product::Interpreted { .. } => unreachable!("a contribution is local metadata"),
         Product::ToolCall { facts, .. } => serde_json::to_value(ai::ToolFields {
@@ -268,9 +266,6 @@ pub fn payload(product: &Product, occurrence: u64) -> Result<Value> {
         Product::QueryRunOutcome { outcome } => json!({
             "run": outcome.run, "binding_hash": outcome.binding_hash, "run_hash": outcome.run_hash, "at": outcome.at,
         }),
-        Product::AttachmentBinding { record } => {
-            json!({"message":record.context().message,"binding":record.selection()})
-        }
         Product::Coverage(_) => json!({}),
         Product::Input { rows, .. } => json!({"input": rows.input}),
         Product::Blob(material) => json!({"blob": material.hash}),
@@ -278,7 +273,7 @@ pub fn payload(product: &Product, occurrence: u64) -> Result<Value> {
             "input": reading.input.id, "counts": counts,
         }),
     };
-    payload["record_key"] = key(product, occurrence)?.into();
+    payload["record_key"] = key(product)?.into();
     if let Some(reading) = product.reading() {
         payload["source"] = serde_json::to_value(reading)?;
         payload["interpretation"] =
@@ -778,7 +773,7 @@ pub fn events(writes: &[ProductWrite]) -> Result<Vec<sinex_protocol::ProducerEve
     writes
         .iter()
         .map(|write| {
-            let mut payload = payload(&write.product, write.output_index)?;
+            let mut payload = payload(&write.product)?;
             let mut source = write.location.clone();
             let session = match &write.product {
                 Product::Session { facts, .. } => Some((&facts.id, true)),

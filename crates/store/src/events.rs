@@ -9,21 +9,36 @@ use polylogue_model::{Event, SessionId};
 pub(crate) const SHOWN_EVENT_COLUMNS: &str =
     "e.content_group,e.content_start,e.content_length,e.data_length,s.id,e.after_message_id";
 
-/// A shown event from the [`SHOWN_EVENT_COLUMNS`] of `row` starting at `at`:
-/// its reading's stored fields and data, with its session and the message it
-/// follows as the row shows them (a copy's event is shown under the names its
-/// session gives).
+/// A shown event from the [`SHOWN_EVENT_COLUMNS`] of `row` starting at `at`.
 pub(crate) fn shown_event(
     conn: &rusqlite::Connection,
     reader: &mut crate::content::Reader,
     row: &rusqlite::Row<'_>,
     at: usize,
 ) -> Result<Event> {
-    use crate::encoding::Columns as _;
-    let mut event =
-        crate::writer::readings::read_event(conn, reader, crate::content::Piece::of(row, at)?)?;
-    event.session = row.optional_id(at + 4)?;
-    event.after = row.optional_id(at + 5)?;
+    use crate::row::Columns as _;
+    decode_event(
+        conn,
+        reader,
+        crate::content::Piece::of(row, at)?,
+        row.optional_id(at + 4)?,
+        row.optional_id(at + 5)?,
+    )
+}
+
+/// A shown event: its reading's stored fields and data from `piece`, with
+/// its session and the message it follows as the row shows them (a copy's
+/// event is shown under the names its session gives).
+pub(crate) fn decode_event(
+    conn: &rusqlite::Connection,
+    reader: &mut crate::content::Reader,
+    piece: crate::content::Piece,
+    session: Option<SessionId>,
+    after: Option<polylogue_model::MessageId>,
+) -> Result<Event> {
+    let mut event = crate::writer::readings::read_event(conn, reader, piece)?;
+    event.session = session;
+    event.after = after;
     Ok(event)
 }
 
@@ -107,38 +122,28 @@ impl Reader<'_> {
             .transpose()
             .map_err(|_| StoreError::stored(5, "negative event source coordinate"))?;
         // The commit of the extents under the event's byte range.
-        let commit = self
-            .source_commit(&input, chain, through)?
-            .ok_or_else(|| StoreError::stored(6, "selected event has no stored commit position"))?;
+        let commit = match through {
+            Some(through) => {
+                crate::source::Source::committed_through(self.conn()?, &input, chain, through)?
+            }
+            None => None,
+        }
+        .ok_or_else(|| StoreError::stored(6, "selected event has no stored commit position"))?;
         let mut sources = Vec::new();
-        let mut rows: Vec<_> = readings
+        let mut matching: Vec<_> = readings
             .iter()
             .filter(|r| selected.is_some_and(|s| s.hash == r.hash && s.fields == r.fields))
-            .map(|r| {
-                Ok::<_, StoreError>((
-                    r.input.clone(),
-                    r.format.clone(),
-                    r.chain,
-                    r.start,
-                    r.end,
-                    r.imported.clone(),
-                ))
-            })
             .collect();
-        rows.sort_by(|a, b| match (a, b) {
-            (Ok(a), Ok(b)) => (&a.0, a.2).cmp(&(&b.0, b.2)),
-            _ => std::cmp::Ordering::Equal,
-        });
-        for row in rows {
-            let (input, source, source_chain, start, end, original) = row?;
+        matching.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
+        for r in matching {
             sources.push(StatedSource {
-                input,
-                source,
-                source_chain,
-                source_start: start,
-                source_end: end,
+                input: r.input.clone(),
+                source: r.format.clone(),
+                source_chain: r.chain,
+                source_start: r.start,
+                source_end: r.end,
             });
-            sources.extend(serde_json::from_str::<Vec<StatedSource>>(&original)?);
+            sources.extend(serde_json::from_str::<Vec<StatedSource>>(&r.imported)?);
         }
         let mut identity = ImportedEventIdentity {
             id: id.to_owned(),

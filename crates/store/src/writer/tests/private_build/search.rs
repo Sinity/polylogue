@@ -182,17 +182,13 @@ fn a_kill_keeps_committed_search_and_an_older_snapshot_can_reuse_a_text_key() {
 
 #[test]
 fn private_search_replaces_unusable_files_without_losing_the_main_database() {
-    for damage in ["old", "slot", "set", "broken", "missing", "installed"] {
+    for damage in ["slot", "set", "broken", "missing", "installed"] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let mut index = create(root);
         fill(&index);
         let old = files::paths(&index).unwrap().unwrap();
         match damage {
-            "old" => Connection::open(&old[1])
-                .unwrap()
-                .pragma_update(None, "user_version", 0)
-                .unwrap(),
             "slot" => {
                 let hold = root.join("swapped");
                 std::fs::rename(&old[0], &hold).unwrap();

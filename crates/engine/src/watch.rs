@@ -112,11 +112,6 @@ impl Roots {
         self.has_deferred() || self.changes.locked().pending()
     }
 
-    #[cfg(test)]
-    pub fn saw(&self, path: &std::path::Path) -> bool {
-        self.changes.locked().paths.contains(path)
-    }
-
     fn read_changes(&mut self) -> Changes {
         let mut changes = std::mem::take(&mut *self.changes.locked());
         // Root metadata changes need a fresh coverage scan, including

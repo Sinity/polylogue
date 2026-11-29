@@ -62,7 +62,7 @@ pub struct Save {
 pub struct SaveReport {
     pub request: String,
     pub saved: Option<SavedPart>,
-    pub saved_rows: KeptPart,
+    pub saved_rows: crate::saved_queries::KeptSummary,
     pub watch: Option<WatchPart>,
     pub repeat: bool,
     pub pending: bool,
@@ -75,13 +75,6 @@ pub struct SavedPart {
     pub name: String,
     pub revision: u32,
     pub new_revision: bool,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct KeptPart {
-    pub result: String,
-    pub rows: u64,
-    pub at: Timestamp,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

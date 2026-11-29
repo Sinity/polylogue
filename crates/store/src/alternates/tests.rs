@@ -31,7 +31,7 @@ fn request(id: &str, base: Option<&str>, text: &str) -> UserRequest {
 }
 fn write_request(conn: &mut Connection, r: &UserRequest, counter: i64) {
     let tx = conn.transaction().unwrap();
-    crate::user_writes::apply(&tx, r, counter).unwrap();
+    crate::user_writes::tests::apply(&tx, r, counter).unwrap();
     tx.commit().unwrap();
 }
 fn archive() -> Connection {
@@ -66,7 +66,7 @@ fn alternate_revisions_follow_the_graph_and_keep_parts() {
     let stale = request("stale", Some("first"), "Stary");
     let tx = conn.transaction().unwrap();
     assert!(matches!(
-        crate::user_writes::apply(&tx, &stale, 10),
+        crate::user_writes::tests::apply(&tx, &stale, 10),
         Err(StoreError::Stale { .. })
     ));
     drop(tx);
@@ -191,7 +191,7 @@ fn alternate_source_binding_cannot_be_changed_by_a_revision() {
         let tx = conn.transaction().unwrap();
         assert!(
             matches!(
-                crate::user_writes::apply(&tx, &changed, 2),
+                crate::user_writes::tests::apply(&tx, &changed, 2),
                 Err(StoreError::Refused(
                     polylogue_model::Reason::AlternateRevisionChanges {}
                 ))
@@ -203,7 +203,7 @@ fn alternate_source_binding_cannot_be_changed_by_a_revision() {
     write_request(&mut conn, &request("first", None, "Text"), 1);
     let same = request("same", Some("first"), "Corrected");
     let tx = conn.transaction().unwrap();
-    crate::user_writes::apply(&tx, &same, 2).unwrap();
+    crate::user_writes::tests::apply(&tx, &same, 2).unwrap();
 }
 
 #[test]

@@ -1,6 +1,10 @@
 use super::*;
 use serde_json::json;
 
+fn identity(text: &str, options: &Options) -> Result<QuestionId, Failure> {
+    Ok(polylogue_query::compile(text, options)?.question_id())
+}
+
 fn options() -> Options {
     Options {
         clock: query_language::time::Clock::new(

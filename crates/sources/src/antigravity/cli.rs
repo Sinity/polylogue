@@ -304,7 +304,6 @@ impl Parser for Transcript {
         });
         RecordOutcome::Used
     }
-    fn flush(&self, _: &mut State, _: &mut Output) {}
 }
 
 fn action(tool: &str) -> ToolAction {

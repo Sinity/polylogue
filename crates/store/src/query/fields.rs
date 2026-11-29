@@ -88,8 +88,10 @@ impl Rule {
     }
 }
 polylogue_model::stored_names! {
-    /// How the source time behind a temporal field is stored. The integer cache is
-    /// used only for broad candidates; the blob decides the exact predicate.
+    /// How the source time behind a temporal field is stored: a message's or
+    /// session's time tuple, an event body, or the latest of a session's
+    /// message times. Conditions compare the millisecond columns; the stored
+    /// time is read for its quality and by order relations.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum TimeStorage {
         Tuple => "tuple",
@@ -536,6 +538,7 @@ pub fn rule(id: FieldId) -> Rule {
         SessionsContinues => Rule::NONE.custom(custom::continues),
         SessionsContinuedBy => Rule::NONE.custom(custom::continued_by),
         SessionsConnected => Rule::NONE.custom(custom::connected),
+        SessionsFamily => Rule::NONE.custom(custom::family),
         SessionsPath => Rule::NONE.custom(custom::session_tool_call),
         SessionsTool => Rule::NONE.custom(custom::session_tool_call),
         SessionsAction => Rule::NONE.custom(custom::session_tool_call),
@@ -795,7 +798,7 @@ pub use polylogue_query::fields::LIVE_STATES;
 /// [`polylogue_model::live::view`] through the `pl_live` SQL function:
 /// `state`, `until`, `since`, `waiting_on`, `stall`, `process_alive` or
 /// `rank`.
-pub fn live_part(s: &str, part: &str, now: i64) -> String {
+fn live_part(s: &str, part: &str, now: i64) -> String {
     format!("pl_live({s}.live_facts, {s}.last_active_at, {now}, '{part}')")
 }
 
@@ -808,11 +811,6 @@ pub fn live_state(s: &str, now: i64) -> String {
 /// only new live events can change them.
 pub fn live_until(s: &str, now: i64) -> String {
     live_part(s, "until", now)
-}
-
-/// The value of a field over `a` at `now`.
-pub fn sql(unit: Unit, name: &str, a: &Aliases, now: i64) -> Option<String> {
-    lookup(unit, name).and_then(|id| rule(id).expr(a, now))
 }
 
 /// The sum of a column over session `s`'s own responses, the population

@@ -92,7 +92,7 @@ pub fn run<P: Parser>(
 
 /// [`run`], where `finished` says the bytes reach the end of an input that
 /// will not grow, so its last line is a record even without a newline.
-pub fn run_to<P: Parser>(
+pub(crate) fn run_to<P: Parser>(
     parser: &P,
     parser_state: &mut P::ParserState,
     bytes: &[u8],

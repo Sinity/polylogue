@@ -6,6 +6,22 @@ use polylogue_model::{
 };
 use readings::Touched;
 
+impl WriterSender {
+    /// Replaces one chain's parsed rows in one index transaction and waits
+    /// for its commit, as a replacement's `ParseSink::end` does.
+    pub(crate) fn replace_chain(
+        &self,
+        input: InputKey,
+        chain: i64,
+        length: u64,
+        reading: Replacement,
+    ) -> Result<u64> {
+        let (reply, wait) = sync_channel(1);
+        self.send_chain(input, chain, length, reading, reply)?;
+        wait.recv().map_err(|_| StoreError::WriterGone)?
+    }
+}
+
 mod annotations;
 mod append_cost;
 mod build_upkeep;
@@ -1071,6 +1087,53 @@ fn a_call_the_session_went_past_without_a_result_will_never_get_one() {
 }
 
 #[test]
+fn pairing_a_call_again_keeps_the_reason_its_summary_gave() {
+    let w = test_archive();
+    w.store_reading(
+        batch(
+            "i1",
+            Route::Live,
+            0,
+            vec![
+                row(10, call_message("a", "c1")),
+                row(20, call_message("b", "c2")),
+            ],
+            &["s"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.writer.flush().unwrap();
+    let summarized: Vec<(String, String)> = vec![
+        ("c1".into(), "passed_without_result".into()),
+        ("c2".into(), "no_result".into()),
+    ];
+    assert_eq!(reasons(&w), summarized);
+    // Another input states only that c1 has no result. Composition pairs
+    // the call again; with no summary run in between, its reason stays.
+    let mut notice = batch("i2", Route::Live, 0, Vec::new(), &["s"]);
+    notice.parse[0]
+        .output
+        .background
+        .push(polylogue_model::batch::BackgroundUpdate {
+            result_at: None,
+            result_at_evidence: Default::default(),
+            reported_duration_ms: None,
+            session: sid("s"),
+            task_id: "synthetic-process".into(),
+            call_id: Some("c1".into()),
+            outcome: ToolOutcome::NoResult,
+            output_file: None,
+        });
+    w.store_reading(notice, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(reasons(&w), summarized);
+    // The summary, run again, reaches the same reasons.
+    w.writer.flush().unwrap();
+    assert_eq!(reasons(&w), summarized);
+}
+
+#[test]
 fn dropping_the_writer_drains_accepted_work_with_sender_clones_alive() {
     let w = test_archive();
     let queued = w
@@ -1265,36 +1328,34 @@ fn a_user_write_goes_ahead_of_queued_batches() {
     });
     sender.send(a).unwrap();
     inside.recv().unwrap();
-    // The source bytes already exist; parsed batches fill the queue behind it.
-    // Each completion observes whether the saved setting was already committed.
-    let queued = std::thread::spawn({
-        let sender = sender.clone();
-        move || {
-            for reading in queued_batches {
-                sender.send(reading).unwrap();
-            }
-        }
-    });
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let user = std::thread::spawn({
-        let sender = sender.clone();
-        move || {
-            sender
-                .archive()
-                .user(crate::fixture::authored::operator_request(
-                    crate::user_writes::new_request_id(),
-                    polylogue_model::user::UserWrite::SetSetting {
-                        key: "browser.actions".into(),
-                        value: "on".into(),
-                        machine: None,
-                    },
-                ))
-        }
-    });
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    // The source bytes already exist; parsed batches fill the queue behind it
+    // (it has room for them, so each send returns once queued). Each
+    // completion observes whether the saved setting was already committed.
+    for reading in queued_batches {
+        sender.send(reading).unwrap();
+    }
+    // The user write is queued behind them before the writer goes on.
+    let crate::writer::Queued::Committing(user) = sender
+        .archive()
+        .try_submit(crate::writer::UserSubmission {
+            request: crate::fixture::authored::operator_request(
+                crate::user_writes::new_request_id(),
+                polylogue_model::user::UserWrite::SetSetting {
+                    key: "browser.actions".into(),
+                    value: "on".into(),
+                    machine: None,
+                },
+            ),
+            scope: None,
+            preparation: None,
+            parent: None,
+        })
+        .unwrap()
+    else {
+        panic!("the user queue has room")
+    };
     open.send(()).unwrap();
-    assert!(user.join().unwrap().is_ok());
-    queued.join().unwrap();
+    assert!(user.recv().unwrap().is_ok());
     w.writer.flush().unwrap();
     for _ in 0..5 {
         assert_eq!(

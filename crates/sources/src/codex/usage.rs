@@ -70,11 +70,10 @@ pub(super) struct Observer {
 }
 
 impl Observer {
-    pub(super) fn start(&mut self, offset: u64, copied: bool) {
-        if offset == 0 && !copied {
-            self.observed = Some(Counters::default());
-            self.continuous = true;
-        }
+    /// A rollout read from its first byte starts from zero counters.
+    pub(super) fn start(&mut self) {
+        self.observed = Some(Counters::default());
+        self.continuous = true;
     }
 
     pub(super) fn read(

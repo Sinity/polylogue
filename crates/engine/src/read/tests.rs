@@ -1,5 +1,24 @@
 use super::*;
 
+impl Imported {
+    /// One stored blob read forward with its verification counted.
+    fn open(
+        store: &polylogue_store::blobs::Blobs,
+        hash: polylogue_model::BlobHash,
+        length: u64,
+    ) -> polylogue_store::Result<Self> {
+        Ok(Self {
+            reader: Decoder::Plain(Box::new(store.read_plain(
+                &hashed_blobs::Hash(hash.0),
+                length,
+                || Ok(()),
+            )?)),
+            start: 0,
+            pending: Vec::new(),
+        })
+    }
+}
+
 fn stats(source: &Imported) -> hashed_blobs::VerificationStats {
     match &source.reader {
         Decoder::Plain(reader) => reader.stats(),
@@ -524,11 +543,20 @@ fn source_range_refuses_a_file_changed_since_planning() {
     ];
     for rewrite in rewrites {
         std::fs::write(&path, original).unwrap();
-        let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        let planned = std::fs::metadata(&path).unwrap();
+        let facts = FileFacts::of(&planned);
         std::fs::write(&path, rewrite).unwrap();
+        // A rewrite within the filesystem's time granularity keeps the old
+        // modification time; set a later one so only the change is tested.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(planned.modified().unwrap() + std::time::Duration::from_secs(1))
+            .unwrap();
         let now = FileFacts::of(&std::fs::metadata(&path).unwrap());
         assert_eq!(now.inode, facts.inode);
+        assert_ne!(now.mtime_ns, facts.mtime_ns);
         let refused = read_source_range(&path, 12, facts.size, Some(facts))
             .expect_err("a changed source must be compared again");
         assert!(crate::EngineError::from(refused).source_changed());

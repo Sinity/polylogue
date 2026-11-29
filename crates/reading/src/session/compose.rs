@@ -292,7 +292,7 @@ fn children(reader: &Reader<'_>, scope: &Scope, composed: &mut Composed) -> Resu
         let links = reader.child_links(&session)?;
         let calls = spawning_calls(reader, &index, &links)?;
         for link in links {
-            still_wanted()?;
+            still_wanted(reader)?;
             if link.is_reference() {
                 continue;
             }
@@ -406,7 +406,7 @@ fn inline_spawns(
         let links = reader.child_links(&part.session)?;
         let calls = spawning_calls(reader, &index, &links)?;
         for link in links {
-            still_wanted()?;
+            still_wanted(reader)?;
             if link.kind != "spawn" {
                 continue;
             }
@@ -429,7 +429,7 @@ fn inline_spawns(
         let mut pieces: Vec<(Part, Arc<SessionIndex>, u32, bool)> = Vec::new();
         let mut cut = part.start;
         for (entry, child, link) in spawned {
-            still_wanted()?;
+            still_wanted(reader)?;
             // The first level's cards come from composition; deeper levels
             // place their own.
             if level > 0 {

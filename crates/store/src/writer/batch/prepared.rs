@@ -272,6 +272,27 @@ impl ParsePart {
     }
 }
 impl ParsePart {
+    /// Takes the next part of a chain parsed whole into a sink (a
+    /// replacement or a rebuild worker): its values are complete and its
+    /// decoded bytes already stored; the chain's first part replaces the
+    /// earlier parse. Packs its rows.
+    pub(crate) fn start_chain_part(&mut self, first: bool) -> Result<()> {
+        if self.prepared != PreparedRows::default() {
+            return Err(StoreError::Invalid(
+                "a chain reading needs complete parsed values".into(),
+            ));
+        }
+        if !self.output.blobs.is_empty() {
+            return Err(StoreError::Invalid(
+                "decoded bytes must be stored before their chain reading".into(),
+            ));
+        }
+        self.counts.check()?;
+        self.reset = first;
+        self.prepare();
+        Ok(())
+    }
+
     pub(in crate::writer) fn message_position(&self, index: usize) -> Result<Option<i64>> {
         let order =
             match self.output.message_order.get(&index) {

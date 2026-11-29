@@ -139,7 +139,6 @@ fn import_job_then_view(
     }
 }
 
-/// A stored chat action whose request is not a [`actions::ChatRequest`].
 /// `import PROVIDER`: starts the provider's import job, or answers the one
 /// that has not ended; `cancel` stops that one; `wait` returns once the job
 /// finishes, fails, is cancelled or paused, or the time passes.
@@ -198,33 +197,11 @@ fn wait_for_job(
     id: &str,
     wait: &str,
 ) -> Result<Answer<protocol::ImportJobAnswer>, Failure> {
-    use polylogue_store::read::limit::ReadLimit;
-    use std::time::Instant;
-    let mut duration = super::line::listing_wait(wait, call.caller.channel())?;
-    let limit = ReadLimit::current();
-    if let Some(left) = limit.as_ref().and_then(ReadLimit::remaining) {
-        duration = duration.min(left.saturating_sub(super::follow::REPLY_MARGIN));
-    }
-    let until = Instant::now() + duration;
-    let commits = call
-        .daemon
-        .writes
-        .as_ref()
-        .map(|writer| writer.completion_commits());
-    let _wake = match (&commits, &limit) {
-        (Some(commits), Some(limit)) => {
-            let wake = commits.wake_handle();
-            Some(limit.cancellation.on_cancel(move || {
-                let _ = wake.try_send(());
-            }))
-        }
-        _ => None,
-    };
+    let duration = super::line::listing_wait(wait, call.caller.channel())?;
+    let commits = super::wait::Commits::every(call.daemon);
+    let until = super::wait::until(duration, commits.limit());
     loop {
-        super::accepting(call.daemon)?;
-        if let Some(limit) = &limit {
-            limit.check()?;
-        }
+        commits.check(call.daemon)?;
         let now = call.daemon.clock.now_ms();
         let job = call.reader()?.import_job(id)?.ok_or_else(|| {
             Failure::new(
@@ -239,8 +216,7 @@ fn wait_for_job(
         if status.ended() || status == polylogue_model::user::ImportJobStatus::Paused {
             return Ok(Answer::ok(current));
         }
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if std::time::Instant::now() >= until {
             let again = match call.context()?.accepted_request() {
                 Some(request) => request.clone(),
                 None => command_surface::RunnableRequest {
@@ -256,16 +232,11 @@ fn wait_for_job(
             };
             return Ok(Answer::empty(current).with_next("wait again", again));
         }
-        ReadLimit::set_stage("import wait");
-        match &commits {
-            Some(commits) => {
-                let _ = commits.recv_timeout(left);
-            }
-            None => std::thread::sleep(left),
-        }
+        commits.next(Some(until), "import wait");
     }
 }
 
+/// A stored chat action whose request is not a [`actions::ChatRequest`].
 pub(super) fn unreadable_request(error: &serde_json::Error) -> Failure {
     Failure::new(
         polylogue_model::Code::Internal,

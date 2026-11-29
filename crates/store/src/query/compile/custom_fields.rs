@@ -224,8 +224,10 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
     }
     let t = x.time(c)?;
     if x.cx.is_top() && x.unit == Unit::Sessions {
-        // Conditions joined by AND narrow: the latest start wins.
-        let start = crate::session_sql::message_time_ms(t.start());
+        // Conditions joined by AND narrow: the latest start wins. The
+        // window rounds as the condition does, so a measure reads the
+        // messages of the sessions it selects.
+        let start = time::ceil_ms(t.start());
         c.session_window.0 = Some(c.session_window.0.map_or(start, |s| s.max(start)));
     }
     let window = units::spec(x.unit)
@@ -255,7 +257,7 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
 pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let t = x.time(c)?;
     if x.cx.is_top() && x.unit == Unit::Sessions {
-        let bound = crate::session_sql::message_time_ms(t.until_bound());
+        let bound = time::ceil_ms(t.until_bound());
         c.session_window.1 = Some(c.session_window.1.map_or(bound, |u| u.min(bound)));
     }
     let window = units::spec(x.unit)
@@ -271,7 +273,7 @@ pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
             x.cx.is_top(),
         ));
     }
-    let bound = crate::calendar::boundary_ms(t.until_bound());
+    let bound = time::ceil_ms(t.until_bound());
     Ok(x.scope.a.expand(window).replace("{v}", &bound.to_string()))
 }
 
@@ -433,6 +435,28 @@ pub(crate) fn commit(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Strin
          AND (cl.commit_hash LIKE {p} OR {q} LIKE cl.commit_hash || '%'))",
         x.s()
     ))
+}
+
+/// A pull request as `N`, `owner/name#N` or its GitHub URL: the repository
+/// when named, and the number.
+pub(super) fn parse_pr(v: &str) -> Option<(Option<String>, i64)> {
+    if let Ok(n) = v.parse::<i64>() {
+        return Some((None, n));
+    }
+    // https://github.com/owner/name/pull/42, with any path, query or fragment after the number
+    if let Some((_, rest)) = v.split_once("github.com/") {
+        let path = rest.split(['?', '#']).next().unwrap_or(rest);
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.len() >= 4 && parts[2] == "pull" {
+            return Some((
+                Some(format!("{}/{}", parts[0], parts[1])),
+                parts[3].parse().ok()?,
+            ));
+        }
+        return None;
+    }
+    let (repo, n) = v.rsplit_once('#')?;
+    Some((Some(repo.to_owned()), n.parse().ok()?))
 }
 
 pub(crate) fn pr(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
@@ -676,6 +700,31 @@ pub(crate) fn connected(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<St
          FROM session_link l JOIN session lc ON lc.id = l.child_id JOIN comp ON comp.id = l.parent_id OR comp.id = lc.id) \
          SELECT id FROM comp)",
         x.s()
+    ))
+}
+
+/// `family:X`: X's parents in the session tree and their other children,
+/// never X itself. Reference links (a mention) are not part of the tree.
+pub(crate) fn family(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let s = x.s();
+    let value = x.value()?;
+    // From a subagent, `family:self` is the question this field answers.
+    let reference = if value == "self" {
+        let me = c
+            .opts
+            .self_session
+            .clone()
+            .ok_or_else(|| QueryError::NotFound {
+                message: "`self` names the calling session, and this caller is not one".into(),
+            })?;
+        format!("l.child_id = {}", c.text_param(&me))
+    } else {
+        c.session_reference("l.child_id", "id", &value, false)
+    };
+    Ok(format!(
+        "EXISTS (SELECT 1 FROM session_link l WHERE l.kind <> 'reference' AND {reference} \
+         AND ({s}.id = l.parent_id OR ({s}.id <> l.child_id AND EXISTS (SELECT 1 FROM session_link m \
+         WHERE m.kind <> 'reference' AND m.parent_id = l.parent_id AND m.child_id = {s}.id))))"
     ))
 }
 

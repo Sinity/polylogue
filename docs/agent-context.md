@@ -11,12 +11,12 @@ One verb packages context under a budget, and the selection's form, never its ro
 | `polylogue brief` (`--cwd DIR` for another directory) | the brief for a directory | the operator's notes here, other agents working here now, open work, what recent sessions did, failing checks with no later pass, notices ([below](#the-brief-for-a-directory)) |
 | `polylogue SESSION brief`, where SESSION is a session reference, `latest`, `self`, or a row number whose row is a session | the brief of a session: its takeover | goal, effective context, state, the last exchange, files touched, failed calls, what it left open and what was left out ([below](#the-brief-of-a-session)) |
 | `polylogue 'WORDS' brief`, where the query holds only search words or quoted phrases (no field, unit or transform), a single plain word included | the brief of a search: its recall | what is already known: hits from several ranked searches fused, grouped by session, with their annotations and judgments, the operator's decisions first ([below](#the-brief-of-a-search)) |
-| `polylogue page:NAME brief` | the brief of a page | the page's contents view, open items and decision box, then its text with its citations and its slots' targets in budgeted depth; a page from the `bundle` template is a named context bundle ([pages.md](pages.md#pages-elsewhere)) |
-| `polylogue SELECTION brief`, any other selection | the brief of rows | what happened in these rows, decisions and findings, open ends, their annotations and judgments |
+| `polylogue page:NAME brief` | the brief of a page (not built yet: refused as unbuilt) | the page's contents view, open items and decision box, then its text with its citations and its slots' targets in budgeted depth; a page from the `bundle` template is a named context bundle ([pages.md](pages.md#pages-elsewhere)) |
+| `polylogue SELECTION brief`, any other selection | the brief of rows (not built yet: refused as unbuilt) | what happened in these rows, decisions and findings, open ends, their annotations and judgments |
 
-- **The first line of every brief names its form**: `brief of a session: takeover of codex:019d0f2a`. A session chosen by a query rather than a reference gets the brief of rows, and its footer offers the takeover line (`polylogue codex:019d0f2a brief`), so the form never depends on how many rows matched.
+- **The first line of every brief names its form and its delivery**: `[polylogue takeover delivery:<id>: refs in entry map]`, and likewise `brief`, `session index` and `recall`. Three or more sessions named together get the session index. A session chosen by `latest`, `self` or a bare ID gets its takeover.
 - **`--for SESSION`** names who will receive the brief, so what that session has already been delivered is left out. A context bundle is built for its recipient the same way: `polylogue page:release-context brief --for codex:019d0f2a`. **`--cwd DIR`** sets the directory of the first form and the ranking of the third (default the current directory). **`--budget N|none`** sets the budget ([Budgets](#budgets)). **`--to`** writes the brief to a destination such as the clipboard ([reading.md](reading.md#formats-and-destinations)): `polylogue codex:019d0f2a brief --to clipboard`.
-- **`--for operator`** writes the brief for the operator to read rather than for a model ([Briefs for the operator](#briefs-for-the-operator)).
+- **`--for operator`** (not built yet) writes the brief for the operator to read rather than for a model ([Briefs for the operator](#briefs-for-the-operator)).
 - **Briefs a caller asks for itself record no delivery.** The hooks' injected briefs (session start, a prompt naming an archived session, compaction) are deliveries ([Deliveries](#deliveries)). Handing a brief to another session is `send`, and starting a briefed session in another harness is `resume --in`.
 - Over MCP, `brief` is a step of every tool; with no selection it needs `cwd`:
 
@@ -62,7 +62,7 @@ A directory with no recorded sessions says `No session is recorded for this dire
 
 An unanswered prompt is the last active message written by a human, excluding commands. An unfinished tool call is any active, nonduplicate call without a result. Session summaries, open items and resume selection use these same definitions.
 
-**Sections, in order.** Each item carries its reference and age (`3 d ago`); each section names what it left out and the line that shows it.
+**Sections, in order.** Each item carries its reference and its time in the logical-day zone, to the minute; each section names what it left out and the line that shows it. Built today: sections 1, 2, 3, 5, 6, 7, 13 and 16, and on `compact` every prompt the operator typed, after the skill file. Sections 4, 8, 9, 10, 11, 12, 14 and 15 are not built yet. Recent sessions carry their commits, pull requests, changed files, task, open state, latest request and last answer; their tool-call status is not built yet.
 
 1. Header ([trust rendering](agents.md#trust-rendering)).
 2. The skill file ([agents.md](agents.md)), on `startup`, `clear` and `compact` only.
@@ -83,6 +83,8 @@ An unanswered prompt is the last active message written by a human, excluding co
 
 ### Pages here
 
+Not built yet: no page enters the brief for a directory today.
+
 The pages that bear on a session are those whose `scope` links name this repository or directory, and those that name the session's role as a member ([pages.md](pages.md#members)). Agents use a page when it is in their scope or named to them. Each page's `brief` setting (`note --as page --brief full` when the page is made, or the `brief` key of its [working copy](page-working-copy.md#the-format); [pages.md](pages.md#pages-elsewhere)) decides how it enters the brief for a directory:
 
 - **`full`**: the page's text goes in as section 4, after the operator's annotations and before recent sessions, with each paragraph's citations as footnotes and the [trust rendering](agents.md#trust-rendering) of authored text. Text an agent wrote follows the rule of section 3: an accepted revision is inlined, and where a later revision is proposed the accepted text is carried with `1 proposed change`; text with no accepted revision is counted with the line that reads the page. A page that does not fit the budget is given as its contents view plus the line that reads it whole (`polylogue page:polylogue/how-we-land read`).
@@ -102,19 +104,21 @@ Every session-start attempt except a fork records whether context was given in a
 
 Status counts delivery outcomes in the archive writer's pending deliveries. Shutdown stops producers and the writer finishes every accepted write before it stops ([operations](operations.md#the-daemon)).
 
-On a whole-brief timeout, the hook injects one unreferenced line: "Polylogue context timed out; continue with the current task and local instructions." It exits 0. The preparation is marked `not_sent:timeout` only when the daemon confirms its queued preparation and its bytes were never emitted. An unconfirmed acceptance stays unresolved; the failure line does not invent a delivery. If output was emitted but its acknowledgement was lost, its outcome stays `unknown` for reconciliation, without resending.
+On a whole-brief timeout, the hook injects one unreferenced line: "Polylogue context timed out; continue with the current task and local instructions." It exits 0. The preparation is marked `not_sent:timeout` only when the daemon confirms its queued preparation and its bytes were never emitted. An unconfirmed acceptance stays unresolved; the failure line does not invent a delivery. If output was emitted but its acknowledgement was lost, its outcome stays `unknown`, without resending.
 
 The hook asks for the brief through `internal hook` with the payload's source, directory and session, so the recipient is the `--for` session.
 
 ### The brief of a session
 
-A prompt (`UserPromptSubmit`, Gemini `BeforeAgent`, Hermes `pre_llm_call`) that contains session references gets the brief of those sessions injected. A reference is an origin-prefixed ID, a native ID or a unique prefix of at least eight characters, or a provider conversation URL, resolved by the one reference parser ([references.md](references.md)).
+A prompt (`UserPromptSubmit`, Gemini `BeforeAgent`, Hermes `pre_llm_call`) that contains session references gets the brief of those sessions injected. A reference is an origin-prefixed ID, a bare UUID (a session of each origin whose IDs are UUIDs) or a supported provider conversation URL. Unique prefixes and lookup through the reference parser ([references.md](references.md)) are not built yet.
 
-- **Exact or nothing.** An ambiguous prefix injects its candidates, never a guess. Plain words never trigger a lookup. A session not in the archive injects "session <ref> is not in the archive (yet)"; a provider URL not yet captured also names `polylogue import chatgpt` (or the provider's name). A session never receives its own takeover.
-- **Lineage.** A resumed or continued session is taken over through its newest successor, and the brief says so.
+- **Exact or nothing.** Plain words never trigger a lookup. A session not in the archive injects "session <ref> is not in the archive (yet)"; a provider URL not yet captured also names `polylogue import chatgpt` (or the provider's name). A session never receives its own takeover. Injecting the candidates of an ambiguous prefix is not built yet.
+- **Lineage** (not built yet). A resumed or continued session is taken over through its newest successor, and the brief says so.
 - **Prompt times.** The prompts section opens with `Times are in ZONE.`, naming the logical-day zone. Each prompt carries its stored message time with the offset at that instant, or `unknown time`, in session order even when the clock moves backward.
 
-**Content, in order:**
+**Built today**, in order: a header (title, working directory, messages available, unjudged annotations by other authors, what it left open), the operator's notes on the session, each once, with any contrary note before the note it contradicts; every operator prompt, oldest first; the last model answer; then the entry map and the lines that read the session's dialogue and changes. Tool calls are left out.
+
+**Content, in order** (the design; goal labels, effective context, files touched, failed tool calls and the provider link are not built yet):
 1. **Goal:** the first prompt, verbatim, labelled with its `written_by`; a session an orchestrator started shows its first message as "written by <parent session>, not the operator".
 2. **Effective context at the end:** read through the [context view](transcripts.md#the-context-view), so what precedes the last compaction appears as the compaction summary plus what the boundary kept.
 3. **State:** latest todo and plan; what was left open (unanswered prompt, unfinished tool call, open todo, what it waits on, open questions); open claims with author and judgment state.
@@ -175,7 +179,7 @@ A message prepared for the mailbox has sender `send`. A direct hosted message ha
 **A delivery acknowledges a handing over.** A harness may store a tool result outside its inline output, apply its own output cap, or later compact the context. The `delivered` outcome alone does not show that the whole text remains in the model's current context. The [context view](transcripts.md#the-context-view) reconstructs what the captured harness records show, and a caller can read any passage again.
 
 - The delivery reference appears in the delivered text.
-- **Uncertain sends are reconciled, never resent.** For `unknown`, the daemon looks for the delivery's reference line in the recipient's transcript and records `delivered` when it finds it.
+- **Uncertain sends are never resent.** An `unknown` outcome stays `unknown`; recording `delivered` when the delivery's reference line appears in the recipient's transcript is not built yet.
 - A delivery records the archive write counter of the read its content was prepared from (`prepared_position`), and the next brief's delta starts there, whether the delivery is still queued or committed: annotations committed after the brief was prepared remain in the next brief. A delivery recorded without it (written before it was kept) starts its delta at its own write counter.
 - High-frequency deliveries (advisories) are recorded once per session, advisory and target.
 - Deliveries are user state: they survive rebuilds, travel in `read --to` bundles, and in primary mode go to Sinex as `polylogue.delivery` ([primary-mode.md](primary-mode.md)).

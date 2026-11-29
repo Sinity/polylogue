@@ -164,10 +164,10 @@ fn http_answer(
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     let arguments = Value::Object(arguments);
+    // A request the daemon refuses off the command line still goes as a read.
     let access =
         crate::daemon::handler::policy(c, &arguments, polylogue_model::authorship::Channel::Mcp)
-            .unwrap()
-            .access;
+            .map_or(crate::commands::ToolAccess::Read, |policy| policy.access);
     let pairs = [
         format!("operation={}", encoded(c.name)),
         format!("arguments={}", encoded(&arguments.to_string())),
@@ -306,15 +306,116 @@ fn assert_read_page(answer: &Answer, position: &polylogue_model::ChangePosition)
     assert_eq!(body, "look at the parser");
 }
 
+/// The reader's HTTP service over `w`, signed in with a fixed key and token.
+fn web(w: &test_daemon::TestDaemon) -> Arc<crate::web::Web> {
+    Arc::new(crate::web::Web {
+        daemon: Arc::clone(&w.daemon),
+        key: "abc123def456".into(),
+        token: "t0ken".into(),
+        port: 8765,
+    })
+}
+
+/// The answer one client gives for `argv`: `cli`, `mcp` or `http`.
+fn answer_from(
+    client: &str,
+    w: &test_daemon::TestDaemon,
+    web: &Arc<crate::web::Web>,
+    argv: &[&str],
+    request_id: &str,
+) -> Answer {
+    let (c, values) = parse_line(argv).unwrap();
+    match client {
+        "cli" => cli_answer(w, argv, request_id).0,
+        "mcp" => mcp_answer(w, c, &values, request_id),
+        _ => http_answer(web, c, &values, request_id).0,
+    }
+}
+
+/// A setting written through any client answers with its write result, the
+/// same request again repeats that result, and reading the key answers alike
+/// on every client.
+#[test]
+fn every_client_writes_repeats_and_reads_a_setting_the_same_way() {
+    use crate::protocol::setting::Answer as Setting;
+    let w = test_daemon::start("setting parity");
+    let web = web(&w);
+    let write = ["polylogue", "set", "reading.alternates", "[]"];
+    for client in ["cli", "mcp", "http"] {
+        let request_id = format!("setting-write-{client}");
+        let outcome = |answer: Answer| match serde_json::from_value(answer.unwrap()).unwrap() {
+            Setting::Outcome(outcome) => outcome,
+            other => panic!("{client}: a write answers with its result: {other:?}"),
+        };
+        let first = outcome(answer_from(client, &w, &web, &write, &request_id));
+        assert!(!first.pending && !first.repeat, "{client}");
+        let repeat = outcome(answer_from(client, &w, &web, &write, &request_id));
+        assert_eq!(repeat.id, first.id, "{client}");
+        assert!(repeat.repeat && !repeat.pending, "{client}");
+    }
+    let read = ["polylogue", "set", "reading.alternates"];
+    let current: Vec<Value> = ["cli", "mcp", "http"]
+        .into_iter()
+        .map(|client| {
+            answer_from(client, &w, &web, &read, &format!("setting-read-{client}")).unwrap()
+        })
+        .collect();
+    let Setting::Current(shown) = serde_json::from_value(current[0].clone()).unwrap() else {
+        panic!(
+            "reading a key answers with its current value: {}",
+            current[0]
+        );
+    };
+    assert_eq!(shown.current.key, "reading.alternates");
+    assert_eq!(
+        shown.history.last().unwrap().value,
+        polylogue_model::settings::Value::Alternates(vec![])
+    );
+    assert_eq!(current[1], current[0], "MCP and the command line differ");
+    assert_eq!(current[2], current[0], "HTTP and the command line differ");
+}
+
+/// Archive verification runs only on the command line; vector counts are
+/// offered on every client, without a verification.
+#[test]
+fn only_the_command_line_verifies_the_archive() {
+    let w = test_daemon::start("verification parity");
+    let web = web(&w);
+    for client in ["mcp", "http"] {
+        let refused = answer_from(
+            client,
+            &w,
+            &web,
+            &["polylogue", "status", "--verify"],
+            &format!("verify-{client}"),
+        )
+        .expect_err("archive verification is refused off the command line");
+        assert!(
+            refused.contains("only on the command line"),
+            "{client}: {refused}"
+        );
+        let counted = answer_from(
+            client,
+            &w,
+            &web,
+            &["polylogue", "status", "--vectors"],
+            &format!("vectors-{client}"),
+        );
+        let status: crate::protocol::status::Answer =
+            serde_json::from_value(counted.unwrap()).unwrap();
+        assert_eq!(
+            status.vectors,
+            Some(polylogue_store::vectors::VectorStatus::default()),
+            "{client}"
+        );
+        assert!(status.verification.is_none(), "{client}");
+    }
+}
+
 #[test]
 fn internal_completion_http_returns_candidates() {
     let daemon = test_daemon::start("synthetic HTTP completion");
-    let web = Arc::new(crate::web::Web {
-        daemon: Arc::clone(&daemon.daemon),
-        key: "synthetic".into(),
-        token: "synthetic".into(),
-        port: 8765,
-    });
+    let web = web(&daemon);
     let (command, arguments) = crate::cli::parse(&[
         "polylogue",
         "internal",
@@ -383,12 +484,7 @@ fn every_client_answers_the_same_request_identically() {
         "look at the parser",
         polylogue_model::WallClock::fixed("2026-03-01T12:00:00Z".parse().unwrap()),
     );
-    let web = Arc::new(crate::web::Web {
-        daemon: Arc::clone(&w.daemon),
-        key: "abc123def456".into(),
-        token: "t0ken".into(),
-        port: 8765,
-    });
+    let web = web(&w);
     let socket_author = socket_authorship();
     let web_author: Authorship = command_surface::author_of(
         &command_surface::CallerEvidence::default(),

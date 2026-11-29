@@ -55,11 +55,6 @@ impl Tool {
         }
     }
 
-    /// The name without the `polylogue_` prefix.
-    pub fn family(self) -> &'static str {
-        self.access().as_str()
-    }
-
     pub fn access(self) -> ToolAccess {
         match self {
             Self::Read => ToolAccess::Read,
@@ -223,31 +218,48 @@ pub enum Run {
     /// The daemon answers through the row's operation.
     Daemon(&'static dyn Row),
     /// Runs in the calling process (the CLI only), with `--json`.
-    Local(
+    Local(Local),
+}
+
+/// A command the calling process runs: its action, and its arguments'
+/// declaration and check, both read from its argument type.
+#[derive(Clone, Copy)]
+pub struct Local {
+    pub run: LocalRun,
+    pub declare: fn(&mut command_surface::DeclarationsBuilder, &'static Command),
+    pub validate: fn(&Value) -> Result<(), String>,
+}
+
+/// A local command's action, by the configuration it needs.
+#[derive(Clone, Copy)]
+pub enum LocalRun {
+    /// Its arguments and the output settings alone.
+    Alone(
         fn(
             &Command,
             &command_surface::ParsedCommand,
             crate::config::OutputConfig,
             bool,
         ) -> ExitCode,
-        fn(&mut command_surface::DeclarationsBuilder, &'static Command),
-        fn(&Value) -> Result<(), String>,
     ),
-    /// Runs in the calling process with the whole deployment: the daemon,
-    /// and the commands that run the engine or read the machine identity.
-    ConfiguredLocal(
+    /// The client's configuration: paths, the archive and output settings.
+    Client(fn(&Command, &command_surface::ParsedCommand, &crate::config::Client, bool) -> ExitCode),
+    /// The whole deployment: the daemon, and the commands that run the
+    /// engine or read the machine identity.
+    Deployment(
         fn(&Command, &command_surface::ParsedCommand, &crate::config::Startup, bool) -> ExitCode,
-        fn(&mut command_surface::DeclarationsBuilder, &'static Command),
-        fn(&Value) -> Result<(), String>,
-    ),
-    /// Runs in the calling process with the client's configuration alone.
-    ClientLocal(
-        fn(&Command, &command_surface::ParsedCommand, &crate::config::Client, bool) -> ExitCode,
-        fn(&mut command_surface::DeclarationsBuilder, &'static Command),
-        fn(&Value) -> Result<(), String>,
     ),
 }
 
+const fn runs_here<A: command_surface::JsonSchema + serde::de::DeserializeOwned>(
+    run: LocalRun,
+) -> Run {
+    Run::Local(Local {
+        run,
+        declare: declare_local::<A>,
+        validate: validate_local::<A>,
+    })
+}
 const fn local_command<A: command_surface::JsonSchema + serde::de::DeserializeOwned>(
     run: fn(
         &Command,
@@ -256,17 +268,17 @@ const fn local_command<A: command_surface::JsonSchema + serde::de::DeserializeOw
         bool,
     ) -> ExitCode,
 ) -> Run {
-    Run::Local(run, declare_local::<A>, validate_local::<A>)
+    runs_here::<A>(LocalRun::Alone(run))
 }
 const fn configured_local<A: command_surface::JsonSchema + serde::de::DeserializeOwned>(
     run: fn(&Command, &command_surface::ParsedCommand, &crate::config::Startup, bool) -> ExitCode,
 ) -> Run {
-    Run::ConfiguredLocal(run, declare_local::<A>, validate_local::<A>)
+    runs_here::<A>(LocalRun::Deployment(run))
 }
 const fn client_local<A: command_surface::JsonSchema + serde::de::DeserializeOwned>(
     run: fn(&Command, &command_surface::ParsedCommand, &crate::config::Client, bool) -> ExitCode,
 ) -> Run {
-    Run::ClientLocal(run, declare_local::<A>, validate_local::<A>)
+    runs_here::<A>(LocalRun::Client(run))
 }
 fn validate_local<A: serde::de::DeserializeOwned>(arguments: &Value) -> Result<(), String> {
     A::deserialize(arguments)
@@ -316,14 +328,21 @@ pub struct Command {
     /// What the command line does in place of one request and its printed
     /// answer: `dev feed` follows its events.
     pub deliver: Option<Deliver>,
+    /// Answers the command line in its own process, without the daemon,
+    /// from the declarations alone (`help`); MCP and HTTP reach the same
+    /// function through the row's operation.
+    pub answer_here: Option<AnswerHere>,
 }
+
+/// An answer computed from a request's arguments and cursor alone.
+pub type AnswerHere = fn(&Value, Option<&str>) -> Result<Value, crate::daemon::Failure>;
 
 impl Command {
     /// The operation of a row the daemon answers.
     pub(crate) fn operation(&self) -> Option<&'static dyn Row> {
         match self.run {
             Run::Daemon(operation) => Some(operation),
-            Run::Local(..) | Run::ConfiguredLocal(..) | Run::ClientLocal(..) => None,
+            Run::Local(_) => None,
         }
     }
 
@@ -336,7 +355,7 @@ impl Command {
     }
 }
 
-/// A word that groups commands on the command line (`dev`, `measure`).
+/// A word that groups commands on the command line (`dev`, `dev schema`).
 pub struct Group {
     pub name: &'static str,
     pub help: &'static str,
@@ -359,6 +378,7 @@ const CLI: Command = Command {
     writes: false,
     output: None,
     deliver: None,
+    answer_here: None,
 };
 
 pub const GROUPS: &[Group] = &[
@@ -380,6 +400,7 @@ pub static COMMANDS: &[Command] = &[
         help: "Read a topic or verb's help, or the full reference with --all",
         reason: "Describe the command and query language",
         run: Run::Daemon(daemon::<H::Help>()),
+        answer_here: Some(crate::explain::help),
         tool: Some(Tool::Read),
         http: true,
         ..CLI
@@ -782,7 +803,7 @@ pub(crate) fn specification<A: command_surface::JsonSchema>(
         summary: command.help.into(),
         reason: command.reason.into(),
         kind: command_surface::OperationKind::Request {
-            tool: command.tool.map(|tool| tool.family().into()),
+            tool: command.tool.map(|tool| tool.access().as_str().into()),
         },
         http_route: command
             .http
@@ -828,7 +849,7 @@ pub fn declarations() -> &'static std::sync::Arc<command_surface::OperationDecla
                 {
                     declarations
                         .declare_tool(command_surface::ToolFamily {
-                            name: tool.family().into(),
+                            name: tool.access().as_str().into(),
                             description: tool.description(&steps),
                             open_world: tool.open_world(),
                             idempotent: tool.idempotent(),
@@ -838,9 +859,7 @@ pub fn declarations() -> &'static std::sync::Arc<command_surface::OperationDecla
             }
             for command in COMMANDS.iter() {
                 match command.run {
-                    Run::Local(_, declare, _)
-                    | Run::ConfiguredLocal(_, declare, _)
-                    | Run::ClientLocal(_, declare, _) => declare(&mut declarations, command),
+                    Run::Local(local) => (local.declare)(&mut declarations, command),
                     Run::Daemon(operation) => operation.declare(&mut declarations, command),
                 }
                 if command.cli == Cli::Line {

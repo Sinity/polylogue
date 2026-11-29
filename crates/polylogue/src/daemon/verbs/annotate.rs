@@ -1,12 +1,13 @@
 //! The verbs that write annotations: `note`, `tag`, `edit`, `withdraw` and
 //! `judge`. Notes and tags over the rows are one query annotation, which the
 //! writer checks and expands into one annotation per row.
-use super::{RowRule, Selection, StepCall, StepDone, Verb, undo_line};
+use super::{RowRule, Selection, StepDone, Verb, committed_step};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
+use crate::daemon::handler::Call;
 use crate::protocol::line::StepAnswer;
+use crate::protocol::not_built;
 use crate::protocol::steps::{EditStep, JudgeStep, NoteStep, TagStep, WithdrawStep};
-use crate::unbuilt;
 use polylogue_model::annotation::{
     AnnotationKind, AnnotationPatch, Change, LinkRole, NewAnnotation, NewAnnotationLink,
 };
@@ -20,15 +21,11 @@ impl Verb for Note {
     const NAME: &'static str = "note";
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
-    fn run(
-        step: NoteStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure> {
+    fn run(step: NoteStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let annotation = note(&step)?;
         each(annotation, selection, call)
     }
-    fn would(step: &NoteStep, selection: &Selection, _: &StepCall<'_>) -> Result<String, Failure> {
+    fn would(step: &NoteStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         let annotation = note(step)?;
         Ok(format!(
             "would write a {} about each of {}",
@@ -107,13 +104,9 @@ fn note_kind(name: &str) -> Result<AnnotationKind, Failure> {
         .any(|prefix| name.starts_with(prefix))
         || matches!(name, "simplification" | "summary");
     Err(if alternate {
-        unbuilt::refusal(
-            "note",
-            "--as translation:LANG, transliteration:LANG, simplification or summary",
-        )
-        .into()
+        not_built(&format!("note --as {name} (an alternate)"), "alternates.md").into()
     } else if name == "heading" {
-        unbuilt::refusal("note", "--as heading").into()
+        not_built("note --as heading", "pages.md#writing").into()
     } else {
         Failure::bad_value(format!(
             "note --as {name}: not a kind of note; kinds: {}",
@@ -133,10 +126,10 @@ impl Verb for Tag {
     const NAME: &'static str = "tag";
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
-    fn run(step: TagStep, selection: &Selection, call: &StepCall<'_>) -> Result<StepDone, Failure> {
+    fn run(step: TagStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         each(tag(&step)?, selection, call)
     }
-    fn would(step: &TagStep, selection: &Selection, _: &StepCall<'_>) -> Result<String, Failure> {
+    fn would(step: &TagStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         tag(step)?;
         Ok(format!("would tag {} {}", selection.described(), step.name))
     }
@@ -166,14 +159,14 @@ fn tag(step: &TagStep) -> Result<NewAnnotation, Failure> {
 fn each(
     annotation: NewAnnotation,
     selection: &Selection,
-    call: &StepCall<'_>,
+    call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
     let query = selection
         .query_text()
         .ok_or_else(|| Failure::bad_request("a write needs rows"))?;
     let resolved = selection.references()?.to_vec();
     let targets = resolved.len();
-    let reader = call.call.reader()?;
+    let reader = call.reader()?;
     let all_tagged = if annotation.kind == AnnotationKind::Tag {
         let value = annotation
             .value
@@ -184,7 +177,7 @@ fn each(
                 &resolved,
                 annotation.key.as_deref().expect("tag key checked"),
                 value,
-                &call.call.invocation.authorship.author,
+                &call.invocation.authorship.author,
             )?
             .len()
             == targets
@@ -200,7 +193,7 @@ fn each(
     };
     // The original accepted or pending write owns a retry, even when all
     // of its targets are tagged now.
-    if all_tagged && crate::daemon::service::accepted_write(&write, &call.call)?.is_none() {
+    if all_tagged && crate::daemon::service::accepted_write(&write, call)?.is_none() {
         let UserWrite::AssertQuery { resolved, .. } = write else {
             return Err(Failure::internal(
                 "an annotation step constructed another write",
@@ -209,48 +202,40 @@ fn each(
         let reply = StepAnswer::WroteEach(polylogue_model::user::AssertQueryOutcome::all_tagged(
             resolved,
         ));
-        return Ok(if targets == 0 {
-            command_surface::Answer::empty(reply)
-        } else {
-            command_surface::Answer::ok(reply)
-        }
-        .into());
-    }
-    let mut written = Vec::new();
-    let mut position = None;
-    let answer = crate::daemon::service::submit_result(
-        call.call.daemon,
-        call.call.invocation,
-        call.call.request_id.into(),
-        write,
-        Some(scope),
-    )
-    .map(|committed| {
-        position = Some(committed.position);
-        let result = committed.outcome;
-        written = result.written;
-        polylogue_model::user::AssertQueryOutcome::new(
-            result.outcome,
+        return Ok(empty_without_targets(
+            StepDone::from(command_surface::Answer::ok(reply)),
             targets,
-            written.len(),
-            result.already,
-        )
-    });
-    let answer = if targets == 0 {
-        match answer.outcome {
-            command_surface::Outcome::Ok(value) => command_surface::Answer {
-                outcome: command_surface::Outcome::Empty(value),
-                envelope: answer.envelope,
-            },
-            _ => answer,
-        }
-    } else {
-        answer
-    };
-    let mut done = StepDone::from(answer.map(StepAnswer::WroteEach)).checked()?;
-    done.position = position;
-    done.undo.extend(undo_line(call.call.request_id, &written)?);
-    Ok(done)
+        ));
+    }
+    let done = committed_step(
+        crate::daemon::service::submit_result(
+            call.daemon,
+            call.invocation,
+            call.request_id.into(),
+            write,
+            Some(scope),
+        ),
+        call.request_id,
+        |result| {
+            StepAnswer::WroteEach(polylogue_model::user::AssertQueryOutcome::new(
+                result.outcome,
+                targets,
+                result.written.len(),
+                result.already,
+            ))
+        },
+    )?;
+    Ok(empty_without_targets(done, targets))
+}
+
+/// A write over no rows answers empty.
+fn empty_without_targets(mut done: StepDone, targets: usize) -> StepDone {
+    if targets == 0
+        && let command_surface::Outcome::Ok(value) = done.answer.outcome
+    {
+        done.answer.outcome = command_surface::Outcome::Empty(value);
+    }
+    done
 }
 
 pub(crate) struct Edit;
@@ -259,15 +244,11 @@ impl Verb for Edit {
     const NAME: &'static str = "edit";
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
-    fn run(
-        step: EditStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure> {
+    fn run(step: EditStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let text = text(&step, selection)?;
         let annotations = annotations("edit", selection)?;
         let bases = {
-            let reader = call.call.reader()?;
+            let reader = call.reader()?;
             annotations
                 .into_iter()
                 .map(|reference| match reference.revision {
@@ -289,7 +270,7 @@ impl Verb for Edit {
         }
         wrote(UserWrite::ReviseAnnotations { bases, patch }, call, None)
     }
-    fn would(step: &EditStep, selection: &Selection, _: &StepCall<'_>) -> Result<String, Failure> {
+    fn would(step: &EditStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         text(step, selection)?;
         annotations("edit", selection)?;
         Ok(format!(
@@ -340,28 +321,20 @@ fn annotations(verb: &str, selection: &Selection) -> Result<Vec<RevisionReferenc
 /// A write's outcome as a finished step with its undo line.
 fn wrote(
     write: UserWrite,
-    call: &StepCall<'_>,
+    call: &Call<'_>,
     scope: Option<polylogue_store::ReadScopeToken>,
 ) -> Result<StepDone, Failure> {
-    let mut written = Vec::new();
-    let mut position = None;
-    let answer = crate::daemon::service::submit_result(
-        call.call.daemon,
-        call.call.invocation,
-        call.call.request_id.into(),
-        write,
-        scope,
+    committed_step(
+        crate::daemon::service::submit_result(
+            call.daemon,
+            call.invocation,
+            call.request_id.into(),
+            write,
+            scope,
+        ),
+        call.request_id,
+        |result| StepAnswer::Wrote(result.outcome),
     )
-    .map(|committed| {
-        position = Some(committed.position);
-        let result = committed.outcome;
-        written = result.written;
-        result.outcome
-    });
-    let mut done = StepDone::from(answer.map(StepAnswer::Wrote)).checked()?;
-    done.position = position;
-    done.undo.extend(undo_line(call.call.request_id, &written)?);
-    Ok(done)
 }
 
 pub(crate) struct Withdraw;
@@ -373,7 +346,7 @@ impl Verb for Withdraw {
     fn run(
         step: WithdrawStep,
         selection: &Selection,
-        call: &StepCall<'_>,
+        call: &Call<'_>,
     ) -> Result<StepDone, Failure> {
         let targets = withdrawn(&step, selection)?;
         if targets.is_empty() {
@@ -388,11 +361,7 @@ impl Verb for Withdraw {
             None,
         )
     }
-    fn would(
-        step: &WithdrawStep,
-        selection: &Selection,
-        _: &StepCall<'_>,
-    ) -> Result<String, Failure> {
+    fn would(step: &WithdrawStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         withdrawn(step, selection)?;
         Ok(format!("would withdraw {}", selection.described()))
     }
@@ -436,16 +405,12 @@ impl Verb for Judge {
     const NAME: &'static str = "judge";
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
-    fn run(
-        step: JudgeStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure> {
+    fn run(step: JudgeStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let (note, accepted) = verdict(&step, selection)?;
         let Reference::Annotation(reference) = note else {
             unreachable!("verdict checks the selection")
         };
-        let reader = call.call.reader()?;
+        let reader = call.reader()?;
         let scope = reader.scope_token();
         let found = stored_annotation(&reader, reference)?;
         if !found.fact.author.is_agent() {
@@ -475,7 +440,7 @@ impl Verb for Judge {
             Some(scope),
         )
     }
-    fn would(step: &JudgeStep, selection: &Selection, _: &StepCall<'_>) -> Result<String, Failure> {
+    fn would(step: &JudgeStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         let (note, accepted) = verdict(step, selection)?;
         Ok(format!(
             "would {} {note}",
@@ -491,15 +456,21 @@ fn verdict<'s>(
 ) -> Result<(&'s Reference, bool), Failure> {
     let references = selection.references()?;
     let [note] = references else {
-        return Err(unbuilt::refusal("judge", "over several rows").into());
+        return Err(not_built(
+            "judge over several rows",
+            "judging.md#the-better-of-several-rows",
+        )
+        .into());
     };
     let accepted = match step.verdict.as_str() {
         "accept" => true,
         "reject" => false,
-        "defer" => return Err(unbuilt::refusal("judge", "defer").into()),
+        "defer" => {
+            return Err(not_built("judge defer", "judging.md#verdicts-on-annotations").into());
+        }
         other => {
             return Err(Failure::bad_value(format!(
-                "judge {other:?}: an annotation is judged accept, reject or defer"
+                "judge {other:?}: an annotation is judged accept or reject"
             )));
         }
     };

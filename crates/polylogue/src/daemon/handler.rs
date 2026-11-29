@@ -79,11 +79,10 @@ pub(crate) struct Policy {
 /// How long a request's reads may run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bound {
-    /// A read: the caller's deadline, else its class's, else 30 s.
+    /// The caller's deadline, else its class's, else 30 s. A request that
+    /// also changes the archive meets it until its write is handed to the
+    /// writer; the write then answers with its committed result.
     Whole,
-    /// Reads, then hands a write to the writer: the same deadline, until the
-    /// hand-over; the write then answers with its committed result.
-    UntilHandOver,
     /// Only a deadline the caller names: a stream, idle-priority work.
     CallerOnly,
     /// A write: no deadline; it answers with its committed result.
@@ -175,11 +174,12 @@ impl Call<'_> {
         })
     }
 
-    /// Ends the read phase before a write is handed to the writer: a read
-    /// phase that has run out refuses the hand-over; after it, the write
-    /// answers with its committed result however long that takes.
-    pub fn hand_over(&self, stage: &'static str) -> Result<(), Failure> {
-        hand_over(stage)
+    /// Runs `wait`, which holds no reader, without counting as foreground
+    /// work, so idle-priority work (verification, schema inference) runs
+    /// while a quiet follow waits for its next commit.
+    pub fn waiting<T>(&self, wait: impl FnOnce() -> T) -> T {
+        let _aside = (self.lane != Lane::Background).then(|| self.daemon.idle_gate.set_aside());
+        wait()
     }
 
     /// Records the query this request runs, for a deadline refusal to narrow.
@@ -217,10 +217,17 @@ impl Call<'_> {
     pub fn path(&self, path: &std::path::Path, what: &str) -> Result<std::path::PathBuf, Failure> {
         resolve_path(self.caller.cwd.as_deref(), path, what)
     }
+}
 
-    /// The same call; its fields are all borrowed.
-    pub(crate) fn copy(&self) -> Self {
-        Self { ..*self }
+impl<'a> Call<'a> {
+    /// A line step's call, with a request ID of its own. The line's cursor
+    /// belongs to its listing, so a step starts without it.
+    pub(crate) fn for_step(&self, request_id: &'a str) -> Self {
+        Self {
+            request_id,
+            cursor: None,
+            ..*self
+        }
     }
 }
 
@@ -239,7 +246,7 @@ pub(crate) fn hand_over(stage: &'static str) -> Result<(), Failure> {
 
 /// A path a caller named, made absolute against its working directory; a
 /// caller without one (HTTP) names an absolute path.
-pub(crate) fn resolve_path(
+fn resolve_path(
     cwd: Option<&std::path::Path>,
     path: &std::path::Path,
     what: &str,
@@ -396,9 +403,6 @@ pub(crate) fn policy(
     arguments: &Value,
     channel: Channel,
 ) -> Result<Policy, Failure> {
-    if let Some(unbuilt) = crate::unbuilt::in_arguments(row.name, arguments) {
-        return Err(unbuilt.into());
-    }
     match row.run {
         crate::commands::Run::Daemon(operation) => operation.policy(arguments, channel),
         _ => Err(Failure::bad_request(format!(
@@ -509,9 +513,6 @@ fn check_envelope(row: &Command, request: &RunnableRequest) -> Result<(), Failur
     let Some(object) = request.arguments.as_object() else {
         return Err(Failure::bad_request("arguments must be an object"));
     };
-    if let Some(unbuilt) = crate::unbuilt::in_arguments(row.name, &request.arguments) {
-        return Err(unbuilt.into());
-    }
     if let Some(description) = declarations
         .descriptions()
         .iter()
@@ -835,13 +836,6 @@ pub(crate) fn within_limit<T>(
     })
 }
 
-/// A finished request's answer, kept for in-process callers.
-impl Collected {
-    pub(crate) fn take(self) -> (Vec<u8>, Option<Answer<Value>>) {
-        (self.events, self.answer)
-    }
-}
-
 /// Answers one request on the calling thread for an in-process caller that
 /// has only JSON: tests and the demo. Events are returned beside the answer.
 pub(crate) fn answer_collected(
@@ -851,10 +845,11 @@ pub(crate) fn answer_collected(
 ) -> (Vec<u8>, Answer<Value>) {
     let mut output = Collected::default();
     answer(daemon, request, caller, &mut output);
-    let (events, answer) = output.take();
     (
-        events,
-        answer.unwrap_or_else(|| Failure::internal("the request ended without an answer").answer()),
+        output.events,
+        output
+            .answer
+            .unwrap_or_else(|| Failure::internal("the request ended without an answer").answer()),
     )
 }
 

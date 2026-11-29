@@ -161,10 +161,10 @@ fn member_scan_fixture(prefix: &str) -> Connection {
 
 #[test]
 fn member_discovery_replays_selected_inputs_without_borrowing_another_import_namespace() {
-    for prefix in ["", "source_"] {
+    for (prefix, source) in [("", Source::Standalone), ("source_", Source::Cache)] {
         let conn = member_scan_fixture(prefix);
         let mut all = Vec::new();
-        let through = visit_import_members(&conn, prefix, 0, None, |source| {
+        let through = visit_import_members(&conn, source, 0, None, None, |source| {
             all.push((
                 source.observation,
                 source.input,
@@ -195,21 +195,21 @@ fn member_discovery_replays_selected_inputs_without_borrowing_another_import_nam
             ]
         );
         assert_eq!(
-            visit_import_members(&conn, prefix, 5, None, |_| panic!(
+            visit_import_members(&conn, source, 5, None, None, |_| panic!(
                 "nothing is newer than the scan cursor"
             ))
             .unwrap(),
             None
         );
         let mut replayed = Vec::new();
-        visit_import_members(&conn, prefix, 0, Some("archive"), |source| {
+        visit_import_members(&conn, source, 0, Some("archive"), None, |source| {
             replayed.push((source.observation, source.membership.import_id));
             Ok(())
         })
         .unwrap();
         assert_eq!(replayed, vec![("root-b".to_owned(), "scope-b".to_owned())]);
         let mut replayed = Vec::new();
-        visit_import_members(&conn, prefix, 0, Some("asset"), |source| {
+        visit_import_members(&conn, source, 0, Some("asset"), None, |source| {
             replayed.push(source.observation);
             Ok(())
         })
@@ -227,18 +227,18 @@ fn member_discovery_filters_before_decoding_and_propagates_visitor_refusal() {
     )
     .unwrap();
     let mut selected = Vec::new();
-    visit_import_members(&conn, "source_", 0, Some("asset"), |source| {
+    visit_import_members(&conn, Source::Cache, 0, Some("asset"), None, |source| {
         selected.push(source.observation);
         Ok(())
     })
     .unwrap();
     assert_eq!(selected, vec!["member-a"]);
     assert!(matches!(
-        visit_import_members(&conn, "source_", 0, Some("other"), |_| Ok(())),
+        visit_import_members(&conn, Source::Cache, 0, Some("other"), None, |_| Ok(())),
         Err(StoreError::Internal(_))
     ));
     let mut visited = Vec::new();
-    let error = visit_import_members(&conn, "source_", 0, None, |source| {
+    let error = visit_import_members(&conn, Source::Cache, 0, None, None, |source| {
         visited.push(source.observation);
         Err(StoreError::Conflict("synthetic visitor refusal".into()))
     });

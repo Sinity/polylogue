@@ -1,7 +1,7 @@
 //! The daemon's live event writers: the process watcher, the harness
 //! registry readers and the commit watcher; and the live clock, which puts transitions that come
-//! from the passage of time alone on the change feed. Both append lines to the hook spool's `process/` and
-//! `registry/` directories, which the daemon then reads like any other
+//! from the passage of time alone on the change feed. The writers append lines to the hook spool's
+//! `process/`, `registry/` and `git/` directories, which the daemon then reads like any other
 //! growing input, so everything they observe is a stored input that a
 //! rebuild reads again.
 //!
@@ -556,7 +556,7 @@ const CODEX_ANSWER: Duration = Duration::from_secs(2);
 #[derive(Debug, thiserror::Error)]
 #[error("codex app-server refused {method}: {error}")]
 pub(crate) struct CodexRefusal {
-    method: String,
+    pub(crate) method: String,
     error: Value,
 }
 
@@ -715,10 +715,6 @@ pub(crate) fn codex_status_word(status: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The Codex status reader: while Codex's app-server control socket
-/// exists, it lists the loaded threads and their statuses and writes one
-/// registry line per thread whose status changed, the status object whole.
-/// A thread that leaves the loaded list is written `notLoaded`.
 /// What a wait on the Codex app-server ended with.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Next<T> {
@@ -731,11 +727,28 @@ pub(crate) enum Next<T> {
     Stopped,
 }
 
+/// The Codex status reader: while Codex's app-server control socket
+/// exists, it lists the loaded threads and their statuses and writes one
+/// registry line per thread whose status changed, the status object whole.
+/// A thread that leaves the loaded list is written `notLoaded`.
 pub(crate) struct CodexStatus {
     program: PathBuf,
     socket: PathBuf,
     connection: Option<CodexConnection>,
     seen: BTreeMap<String, Value>,
+    /// After a failed connection: how long the reader waits before starting
+    /// another proxy, and when it may.
+    backoff: Duration,
+    retry_at: Option<Instant>,
+}
+
+/// The first wait after a failed Codex connection, and the longest.
+const CODEX_RETRY_FIRST: Duration = Duration::from_secs(1);
+const CODEX_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// The wait before the next connection after one more failure.
+pub(crate) fn next_codex_backoff(previous: Duration) -> Duration {
+    (previous * 2).clamp(CODEX_RETRY_FIRST, CODEX_RETRY_MAX)
 }
 
 impl CodexStatus {
@@ -745,26 +758,52 @@ impl CodexStatus {
             socket,
             connection: None,
             seen: BTreeMap::new(),
+            backoff: Duration::ZERO,
+            retry_at: None,
         }
     }
 
-    /// Lines for thread statuses that changed since the last read.
+    /// Drops the connection and waits longer before the next proxy, so a
+    /// silent or failing app-server never turns into a stream of proxies.
+    fn connection_failed(&mut self) {
+        self.connection = None;
+        self.backoff = next_codex_backoff(self.backoff);
+        self.retry_at = Some(Instant::now() + self.backoff);
+    }
+
+    /// Lines for thread statuses that changed since the last read. One
+    /// connection, and so one proxy process, serves every read while the
+    /// app-server answers.
     pub(crate) fn read(&mut self, now: jiff::Timestamp) -> Vec<Value> {
         if !self.socket.exists() {
             self.connection = None;
+            self.backoff = Duration::ZERO;
+            self.retry_at = None;
             return self.forget_all(now);
         }
         if self.connection.is_none() {
-            self.connection = CodexConnection::open(&self.program, &self.socket).ok();
+            if self.retry_at.is_some_and(|at| Instant::now() < at) {
+                return Vec::new();
+            }
+            match CodexConnection::open(&self.program, &self.socket) {
+                Ok(connection) => self.connection = Some(connection),
+                Err(_) => {
+                    self.connection_failed();
+                    return Vec::new();
+                }
+            }
         }
         let Some(connection) = self.connection.as_mut() else {
             return Vec::new();
         };
         match Self::statuses(connection) {
-            Ok(current) => self.changes(current, now),
+            Ok(current) => {
+                self.backoff = Duration::ZERO;
+                self.retry_at = None;
+                self.changes(current, now)
+            }
             Err(_) => {
-                // A dead or silent app-server: connect again on the next read.
-                self.connection = None;
+                self.connection_failed();
                 Vec::new()
             }
         }
@@ -823,10 +862,9 @@ impl CodexStatus {
         out
     }
 
-    /// Waits up to `timeout` for a `thread/status/changed` notification and
-    /// returns its line when the status changed.
-    /// Waits up to `timeout`, or until `stop` fires, for a status change;
-    /// without a connection it waits only for `stop`.
+    /// Waits up to `timeout`, or until `stop` fires, for a
+    /// `thread/status/changed` notification and returns its line when the
+    /// status changed; without a connection it waits only for `stop`.
     pub(crate) fn next_change(
         &mut self,
         timeout: Duration,
@@ -842,7 +880,7 @@ impl CodexStatus {
         let message = match connection.next(timeout, stop) {
             Next::Arrived(message) => message,
             Next::Closed => {
-                self.connection = None;
+                self.connection_failed();
                 return Next::Closed;
             }
             other @ (Next::Quiet | Next::Stopped) => return other,
@@ -885,8 +923,8 @@ fn codex_line(thread: &str, status: &Value, now: jiff::Timestamp) -> Option<Valu
     ))
 }
 
-/// Runs git in `top` and returns its output when it succeeds.
-fn git(top: &Path, args: &[&str]) -> Option<String> {
+/// Runs git in `top` and returns its output bytes when it succeeds.
+fn git(top: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let output = std::process::Command::new("git")
         .arg("--no-optional-locks")
         .arg("-C")
@@ -899,11 +937,12 @@ fn git(top: &Path, args: &[&str]) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8(output.stdout).ok())
-        .flatten()
+    output.status.success().then_some(output.stdout)
+}
+
+/// The commit HEAD names in `top`.
+fn head(top: &Path) -> Option<String> {
+    git(top, &["rev-parse", "HEAD"]).map(|out| String::from_utf8_lossy(&out).trim().to_owned())
 }
 
 /// The reflog of a worktree's HEAD, which Git appends to on every commit:
@@ -965,33 +1004,39 @@ impl CommitWatcher {
                 .and_then(|log| std::fs::metadata(log).ok())
                 .and_then(|m| m.modified().ok());
             let Some(seen) = self.worktrees.get_mut(&top) else {
-                let head = git(&top, &["rev-parse", "HEAD"]).map(|h| h.trim().to_owned());
+                let head = head(&top);
                 self.worktrees.insert(top, Worktree { modified, head });
                 continue;
             };
             if seen.modified == modified {
                 continue;
             }
-            seen.modified = modified;
-            let head = git(&top, &["rev-parse", "HEAD"]).map(|h| h.trim().to_owned());
+            let head = head(&top);
             if head == seen.head {
+                seen.modified = modified;
                 continue;
             }
             let commits = match (&seen.head, &head) {
-                (Some(old), Some(new)) => git(
-                    &top,
-                    &[
-                        "log",
-                        "-z",
-                        "--format=%x01%H %ct",
-                        "--name-only",
-                        &format!("{old}..{new}"),
-                    ],
-                )
-                .map(|text| parse_commits(&text))
-                .unwrap_or_default(),
+                (Some(old), Some(new)) => {
+                    let Some(log) = git(
+                        &top,
+                        &[
+                            "log",
+                            "-z",
+                            "--format=%x01%H %ct",
+                            "--name-only",
+                            &format!("{old}..{new}"),
+                        ],
+                    ) else {
+                        // A failed read keeps the old position, so the next
+                        // step reads the same range again.
+                        continue;
+                    };
+                    parse_commits(&log)
+                }
                 _ => Vec::new(),
             };
+            seen.modified = modified;
             seen.head = head;
             for (commit, seconds, files) in commits {
                 let at = jiff::Timestamp::from_second(seconds).unwrap_or(now);
@@ -1028,11 +1073,16 @@ impl CommitWatcher {
 
 /// `git log -z --format=%x01%H %ct --name-only` output as (commit, commit
 /// time in seconds, files). `-z` keeps paths unquoted, so a path with
-/// unusual characters equals the one the session edited.
-pub(crate) fn parse_commits(text: &str) -> Vec<(String, i64, Vec<String>)> {
+/// unusual characters equals the one the session edited. A path that is
+/// not UTF-8 names no edited file and is skipped; the rest of its commit
+/// stays.
+pub(crate) fn parse_commits(output: &[u8]) -> Vec<(String, i64, Vec<String>)> {
     let mut commits: Vec<(String, i64, Vec<String>)> = Vec::new();
     let mut open = false;
-    for token in text.split('\0') {
+    for token in output.split(|byte| *byte == 0) {
+        let Ok(token) = std::str::from_utf8(token) else {
+            continue;
+        };
         if let Some(header) = token.strip_prefix('\u{1}') {
             let parsed = header
                 .split_once(' ')
@@ -1097,7 +1147,8 @@ const REFRESH: Duration = Duration::from_secs(15);
 /// The Codex status reader's own thread: while the control socket exists
 /// it reads the loaded threads' statuses every second and takes
 /// `thread/status/changed` notifications as they come between readings;
-/// a failed connection is tried again a second later.
+/// after a failed connection it waits one second before the next, doubling
+/// with each further failure up to a minute.
 fn run_codex(
     mut codex: CodexStatus,
     spool: PathBuf,

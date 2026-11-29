@@ -374,10 +374,5 @@ pub(crate) fn cost_of(sessions: &str) -> String {
     own_responses_sum(sessions, "cost_nusd")
 }
 
-/// A stored message timestamp, for reads that take millisecond bounds.
-pub fn message_time_ms(at: jiff::Timestamp) -> i64 {
-    at.as_millisecond()
-}
-
 #[cfg(test)]
 mod tests;

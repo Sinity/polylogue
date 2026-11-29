@@ -4,25 +4,14 @@ use super::*;
 
 fn opts(saved: &[(&str, &str)]) -> Options {
     Options {
-        clock: query_language::time::Clock::new(
-            jiff::Timestamp::from_millisecond(1_790_000_000_000).unwrap(),
-            query_language::time::DaySetting::new(
-                jiff::tz::TimeZone::get("Europe/Warsaw").unwrap(),
-                jiff::civil::Time::constant(4, 0, 0, 0),
-            )
-            .unwrap(),
-        ),
-        origins: vec!["claude-code".into(), "codex".into()],
-        page_size: None,
-        random_seed: None,
-        embeddings: false,
-        self_session: None,
-        here: None,
-        seen_marks_of: None,
         saved: saved_bindings(saved),
-        kept: Default::default(),
-        fields: vec![],
-        provider_catalog: None,
+        // 1_790_000_000_000 milliseconds, as `tests/extension_units.rs` `NOW`.
+        ..crate::fixture::options::query_options(
+            "2026-09-21T14:13:20Z",
+            "Europe/Warsaw",
+            4,
+            &["claude-code", "codex"],
+        )
     }
 }
 
@@ -312,19 +301,28 @@ fn not_built_what(text: &str) -> String {
 }
 
 #[test]
-fn designed_units_answer_not_built() {
+fn a_unit_without_a_producer_is_an_unknown_unit() {
+    // docs/query.md marks these units not built; the catalog has only the
+    // units the build produces, so each is the ordinary unknown-unit error.
     for (text, unit) in [
-        ("pastes", "pastes"),
         ("pastes | group by hash | count", "pastes"),
         ("attachments where supplied_by:model", "attachments"),
-        ("origin:codex | attachments", "attachments"),
     ] {
-        let what = not_built_what(text);
-        assert!(what.contains(unit), "{text}: {what}");
+        let error = compile(text, &opts(&[])).unwrap_err();
+        assert!(
+            !matches!(error, QueryError::NotBuilt { .. }),
+            "{text}: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("`{unit}` is not a unit")),
+            "{text}: {error}"
+        );
     }
-    // A unit nobody designed is still a spelling error, with candidates.
-    let error = compile("pasties", &opts(&[])).unwrap_err();
-    assert_eq!(error.suggestion(), Some("pastes"));
+    // A misspelt built unit is corrected from the units that exist.
+    let error = compile("sesions", &opts(&[])).unwrap_err();
+    assert_eq!(error.suggestion(), Some("sessions"));
 }
 
 #[test]
@@ -767,7 +765,7 @@ fn pull_request_filter_forms() {
         ("o/n#abc", None),
         ("https://github.com/o/n/issues/42", None),
     ] {
-        assert_eq!(parse_pr(text), expected, "{text}");
+        assert_eq!(custom_fields::parse_pr(text), expected, "{text}");
     }
 }
 

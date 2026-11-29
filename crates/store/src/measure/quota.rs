@@ -14,10 +14,6 @@ use std::sync::Arc;
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
-#[cfg(test)]
-pub const FIVE_HOURS: i64 = 300;
-#[cfg(test)]
-pub const WEEK: i64 = 10_080;
 
 /// The subscription a window belongs to: the tool's limit name.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -131,7 +127,7 @@ fn observations(tool: &str, at: Option<i64>, reading: &QuotaReading) -> Vec<Obse
 
 /// The window containing `now` for one limit, from its observations
 /// (sorted by time). `None` when nothing was ever reported for it.
-pub fn current_window(obs: &[Observation], now: i64) -> Option<(WindowSource, i64, i64)> {
+fn current_window(obs: &[Observation], now: i64) -> Option<(WindowSource, i64, i64)> {
     let len = obs.first()?.window_minutes * MINUTE;
     let latest_reset = obs.iter().filter_map(|o| o.resets_at).max()?;
     if latest_reset > now {
@@ -150,7 +146,7 @@ pub fn current_window(obs: &[Observation], now: i64) -> Option<(WindowSource, i6
 /// fixed and win: a response inside one belongs to it, and an inferred
 /// block ends where a reported one begins, so a response before a reported
 /// reset never moves the windows after it.
-pub fn blocks(
+fn blocks(
     times: &[i64],
     reported_windows: &[(i64, i64)],
     len: i64,
@@ -186,15 +182,58 @@ pub fn blocks(
     out
 }
 
+/// The quota readings of the archive, embedded in responses or recorded as
+/// reports, by tool.
+#[derive(Default)]
+struct Readings {
+    obs: Vec<Observation>,
+    plans: Vec<(String, String)>,
+    credits: Vec<(String, Credits)>,
+    tools: Vec<String>,
+}
+
+impl Readings {
+    /// One reading of `tool`, emitted at `recorded_at` and measured at
+    /// `measured_at`.
+    fn add(
+        &mut self,
+        tool: &str,
+        recorded_at: Option<i64>,
+        measured_at: Option<i64>,
+        reading: &QuotaReading,
+    ) {
+        if let Some(plan) = &reading.plan {
+            self.plans.push((tool.to_owned(), plan.clone()));
+        }
+        if let Some(balance) = &reading.credits {
+            self.credits.push((
+                tool.to_owned(),
+                Credits {
+                    balance: balance.clone(),
+                    measured_at,
+                    recorded_at,
+                },
+            ));
+        }
+        for mut observation in observations(tool, recorded_at, reading) {
+            observation.measured_at = measured_at;
+            self.obs.push(observation);
+        }
+        if !self.tools.iter().any(|t| t == tool) {
+            self.tools.push(tool.to_owned());
+        }
+    }
+}
+
 /// Reads every quota reading and builds the report for `now`. `known` names
 /// the tools that have a subscription quota and the limits each has
 /// whether or not a reading named them.
 pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> Result<Quota> {
     let conn = reader.conn()?;
-    let mut obs: Vec<Observation> = vec![];
-    let mut plans: Vec<(String, String)> = vec![];
-    let mut credits: Vec<(String, Credits)> = vec![];
-    let mut tools: Vec<String> = known.iter().map(|(t, _)| (*t).to_owned()).collect();
+    let mut readings = Readings {
+        tools: known.iter().map(|(t, _)| (*t).to_owned()).collect(),
+        ..Readings::default()
+    };
     {
         let mut stmt = conn.prepare(
             "SELECT s.origin, m.at, json_extract(m.attrs_json, '$.production.quota')
@@ -207,23 +246,7 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
         for row in rows {
             let (tool, at, reading) = row?;
             let reading: QuotaReading = serde_json::from_str(&reading)?;
-            if let Some(plan) = &reading.plan {
-                plans.push((tool.clone(), plan.clone()));
-            }
-            if let Some(balance) = &reading.credits {
-                credits.push((
-                    tool.clone(),
-                    Credits {
-                        balance: balance.clone(),
-                        measured_at: Some(at),
-                        recorded_at: Some(at),
-                    },
-                ));
-            }
-            obs.extend(observations(&tool, Some(at), &reading));
-            if !tools.contains(&tool) {
-                tools.push(tool);
-            }
+            readings.add(&tool, Some(at), Some(at), &reading);
         }
     }
     super::reports::visit::<polylogue_model::QuotaReport>(
@@ -231,32 +254,23 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
         &Selection::default(),
         polylogue_model::reports::QUOTA_REPORT,
         |tool, recorded_at, value| {
-            if let Some(plan) = &value.reading.plan {
-                plans.push((tool.to_owned(), plan.clone()));
-            }
-            if let Some(balance) = &value.reading.credits {
-                credits.push((
-                    tool.to_owned(),
-                    Credits {
-                        balance: balance.clone(),
-                        measured_at: value.measured_at.map(Timestamp::unix_ms),
-                        recorded_at,
-                    },
-                ));
-            }
             // Unknown emission time sorts before timed records; no provider
             // timing is inferred from it.
-            let mut readings = observations(tool, recorded_at, &value.reading);
-            for reading in &mut readings {
-                reading.measured_at = value.measured_at.map(Timestamp::unix_ms);
-            }
-            obs.extend(readings);
-            if !tools.iter().any(|t| t == tool) {
-                tools.push(tool.to_owned());
-            }
+            readings.add(
+                tool,
+                recorded_at,
+                value.measured_at.map(Timestamp::unix_ms),
+                &value.reading,
+            );
             Ok(())
         },
     )?;
+    let Readings {
+        mut obs,
+        plans,
+        credits,
+        tools,
+    } = readings;
     // Provider measurement time orders readings; emission time stands in
     // where the provider gave none.
     obs.sort_by_key(|o| o.measured_at.or(o.at));
@@ -397,7 +411,7 @@ fn build(
                 .flatten()
                 .filter(|&t| t < end)
         });
-    let usage = usage::report(
+    let usage = usage::usage(
         reader,
         &Selection {
             since: Some(start),
@@ -560,21 +574,6 @@ impl CurrentWindow {
     }
 }
 
-/// The current window of every limit `known` declares and every limit a
-/// reading names, from the newest reading of each. Only readings within the
-/// longest window's length can be in a current window, so this reads the
-/// quota events of that span (by kind and time) and the messages of the
-/// sessions active in it, newest first, and skips a session once every
-/// limit of its tool has a reading at least as new as its last activity:
-/// its cost follows the recent readings, not the archive's size.
-pub fn current(
-    reader: &Reader<'_>,
-    now: i64,
-    known: &[(&str, &[QuotaLimit])],
-) -> Result<Vec<CurrentWindow>> {
-    current_cached(reader, now, known, &mut CurrentReadings::default())
-}
-
 /// Latest embedded quota readings in recent sessions, keyed by their index
 /// generation, session row, and content revision. The provider events are
 /// still read from the current snapshot, because they may be reparsed.
@@ -612,7 +611,14 @@ fn offer(newest: &mut BTreeMap<Key, Observation>, reading: Observation) {
     }
 }
 
-/// Reads current quota, reusing the embedded readings of unchanged sessions.
+/// The current window of every limit `known` declares and every limit a
+/// reading names, from the newest reading of each. Only readings within the
+/// longest window's length can be in a current window, so this reads the
+/// quota events of that span (by kind and time) and the messages of the
+/// sessions active in it, newest first, and skips a session once every
+/// limit of its tool has a reading at least as new as its last activity:
+/// its cost follows the recent readings, not the archive's size. `cache`
+/// keeps the embedded readings of unchanged sessions between calls.
 pub fn current_cached(
     reader: &Reader<'_>,
     now: i64,
@@ -779,4 +785,4 @@ pub fn current_cached(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

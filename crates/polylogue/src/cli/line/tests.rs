@@ -24,7 +24,10 @@ fn first_word_order_matches_design() {
         (vec!["chrono"], 9),
     ] {
         let args = words.into_iter().map(str::to_owned).collect::<Vec<_>>();
-        assert_eq!(parse(&args, &saved, true).unwrap().first.rule(), rule);
+        assert_eq!(
+            first_word_rule(&parse(&args, &saved, true).unwrap().first).0,
+            rule
+        );
     }
 }
 #[test]

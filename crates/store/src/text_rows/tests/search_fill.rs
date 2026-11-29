@@ -2,7 +2,8 @@
 //! writes, and rank the same.
 use crate::archive::{cache, open_write};
 use crate::search::SnippetIndex;
-use crate::text_rows::{SearchFill, index_pending, insert_alone};
+use crate::text_rows::tests::insert_alone;
+use crate::text_rows::{SearchFill, index_pending};
 use rusqlite::{Connection, params};
 
 /// Each term's document and occurrence counts in `table`, summed over the

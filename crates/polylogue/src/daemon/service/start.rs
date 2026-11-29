@@ -7,10 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
-/// How long a stop waits for running requests (docs/operations.md).
-const STOP_WAIT: Duration = Duration::from_secs(5);
+use std::time::Instant;
 
 /// Owns the application workers and writer lock. Transports must stop
 /// before this runtime; external daemon references cannot keep workers alive.
@@ -105,36 +102,14 @@ impl Runtime {
         self.idle.subscribe()
     }
 
-    /// A finished continuous worker is a failure; slow work remains live.
+    /// The first continuous worker that ended unasked, as its
+    /// [`WorkerExit`](crate::daemon::lifecycle::WorkerExit) reported it; slow
+    /// work remains live.
     pub fn worker_failure(&self) -> Option<&'static str> {
         if self.daemon.is_stopping() {
             return None;
         }
-        if self.engine.as_ref().is_some_and(JoinHandle::is_finished) && self.idle.borrow().is_none()
-        {
-            return Some("engine worker terminated");
-        }
-        if self.signals.as_ref().is_some_and(JoinHandle::is_finished) {
-            return Some("signal worker terminated");
-        }
-        if let Some(failure) = self
-            .scope
-            .as_ref()
-            .and_then(|worker| worker.worker_failure())
-        {
-            return Some(failure);
-        }
-        if self
-            .live_events
-            .as_ref()
-            .is_some_and(JoinHandle::is_finished)
-        {
-            return Some("live event worker terminated");
-        }
-        if self.acts.as_ref().is_some_and(JoinHandle::is_finished) {
-            return Some("acts worker terminated");
-        }
-        None
+        *self.worker_events.borrow()
     }
 
     pub fn shutdown(&mut self) -> std::io::Result<()> {
@@ -148,12 +123,12 @@ impl Runtime {
         if self.lock.is_some() {
             steps.next("waiting for running requests");
         }
-        let running = self.daemon.requests.wait(STOP_WAIT);
+        let running = self.daemon.requests.wait();
         if running > 0 {
             polylogue_store::log!(
                 warning,
                 "{running} request(s) did not stop within {} s; stopping without them",
-                STOP_WAIT.as_secs()
+                super::state::STOP_WAIT.as_secs()
             );
         }
         let mut failure = None;
@@ -231,14 +206,12 @@ impl Drop for Runtime {
     }
 }
 
-/// Standalone, or blocked: a Sinex configuration that cannot be read; never
-/// a fallback to another mode. With the `sinex` feature, a configuration
-/// asking for primary mode is kept so that start refuses it: primary mode is
-/// not built in this version (`docs/primary-mode.md`).
+/// Standalone, primary, or blocked: a Sinex configuration that cannot be
+/// read; never a fallback to another mode. Primary mode is not built in this
+/// version (`docs/primary-mode.md`), so start refuses it.
 #[derive(Clone)]
 pub enum ArchiveMode {
     Standalone,
-    #[cfg(feature = "sinex")]
     Primary,
     Blocked {
         /// The mode the configuration asked for, when it could be read.
@@ -249,7 +222,6 @@ pub enum ArchiveMode {
 }
 
 /// Primary mode is not built in this version (`docs/primary-mode.md`).
-#[cfg(feature = "sinex")]
 fn primary_not_built() -> std::io::Error {
     std::io::Error::other(polylogue_store::StoreError::from(
         polylogue_model::Reason::ModeNotBuilt {
@@ -280,7 +252,6 @@ pub fn start(
     let settings = config.clone();
     // An archive recorded as primary is refused before anything opens it,
     // so it is left as it was.
-    #[cfg(feature = "sinex")]
     if Archive::recorded_mode(root).map_err(std::io::Error::other)?
         == Some(polylogue_store::archive::Mode::Primary)
     {
@@ -311,7 +282,6 @@ pub fn start(
             };
             (archive, lock, state, None)
         }
-        #[cfg(feature = "sinex")]
         ArchiveMode::Primary => return Err(primary_not_built()),
     };
     let mut engine = engine;
@@ -370,11 +340,18 @@ pub fn start(
         captures_sources: settings.reads_sources && engine.is_some(),
         started: Instant::now(),
         signals: Mutex::new(serde_json::Value::Null),
-        idle_gate: crate::daemon::schema::IdleGate::default(),
+        idle_gate: crate::daemon::idle::IdleGate::default(),
     });
+    let worker_events = tokio::sync::watch::channel(None).0;
     let acts_worker = {
         let daemon = Arc::clone(&daemon);
+        let worker_events = worker_events.clone();
         polylogue_model::spawn_named("polylogue-acts", move || {
+            let _exit = crate::daemon::lifecycle::WorkerExit::new(
+                worker_events,
+                "acts worker terminated",
+                None,
+            );
             acts::run_reports(daemon, act_reports_received)
         })?
     };
@@ -396,7 +373,7 @@ pub fn start(
         engine: None,
         storage: None,
         lock: Some(lock),
-        worker_events: tokio::sync::watch::channel(None).0,
+        worker_events,
         idle: Arc::new(tokio::sync::watch::channel(None).0),
         progress: progress.clone(),
     };

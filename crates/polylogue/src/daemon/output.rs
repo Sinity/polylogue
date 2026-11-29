@@ -178,11 +178,6 @@ impl<S: Sink> Spill<S> {
         self.send_held(true)?;
         Ok(self.sink)
     }
-
-    #[cfg(test)]
-    pub(crate) fn sink(&mut self) -> &mut S {
-        &mut self.sink
-    }
 }
 
 #[cfg(test)]

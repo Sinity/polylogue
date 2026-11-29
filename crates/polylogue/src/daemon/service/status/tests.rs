@@ -1,5 +1,29 @@
 use super::*;
 
+/// The reply without a snapshot, as `answer` composes it while none is read.
+fn unread(
+    d: &Daemon,
+    answers_from: crate::protocol::status::AnswersFrom,
+    build: Option<Build>,
+    vectors: Option<Result<polylogue_store::vectors::VectorStatus, String>>,
+    whole_log: bool,
+    details: bool,
+    changes: u64,
+) -> command_surface::Answer<crate::protocol::status::Answer> {
+    compose(
+        d,
+        answers_from,
+        None,
+        build,
+        Parts {
+            vectors,
+            whole_log,
+            details,
+            changes,
+        },
+    )
+}
+
 /// While an index is built and none can be read, status answers from the
 /// build: its header and steps, no archive figures, and no error fields
 /// holding the build's words (docs/operations.md#status).

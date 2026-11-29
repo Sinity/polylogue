@@ -35,6 +35,16 @@ fn hermes_atof_reports_are_input_owned_observations_without_conversations() {
     assert!(approval[0].get("at").is_none());
     assert_eq!(approval[0]["data"]["timestamp"], "not-a-time");
     assert!(!events(&parsed, "hermes_import_diagnostic").is_empty());
+    // The version is written as a string; reading it is not format drift.
+    let version = &parsed["counts"]["wire_shapes"]
+        [serde_json::to_string(&("atof", "/atof_version")).unwrap()];
+    let expected = version["expected"].as_array().unwrap();
+    for kind in version["types"].as_object().unwrap().keys() {
+        assert!(
+            expected.contains(&json!(kind)),
+            "atof_version written as {kind}"
+        );
+    }
 }
 
 #[test]

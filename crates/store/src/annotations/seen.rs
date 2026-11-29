@@ -216,9 +216,6 @@ pub(crate) fn advancing(
         if mark.at.index_instance != generation {
             return Err(polylogue_model::Reason::SeenFromAnotherGeneration {}.into());
         }
-        if ChangePosition::parse(&mark.at.to_string()).is_none() {
-            return Err(StoreError::stored_data("invalid seen change position"));
-        }
         if !current.contains_key(&mark.target) {
             later_item(index, &mark.target, None, mark.item.as_deref())?;
         }

@@ -279,7 +279,7 @@ impl Quote {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform=values::schema::stored)]
+#[schemars(transform=values::schema::constrain)]
 pub struct AnnotationFact {
     pub id: String,
     pub root: String,
@@ -434,7 +434,7 @@ pub struct Annotation {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform=values::schema::live)]
+#[schemars(transform=values::schema::constrain)]
 pub struct NewAnnotation {
     pub kind: AnnotationKind,
     pub key: Option<String>,

@@ -1,9 +1,8 @@
 //! Message and tool-call totals follow the same session change feed as the
 //! scope index. Hidden notes are read separately from the pinned snapshot.
 
-use super::{Reader, scope::ReadScopeToken};
+use super::Reader;
 use crate::{Result, StoreError};
-use polylogue_model::{ChangePosition, LockExt as _};
 use rusqlite::Connection;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
@@ -11,19 +10,15 @@ use std::sync::LazyLock;
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Counts(u64, u64, u64);
 
+/// Every session's totals at the index write counter `index`.
 pub(super) struct CachedTotals {
-    scope: ReadScopeToken,
-    position: ChangePosition,
+    index: i64,
     rows: HashMap<String, Counts>,
     all: Counts,
     roots: BTreeSet<String>,
 }
 
 impl CachedTotals {
-    fn same_index(&self, scope: &ReadScopeToken, position: &ChangePosition) -> bool {
-        self.scope.same(scope) && self.position.index_instance == position.index_instance
-    }
-
     fn replace(&mut self, id: String, new: Counts, running_root: bool) {
         if running_root {
             self.roots.insert(id.clone());
@@ -52,14 +47,13 @@ impl Reader<'_> {
     /// Open roots at the exact snapshot whose totals the status read warmed.
     pub(crate) fn status_roots(&self) -> Result<Option<Vec<String>>> {
         let position = self.change_position()?;
-        let scope = self.scope_token();
-        let held = self.pool.activity_counts.locked();
-        Ok(held
-            .as_ref()
-            .filter(|held| {
-                held.same_index(&scope, &position) && held.position.index == position.index
-            })
-            .map(|held| held.roots.iter().cloned().collect()))
+        Ok(self
+            .pool
+            .activity_counts
+            .with(&self.scope_token(), &position.index_instance, |held| {
+                held.filter(|held| held.index == position.index)
+                    .map(|held| held.roots.iter().cloned().collect())
+            }))
     }
 
     pub(super) fn visible_activity_counts(&self) -> Result<(u64, u64, u64)> {
@@ -96,20 +90,13 @@ impl Reader<'_> {
         let position = self.change_position()?;
         let scope = self.scope_token();
         let cache = &self.pool.activity_counts;
-        let after = {
-            let held = cache.locked();
-            match held
-                .as_ref()
-                .filter(|held| held.same_index(&scope, &position))
-            {
-                Some(held) if held.position.index == position.index => return Ok(held.all),
-                Some(counts) if counts.position.index > position.index => {
-                    drop(held);
-                    return recount(conn);
-                }
-                Some(held) => Some(held.position.index),
-                None => None,
-            }
+        let after = match cache.with(&scope, &position.index_instance, |held| {
+            held.map(|held| (held.index, held.all))
+        }) {
+            Some((index, all)) if index == position.index => return Ok(all),
+            Some((index, _)) if index > position.index => return recount(conn),
+            Some((index, _)) => Some(index),
+            None => None,
         };
         let mut statement;
         let mut rows = if let Some(after) = after {
@@ -147,8 +134,7 @@ impl Reader<'_> {
         self.check()?;
         if after.is_none() {
             let mut candidate = CachedTotals {
-                scope: scope.clone(),
-                position: position.clone(),
+                index: position.index,
                 rows: HashMap::with_capacity(updates.len()),
                 all: Counts::default(),
                 roots: BTreeSet::new(),
@@ -156,122 +142,39 @@ impl Reader<'_> {
             for (id, counts, root) in updates {
                 candidate.replace(id, counts, root);
             }
-            let mut held = cache.locked();
             self.check()?;
-            if !held.as_ref().is_some_and(|held| {
-                held.same_index(&scope, &position) && held.position.index >= position.index
-            }) {
-                let all = candidate.all;
-                *held = Some(candidate);
-                return Ok(all);
+            let all = candidate.all;
+            let index = position.index;
+            cache.store(scope, position.index_instance, candidate, |held| {
+                held.index >= index
+            });
+            return Ok(all);
+        }
+        let advanced = cache.with(&scope, &position.index_instance, |held| {
+            let current = held?;
+            if current.index == position.index {
+                return Some(Ok(current.all));
             }
-            return Ok(candidate.all);
+            if Some(current.index) != after {
+                // A concurrent reader advanced the cache. Its totals may name
+                // different rows than this pinned reader.
+                return None;
+            }
+            if let Err(error) = self.check() {
+                return Some(Err(error));
+            }
+            for (id, counts, root) in updates {
+                current.replace(id, counts, root);
+            }
+            current.index = position.index;
+            Some(Ok(current.all))
+        });
+        match advanced {
+            Some(counts) => counts,
+            None => recount(conn),
         }
-        let mut held = cache.locked();
-        let Some(current) = held
-            .as_mut()
-            .filter(|held| held.same_index(&scope, &position))
-        else {
-            drop(held);
-            return recount(conn);
-        };
-        if current.position.index == position.index {
-            return Ok(current.all);
-        }
-        if Some(current.position.index) != after {
-            // A concurrent reader advanced the cache. Its totals may name
-            // different rows than this pinned reader.
-            drop(held);
-            return recount(conn);
-        }
-        self.check()?;
-        for (id, counts, root) in updates {
-            current.replace(id, counts, root);
-        }
-        current.position = position;
-        Ok(current.all)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fixture::writer::{WriterArchive, bash, prose, sid};
-    use polylogue_model::{IdKind, MessageRow, Output, Session, SessionKind};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn exercise(sessions: u32) -> usize {
-        let mut archive = WriterArchive::new();
-        let now = 24 * 60 * 60_000;
-        let mut output = Output::default();
-        for n in 0..sessions {
-            let id = format!("status-{n}");
-            output
-                .sessions
-                .push(Session::new(sid(&id), SessionKind::Main));
-            let message = prose(&id, 0, 1000, "stored prompt").pop().unwrap();
-            output.messages.push(MessageRow {
-                response: None,
-                page_text: false,
-                id_kind: IdKind::Native,
-                offset: u64::from(n),
-                end: u64::from(n) + 1,
-                message,
-            });
-        }
-        archive.write_output(
-            "status-input",
-            "claude-code",
-            "/p/status",
-            output,
-            u64::from(sessions),
-        );
-        archive.writer.derive().unwrap();
-        let pool = crate::ReadPool::open(&archive.archive).unwrap();
-        let old = pool.reader().unwrap();
-        let cold = old.running_candidates(now).unwrap().at(now);
-        assert_eq!(
-            old.visible_activity_counts().unwrap(),
-            (sessions.into(), 0, sessions.into())
-        );
-        assert_eq!(old.running_candidates(now).unwrap().at(now), cold);
-
-        // Use a new input for this session, as a separately observed `.jsonl` would.
-        archive.write("status-0", bash("status-0", 1, now, "true", true, ""));
-        let new = pool.reader().unwrap();
-        let conn = new.conn().unwrap();
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&ticks);
-        conn.progress_handler(
-            1,
-            Some(move || {
-                observed.fetch_add(1, Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-        let totals = new.visible_activity_counts().unwrap();
-        let running = new.running_candidates(now).unwrap().at(now);
-        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-        let all = recount(conn).unwrap();
-        assert_eq!(totals, (all.0, all.1, all.2));
-        assert_eq!(totals, (u64::from(sessions) + 2, 1, sessions.into()));
-        assert_eq!(running.len(), 1);
-        assert_eq!(
-            old.visible_activity_counts().unwrap(),
-            (sessions.into(), 0, sessions.into())
-        );
-        ticks.load(Ordering::Relaxed)
-    }
-
-    #[test]
-    fn hot_status_totals_and_recent_activity_follow_changed_sessions() {
-        let small = exercise(12);
-        let large = exercise(1_200);
-        assert!(
-            large <= small + 100,
-            "SQLite steps: small {small}, large {large}"
-        );
-    }
-}
+mod tests;

@@ -75,15 +75,21 @@ impl Operation for StartSession {
         {
             return Ok(web_chat::start(call, provider, a)?.map(StartReply::WebChat));
         }
-        let unbuilt = [
-            (a.submit, "--submit in a harness session"),
-            (a.model.is_some(), "--model in a harness session"),
-            (a.effort.is_some(), "--effort in a harness session"),
-            (a.project.is_some(), "--project in a harness session"),
-            (!a.attach.is_empty(), "--attach in a harness session"),
+        // These options reach web chats; for a harness session they are
+        // designed and not built.
+        let web_chat_only = [
+            (a.submit, "--submit"),
+            (a.model.is_some(), "--model"),
+            (a.effort.is_some(), "--effort"),
+            (a.project.is_some(), "--project"),
+            (!a.attach.is_empty(), "--attach"),
         ];
-        if let Some((_, use_)) = unbuilt.into_iter().find(|(used, _)| *used) {
-            return Err(crate::unbuilt::refusal("start", use_).into());
+        if let Some((_, option)) = web_chat_only.into_iter().find(|(used, _)| *used) {
+            return Err(crate::protocol::not_built(
+                &format!("start {option} in a harness session"),
+                "session-control.md#start",
+            )
+            .into());
         }
         if a.harness.is_none() && a.role.is_none() {
             return Err(Reason::StartNeedsHarnessOrRole {}.into());

@@ -1,5 +1,10 @@
 use super::*;
 
+/// The query the cost page runs for a session scope.
+pub fn cost_query(scope: &str) -> String {
+    format!("{scope} | measure usage")
+}
+
 /// Usage text is shared with the CLI, including unknown and partial totals.
 pub fn cost(scope: &str, data: &Value) -> String {
     let report = polylogue_render::measures::usage(data);
@@ -21,10 +26,7 @@ pub fn cost(scope: &str, data: &Value) -> String {
     layout(
         "Cost and usage",
         "",
-        &format!(
-            "polylogue {}",
-            shell_quote(&format!("{scope} | measure usage"))
-        ),
+        &query_command(&cost_query(scope), false, None),
         &body,
     )
 }

@@ -111,11 +111,11 @@ pub struct ScanStats {
     pub peak_element_bytes: usize,
 }
 
-pub use keyed::scan_map;
-pub use nested::{scan_array_or_nested, scan_nested, scan_nested_unique};
+pub(crate) use keyed::scan_map;
+pub(crate) use nested::{scan_array_or_nested, scan_nested, scan_nested_unique};
 pub(crate) use objects::{FieldShape, scan_objects};
-pub use path::scan_path;
-pub use state::MemoryState;
+pub(crate) use path::scan_path;
+pub(crate) use state::MemoryState;
 
 /// Calls `item` once per complete element. Only the current raw element is
 /// buffered. A callback error stops decoding; the outer document is valid only
@@ -166,7 +166,7 @@ pub(crate) fn peek_first_byte<R: std::io::BufRead + ?Sized>(
 
 /// Single-conversation exports use the same item pipeline as an export array.
 /// The array path buffers one conversation, and the object path is one conversation.
-pub fn scan_array_or_object(
+pub(crate) fn scan_array_or_object(
     reader: &mut dyn Input,
     mut item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
 ) -> Result<ScanStats, ScanError> {
@@ -333,7 +333,7 @@ impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> DeserializeSeed
 
 /// Numeric export times sort in total-float order; unknowns follow
 /// known values. Formats with integer or compound keys supply their own bytes.
-pub fn number_order(value: Option<f64>) -> Vec<u8> {
+pub(crate) fn number_order(value: Option<f64>) -> Vec<u8> {
     let Some(value) = value else {
         return vec![1];
     };
@@ -455,12 +455,8 @@ pub trait ExportParser: Send {
 /// stored separately so chronological records can interleave conversations.
 pub trait ExportState {
     /// Look up metadata accepted by the scan or remembered during reading.
-    fn metadata(&mut self, _key: &str) -> Result<Option<Vec<u8>>, String> {
-        Err("this export state cannot read metadata".into())
-    }
-    fn remember_metadata(&mut self, _key: &str, _data: &[u8]) -> Result<(), String> {
-        Err("this export state cannot keep metadata".into())
-    }
+    fn metadata(&mut self, key: &str) -> Result<Option<Vec<u8>>, String>;
+    fn remember_metadata(&mut self, key: &str, data: &[u8]) -> Result<(), String>;
     fn claim_native_id(
         &mut self,
         native: &str,

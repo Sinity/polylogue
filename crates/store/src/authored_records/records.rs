@@ -1,7 +1,7 @@
-//! Typed authored row codecs shared by preparation, confirmation and restore.
+//! Typed authored row codecs shared by new writes, trial runs and restore.
 use super::*;
 use crate::ConnExt as _;
-use crate::encoding::decode_name;
+use crate::row::decode_name;
 use crate::row::{Rows as _, row};
 use polylogue_model::Timestamp;
 use polylogue_model::authored::*;
@@ -183,7 +183,7 @@ pub(super) fn delivery_from(conn: &Connection, source: Source, id: &str) -> Resu
     })
 }
 
-pub(super) fn capture(
+pub(crate) fn capture(
     conn: &Connection,
     request: &UserRequest,
     counter: i64,
@@ -217,7 +217,7 @@ pub(super) fn capture(
         });
     }
     for AuthoredIdRow { id } in conn.all(&AuthoredIdRow::CHATS_AT.at_source(source), [counter])? {
-        let action = crate::chat_actions::read(conn, source.prefix(), &id)?
+        let action = crate::chat_actions::read(conn, source, &id)?
             .ok_or_else(|| StoreError::NotFound(id.clone()))?;
         let positions = conn.all(
             &EventPositionRow::OF_CHAT_AT.at_source(source),
@@ -267,13 +267,12 @@ pub(super) fn capture(
 /// Every stored kept result passes here, so each one can be decoded by every
 /// later preparation.
 pub(crate) fn insert_kept(conn: &Connection, value: &KeptResult) -> Result<()> {
-    crate::kept::validate_body(&value.id, &value.rows_json)?;
-    crate::selection::check_kept_body(conn, &value.id, &value.rows_json)?;
+    crate::selection::decode_kept_body(&value.id, &value.rows_json)?;
     let source = Source::of(conn)?;
     conn.execute(&source.sql("INSERT INTO @source.saved_rows(id,name,query,ran_at,read_position,rows_json) VALUES(?1,?2,?3,?4,?5,?6)"),params![value.id,value.name,value.query,value.ran_at.unix_ms(),value.read_position,value.rows_json])?;
     Ok(())
 }
-pub(super) fn insert_delivery(
+pub(crate) fn insert_delivery(
     conn: &Connection,
     value: &DeliveryRecord,
     counter: i64,
@@ -308,24 +307,50 @@ pub(super) fn insert_delivery(
     }
     Ok(())
 }
+/// Inserts the events of `events` that `known` lacks, by request identity;
+/// a known request with another event is refused.
+fn append_new<E: PartialEq>(
+    known: &[E],
+    events: &[E],
+    request: impl Fn(&E) -> &str,
+    mut insert: impl FnMut(&E) -> Result<()>,
+) -> Result<()> {
+    for event in events {
+        match known.iter().find(|old| request(old) == request(event)) {
+            Some(old) if old != event => {
+                return Err(StoreError::Conflict(request(event).to_owned()));
+            }
+            Some(_) => {}
+            None => insert(event)?,
+        }
+    }
+    Ok(())
+}
+
+/// One delivery event row; a repeat of (delivery, outcome, time) is kept once.
+pub(crate) fn insert_delivery_event(
+    conn: &Connection,
+    delivery: &str,
+    event: &DeliveryEvent,
+    counter: i64,
+) -> Result<()> {
+    let source = Source::of(conn)?;
+    conn.execute(&source.sql("INSERT OR IGNORE INTO @source.delivery_event(delivery,outcome,at,detail,request,commit_seq) VALUES(?1,?2,?3,?4,?5,?6)"),params![delivery,event.outcome.as_str(),event.at.unix_ms(),event.detail,event.request,counter])?;
+    Ok(())
+}
 fn append_delivery(
     conn: &Connection,
     id: &str,
     events: &[DeliveryEvent],
     counter: i64,
 ) -> Result<()> {
-    let source = Source::of(conn)?;
     let known = delivery_events(conn, id, None)?;
-    for event in events {
-        if let Some(old) = known.iter().find(|old| old.request == event.request) {
-            if old != event {
-                return Err(StoreError::Conflict(event.request.clone()));
-            }
-            continue;
-        }
-        conn.execute(&source.sql("INSERT INTO @source.delivery_event(delivery,outcome,at,detail,request,commit_seq) VALUES(?1,?2,?3,?4,?5,?6)"),params![id,event.outcome.as_str(),event.at.unix_ms(),event.detail,event.request,counter])?;
-    }
-    Ok(())
+    append_new(
+        &known,
+        events,
+        |e| &e.request,
+        |event| insert_delivery_event(conn, id, event, counter),
+    )
 }
 fn insert_chat(
     conn: &Connection,
@@ -333,8 +358,7 @@ fn insert_chat(
     counter: i64,
     historical: bool,
 ) -> Result<()> {
-    let source = Source::of(conn)?;
-    if let Some(old) = crate::chat_actions::read(conn, source.prefix(), &value.id)? {
+    if let Some(old) = crate::chat_actions::read(conn, Source::of(conn)?, &value.id)? {
         if old.request_key != value.request_key
             || old.request_hash != value.request_hash
             || old.request != value.request
@@ -347,16 +371,11 @@ fn insert_chat(
         }
         return Ok(());
     }
-    let execution = if historical {
-        RunsHere::Historical
-    } else {
-        value.execution
-    };
-    conn.execute(&source.sql("INSERT INTO @source.chat_action(id,request_key,request_hash,request_json,stage_only,needs_approval,created_at,execution,commit_seq) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)"),params![value.id,value.request_key,&value.request_hash.0[..],serde_json::to_string(&value.request)?,value.stage_only,value.needs_approval,value.created_at,execution.as_str(),counter])?;
-    for a in &value.attachments {
-        conn.execute(&source.sql("INSERT INTO @source.chat_action_attachment(action,id,blob,name,media_type,size) VALUES(?1,?2,?3,?4,?5,?6)"),params![value.id,a.id,&a.blob.0[..],a.name,a.media_type,crate::to_i64(a.size, "attachment size is out of range")?])?;
+    let mut value = value.clone();
+    if historical {
+        value.execution = RunsHere::Historical;
     }
-    Ok(())
+    crate::chat_actions::insert(conn, &value, counter)
 }
 fn append_chat(
     conn: &Connection,
@@ -364,28 +383,15 @@ fn append_chat(
     events: &[polylogue_model::user::ChatEvent],
     counter: i64,
 ) -> Result<()> {
-    let source = Source::of(conn)?;
-    let mut n: i64 = conn.scalar(
-        &source
-            .sql("SELECT COALESCE(max(position),0) FROM @source.chat_action_event WHERE action=?1"),
-        [id],
-    )?;
-    let known = crate::chat_actions::read(conn, source.prefix(), id)?
+    let known = crate::chat_actions::read(conn, Source::of(conn)?, id)?
         .ok_or_else(|| StoreError::NotFound(id.into()))?
         .events;
-    for event in events {
-        if let Some(old) = known.iter().find(|old| old.request == event.request) {
-            if old != event {
-                return Err(StoreError::Conflict(event.request.clone()));
-            }
-            continue;
-        }
-        n = n
-            .checked_add(1)
-            .or_stored("chat event order is out of range")?;
-        conn.execute(&source.sql("INSERT INTO @source.chat_action_event(action,position,at,kind,phase,detail,by,receipt_json,request,commit_seq) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"),params![id,n,event.at,event.kind,event.phase,event.detail,event.by,event.receipt.as_ref().map(serde_json::to_string).transpose()?,event.request,counter])?;
-    }
-    Ok(())
+    append_new(
+        &known,
+        events,
+        |e| &e.request,
+        |event| crate::chat_actions::insert_event(conn, id, event, counter),
+    )
 }
 fn insert_import_job(
     conn: &Connection,
@@ -393,8 +399,7 @@ fn insert_import_job(
     counter: i64,
     historical: bool,
 ) -> Result<()> {
-    let source = Source::of(conn)?;
-    if let Some(old) = crate::import_jobs::read(conn, source, &value.id)? {
+    if let Some(old) = crate::import_jobs::read(conn, Source::of(conn)?, &value.id)? {
         if old.provider != value.provider
             || old.since != value.since
             || old.created_at != value.created_at
@@ -403,13 +408,11 @@ fn insert_import_job(
         }
         return Ok(());
     }
-    let execution = if historical {
-        RunsHere::Historical
-    } else {
-        value.execution
-    };
-    conn.execute(&source.sql("INSERT INTO @source.import_job(id,provider,since,created_at,execution,commit_seq) VALUES(?1,?2,?3,?4,?5,?6)"),params![value.id,value.provider,value.since,value.created_at,execution.as_str(),counter])?;
-    Ok(())
+    let mut value = value.clone();
+    if historical {
+        value.execution = RunsHere::Historical;
+    }
+    crate::import_jobs::insert(conn, &value, counter)
 }
 fn append_import_job_events(
     conn: &Connection,
@@ -417,28 +420,15 @@ fn append_import_job_events(
     events: &[polylogue_model::user::ImportJobEvent],
     counter: i64,
 ) -> Result<()> {
-    let source = Source::of(conn)?;
-    let mut n: i64 = conn.scalar(
-        &source.sql("SELECT COALESCE(max(position),0) FROM @source.import_job_event WHERE job=?1"),
-        [id],
-    )?;
-    let known = crate::import_jobs::read(conn, source, id)?
+    let known = crate::import_jobs::read(conn, Source::of(conn)?, id)?
         .ok_or_else(|| StoreError::NotFound(id.into()))?
         .events;
-    for event in events {
-        if let Some(old) = known.iter().find(|old| old.request == event.request) {
-            if old != event {
-                return Err(StoreError::Conflict(event.request.clone()));
-            }
-            continue;
-        }
-        n = n
-            .checked_add(1)
-            .or_stored("import_job event order is out of range")?;
-        let count = |value: u64| crate::to_i64(value, "import_job count is out of range");
-        conn.execute(&source.sql("INSERT INTO @source.import_job_event(job,position,at,kind,by,provider_position,listed,captured,unchanged,failed,detail,request,commit_seq) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"),params![id,n,event.at,event.kind,event.by,event.position,count(event.counts.listed)?,count(event.counts.captured)?,count(event.counts.unchanged)?,count(event.counts.failed)?,event.detail,event.request,counter])?;
-    }
-    Ok(())
+    append_new(
+        &known,
+        events,
+        |e| &e.request,
+        |event| crate::import_jobs::insert_event(conn, id, event, counter),
+    )
 }
 
 pub(super) fn apply(
@@ -513,7 +503,7 @@ fn copy_delivery(from: &Connection, to: &Connection, id: &str) -> Result<()> {
 }
 fn copy_chat(from: &Connection, to: &Connection, id: &str) -> Result<()> {
     let source = Source::reading(from)?;
-    let value = crate::chat_actions::read(from, source.prefix(), id)?
+    let value = crate::chat_actions::read(from, source, id)?
         .ok_or_else(|| StoreError::NotFound(id.into()))?;
     insert_chat(to, &value, 0, false)?;
     append_chat(to, id, &value.events, 0)

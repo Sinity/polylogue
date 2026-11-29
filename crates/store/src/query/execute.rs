@@ -161,14 +161,14 @@ impl Reader<'_> {
     /// Called after all page presentation, under the request's original bound.
     pub fn query_count(&self, program: &Program) -> Result<Option<(u64, u64)>, SelectionError> {
         let count = || self.count_at_position(program);
-        let result = match self.read_limit() {
+        let result = match self.limit() {
             Some(limit) => limit.scope(count),
             None => count(),
         };
         match result {
             Err(SelectionError::Store(crate::StoreError::ReadDeadlineExceeded)) => {
                 self.scope_token().check()?;
-                if let Some(limit) = self.read_limit() {
+                if let Some(limit) = self.limit() {
                     limit.cancellation.check()?;
                 }
                 Ok(None)
@@ -762,7 +762,11 @@ pub fn attach(
     if program.attach.is_empty() {
         return Ok(());
     }
-    let parents: Vec<i64> = rows.iter().filter_map(|row| row["_pk"].as_i64()).collect();
+    // A join can repeat a parent row; its children are read once and each
+    // repeated row carries the same list.
+    let mut parents: Vec<i64> = rows.iter().filter_map(|row| row["_pk"].as_i64()).collect();
+    parents.sort_unstable();
+    parents.dedup();
     reader.with_clock(&program.clock, || {
         for a in &program.attach {
             let mut children: std::collections::HashMap<i64, Vec<Value>> =
@@ -790,7 +794,7 @@ pub fn attach(
                 let Some(pk) = row["_pk"].as_i64() else {
                     continue;
                 };
-                row[a.name.as_str()] = Value::Array(children.remove(&pk).unwrap_or_default());
+                row[a.name.as_str()] = Value::Array(children.get(&pk).cloned().unwrap_or_default());
             }
         }
         Ok(())

@@ -10,7 +10,7 @@ use crate::{Result, StoreError};
 mod groups;
 mod search_fill;
 use crate::row::{Rows as _, row};
-pub(crate) use groups::{PreparedTexts, column, joined, read, slice};
+pub(crate) use groups::{PreparedTexts, column, joined, read};
 use rusqlite::{Connection, TransactionBehavior, params};
 pub(crate) use search_fill::SearchFill;
 
@@ -250,7 +250,7 @@ fn folded_text(text: String) -> (String, usize) {
 /// entry twice leaves one.
 fn set_entry(conn: &Connection, id: i64, bit: i64, folded: Option<&str>) -> Result<()> {
     let file = crate::search::files::schema(crate::search::files::file_of(id));
-    let table = if bit == 1 { "text_fts" } else { "output_fts" };
+    let table = crate::search::table_of_bit(bit);
     write_entry(conn, &file, table, id, folded)
 }
 
@@ -328,76 +328,6 @@ pub(crate) fn remove(i: &Connection, id: i64) -> Result<()> {
     groups::delete(i, id)
 }
 
-/// A group body holding only `text`.
-#[cfg(test)]
-pub(crate) fn alone(text: &str) -> Vec<u8> {
-    zstd::bulk::compress(text.as_bytes(), 1).unwrap()
-}
-
-/// The group holding only `text`, stored once.
-#[cfg(test)]
-fn alone_group(conn: &Connection, text: &str) -> i64 {
-    let body = alone(text);
-    let hash = blake3::hash(&body);
-    conn.execute(
-        "INSERT INTO content_group(hash,body) VALUES (?1,?2) ON CONFLICT(hash) DO NOTHING",
-        params![hash.as_bytes().as_slice(), body],
-    )
-    .unwrap();
-    crate::ConnExt::scalar(
-        conn,
-        "SELECT id FROM content_group WHERE hash=?1",
-        [hash.as_bytes().as_slice()],
-    )
-    .unwrap()
-}
-
-/// Inserts a text row, under the hashes given, holding `text` in a group of
-/// its own.
-#[cfg(test)]
-pub(crate) fn insert_alone(
-    conn: &Connection,
-    id: Option<i64>,
-    hash: &[u8],
-    normalized_hash: &[u8],
-    text: &str,
-    indexed: i64,
-) -> i64 {
-    let group = alone_group(conn, text);
-    conn.execute(
-        "INSERT INTO text(id,hash,normalized_hash,indexed,group_id,start,length)
-         VALUES (?1,?2,?3,?4,?5,0,?6)",
-        params![id, hash, normalized_hash, indexed, group, text.len() as i64],
-    )
-    .unwrap();
-    conn.last_insert_rowid()
-}
-
-/// Points text `id` at a new group holding only `text`, leaving its hashes.
-#[cfg(test)]
-pub(crate) fn replace_text(conn: &Connection, id: i64, text: &str) {
-    let group = alone_group(conn, text);
-    let changed = conn
-        .execute(
-            "UPDATE text SET group_id=?2, start=0, length=?3 WHERE id=?1",
-            params![id, group, text.len() as i64],
-        )
-        .unwrap();
-    assert_eq!(changed, 1);
-}
-
-/// Replaces the body of the group holding text `id`.
-#[cfg(test)]
-pub(crate) fn replace_group_body(conn: &Connection, id: i64, body: &[u8]) {
-    let changed = conn
-        .execute(
-            "UPDATE content_group SET body=?2 WHERE id=(SELECT group_id FROM text WHERE id=?1)",
-            params![id, body],
-        )
-        .unwrap();
-    assert_eq!(changed, 1);
-}
-
 /// The rows this module declares statements for, for the every-statement test.
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
@@ -407,4 +337,4 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

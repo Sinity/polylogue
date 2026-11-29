@@ -28,7 +28,7 @@ fn assert_document_import(response: command_surface::Answer<serde_json::Value>) 
 fn documents_search_and_read_in_one_http_operation() {
     let r = reader();
     let literal = "AKIAIOSFODNN7EXAMPLE";
-    let source = r.w._dir.path().join("synthetic-project-documents");
+    let source = r.w.dir.path().join("synthetic-project-documents");
     std::fs::create_dir_all(source.join("projects")).unwrap();
     std::fs::write(source.join("projects/project-a.json"),json!({"uuid":"project-a","name":"Synthetic project","docs":[{"uuid":"doc-a","filename":format!("Guide <script> {literal}"),"content":format!("Document needle λ🙂 <script>{literal}</script>"),"created_at":"2026-05-02T00:00:00Z"}]}).to_string()).unwrap();
     let imported = crate::test_daemon::Call::new("import", serde_json::json!({"paths": [source]}))
@@ -177,7 +177,7 @@ fn links_follow_references_in_unit_and_grouped_rows() {
 #[test]
 fn document_previous_pages_restore_unicode_body_fragments() {
     let r = reader();
-    let source = r.w._dir.path().join("paged-documents");
+    let source = r.w.dir.path().join("paged-documents");
     std::fs::create_dir_all(source.join("projects")).unwrap();
     std::fs::write(source.join("projects/paged-project.json"),json!({"uuid":"paged-project","name":"Synthetic project","docs":[{"uuid":"paged-doc","filename":"Synthetic document","content":"synthetic paragraph λ🙂 ".repeat(800)}]}).to_string()).unwrap();
     let imported = crate::test_daemon::Call::new("import", serde_json::json!({"paths": [source]}))

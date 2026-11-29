@@ -8,8 +8,8 @@
 //! What each harness offers is declared once, in [`HARNESSES`]: the hook
 //! events that accept context, the synchronous permission hook, the
 //! headless resume and the control protocol a hosted session runs on. The
-//! hook command, the act handlers and the channel table in `docs/live-sessions.md`
-//! ([`channel_table`]) all read these declarations.
+//! hook command and the act handlers read these declarations, and a test
+//! keeps the channel table in `docs/live-sessions.md` equal to them.
 
 use super::LiveState;
 use serde::{Deserialize, Serialize};
@@ -64,20 +64,17 @@ stored_names! {
     }
 }
 
-impl HostProtocol {
-    /// Whether the agent's stdio must be held by a `polylogue internal host`
-    /// process so that a daemon restart does not end it.
-    pub fn needs_host_process(self) -> bool {
-        !matches!(self, Self::CodexAppServer)
-    }
-}
-
 /// What one harness offers Polylogue's acts, as probed on its installed
 /// versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Harness {
     /// The origin name of its sessions.
     pub name: &'static str,
+    /// Hook events `polylogue install` registers at any installed version.
+    pub hook_events: &'static [&'static str],
+    /// Hook events registered only from the version a probe confirmed them
+    /// in: (event, version).
+    pub hook_events_from: &'static [(&'static str, &'static str)],
     /// Hook events at which it accepts context between steps: after a
     /// tool result and at a prompt, never before a tool runs.
     pub mail_events: &'static [&'static str],
@@ -122,6 +119,26 @@ impl Harness {
 pub const HARNESSES: &[Harness] = &[
     Harness {
         name: "claude-code",
+        hook_events: &[
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "Notification",
+            "Stop",
+            "SubagentStop",
+            "PreCompact",
+            "SessionEnd",
+        ],
+        // They carry the waits and stalls the live state reads: permission
+        // requests, failed stops, subagent starts, questions.
+        hook_events_from: &[
+            ("PermissionRequest", "2.1.316"),
+            ("PermissionDenied", "2.1.316"),
+            ("StopFailure", "2.1.316"),
+            ("SubagentStart", "2.1.316"),
+            ("Elicitation", "2.1.316"),
+        ],
         mail_events: &["PostToolUse", "UserPromptSubmit"],
         permission_hook: Some("PermissionRequest"),
         program: "claude",
@@ -144,6 +161,14 @@ pub const HARNESSES: &[Harness] = &[
     },
     Harness {
         name: "codex",
+        hook_events: &[
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "Stop",
+        ],
+        hook_events_from: &[],
         mail_events: &["PostToolUse", "UserPromptSubmit"],
         permission_hook: None,
         program: "codex",
@@ -153,6 +178,17 @@ pub const HARNESSES: &[Harness] = &[
     },
     Harness {
         name: "gemini-cli",
+        hook_events: &[
+            "SessionStart",
+            "BeforeAgent",
+            "BeforeTool",
+            "AfterTool",
+            "AfterAgent",
+            "Notification",
+            "PreCompress",
+            "SessionEnd",
+        ],
+        hook_events_from: &[],
         mail_events: &["AfterTool", "BeforeAgent"],
         permission_hook: None,
         program: "gemini",
@@ -162,6 +198,9 @@ pub const HARNESSES: &[Harness] = &[
     },
     Harness {
         name: "hermes",
+        // Hermes reads its hooks from its own `config.yaml`.
+        hook_events: &["pre_llm_call"],
+        hook_events_from: &[],
         mail_events: &["pre_llm_call"],
         permission_hook: None,
         program: "hermes",
@@ -320,65 +359,4 @@ pub fn host_protocol(harness: &str) -> Result<HostProtocol, Refusal> {
             format!("{harness} is not a harness Polylogue starts"),
         ),
     }
-}
-
-/// The probe of a session Polylogue observes through the harness's
-/// declarations, its hook installed: what the channel table's observed
-/// rows show.
-pub fn declared_probe(harness: &Harness, hosted: bool) -> Probe {
-    Probe {
-        harness: harness.name.to_owned(),
-        hosted,
-        hooks: !harness.mail_events.is_empty(),
-        permission_hook: harness.permission_hook.is_some(),
-        headless_resume: harness.headless_resume.is_some(),
-    }
-}
-
-/// The channel table in `docs/live-sessions.md`: per harness, observed (its hook
-/// installed) and hosted, the channel each act takes or why it is refused.
-/// Generated from [`HARNESSES`] through [`channel`], so the docs cannot
-/// differ from what the acts do.
-pub fn channel_table() -> String {
-    let cell = |answer: Result<Channel, Refusal>| match answer {
-        Ok(channel) => channel.as_str().to_owned(),
-        Err(refusal) => format!("refused: {}", refusal.reason),
-    };
-    let mut out = String::from(
-        "| Harness | Session | send, running | send, ended | notice | answer | interrupt | resume, ended | context events |\n\
-         |---|---|---|---|---|---|---|---|---|\n",
-    );
-    for harness in HARNESSES {
-        let mut modes = vec![("observed".to_owned(), false)];
-        if let Some(protocol) = harness.host {
-            modes.push((format!("hosted ({})", protocol.as_str()), true));
-        }
-        for (mode, hosted) in modes {
-            let probe = declared_probe(harness, hosted);
-            let events = harness
-                .mail_events
-                .iter()
-                .map(|e| format!("`{e}`"))
-                .chain(harness.permission_hook.map(|e| format!("`{e}` (answers)")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
-                harness.name,
-                mode,
-                cell(channel(
-                    Act::Send { live: false },
-                    LiveState::Working,
-                    &probe
-                )),
-                cell(channel(Act::Send { live: false }, LiveState::Ended, &probe)),
-                cell(channel(Act::Notice, LiveState::Working, &probe)),
-                cell(channel(Act::Answer, LiveState::Waiting, &probe)),
-                cell(channel(Act::Interrupt, LiveState::Working, &probe)),
-                cell(channel(Act::Resume, LiveState::Ended, &probe)),
-                events,
-            ));
-        }
-    }
-    out
 }

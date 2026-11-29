@@ -408,18 +408,157 @@ pub fn read<T: Column>(
     index: usize,
     field: &'static str,
 ) -> rusqlite::Result<T> {
-    let value = row.get_ref(index)?;
-    T::from_sql(value).map_err(|error| match error {
-        FromSqlError::InvalidType => {
-            rusqlite::Error::InvalidColumnType(index, field.to_owned(), value.data_type())
+    decode(row.get_ref(index)?, index, Some(field), T::from_sql)
+}
+
+/// A value of column `index` decoded by `from`; a value that does not decode
+/// is a column error naming the column (and the field, when there is one),
+/// never a default.
+fn decode<T>(
+    value: ValueRef<'_>,
+    index: usize,
+    field: Option<&'static str>,
+    from: impl FnOnce(ValueRef<'_>) -> FromSqlResult<T>,
+) -> rusqlite::Result<T> {
+    from(value).map_err(|error| match (error, field) {
+        (FromSqlError::InvalidType, field) => rusqlite::Error::InvalidColumnType(
+            index,
+            field.unwrap_or("column").to_owned(),
+            value.data_type(),
+        ),
+        (FromSqlError::OutOfRange(n), _) => rusqlite::Error::IntegralValueOutOfRange(index, n),
+        (FromSqlError::Other(error), None) => {
+            rusqlite::Error::FromSqlConversionFailure(index, value.data_type(), error)
         }
-        FromSqlError::OutOfRange(n) => rusqlite::Error::IntegralValueOutOfRange(index, n),
-        error => rusqlite::Error::FromSqlConversionFailure(
+        (error, field) => rusqlite::Error::FromSqlConversionFailure(
             index,
             value.data_type(),
-            Box::new(FieldError { field, error }),
+            Box::new(FieldError {
+                field: field.unwrap_or("column"),
+                error,
+            }),
         ),
     })
+}
+
+// The one decoder of each stored kind, used by [`Column`] and [`Columns`].
+
+fn stored_name<T: StoredName>(value: ValueRef<'_>) -> FromSqlResult<T> {
+    let name = value.as_str()?;
+    T::from_name(name).ok_or_else(|| other(format!("unknown stored name {name:?}")))
+}
+
+fn stored_id<T: StoredId>(value: ValueRef<'_>) -> FromSqlResult<T> {
+    let text = value.as_str()?;
+    T::parse_stored(text)
+        .map_err(|error| other(format!("stored identity {text:?} does not parse: {error}")))
+}
+
+fn stored_hash(value: ValueRef<'_>) -> FromSqlResult<[u8; 32]> {
+    let bytes = value.as_blob()?;
+    bytes
+        .try_into()
+        .map_err(|_| other(format!("a stored hash has {} bytes, not 32", bytes.len())))
+}
+
+fn stored_time(value: ValueRef<'_>) -> FromSqlResult<Timestamp> {
+    let ms = value.as_i64()?;
+    Timestamp::from_unix_ms(ms).ok_or_else(|| other(format!("stored time {ms} ms is out of range")))
+}
+
+fn optional<T>(
+    value: ValueRef<'_>,
+    from: impl FnOnce(ValueRef<'_>) -> FromSqlResult<T>,
+) -> FromSqlResult<Option<T>> {
+    match value {
+        ValueRef::Null => Ok(None),
+        value => from(value).map(Some),
+    }
+}
+
+/// An identity the archive stores as its text form: an ID or an author.
+pub(crate) trait StoredId: Sized {
+    fn parse_stored(text: &str) -> std::result::Result<Self, String>;
+}
+
+macro_rules! stored_id {
+    ($($ty:ty),+) => {$(
+        impl StoredId for $ty {
+            fn parse_stored(text: &str) -> std::result::Result<Self, String> {
+                <$ty>::parse(text).map_err(|error| error.to_string())
+            }
+        }
+    )+};
+}
+
+stored_id!(
+    polylogue_model::SessionId,
+    polylogue_model::MessageId,
+    polylogue_model::DocumentId,
+    polylogue_model::RunId,
+    polylogue_model::Author
+);
+
+/// Typed reads of columns a [`row!`] struct does not declare: any
+/// `stored_names!` enum, any stored identity, a hash or a time.
+pub(crate) trait Columns {
+    fn name<T: StoredName>(&self, column: usize) -> rusqlite::Result<T>;
+    fn optional_name<T: StoredName>(&self, column: usize) -> rusqlite::Result<Option<T>>;
+    fn id<T: StoredId>(&self, column: usize) -> rusqlite::Result<T>;
+    fn optional_id<T: StoredId>(&self, column: usize) -> rusqlite::Result<Option<T>>;
+    fn hash(&self, column: usize) -> rusqlite::Result<[u8; 32]>;
+    fn time_ms(&self, column: usize) -> rusqlite::Result<Timestamp>;
+    fn optional_time_ms(&self, column: usize) -> rusqlite::Result<Option<Timestamp>>;
+}
+
+impl Columns for rusqlite::Row<'_> {
+    fn name<T: StoredName>(&self, column: usize) -> rusqlite::Result<T> {
+        decode(self.get_ref(column)?, column, None, stored_name)
+    }
+    fn optional_name<T: StoredName>(&self, column: usize) -> rusqlite::Result<Option<T>> {
+        decode(self.get_ref(column)?, column, None, |value| {
+            optional(value, stored_name)
+        })
+    }
+    fn id<T: StoredId>(&self, column: usize) -> rusqlite::Result<T> {
+        decode(self.get_ref(column)?, column, None, stored_id)
+    }
+    fn optional_id<T: StoredId>(&self, column: usize) -> rusqlite::Result<Option<T>> {
+        decode(self.get_ref(column)?, column, None, |value| {
+            optional(value, stored_id)
+        })
+    }
+    fn hash(&self, column: usize) -> rusqlite::Result<[u8; 32]> {
+        decode(self.get_ref(column)?, column, None, stored_hash)
+    }
+    fn time_ms(&self, column: usize) -> rusqlite::Result<Timestamp> {
+        decode(self.get_ref(column)?, column, None, stored_time)
+    }
+    fn optional_time_ms(&self, column: usize) -> rusqlite::Result<Option<Timestamp>> {
+        decode(self.get_ref(column)?, column, None, |value| {
+            optional(value, stored_time)
+        })
+    }
+}
+
+/// A stored name already read as text, decoded as column `column`.
+pub(crate) fn decode_name<T: StoredName>(column: usize, name: String) -> rusqlite::Result<T> {
+    decode(ValueRef::Text(name.as_bytes()), column, None, stored_name)
+}
+
+/// A stored identity already read as text, decoded as column `column`.
+pub(crate) fn decode_id<T: StoredId>(column: usize, text: String) -> rusqlite::Result<T> {
+    decode(ValueRef::Text(text.as_bytes()), column, None, stored_id)
+}
+
+/// A stored hash already read as bytes, decoded as column `column`.
+pub(crate) fn decode_hash(column: usize, bytes: Vec<u8>) -> rusqlite::Result<[u8; 32]> {
+    decode(ValueRef::Blob(&bytes), column, None, stored_hash)
+}
+
+/// A stored time already read as milliseconds, decoded as column `column`.
+pub(crate) fn decode_time(column: usize, ms: i64) -> rusqlite::Result<Timestamp> {
+    decode(ValueRef::Integer(ms), column, None, stored_time)
 }
 
 struct Bound<'a, T>(&'a T);
@@ -453,15 +592,12 @@ fn other(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> FromSqlE
 // The byte form: integers as LEB128 varints (signed ones zigzagged), lengths
 // before byte strings, one tag byte before an optional value.
 
-fn put_varint(mut value: u64, out: &mut Vec<u8>) {
-    while value >= 0x80 {
-        out.push(value as u8 | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
+fn put_varint(value: u64, out: &mut Vec<u8>) {
+    crate::sorted_runs::put_varint(out, value);
 }
 
-fn take_varint(input: &mut &[u8]) -> Option<u64> {
+/// Reads one LEB128 varint from the front of `input` and advances it.
+pub(crate) fn take_varint(input: &mut &[u8]) -> Option<u64> {
     let mut value = 0u64;
     for (i, byte) in input.iter().enumerate().take(10) {
         value |= u64::from(byte & 0x7f) << (7 * i);
@@ -596,10 +732,7 @@ impl Column for Vec<u8> {
 /// A hash: a BLOB of exactly 32 bytes.
 impl Column for [u8; 32] {
     fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let bytes = value.as_blob()?;
-        bytes
-            .try_into()
-            .map_err(|_| other(format!("a stored hash has {} bytes, not 32", bytes.len())))
+        stored_hash(value)
     }
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self)))
@@ -650,9 +783,7 @@ impl<T: Column> Column for Option<T> {
 /// An instant stored as Unix milliseconds.
 impl Column for Timestamp {
     fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let ms = value.as_i64()?;
-        Timestamp::from_unix_ms(ms)
-            .ok_or_else(|| other(format!("stored time {ms} ms is out of range")))
+        stored_time(value)
     }
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(ToSqlOutput::Owned(Value::Integer(self.unix_ms())))
@@ -694,9 +825,7 @@ macro_rules! text_columns {
     ($($type:ty),+) => {$(
         impl Column for $type {
             fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
-                let text = value.as_str()?;
-                <$type>::parse(text)
-                    .map_err(|error| other(format!("stored identity {text:?} does not parse: {error}")))
+                stored_id(value)
             }
             fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
                 Ok(ToSqlOutput::Owned(Value::Text(self.to_string())))
@@ -722,9 +851,7 @@ macro_rules! name_columns {
     ($($type:ty),+) => {$(
         impl Column for $type {
             fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
-                let name = value.as_str()?;
-                <$type as StoredName>::from_name(name)
-                    .ok_or_else(|| other(format!("unknown stored name {name:?}")))
+                stored_name(value)
             }
             fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
                 Ok(ToSqlOutput::Borrowed(ValueRef::Text(StoredName::as_str(*self).as_bytes())))

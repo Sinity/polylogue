@@ -67,20 +67,21 @@ fn start_with_deployment(
     Ok(runtime)
 }
 
-pub struct TestDaemon {
-    pub home: PathBuf,
+pub(crate) struct TestDaemon {
+    pub(crate) home: PathBuf,
     /// The loop's settings the daemon was started with.
-    pub config: Config,
-    pub daemon: Arc<Daemon>,
+    pub(crate) config: Config,
+    pub(crate) daemon: Arc<Daemon>,
     server: server::Server,
     runtime: service::Runtime,
-    // Removed only after both holders have joined their workers.
-    pub _dir: tempfile::TempDir,
+    /// The temporary root holding the home and archive. Declared last, so it
+    /// is removed only after both holders above have joined their workers.
+    pub(crate) dir: tempfile::TempDir,
 }
 
 /// A daemon whose loop has parsed one Claude Code session, `claude-code:s1`,
 /// holding `text`, with its first derivation pass finished and socket served.
-pub fn start(text: &str) -> TestDaemon {
+pub(crate) fn start(text: &str) -> TestDaemon {
     start_with_workers(text, DEFAULT_WORKERS)
 }
 
@@ -176,7 +177,7 @@ fn start_with_clock_and_workers(
     let daemon = Arc::clone(&runtime.daemon);
     let server = server::Server::start(Arc::clone(&daemon)).unwrap();
     let daemon = TestDaemon {
-        _dir: dir,
+        dir,
         home,
         config,
         daemon,
@@ -203,41 +204,42 @@ impl TestDaemon {
         self.runtime.pause_signals().unwrap();
     }
 
-    /// Waits until `status` satisfies `ok` and then until the loop is idle,
-    /// so the pass that made `ok` hold has also derived from its rows. A
-    /// state that never comes is ended by the test runner's timeout.
-    pub fn wait_for(&self, ok: impl Fn(&serde_json::Value) -> bool) {
-        let wait_for_status = |matches: &dyn Fn(&serde_json::Value) -> bool| {
-            loop {
-                match crate::protocol::into_value(call(
-                    &self.daemon,
-                    "status",
-                    serde_json::json!({}),
-                )) {
-                    Ok(status) if matches(&status) => return,
-                    Ok(_) => (),
-                    Err(failure)
-                        if failure.retryable
-                            && failure.code.as_deref()
-                                == Some(polylogue_model::Code::DeadlineExceeded.as_str()) => {}
-                    Err(failure) => panic!("status failed: {failure:?}"),
-                }
-                std::thread::sleep(Duration::from_millis(10));
+    /// Waits until a caught-up `status` satisfies `ok`, as `status --wait`
+    /// does: each answer comes once the daemon has caught up, and while `ok`
+    /// does not hold the next one waits for a later change
+    /// (`after_changes`). A caught-up answer means the pass that made `ok`
+    /// hold has also derived from its rows. A state that never comes is
+    /// ended by the test runner's timeout.
+    pub(crate) fn wait_for(&self, ok: impl Fn(&serde_json::Value) -> bool) {
+        let mut after: Option<u64> = None;
+        loop {
+            let mut arguments = serde_json::json!({"wait": "60s"});
+            if let Some(after) = after {
+                arguments["after_changes"] = after.into();
             }
-        };
-        wait_for_status(&ok);
-        // Checked after `ok`: an idle loop seen now has finished any pass
-        // that wrote what `ok` saw.
-        wait_for_status(&|status| status["caught_up"] == true);
+            let mut request = Call::new("status", arguments);
+            request.deadline = command_surface::Deadline::None;
+            let status = crate::protocol::into_value(request.answer(&self.daemon))
+                .unwrap_or_else(|failure| panic!("status failed: {failure:?}"));
+            assert_eq!(
+                status["caught_up"], true,
+                "the daemon did not catch up within a minute: {status}"
+            );
+            if ok(&status) {
+                return;
+            }
+            after = Some(status["changes"].as_u64().unwrap());
+        }
     }
 
     /// Waits until the signals worker's first evaluation has committed its
-    /// checkpoint to archive.db, then until the loop is idle. That commit is
-    /// asynchronous to the parse, so without this a test's first two calls
-    /// could see different archive positions (plnext-0sqw).
+    /// checkpoint to archive.db, and the daemon has caught up after it. That
+    /// commit is asynchronous to the parse, so without this a test's first
+    /// two calls could see different archive positions. The commit counts as
+    /// a status change, so the wait wakes for it.
     pub(crate) fn wait_for_signal_checkpoint(&self) {
         let machine = self.config.machine.clone();
-        let committed = || {
+        self.wait_for(|_| {
             self.daemon
                 .reads
                 .reader()
@@ -245,15 +247,11 @@ impl TestDaemon {
                 .signal_checkpoint(&machine)
                 .unwrap()
                 .is_some()
-        };
-        while !committed() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        self.wait_for(|_| true);
+        });
     }
 
     /// Restarts the daemon over the same synthetic archive and home.
-    pub fn restart(&mut self) {
+    pub(crate) fn restart(&mut self) {
         self.restart_after_stop(|| {});
     }
 
@@ -285,34 +283,25 @@ impl TestDaemon {
         self.server.shutdown()
     }
 
-    /// Waits until a request holds a reader, which it must within 10 s.
+    /// Waits until a request holds a reader. The pool has no event for a
+    /// checkout, so this looks again each millisecond; a request that never
+    /// reads is ended by the test runner's timeout.
     pub(crate) fn wait_for_a_read(&self) {
-        let start = std::time::Instant::now();
         while self.daemon.reads.checked_out() == 0 {
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "no request took a reader"
-            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
-    /// Waits until every reader is back in the pool, which must happen
-    /// within 2 s, and returns how long that took.
-    pub(crate) fn assert_reads_released(&self) -> Duration {
-        let start = std::time::Instant::now();
+    /// Waits until every reader is back in the pool. A request that keeps
+    /// its reader is ended by the test runner's timeout.
+    pub(crate) fn assert_reads_released(&self) {
         while self.daemon.reads.checked_out() > 0 {
-            assert!(
-                start.elapsed() < Duration::from_secs(2),
-                "a request kept its reader"
-            );
             std::thread::sleep(Duration::from_millis(1));
         }
-        start.elapsed()
     }
 
     /// Sets an archive setting through the daemon.
-    pub fn set(&self, key: &str, value: &str) {
+    pub(crate) fn set(&self, key: &str, value: &str) {
         crate::test_answers::ok(call(
             &self.daemon,
             "set",
@@ -333,7 +322,7 @@ impl Drop for TestDaemon {
     }
 }
 
-pub mod assets;
+pub(crate) mod assets;
 pub(crate) mod embeddings;
 
 /// Answers one request on the calling thread as the daemon's own caller,

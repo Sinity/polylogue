@@ -3,6 +3,8 @@ use polylogue_model::attachment_binding::{AttachmentBinding, AttachmentNamespace
 use polylogue_model::bundle::{self, Record};
 use polylogue_model::{Attachment, BlobHash, Block, MessageId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read as _;
+use std::sync::Arc;
 
 polylogue_model::stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,42 +75,6 @@ impl Reader<'_> {
                 .into());
             }
         };
-        let bound =
-            self.attachment_binding_contexts(message, block as u64, attachment_index as u64)?;
-        if bound.namespace_count != 0 {
-            let mut matches = Vec::new();
-            for context in &bound.contexts {
-                if source.blob.is_some()
-                    || source.source_id.as_deref() != Some(context.claim.source_id.as_str())
-                {
-                    return Err(StoreError::stored_data(
-                        "a stated attachment binding differs from the selected attachment",
-                    ));
-                }
-                for member in &context.members {
-                    matches.push(super::bindings::asset_match(conn, member)?);
-                }
-            }
-            let binding = blake3::hash(&serde_json::to_vec(&(
-                message,
-                block,
-                attachment_index,
-                &version,
-                &source,
-                &bound,
-            ))?)
-            .to_hex()
-            .to_string();
-            return Ok(AttachmentResolution {
-                message: message.clone(),
-                block,
-                attachment_index,
-                source,
-                state: bound.state,
-                matches,
-                binding,
-            });
-        }
         let scopes = import_scopes(conn, &source_input, source_chain)?;
         let mut matches = BTreeMap::new();
         let identity = source.source_id.as_deref().filter(|id| !id.is_empty());
@@ -221,7 +187,7 @@ fn bundle_matches(
          ORDER BY member,observation",
     )?;
     let mut members = stmt.query(params![scope, input, path])?;
-    let Some(current) = asset_source(conn, conn, "source_", &input)? else {
+    let Some(current) = asset_source(conn, conn, Source::Cache, &input, None)? else {
         return Ok(());
     };
     if current.length != size || current.blob != Some(hash) {
@@ -232,7 +198,7 @@ fn bundle_matches(
             let Some(pin) = super::empty::source(
                 conn,
                 conn,
-                "source_",
+                Source::Cache,
                 &input,
                 current.chain,
                 Some(&member.get::<_, String>(1)?),
@@ -300,7 +266,10 @@ pub(super) fn scope_matches(
     })? {
         let (input, member, observation) = row?;
         if !known.contains_key(&input) {
-            known.insert(input.clone(), asset_source(conn, conn, "source_", &input)?);
+            known.insert(
+                input.clone(),
+                asset_source(conn, conn, Source::Cache, &input, None)?,
+            );
         }
         let Some(mut current) = known[&input].clone() else {
             continue;
@@ -309,7 +278,7 @@ pub(super) fn scope_matches(
             let Some(bound) = super::empty::source(
                 conn,
                 conn,
-                "source_",
+                Source::Cache,
                 &input,
                 current.chain,
                 Some(&observation),
@@ -349,7 +318,10 @@ pub(super) fn scope_matches(
         })? {
             let (name, media, size, input, recorded) = row?;
             if !known.contains_key(&input) {
-                known.insert(input.clone(), asset_source(conn, conn, "source_", &input)?);
+                known.insert(
+                    input.clone(),
+                    asset_source(conn, conn, Source::Cache, &input, None)?,
+                );
             }
             if known[&input].as_ref().map(|source| source.version.as_str())
                 != Some(recorded.as_str())
@@ -454,7 +426,7 @@ impl Reader<'_> {
                                     version: asset.source_version.clone(),
                                     blob: None,
                                 };
-                                super::bindings::hash_member(self, &asset.input, asset.chain, &pin)?
+                                hash_member(self, &asset.input, asset.chain, &pin)?
                             }
                         };
                         candidates
@@ -495,6 +467,42 @@ impl Reader<'_> {
         }
         Ok(stated)
     }
+}
+
+/// The BLAKE3 hash of a pinned member's bytes, read in fixed-size chunks.
+fn hash_member(
+    reader: &Reader<'_>,
+    input: &str,
+    chain: i64,
+    pin: &AssetSource,
+) -> Result<BlobHash> {
+    if pin.length == 0 {
+        return Ok(BlobHash::of(&super::empty::read(reader, pin)?));
+    }
+    let size = pin.length;
+    let mut source = reader
+        .stored_chain(input, chain, size)?
+        .reader(Arc::new(reader.blob_reader()?));
+    let mut buffer = [0u8; 64 * 1024];
+    let mut digest = blake3::Hasher::new();
+    let mut length = 0u64;
+    loop {
+        reader.conn()?;
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+        length = length
+            .checked_add(read as u64)
+            .ok_or_else(|| crate::StoreError::stored_data("attachment size overflow"))?;
+    }
+    if length != size {
+        return Err(crate::StoreError::stored_data(
+            "pinned attachment length differs",
+        ));
+    }
+    Ok(BlobHash(*digest.finalize().as_bytes()))
 }
 
 fn unique<T: Ord + Clone>(values: &mut Vec<T>) {

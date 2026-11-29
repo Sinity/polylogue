@@ -673,12 +673,13 @@ impl MessageSelection<'_, '_> {
         let last =
             self.visit_from_selected_blocks(start, true, |message, block_selection, arrival| {
                 match self.reader.conn().and_then(|conn| arrival.record(conn)) {
-                    Ok((committed, ordinal)) => visit(
+                    Ok((committed, ordinal, on_active_path)) => visit(
                         message,
                         MessageParse {
                             blocks: block_selection,
                             committed,
                             ordinal,
+                            on_active_path,
                         },
                     ),
                     Err(err) => {
@@ -772,23 +773,19 @@ impl MessageSelection<'_, '_> {
                 false
             }
         };
-        match (start.key, &self.with_parents) {
-            (Some(key), None) => {
-                self.visit_kept_block_selection(Some(key), 0, ordered, |_| true, visit)
-            }
-            _ => self.visit_kept_block_selection(None, 0, ordered, after_prefix, visit),
+        match start.key {
+            Some(key) => self.visit_own(Some(key), ordered, |_| true, visit),
+            None => self.visit_own(None, ordered, after_prefix, visit),
         }
     }
 
-    /// Visits the selected messages `keep` takes, in order, from the own
-    /// session's message `from` when given; `keep` sees each key before its
-    /// blocks are read.
-    fn visit_kept_block_selection(
+    /// Visits the own session's messages `keep` takes, in order, from message
+    /// `from` when given; `keep` sees each key before its blocks are read.
+    fn visit_own(
         &self,
         from: Option<MessagePk>,
-        skip: usize,
         ordered: bool,
-        mut keep: impl FnMut(MessagePk) -> bool,
+        keep: impl FnMut(MessagePk) -> bool,
         mut visit: impl FnMut(Message, Option<ShownBlocks>, MessageArrival) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
         let mut last = None;
@@ -796,41 +793,7 @@ impl MessageSelection<'_, '_> {
             last = Some(pk);
             visit(message, block_selection, committed)
         };
-        if let Some(keys) = &self.with_parents {
-            let mut start = skip;
-            while start < keys.len() {
-                let key = &keys[start];
-                let end = start
-                    + keys[start..]
-                        .iter()
-                        .take_while(|k| k.session_pk == key.session_pk)
-                        .count();
-                let set: HashSet<_> = keys[start..end].iter().map(|k| k.message_pk).collect();
-                if self
-                    .reader
-                    .visit_messages_where(
-                        key.session_pk,
-                        &key.session,
-                        Some(key.message_pk),
-                        MessageContent {
-                            order: if ordered {
-                                RecordOrder::OwnSession
-                            } else {
-                                RecordOrder::Skip
-                            },
-                            structured: self.structured,
-                            visibility: self.visibility.as_ref(),
-                        },
-                        |m| set.contains(&m) && keep(m),
-                        &mut visit,
-                    )?
-                    .is_break()
-                {
-                    return Ok(last);
-                }
-                start = end;
-            }
-        } else if let Some((pk, id)) = &self.own {
+        if let Some((pk, id)) = &self.own {
             let _ = self.reader.visit_messages_where(
                 *pk,
                 id,

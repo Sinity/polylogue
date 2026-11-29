@@ -41,5 +41,14 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 5,
+    "used": {
+      "conversation": 1,
+      "text": 4
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

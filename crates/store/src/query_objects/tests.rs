@@ -416,25 +416,14 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
     {
         let reader = pool.reader().unwrap();
         let options = polylogue_query::Options {
-            clock: Clock::new(
-                "2026-10-29T12:00:00.123456789Z".parse().unwrap(),
-                DaySetting::new(
-                    jiff::tz::TimeZone::get("Europe/Warsaw").unwrap(),
-                    jiff::civil::time(4, 0, 0, 0),
-                )
-                .unwrap(),
-            ),
-            origins: vec![],
             page_size: Some(20),
             random_seed: Some(91),
-            embeddings: false,
-            self_session: None,
-            here: None,
-            seen_marks_of: None,
-            saved: BTreeMap::new(),
-            fields: vec![],
-            kept: BTreeMap::new(),
-            provider_catalog: None,
+            ..crate::fixture::options::query_options(
+                "2026-10-29T12:00:00.123456789Z",
+                "Europe/Warsaw",
+                4,
+                &[],
+            )
         };
         let text = "sessions where since:7d";
         let selection = reader.prepare_selection(text, &options).unwrap();

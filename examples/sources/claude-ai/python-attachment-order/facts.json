@@ -35,5 +35,14 @@
       "title": "earlier.txt",
       "text": "earlier"
     }
-  ]
+  ],
+  "counts": {
+    "records": 3,
+    "used": {
+      "conversation": 1,
+      "human": 2
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

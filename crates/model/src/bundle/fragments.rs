@@ -254,10 +254,6 @@ impl TextFragment {
 
     /// Compare touching or overlapping observations without copying text.
     /// Different domains/versions and disjoint coverage return None.
-    pub fn validate_overlap(&self, other: &Self) -> Result<Option<()>> {
-        self.overlap(other).map(|overlap| overlap.map(|_| ()))
-    }
-
     fn overlap<'a>(&'a self, other: &'a Self) -> Result<Option<(&'a Self, &'a Self, usize)>> {
         self.validate()?;
         other.validate()?;

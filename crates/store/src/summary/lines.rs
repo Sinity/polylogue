@@ -24,9 +24,9 @@
 //! same boundary in already written lines.
 
 use super::fold::Key;
-use crate::encoding::Columns;
 use crate::items::entry_bytes::{EntryOf, decode, encode};
 use crate::items::{decode_counts, encode_counts, read_entries};
+use crate::row::Columns;
 use crate::row::{Row as _, row};
 use crate::{Result, StoreError};
 use polylogue_model::read::{

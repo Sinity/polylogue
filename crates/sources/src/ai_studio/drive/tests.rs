@@ -334,43 +334,19 @@ fn an_accepted_cursor_survives_restart_before_pending_cleanup() {
     assert_eq!(c.load_state().unwrap().accepted.get("1AbC").unwrap(), "r1");
 }
 
-#[test]
-fn python_download_cursor_waits_for_archive_acceptance() {
-    let drive = drive(&[
-        ("r1", "2026-05-17T12:20:00Z"),
-        ("r2", "2026-05-17T12:30:00Z"),
-    ]);
-    let dir = tempfile::tempdir().unwrap();
-    let c = collector(&drive, dir.path());
-    std::fs::create_dir_all(&c.spool).unwrap();
-    std::fs::write(c.spool.join(STATE), br#"{"1AbC":"r1"}"#).unwrap();
-    std::fs::write(c.spool.join("1AbC.json"), b"older bytes").unwrap();
-    assert_eq!(c.sync().unwrap().revisions_written, 0);
-    assert!(c.load_state().unwrap().accepted.is_empty());
-    assert_eq!(
-        std::fs::read(c.spool.join("1AbC.json")).unwrap(),
-        b"older bytes"
-    );
-    c.advance(&|_, hash, _| {
-        assert_eq!(hash, polylogue_model::BlobHash::of(b"older bytes"));
-        Ok(true)
-    })
-    .unwrap();
-    assert!(c.load_state().unwrap().accepted.is_empty());
-    assert_eq!(c.sync().unwrap().revisions_written, 1);
-    assert_eq!(published(&c, "1AbC"), "r1");
-    c.advance(&|_, _, _| Ok(true)).unwrap();
-    assert_eq!(c.sync().unwrap().revisions_written, 1);
-    assert_eq!(published(&c, "1AbC"), "r2");
-}
-
+/// A state file that is not the current cursor (corrupt, a newer version, or
+/// another tool's bare map of revisions) is kept as it is and refused.
 #[test]
 fn corrupt_or_newer_revision_state_is_preserved_and_refused() {
     let drive = drive(&[]);
     let dir = tempfile::tempdir().unwrap();
     let c = collector(&drive, dir.path());
     std::fs::create_dir_all(&c.spool).unwrap();
-    for state in [b"broken".as_slice(), br#"{"version":2,"accepted":{}}"#] {
+    for state in [
+        b"broken".as_slice(),
+        br#"{"version":2,"accepted":{}}"#,
+        br#"{"1AbC":"r1"}"#,
+    ] {
         std::fs::write(c.spool.join(STATE), state).unwrap();
         assert!(matches!(
             c.sync(),

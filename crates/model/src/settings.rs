@@ -192,15 +192,13 @@ impl Declaration {
         }
     }
 }
-/// One typed setting answer. A missing primary attention value names
-/// Sinex instead of exposing a Polylogue default.
+/// One typed setting answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Current {
     pub key: String,
     pub kind: Kind,
     pub default: Option<Value>,
     pub scope: Scope,
-    pub supplier: String,
     pub value: Option<Value>,
     pub authored: Option<Authored>,
     pub conflicts: Vec<crate::Reference>,

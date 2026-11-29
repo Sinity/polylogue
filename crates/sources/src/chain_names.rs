@@ -472,7 +472,6 @@ fn join<E>(
                 let row = &mut out.messages[index];
                 if row.response.is_some()
                     && row.id_kind == polylogue_model::IdKind::Native
-                    && row.message.id.origin().as_str() == "claude-code"
                     && (sessions.contains_key(&row.message.id)
                         || earlier
                             .session_of(&row.message.id)

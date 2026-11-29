@@ -87,7 +87,6 @@ fn source_read_keeps_body_when_extent_is_trimmed() {
             observed_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
             generation: None,
             raw_total: None,
-            previous_revision: None,
             chunks: Vec::new(),
         };
         conn.execute(
@@ -189,7 +188,7 @@ fn source_snapshot_and_observation_keep_the_same_observation() {
     );
     let reader = pool.reader().unwrap();
     assert_eq!(
-        reader.source_observation(&selector(path)).unwrap().1,
+        reader.source_snapshot(selector(path)).unwrap().confirmed,
         snapshot.confirmed
     );
     assert_eq!(
@@ -210,18 +209,12 @@ fn source_snapshot_and_observation_keep_the_same_observation() {
 }
 
 #[test]
-fn source_history_checks_observations_at_a_fixed_position() {
+fn the_confirmed_source_is_the_latest_observation_at_its_path() {
     for primary in [false, true] {
         let conn = database(primary);
         let path = b"/home/op/\xff";
         rows("first", path.to_vec()).insert(&conn, 2).unwrap();
         rows("later", path.to_vec()).insert(&conn, 6).unwrap();
-        for at in [2, 4] {
-            let (status, first) =
-                Source::confirmed_source_at(&conn, &selector(path), Some(at)).unwrap();
-            assert_eq!(status, SourceStatus::Ready);
-            assert_eq!(first.unwrap().observation.id, "first");
-        }
         assert_eq!(
             Source::confirmed_source(&conn, &selector(path))
                 .unwrap()

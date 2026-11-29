@@ -288,22 +288,6 @@ impl Read for Decoder {
 }
 
 impl Imported {
-    pub fn open(
-        store: &polylogue_store::blobs::Blobs,
-        hash: polylogue_model::BlobHash,
-        length: u64,
-    ) -> polylogue_store::Result<Self> {
-        Ok(Self {
-            reader: Decoder::Plain(Box::new(store.read_plain(
-                &hashed_blobs::Hash(hash.0),
-                length,
-                || Ok(()),
-            )?)),
-            start: 0,
-            pending: Vec::new(),
-        })
-    }
-
     /// A chain's stored bytes, opened when they are first read.
     pub fn from_chain(
         chain: polylogue_store::blobs::StoredChain,

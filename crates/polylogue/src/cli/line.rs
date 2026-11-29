@@ -16,23 +16,21 @@ pub(crate) struct ParsedLine {
     pub steps: Vec<ParsedStep>,
     pub line: LineOptions,
 }
-pub(crate) trait FirstWordRule {
-    fn rule(&self) -> u8;
-}
-impl FirstWordRule for FirstWord {
-    fn rule(&self) -> u8 {
-        match self {
-            Self::Nothing => 1,
-            Self::Stdin => 2,
-            Self::Command => 3,
-            Self::Verb => 4,
-            Self::SavedQuery { .. } => 5,
-            Self::Unit => 6,
-            Self::Reference | Self::RowNumbers => 7,
-            Self::QueryText => 8,
-            Self::SearchWord => 9,
-            Self::Additional(never) => match *never {},
-        }
+/// The rule of `docs/interfaces.md#the-first-word` that read the first
+/// word, with its number there.
+pub(crate) fn first_word_rule(first: &FirstWord) -> (u8, String) {
+    match first {
+        FirstWord::Nothing => (1, "nothing".into()),
+        FirstWord::Stdin => (2, "references from standard input".into()),
+        FirstWord::Command => (3, "a command".into()),
+        FirstWord::Verb => (4, "a verb over its usual rows".into()),
+        FirstWord::SavedQuery { name } => (5, format!("saved query {name}")),
+        FirstWord::Unit => (6, "a unit name".into()),
+        FirstWord::Reference => (7, "a reference".into()),
+        FirstWord::RowNumbers => (7, "row numbers".into()),
+        FirstWord::QueryText => (8, "query text".into()),
+        FirstWord::SearchWord => (9, "a single word, searched".into()),
+        FirstWord::Additional(never) => match *never {},
     }
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -80,10 +78,18 @@ pub(crate) enum Destination {
 }
 impl Destination {
     fn parse(text: &str) -> Result<Self, Refusal> {
-        if let Some(unbuilt) = crate::unbuilt::listed("polylogue", &format!("--to {text}")) {
-            return Err(Refusal::new(Code::NotBuilt, unbuilt.failure().message));
-        }
         Ok(match text {
+            // Destinations the design names, so not file names here.
+            "browser" | "clipboard" => {
+                return Err(Refusal::new(
+                    Code::NotBuilt,
+                    crate::protocol::not_built(
+                        &format!("--to {text}"),
+                        "reading.md#formats-and-destinations",
+                    )
+                    .message,
+                ));
+            }
             "stdout" => Self::Stdout,
             "pager" => Self::Pager,
             _ if text.ends_with('/') => Self::Dir(text.into()),
@@ -441,15 +447,10 @@ pub(crate) fn parse(
             })
             .map_err(|error| match error {
                 SplitError::Local(error) => error,
-                SplitError::UnknownOption { index } => {
-                    match crate::unbuilt::option(declaration.verb(), &args[index]) {
-                        Some(unbuilt) => Refusal::new(Code::NotBuilt, unbuilt.message),
-                        None => Refusal::new(
-                            Code::BadRequest,
-                            format!("{}: unknown option {}", declaration.verb(), args[index]),
-                        ),
-                    }
-                }
+                SplitError::UnknownOption { index } => Refusal::new(
+                    Code::BadRequest,
+                    format!("{}: unknown option {}", declaration.verb(), args[index]),
+                ),
                 SplitError::MissingValue { .. } => {
                     Refusal::new(Code::BadRequest, "option needs a value")
                 }

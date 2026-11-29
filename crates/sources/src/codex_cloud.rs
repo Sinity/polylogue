@@ -11,12 +11,11 @@ use polylogue_model::{
 };
 use std::path::Path;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 parser_modules! {}
 pub const ORIGIN: &str = "codex-cloud";
 
-///
 /// Read whole, a task (one object, or an array's first) has its `id` and
 /// its `turns`, and no conversation `mapping`.
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
@@ -34,7 +33,7 @@ pub const EXPORT: &str = "codex.json";
 pub fn open(_: &Path) -> Option<Parse> {
     Some(Parse::Export(Box::new(Cloud)))
 }
-pub struct Cloud;
+pub(crate) struct Cloud;
 
 static FIELDS: Fields = Fields::new(
     "task",
@@ -131,7 +130,7 @@ static FIELDS: Fields = Fields::new(
     ],
 );
 
-pub fn task_shape(task: &Json) -> bool {
+pub(crate) fn task_shape(task: &Json) -> bool {
     task.get("mapping").is_none()
         && task
             .str("id")
@@ -258,22 +257,6 @@ impl ExportParser for Cloud {
                 )
             {
                 attrs.remove("external_pull_request_id");
-            }
-            if !attrs.is_empty() {
-                sink.out.events.push({
-                    let (at, time_accuracy) = crate::time::parts(None);
-                    Event {
-                        session: Some(sid.clone()),
-                        kind: "codex_cloud_turn".into(),
-                        at,
-                        at_quality: time_accuracy.quality,
-                        at_precision: time_accuracy.precision,
-                        at_until: time_accuracy.until,
-                        after: Some(id.clone()),
-                        range: None,
-                        data: Json::Object(attrs.clone()),
-                    }
-                });
             }
             let offset = sink.position();
             sink.out.messages.push(MessageRow {

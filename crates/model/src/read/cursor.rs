@@ -2,7 +2,7 @@
 //! key or a selected row's order values, never by a row number, and it binds
 //! the rewrite version of every session the reading composes. An append to a
 //! session never stales a cursor; a rewrite of anything already indexed does.
-use crate::{BlobHash, MessageId, SessionId, hex};
+use crate::{BlobHash, MessageId, SessionId, hex, unhex};
 use query_language::cursor::OrderPosition;
 pub use query_language::identity::QuestionId;
 use serde::{Deserialize, Serialize};
@@ -442,25 +442,6 @@ const OPTIONS_DOMAIN: &str = "read-options-2:";
 pub fn options_digest(parts: &impl Serialize) -> String {
     let bytes = serde_json::to_vec(parts).expect("reading options always encode");
     format!("{OPTIONS_DOMAIN}{}", blake3::hash(&bytes).to_hex())
-}
-
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    text.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[high, low]| Some((digit(*high)? << 4) | digit(*low)?))
-        .collect()
-}
-fn digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

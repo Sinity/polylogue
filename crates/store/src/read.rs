@@ -42,6 +42,7 @@ mod parents;
 mod revisions;
 mod trace;
 pub use revisions::RevisionPoint;
+#[cfg(any(test, feature = "fixture"))]
 mod tool_outcomes;
 mod tool_pairs;
 pub use behind_index::{BehindChain, ChainCensus, RevisionChains, StoredSource};
@@ -53,7 +54,7 @@ pub use record_seek::PhysicalRecordCounts;
 mod rows;
 pub(crate) mod session_counts;
 mod signals;
-mod source_commit;
+mod snapshot_cache;
 mod span;
 mod status_totals;
 pub use span::SpanSource;
@@ -78,6 +79,9 @@ pub struct MessageParse {
     pub blocks: ShownBlocks,
     pub committed: Option<u64>,
     pub ordinal: u64,
+    /// Whether the message is on its session's active path; unknown when
+    /// the session marks no active leaf.
+    pub on_active_path: Option<bool>,
 }
 
 /// Where a shown message sits, and the version its commit is read for.
@@ -85,15 +89,18 @@ struct MessageArrival {
     order: Option<i64>,
     /// The message's ID and shown version, when it has one.
     version: Option<(String, Vec<u8>)>,
+    on_active_path: Option<bool>,
 }
 
 impl MessageArrival {
-    fn record(self, conn: &Connection) -> Result<(Option<u64>, u64)> {
+    /// The commit, the snapshot ordinal and the active-path state.
+    fn record(self, conn: &Connection) -> Result<(Option<u64>, u64, Option<bool>)> {
         let order =
             order::checked(self.order.ok_or_else(|| {
                 StoreError::stored(0, "message snapshot ordinal was not selected")
             })?)?;
-        Ok((self.resolve(conn)?, order))
+        let on_active_path = self.on_active_path;
+        Ok((self.resolve(conn)?, order, on_active_path))
     }
 
     fn resolve(self, conn: &Connection) -> Result<Option<u64>> {
@@ -192,6 +199,7 @@ macro_rules! message_columns {
                 (SELECT count(*) FROM block WHERE message_pk=m.pk) ELSE 0 END AS stored_block_count,
             CASE WHEN m.version_hash IS NOT NULL THEN source_input.id END AS source_input,
             CASE WHEN m.version_hash IS NOT NULL THEN m.source_chain END AS source_chain,
+            m.on_active_path,
             "
     };
 }
@@ -222,6 +230,7 @@ row! {
         stored_block_count: i64,
         source_input: Option<String>,
         source_chain: Option<i64>,
+        on_active_path: Option<bool>,
         record_order: Option<i64>,
     }
     statements {
@@ -274,17 +283,6 @@ row! {
 }
 
 row! {
-    /// An input's latest revision.
-    struct LatestRevision {
-        chain: i64,
-        length: i64,
-    }
-    statements {
-        const OF_INPUT = "SELECT chain, length FROM source_revision WHERE input=?1 ORDER BY number DESC LIMIT 1";
-    }
-}
-
-row! {
     /// A path's latest observation, its input's origin and latest revision.
     struct Observation {
         input: String,
@@ -330,10 +328,11 @@ pub struct ReadPool {
     counts: Mutex<crate::query::execute::CountCache>,
     /// Parsing coverage shared by pools serving the same archive.
     census: Arc<completeness::CensusCache>,
-    /// Capture counts change only when a chain is parsed.
-    capture_counts: Mutex<Option<(completeness::ParsingPosition, Arc<CaptureCounts>)>>,
-    session_counts: Mutex<Option<session_counts::CachedCounts>>,
-    activity_counts: Mutex<Option<status_totals::CachedTotals>>,
+    /// Capture counts change only when a chain is parsed: held with the
+    /// parsing position they were read at.
+    capture_counts: snapshot_cache::SnapshotCache<(i64, Arc<CaptureCounts>)>,
+    session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
+    activity_counts: snapshot_cache::SnapshotCache<status_totals::CachedTotals>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
     /// A pipeline pool closes its idle connections before a build file is
@@ -377,7 +376,6 @@ struct PoolState {
 /// index starts it on the installed index; a read that has started keeps the
 /// file it opened until it ends, and the read after a [`Reader::restart`]
 /// starts on the installed index.
-/// Current annotation revisions are stored (`revision_state`), so no read builds it.
 pub struct Reader<'a> {
     pool: &'a ReadPool,
     /// The connection opened for this reader and the index file it names,
@@ -563,6 +561,10 @@ pub struct Status {
     pub index_rebuild: Option<crate::index::file::IndexRebuild>,
 }
 
+/// The page-cache shares of one reader slot: index, attached archive, the
+/// full-text files together, and embeddings.
+const CACHE_SHARES: u64 = 4;
+
 impl ReadPool {
     /// A pipeline pool with a bounded connection and page-cache allocation.
     pub fn open(archive: &Archive) -> Result<Self> {
@@ -577,7 +579,8 @@ impl ReadPool {
     }
 
     /// `memory_bytes` is the combined SQLite page-cache target of the
-    /// `max_readers` reader slots, including index, attached archive and
+    /// `max_readers` reader slots. Each slot holds four equal shares: the
+    /// index, the attached archive, the full-text files together, and the
     /// optional embeddings; the reserved connection takes one slot's share
     /// on top. Mmap is disabled
     /// so mapped pages cannot multiply outside that allocation.
@@ -596,7 +599,7 @@ impl ReadPool {
     ) -> Result<Self> {
         let divisor = u64::try_from(max_readers)
             .ok()
-            .and_then(|n| n.checked_mul(3 * 1024))
+            .and_then(|n| n.checked_mul(CACHE_SHARES * 1024))
             .filter(|n| *n != 0)
             .ok_or_else(|| polylogue_model::Reason::NotPositive {
                 field: "the read pool's connection limit".into(),
@@ -605,7 +608,7 @@ impl ReadPool {
             .ok()
             .filter(|n| *n > 0)
             .ok_or_else(|| polylogue_model::Reason::BadConfiguration {
-                problem: "the read pool budget needs at least 1 KiB per database per connection"
+                problem: "the read pool budget needs at least 1 KiB per cache share per connection"
                     .into(),
             })?;
         let state = Arc::new(Mutex::new(PoolState::default()));
@@ -635,9 +638,9 @@ impl ReadPool {
             cache_kib,
             counts: Mutex::default(),
             census: completeness::CensusCache::for_archive(&archive.root),
-            capture_counts: Mutex::default(),
-            session_counts: Mutex::default(),
-            activity_counts: Mutex::default(),
+            capture_counts: Default::default(),
+            session_counts: Default::default(),
+            activity_counts: Default::default(),
             _scope_wake: scope_wake,
             #[cfg(test)]
             changed: Condvar::new(),
@@ -653,17 +656,6 @@ impl ReadPool {
     #[cfg(any(test, feature = "fixture"))]
     pub fn checked_out(&self) -> usize {
         self.state.lock().unwrap().holders.values().sum()
-    }
-
-    #[cfg(any(test, feature = "fixture"))]
-    pub fn checked_out_by(&self, thread: ThreadId) -> usize {
-        self.state
-            .lock()
-            .unwrap()
-            .holders
-            .get(&thread)
-            .copied()
-            .unwrap_or(0)
     }
 
     /// The index file this pool reads now.
@@ -1004,15 +996,12 @@ struct MessageContent<'a> {
     visibility: Option<&'a parents::Visibility>,
 }
 
-/// A chain's parse standing from its stored status word, waiting length and
-/// reason.
 impl Reader<'_> {
     /// Pages this reader's connection had to read from its database files
     /// (`SQLITE_DBSTATUS_CACHE_MISS`, every attached database) since the last
     /// call, which resets the count. Tests bound a request's reads with it.
     #[cfg(any(test, feature = "fixture"))]
     #[allow(unsafe_code)]
-    #[cfg(any(test, feature = "fixture"))]
     pub fn take_page_reads(&self) -> Result<u64> {
         let conn = self.conn()?;
         let (mut current, mut highest) = (0, 0);
@@ -1096,10 +1085,6 @@ impl Reader<'_> {
 
     pub(crate) fn count_cache(&self) -> &Mutex<crate::query::execute::CountCache> {
         &self.pool.counts
-    }
-
-    pub(crate) fn read_limit(&self) -> Option<&limit::ReadLimit> {
-        self.limit.as_ref()
     }
 
     pub(crate) fn conn(&self) -> Result<&Connection> {
@@ -1460,6 +1445,7 @@ impl Reader<'_> {
             Some(commit) => MessageArrival {
                 order: None,
                 version: Some((id.to_string(), commit.version_hash)),
+                on_active_path: None,
             }
             .resolve(conn),
             None => Ok(None),
@@ -1663,6 +1649,7 @@ impl Reader<'_> {
             let commit = MessageArrival {
                 order: row.record_order,
                 version,
+                on_active_path: row.on_active_path,
             };
             Ok(visit(pk, message, block_selection, commit))
         })
@@ -1671,12 +1658,19 @@ impl Reader<'_> {
     /// Capture counts, read once for each read position.
     fn capture_counts_at_position(&self) -> Result<Arc<CaptureCounts>> {
         let position = self.parsing_position()?;
+        let scope = self.scope_token();
         let cache = !self.pool.reads_build();
         if cache
-            && let Some((at, counts)) = self.pool.capture_counts.locked().as_ref()
-            && *at == position
+            && let Some(counts) =
+                self.pool
+                    .capture_counts
+                    .with(&scope, &position.index_instance, |held| {
+                        held.and_then(|(at, counts)| {
+                            (*at == position.commit).then(|| counts.clone())
+                        })
+                    })
         {
-            return Ok(counts.clone());
+            return Ok(counts);
         }
         let mut counts = CaptureCounts::default();
         let mut faults = BTreeMap::new();
@@ -1721,7 +1715,12 @@ impl Reader<'_> {
             .collect();
         let counts = Arc::new(counts);
         if cache {
-            *self.pool.capture_counts.locked() = Some((position, counts.clone()));
+            self.pool.capture_counts.store(
+                scope,
+                position.index_instance,
+                (position.commit, counts.clone()),
+                |_| false,
+            );
         }
         Ok(counts)
     }
@@ -1762,9 +1761,6 @@ impl Reader<'_> {
         })
     }
 
-    /// Every path this machine observed, with its last facts and how far
-    /// its current chain is stored and parsed. The loop compares these with
-    /// the files now.
     /// Checks that every blob under a range of a chain is present, without
     /// loading the chain's extents.
     pub fn check_bytes_present(
@@ -1879,13 +1875,8 @@ impl Reader<'_> {
         let current = if asset.size == 0 {
             let latest = self
                 .conn()?
-                .maybe(&LatestRevision::OF_INPUT, [&asset.input])?;
-            if latest
-                != Some(LatestRevision {
-                    chain: asset.chain,
-                    length: 0,
-                })
-            {
+                .maybe(&LatestRevisionOf::OF_INPUT, [&asset.input])?;
+            if !latest.is_some_and(|latest| latest.chain == asset.chain && latest.length == 0) {
                 return Err(polylogue_model::Reason::AttachmentChanged {
                     input: asset.input.clone(),
                 }
@@ -1894,7 +1885,7 @@ impl Reader<'_> {
             crate::assets::empty::source(
                 self.conn()?,
                 self.conn()?,
-                "source_",
+                crate::source::Source::Cache,
                 &asset.input,
                 asset.chain,
                 None,
@@ -1914,11 +1905,6 @@ impl Reader<'_> {
             ));
         }
         Ok(())
-    }
-
-    /// The content store the archive's bytes are read from.
-    pub fn blob_store(&self) -> Result<crate::blobs::Blobs> {
-        self.blob_reader()
     }
 
     /// Use the byte catalog belonging to this reader's index snapshot.
@@ -1948,7 +1934,7 @@ impl Reader<'_> {
             };
             return crate::assets::empty::read(self, &source);
         }
-        let store = self.blob_store()?;
+        let store = self.blob_reader()?;
         self.stored_range(&asset.input, asset.chain, range.start, range.end, &store)
     }
 
@@ -1964,7 +1950,7 @@ impl Reader<'_> {
             self.current_attachment(asset)?;
             self.stored_chain(&asset.input, asset.chain, asset.size)?
         };
-        Ok(chain.reader(std::sync::Arc::new(self.blob_store()?)))
+        Ok(chain.reader(std::sync::Arc::new(self.blob_reader()?)))
     }
 
     /// A current full hash may span several stored blobs. Compute it
@@ -2043,8 +2029,7 @@ impl Reader<'_> {
                     CASE WHEN nr.commit_seq > o.commit_seq AND o.class <> 'deleted' THEN nr.length ELSE o.size END AS size,
                     CASE WHEN nr.commit_seq > o.commit_seq AND o.class <> 'deleted' THEN nr.mtime_ns ELSE o.mtime_ns END AS mtime_ns,
                     CASE WHEN nr.commit_seq > o.commit_seq AND o.class <> 'deleted' THEN nr.ctime_ns ELSE o.ctime_ns END AS ctime_ns,
-                    (SELECT chain FROM source_revision r WHERE r.input = o.input ORDER BY number DESC LIMIT 1) AS chain,
-                    (SELECT length FROM source_revision r WHERE r.input = o.input ORDER BY number DESC LIMIT 1) AS length,
+                    nr.chain AS chain, nr.length AS length,
                     o.path_bytes
              FROM (
                  SELECT MAX(x.id) AS latest FROM source_observation x
@@ -2142,7 +2127,7 @@ impl StoredRecords {
             .as_ref()
             .is_none_or(|(range, _)| *range != (start, end))
         {
-            let store = reader.blob_store()?;
+            let store = reader.blob_reader()?;
             let bytes = reader.stored_range(input, chain, start, end, &store)?;
             let record: serde_json::Value = serde_json::from_slice(bytes.trim_ascii())?;
             self.last = Some(((start, end), record));
@@ -2163,7 +2148,6 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<MessageStart>();
     check.row::<MessageRow>();
     check.row::<NamedCount>();
-    check.row::<LatestRevision>();
     check.row::<LatestRevisionOf>();
     parents::declared_rows(check);
     trace::declared_rows(check);

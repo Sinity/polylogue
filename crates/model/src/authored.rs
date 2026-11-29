@@ -27,63 +27,12 @@ pub struct ImportAttribution {
     pub at: Timestamp,
 }
 
-/// Imports observed here are kept apart from the history a bundle states.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportHistory {
-    pub observed: Vec<ImportAttribution>,
-    pub declared: Vec<ImportAttribution>,
-}
-
-impl ImportHistory {
-    /// An observation's identity excludes wall time: the first committed tuple
-    /// survives a later clock rollback. Sender history remains declared.
-    pub fn merge(&mut self, stated: &[ImportAttribution], current: &ImportAttribution) {
-        if !self.observed.iter().any(|known| {
-            known.input == current.input
-                && known.chain == current.chain
-                && known.machine == current.machine
-                && known.actor == current.actor
-        }) {
-            self.observed.push(current.clone());
-        }
-        for entry in stated {
-            if !self.declared.contains(entry) {
-                self.declared.push(entry.clone());
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedRequest {
     pub request: UserRequest,
     pub outcome: UserOutcome,
     pub effect: AuthoredEffect,
-}
-
-/// An authored operation saved while it waits for confirmation keeps its
-/// original authorization.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
-pub enum PendingAuthored {
-    Live {
-        prepared: PreparedRequest,
-    },
-    Restore {
-        prepared: PreparedRequest,
-    },
-    RestoreAnnotation {
-        fact: crate::annotation::AnnotationFact,
-    },
-}
-impl PendingAuthored {
-    pub fn prepared(&self) -> Option<&PreparedRequest> {
-        match self {
-            Self::Live { prepared } | Self::Restore { prepared, .. } => Some(prepared),
-            Self::RestoreAnnotation { .. } => None,
-        }
-    }
 }
 
 /// A request may insert several linked records; empty effects still preserve

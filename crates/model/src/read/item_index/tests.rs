@@ -130,13 +130,7 @@ fn dialogue_shows_only_people_and_model_text() {
         view: View::Dialogue,
         ..ReadOptions::default()
     };
-    let sums = visible_entries(
-        &[Segment {
-            entries: &entries,
-            inherited: false,
-        }],
-        &ShowProfile::of(&options),
-    );
+    let sums = visible_entries(&[Segment { entries: &entries }], &ShowProfile::of(&options));
     let keys: Vec<String> = sums
         .shown
         .iter()
@@ -165,10 +159,7 @@ fn branches_and_harness_follow_the_options() {
             branch_point: false,
         },
     );
-    let segment = [Segment {
-        entries: &entries,
-        inherited: false,
-    }];
+    let segment = [Segment { entries: &entries }];
     let hidden = visible_entries(&segment, &ShowProfile::of(&ReadOptions::default()));
     assert!(hidden.is_empty());
     let shown = visible_entries(
@@ -340,10 +331,7 @@ fn entry_classes_show_exactly_what_visible_entries_shows() {
     let entries = varied_entries();
     let classes = entry_classes(&entries);
     assert_eq!(classes.len(), entries.len());
-    let segment = [Segment {
-        entries: &entries,
-        inherited: false,
-    }];
+    let segment = [Segment { entries: &entries }];
     let mut shown_somewhere = vec![false; entries.len()];
     for profile in every_profile() {
         let expected: Vec<usize> = visible_entries(&segment, &profile)
@@ -412,13 +400,7 @@ fn a_hidden_harness_shows_none_of_its_messages_and_a_collapsed_one_a_line() {
     let shown = |harness| {
         let mut options = ReadOptions::default();
         asked(&mut options, "harness", Some(harness));
-        visible_entries(
-            &[Segment {
-                entries: &entries,
-                inherited: false,
-            }],
-            &ShowProfile::of(&options),
-        )
+        visible_entries(&[Segment { entries: &entries }], &ShowProfile::of(&options))
     };
     let none = shown(Expansion::None);
     assert_eq!(
@@ -479,4 +461,84 @@ fn a_shown_tool_result_costs_its_head_and_tail_lines() {
     assert_eq!(cost(Expansion::Full, 0), Some(80));
     assert_eq!(cost(Expansion::Collapsed, 5), Some(0));
     assert_eq!(cost(Expansion::None, 5), None);
+}
+
+/// One shown entry: its place in the composed sequence and its cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    entry: usize,
+    cost: u64,
+}
+
+/// The shown entries of a composed reading, in order, with running sums.
+/// `sums[i]` is the total cost of the first `i` shown entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RunningSums {
+    shown: Vec<Shown>,
+    sums: Vec<u64>,
+}
+impl RunningSums {
+    fn total(&self) -> u64 {
+        self.sums.last().copied().unwrap_or(0)
+    }
+    fn len(&self) -> usize {
+        self.shown.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.shown.is_empty()
+    }
+}
+
+/// A run of one session's entries inside a composed reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Segment<'a> {
+    entries: &'a [IndexEntry],
+}
+
+/// The oracle for [`ShowProfile::shows`]: the shown entries of a composition
+/// under one profile, walked entry by entry. A header counts only when the
+/// profile shows at least one of the message's blocks, or the view shows
+/// headers without blocks (transcript, context and raw).
+fn visible_entries(segments: &[Segment<'_>], profile: &ShowProfile) -> RunningSums {
+    let mut out = RunningSums {
+        shown: Vec::new(),
+        sums: vec![0],
+    };
+    let headers_alone = matches!(profile.view, View::Transcript | View::Context | View::Raw);
+    for segment in segments {
+        let entries = segment.entries;
+        let mut at = 0;
+        while at < entries.len() {
+            let entry = &entries[at];
+            if entry.kind != EntryKind::Header {
+                if let Some(cost) = profile.cost(entry) {
+                    push(&mut out, at, cost);
+                }
+                at += 1;
+                continue;
+            }
+            let end = entries[at + 1..]
+                .iter()
+                .position(|next| next.kind == EntryKind::Header || next.kind == EntryKind::Event)
+                .map_or(entries.len(), |offset| at + 1 + offset);
+            if let Some(header_cost) = profile.cost(entry) {
+                let blocks: Vec<(usize, u64)> = (at + 1..end)
+                    .filter_map(|index| profile.cost(&entries[index]).map(|cost| (index, cost)))
+                    .collect();
+                if headers_alone || !blocks.is_empty() {
+                    push(&mut out, at, header_cost);
+                    for (index, cost) in blocks {
+                        push(&mut out, index, cost);
+                    }
+                }
+            }
+            at = end;
+        }
+    }
+    out
+}
+fn push(out: &mut RunningSums, entry: usize, cost: u64) {
+    let total = out.total().saturating_add(cost);
+    out.shown.push(Shown { entry, cost });
+    out.sums.push(total);
 }

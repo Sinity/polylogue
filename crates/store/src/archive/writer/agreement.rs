@@ -10,10 +10,11 @@
 //! The comparison that finds a new chain's agreement reads bytes only where
 //! arithmetic over recorded values cannot decide. The new bytes are
 //! compared with the input's latest chain first, which gives their exact
-//! agreement `d`. For every other earlier chain the recorded agreement `a`
-//! with the latest is known: when `a` and `d` differ, the new bytes agree
-//! with it through the smaller of the two; only when they are equal can the
-//! new bytes agree with it further, and those bytes are compared from `d` on.
+//! agreement `d`. For every other earlier chain the known agreement `a`
+//! with the latest is a lower bound: either chain may have grown by appends
+//! after it was recorded. When `a` exceeds `d`, the new bytes agree with
+//! that chain exactly through `d`. Otherwise they agree through at least
+//! `a` and possibly further, and those bytes are compared from `a` on.
 use crate::Result;
 use crate::row::{Rows as _, row};
 use std::collections::BTreeMap;
@@ -131,10 +132,10 @@ impl Chains {
             }
             // Chains in another tree of the input are known to agree on nothing.
             let known = self.known(latest, chain).unwrap_or(0);
-            let value = if known == exact {
-                compare(chain, exact)?
+            let value = if known > exact {
+                exact
             } else {
-                known.min(exact)
+                compare(chain, known)?
             };
             // Newest of equals: chains are visited newest first.
             if value > best.0 {

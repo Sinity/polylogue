@@ -28,17 +28,9 @@ pub(crate) trait Verb {
     const ACCESS: ToolAccess;
     /// It needs a person at a terminal, so no MCP tool offers it.
     const NEEDS_A_PERSON: bool = false;
-    fn run(
-        step: Self::Step,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure>;
+    fn run(step: Self::Step, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure>;
     /// What the step would do on these rows; the dry run writes and sends nothing.
-    fn would(
-        step: &Self::Step,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<String, Failure> {
+    fn would(step: &Self::Step, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
         let _ = (step, call);
         Ok(format!("would {} {}", Self::NAME, selection.described()))
     }
@@ -82,7 +74,7 @@ macro_rules! verbs {
             pub(crate) fn run(
                 self,
                 selection: &Selection,
-                call: &StepCall<'_>,
+                call: &Call<'_>,
             ) -> Result<StepDone, Failure> {
                 match self {
                     $(Self::$variant(step) => {
@@ -96,7 +88,7 @@ macro_rules! verbs {
             pub(crate) fn would(
                 &self,
                 selection: &Selection,
-                call: &StepCall<'_>,
+                call: &Call<'_>,
             ) -> Result<String, Failure> {
                 match self {
                     $(Self::$variant(step) => <$verb as Verb>::would(step, selection, call),)+
@@ -203,27 +195,6 @@ impl From<Answer<StepAnswer>> for StepDone {
     }
 }
 
-/// What a step receives: the line's call with the step's own request ID.
-pub(crate) struct StepCall<'a> {
-    pub call: Call<'a>,
-}
-
-impl<'a> StepCall<'a> {
-    /// The step's call with a request ID of its own; the line's cursor
-    /// belongs to its listing, so a step starts without it. The line's budget
-    /// carries over unless the step sets its own.
-    pub(crate) fn new(line: &Call<'a>, request_id: &'a str) -> Self {
-        Self {
-            call: Call {
-                request_id,
-                cursor: None,
-                budget: line.budget,
-                ..line.copy()
-            },
-        }
-    }
-}
-
 /// The selection as the line gave it and the rows it resolved to.
 pub(crate) struct Selection {
     pub given: Given,
@@ -304,6 +275,29 @@ fn joined(references: &[Reference]) -> String {
         .join(" OR ")
 }
 
+/// A committed write as a finished step: `reply` turns its result into the
+/// step's reply, and the step carries the position the next step reads
+/// after and the line that withdraws what it wrote.
+pub(crate) fn committed_step(
+    answer: Answer<
+        polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>,
+    >,
+    request_id: &str,
+    reply: impl FnOnce(polylogue_store::user_writes::WriteResult) -> StepAnswer,
+) -> Result<StepDone, Failure> {
+    let mut written = Vec::new();
+    let mut position = None;
+    let answer = answer.map(|committed| {
+        position = Some(committed.position);
+        written.clone_from(&committed.outcome.written);
+        reply(committed.outcome)
+    });
+    let mut done = StepDone::from(answer).checked()?;
+    done.position = position;
+    done.undo.extend(undo_line(request_id, &written)?);
+    Ok(done)
+}
+
 /// The command that withdraws exactly the revisions this write created.
 pub(crate) fn undo_line(
     request_id: &str,
@@ -370,10 +364,10 @@ impl Verb for Pick {
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Read;
     const NEEDS_A_PERSON: bool = true;
-    fn run(_: Self::Step, _: &Selection, _: &StepCall<'_>) -> Result<StepDone, Failure> {
+    fn run(_: Self::Step, _: &Selection, _: &Call<'_>) -> Result<StepDone, Failure> {
         Err(refused_pick())
     }
-    fn would(_: &Self::Step, selection: &Selection, _: &StepCall<'_>) -> Result<String, Failure> {
+    fn would(_: &Self::Step, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         Ok(format!(
             "would open the picker over {}",
             selection.described()

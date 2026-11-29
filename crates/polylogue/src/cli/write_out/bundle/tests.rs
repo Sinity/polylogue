@@ -1,5 +1,6 @@
 use super::*;
 use polylogue_model::{Author, ChangePosition, Timestamp};
+use std::io::{BufRead, BufReader};
 fn begin() -> ReadHeader {
     ReadHeader {
         target: "query:synthetic".into(),
@@ -87,7 +88,12 @@ fn bundle_formats_pin_inventory_and_keep_source_records() {
         assert_eq!(manifest.counts.sessions, 2);
         let pin = manifest.inventory.unwrap();
         assert_eq!(describe(&destination, &pin.path).unwrap(), pin);
-        validate_inventory(&destination).unwrap();
+        // Every inventory member is a published file with the bytes it names.
+        let members = fs::read_to_string(destination.join("members.jsonl")).unwrap();
+        for member in members.lines() {
+            let item: InventoryRecord = serde_json::from_str(member).unwrap();
+            assert_eq!(describe(&destination, &item.file.path).unwrap(), item.file);
+        }
         if format == Format::Json {
             let records: Vec<Record> = serde_json::from_reader(
                 File::open(destination.join("codex/a%2F%2E%2E%2Fb.json")).unwrap(),

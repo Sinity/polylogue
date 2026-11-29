@@ -38,14 +38,14 @@ fn source_copies_have_distinct_keys_and_chunk_boundaries_do_not_rename_a_record(
     let later = message("input-a", 25);
     let copy = message("input-b", 0);
     assert_eq!(
-        products::key(&first, 0).unwrap(),
-        products::key(&later, 0).unwrap()
+        products::key(&first).unwrap(),
+        products::key(&later).unwrap()
     );
     assert_ne!(
-        products::key(&first, 0).unwrap(),
-        products::key(&copy, 0).unwrap()
+        products::key(&first).unwrap(),
+        products::key(&copy).unwrap()
     );
-    let payload = products::payload(&first, 0).unwrap();
+    let payload = products::payload(&first).unwrap();
     assert_eq!(
         products::decode(
             &crate::kinds::kind_reference("polylogue.message").unwrap(),
@@ -92,13 +92,9 @@ fn richer_and_weaker_link_contributions_keep_their_own_retry_stable_keys() {
     };
     let rich = contribution(strong.clone(), 0);
     let weak = contribution(weak, 0);
-    let rich_key = products::key(&rich, 0).unwrap();
-    assert_ne!(rich_key, products::key(&weak, 1).unwrap());
-    assert_eq!(rich_key, products::key(&rich, 99).unwrap());
-    assert_eq!(
-        rich_key,
-        products::key(&contribution(strong, 75), 0).unwrap()
-    );
+    let rich_key = products::key(&rich).unwrap();
+    assert_ne!(rich_key, products::key(&weak).unwrap());
+    assert_eq!(rich_key, products::key(&contribution(strong, 75)).unwrap());
     let reference = contribution(
         serde_json::from_value(json!({
             "kind":"reference", "reason":"send", "parent":"claude-code:parent",
@@ -108,7 +104,7 @@ fn richer_and_weaker_link_contributions_keep_their_own_retry_stable_keys() {
         0,
     );
     for product in [rich, weak, reference] {
-        let payload = products::payload(&product, 0).unwrap();
+        let payload = products::payload(&product).unwrap();
         let declaration = declarations("polylogue")
             .into_iter()
             .find(|declaration| declaration.kind.name == "polylogue.link")
@@ -127,7 +123,7 @@ fn richer_and_weaker_link_contributions_keep_their_own_retry_stable_keys() {
         assert_eq!(
             products::decode(
                 &crate::kinds::kind_reference("polylogue.link").unwrap(),
-                products::payload(&product, 0).unwrap()
+                products::payload(&product).unwrap()
             )
             .unwrap(),
             interpreted_record(&product)
@@ -257,7 +253,7 @@ fn partial_fragment_has_its_own_kind_and_retains_the_receiving_record_range() {
             record,
         }),
     };
-    let payload = products::payload(&product, 0).unwrap();
+    let payload = products::payload(&product).unwrap();
     let declaration = declarations("polylogue")
         .into_iter()
         .find(|declaration| declaration.kind.name == "polylogue.fragment")
@@ -296,7 +292,7 @@ fn sinex_message_keeps_numbers_and_source_identity() {
         projection: None,
         facts: Box::new(facts),
     };
-    let wire = serde_json::to_vec(&products::payload(&product, 0).unwrap()).unwrap();
+    let wire = serde_json::to_vec(&products::payload(&product).unwrap()).unwrap();
     let returned: serde_json::Value = serde_json::from_slice(&wire).unwrap();
     assert_eq!(returned["attrs"]["x"].to_string(), "1.50");
     assert_eq!(
@@ -330,7 +326,7 @@ fn an_input_payload_at_an_earlier_kind_version_is_refused() {
         material: None,
     };
     let current = kind_reference(crate::kinds::INPUT_KIND).unwrap();
-    let payload = products::payload(&product, 0).unwrap();
+    let payload = products::payload(&product).unwrap();
     assert_eq!(
         products::decode(&current, payload.clone()).unwrap(),
         product

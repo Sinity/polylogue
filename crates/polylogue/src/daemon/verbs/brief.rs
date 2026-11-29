@@ -2,7 +2,7 @@
 //! is the directory's brief, one session is that session's brief (to take
 //! it over), three or more named sessions are an index of them, and search
 //! words are what is already known about them.
-use super::{Given, RowRule, Selection, StepCall, StepDone, Verb};
+use super::{Given, RowRule, Selection, StepDone, Verb};
 use crate::brief::{Ask, BriefReply};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
@@ -23,11 +23,7 @@ impl Verb for Brief {
     const NAME: &'static str = "brief";
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Read;
-    fn run(
-        step: BriefStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure> {
+    fn run(step: BriefStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let for_session = step
             .for_session
             .as_deref()
@@ -49,13 +45,13 @@ impl Verb for Brief {
                 })?)
             }
             ReadBudget::Unlimited => TokenBudget::Unlimited,
-            ReadBudget::Default => call.call.budget,
+            ReadBudget::Default => call.budget,
         };
         let cursor = step.cursor.clone();
         let call = Call {
             cursor: cursor.as_deref(),
             budget,
-            ..call.call.copy()
+            ..*call
         };
         let answer = match form(selection) {
             Form::Directory => directory(step, for_session, &call)?,
@@ -72,14 +68,18 @@ impl Verb for Brief {
             )?,
             Form::Words(text) => words(text, step.cwd, for_session, &call)?,
             Form::Other => {
-                return Err(crate::unbuilt::refusal("brief", "of a page or other rows").into());
+                return Err(crate::protocol::not_built(
+                    "brief of a page or other rows",
+                    "agent-context.md#brief",
+                )
+                .into());
             }
         };
         Ok(answer
             .map(|reply| StepAnswer::Brief(Box::new(reply)))
             .into())
     }
-    fn would(_: &BriefStep, selection: &Selection, _: &StepCall<'_>) -> Result<String, Failure> {
+    fn would(_: &BriefStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         Ok(match form(selection) {
             Form::Directory => "would brief this directory".into(),
             Form::Session(session) => format!("would brief a takeover of {session}"),
@@ -89,7 +89,11 @@ impl Verb for Brief {
             }
             Form::Words(query) => format!("would recall what is known about {query:?}"),
             Form::Other => {
-                return Err(crate::unbuilt::refusal("brief", "of a page or other rows").into());
+                return Err(crate::protocol::not_built(
+                    "brief of a page or other rows",
+                    "agent-context.md#brief",
+                )
+                .into());
             }
         })
     }

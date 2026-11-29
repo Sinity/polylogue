@@ -317,11 +317,7 @@ fn queued_import_yields_then_resumes_from_saved_positions() {
                 let result = engine.run(worker_tx, rx, &status, Lifetime::UntilIdle, || {});
                 (engine, result)
             });
-            let until = Instant::now() + Duration::from_secs(5);
-            while !fault::held() && !worker.is_finished() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let entered = fault::held();
+            let entered = fault::wait_held_within(Duration::from_secs(5));
             // Rendezvous keeps the engine in the real import response until
             // the test checks the committed background prefix.
             let (reply, answer) = sync_channel(0);
@@ -525,7 +521,6 @@ fn an_import_answers_before_queued_captures_start_and_the_next_turn_finishes_the
         id: String,
         bytes: String,
         captured_before: u64,
-        before: Vec<Json>,
     }
     let queued = || {
         polylogue_store::timing::queues()
@@ -534,11 +529,7 @@ fn an_import_answers_before_queued_captures_start_and_the_next_turn_finishes_the
             .unwrap()
             .1
     };
-    // Stored chains read again after the index is deleted are the build's
-    // work, which yields to a request between ranges
-    // (queued_import_yields_then_resumes_from_saved_positions).
     {
-        let kept = false;
         let home = ClaudeHome::new();
         let files: Vec<_> = (0..12)
             .map(|n| {
@@ -547,33 +538,18 @@ fn an_import_answers_before_queued_captures_start_and_the_next_turn_finishes_the
                 let tail = claude_user(&format!("tail-{n:02}"), &session, "captured body");
                 let name = format!("{session}.jsonl");
                 home.append(&name, &first);
-                if kept {
-                    home.append(&name, &tail);
-                }
                 (session, name, first, tail)
             })
             .collect();
-        let (mut engine, mut lock) = crate::import::tests::engine(&home, 4096);
+        let (mut engine, lock) = crate::import::tests::engine(&home, 4096);
         assert!(engine.run_pass().unwrap().errors.is_empty());
         let ids: HashMap<_, _> = engine
             .inputs
             .iter()
             .map(|(path, state)| (path.clone(), state.input_id.clone()))
             .collect();
-        if kept {
-            drop(engine);
-            drop(lock);
-            polylogue_testkit::delete_index(&home.root);
-            for (_, name, _, _) in &files {
-                std::fs::remove_file(home.file(name)).unwrap();
-            }
-            (engine, lock) = crate::import::tests::engine(&home, 4096);
-            engine.config.reads_sources = false;
-            engine.load().unwrap();
-        } else {
-            for (_, name, _, tail) in &files {
-                home.append(name, tail);
-            }
+        for (_, name, _, tail) in &files {
+            home.append(name, tail);
         }
         engine.config.workers = 1;
         engine.config.live_every = Duration::from_millis(10);
@@ -585,13 +561,8 @@ fn an_import_answers_before_queued_captures_start_and_the_next_turn_finishes_the
                 Input {
                     session,
                     path,
-                    before: source_rows(&engine, &id),
                     id,
-                    captured_before: if kept {
-                        first.len() + tail.len()
-                    } else {
-                        first.len()
-                    } as u64,
+                    captured_before: first.len() as u64,
                     bytes: first + &tail,
                 }
             })
@@ -617,11 +588,7 @@ fn an_import_answers_before_queued_captures_start_and_the_next_turn_finishes_the
             let result = engine.run(worker_tx, rx, &status, Lifetime::UntilIdle, || {});
             (engine, result)
         });
-        let until = Instant::now() + Duration::from_secs(5);
-        while !fault::held() && !worker.is_finished() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let entered = fault::held();
+        let entered = fault::wait_held_within(Duration::from_secs(5));
         let until = Instant::now() + Duration::from_secs(5);
         while queued() < inputs.len() as i64 - 1 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
@@ -703,10 +670,7 @@ fn an_import_answers_before_queued_captures_start_and_the_next_turn_finishes_the
         let first = completed[0].0.clone();
         for (path, message_parses, markers, captured) in before_reply {
             assert_eq!(markers, 0, "a request is not a stopped reading: {path:?}");
-            assert_eq!(
-                message_parses,
-                if path == first { 2 } else { u64::from(!kept) }
-            );
+            assert_eq!(message_parses, if path == first { 2 } else { 1 });
             let input = inputs.iter().find(|input| input.path == path).unwrap();
             assert_eq!(
                 captured,
@@ -743,15 +707,11 @@ fn an_import_answers_before_queued_captures_start_and_the_next_turn_finishes_the
             );
             drop(reader);
             let captured = source_rows(&engine, &input.id);
-            if kept {
-                assert_eq!(captured, input.before);
-            } else {
-                assert_eq!(
-                    captured.iter().filter(|r| r["row"] == "revision").count(),
-                    2
-                );
-                assert_eq!(captured.iter().filter(|r| r["row"] == "extent").count(), 2);
-            }
+            assert_eq!(
+                captured.iter().filter(|r| r["row"] == "revision").count(),
+                2
+            );
+            assert_eq!(captured.iter().filter(|r| r["row"] == "extent").count(), 2);
         }
         let before_repeat: Vec<_> = inputs
             .iter()

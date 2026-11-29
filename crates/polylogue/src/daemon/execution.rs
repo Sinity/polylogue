@@ -17,14 +17,13 @@ pub fn deadline(duration: Duration) -> i64 {
         .saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
 }
 
-pub fn remaining(deadline_ms: Option<i64>) -> Duration {
-    deadline_ms.map_or_else(default_read_deadline, |deadline| {
-        Duration::from_millis(
-            deadline
-                .saturating_sub(jiff::Timestamp::now().as_millisecond())
-                .max(0) as u64,
-        )
-    })
+/// The time left until `deadline_ms`, none once it has passed.
+pub fn remaining(deadline_ms: i64) -> Duration {
+    Duration::from_millis(
+        deadline_ms
+            .saturating_sub(jiff::Timestamp::now().as_millisecond())
+            .max(0) as u64,
+    )
 }
 
 /// A stopped read names its stage and any shorter query suited to the caller.

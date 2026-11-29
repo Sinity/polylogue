@@ -41,14 +41,6 @@ shared-signals.workspace = true
 polylogue-sources.workspace = true
 polylogue-testkit.workspace = true
 
-[[example]]
-name = "archive_format_7"
-test = true
-
-[[example]]
-name = "reuse_archive_index"
-test = true
-
 [lints]
 workspace = true
 

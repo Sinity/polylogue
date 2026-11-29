@@ -10,8 +10,9 @@
 //! ([`crate::bytes`]) and their rows committed by the archive writer
 //! ([`crate::archive::writer`]) before their parsed rows reach this writer
 //! ([`WriterSender::store_group`] does both in order). A crash between the
-//! two leaves the index behind its bytes; the loop parses them again, and
-//! every write here is an upsert, so that changes nothing. What follows from
+//! two leaves the index behind its bytes; each chain stays due from the
+//! state the index stored, and a step planned from any other state is
+//! refused (`rows/state.rs`). What follows from
 //! archive commits alone (chain progress of stored chains, alternate text)
 //! is applied here from what the archive writer hands over with each commit,
 //! up to the position kept in the index's `meta` as `archive_position`.
@@ -91,12 +92,13 @@ enum Msg {
     /// waits for them.
     Batch(capture::Parsed),
     Flush(SyncSender<Result<WriteReport>>, Option<SearchReply>),
-    /// Run the derive step over sessions whose derived rows are stale;
-    /// answered with the number of sessions derived.
+    /// Run a summary pass over the sessions marked due; answered with the
+    /// number of sessions summarized.
     Derive(SyncSender<Result<u64>>, Option<SearchReply>),
     FinishSearch(SearchReply),
-    DeriveInBackground(SyncSender<Result<bool>>),
-    DeriveCommittedSummaries,
+    /// Start a summary pass without waiting for it; a caller that asks is
+    /// answered whether summaries were behind.
+    DeriveInBackground(Option<SyncSender<Result<bool>>>),
     /// One wave of derived values from the derive thread, answered with
     /// which sessions it applied.
     DeriveWrite(
@@ -500,37 +502,11 @@ impl WriterSender {
         self.0.commits.subscribe_with_wake(interests, wake)
     }
 
-    /// Replaces one chain's parsed rows in one index transaction.
-    pub fn replace_chain(
-        &self,
-        input: InputKey,
-        chain: i64,
-        length: u64,
-        reading: Replacement,
-    ) -> Result<u64> {
-        self.queue_chain(input, chain, length, reading)?
-            .recv()
-            .map_err(|_| StoreError::WriterGone)?
-    }
-
     /// Stops the index writer's use of its index for the install of a
     /// ready rebuild, installs it and starts it again on the new
     /// `index.db`. The next commit event retries a failed rename or reopen.
     pub fn install(&self) -> Result<()> {
         self.0.ask(Msg::Install)
-    }
-
-    /// Queue a chain without waiting for its transaction to commit.
-    pub fn queue_chain(
-        &self,
-        input: InputKey,
-        chain: i64,
-        length: u64,
-        reading: Replacement,
-    ) -> Result<Receiver<Result<u64>>> {
-        let (reply, wait) = sync_channel(1);
-        self.send_chain(input, chain, length, reading, reply)?;
-        Ok(wait)
     }
 
     /// Queues a chain's replacement; `reply` answers once it committed.
@@ -601,14 +577,14 @@ impl WriterSender {
     /// Returns whether derived values remain pending at this queue boundary.
     /// This does not finalize a first build; [`Self::derive`] owns that boundary.
     pub fn derive_in_background(&self) -> Result<bool> {
-        self.0.ask(Msg::DeriveInBackground)
+        self.0.ask(|reply| Msg::DeriveInBackground(Some(reply)))
     }
 
     /// Fold summaries already marked due by committed readings while
     /// parsing and full-text indexing continue on their own workers.
     pub fn derive_committed_summaries(&self) -> Result<()> {
         self.0
-            .send(Msg::DeriveCommittedSummaries)
+            .send(Msg::DeriveInBackground(None))
             .map_err(|_| StoreError::WriterGone)
     }
 
@@ -693,6 +669,8 @@ impl Inner {
         // An archive commit woke the writer and what it handed over may not
         // be applied yet.
         let mut following = false;
+        // The logs were truncated since the writer last had work.
+        let mut idle_truncated = false;
         loop {
             let first = if following {
                 // What archive commits hand over goes into the next batch's
@@ -712,17 +690,29 @@ impl Inner {
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-            } else {
+            } else if idle_truncated {
                 match rx.recv() {
                     Ok(first) => first,
                     Err(_) => break,
                 }
+            } else {
+                // Idle, the write-ahead logs are truncated once
+                // (docs/operations.md, idle and steady-state work).
+                match rx.recv_timeout(IDLE_AFTER) {
+                    Ok(first) => first,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        idle_truncated = true;
+                        self.restart_full_logs(0);
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             };
+            idle_truncated = false;
             let _busy = crate::timing::start_stage(crate::timing::Stage::Writer);
             let _doing = crate::activity::doing("writing");
             self.retry_lost_index();
             let mut stopping = false;
-            let mut derive_committed = false;
             let mut group = Vec::new();
             let mut rows = 0;
             let mut bytes = 0;
@@ -784,10 +774,6 @@ impl Inner {
                     background_derives.push(reply);
                     false
                 }
-                Msg::DeriveCommittedSummaries => {
-                    derive_committed = true;
-                    false
-                }
                 Msg::DeriveWrite(generation, write, reply) => {
                     derive_writes.push((generation, write, reply));
                     false
@@ -811,9 +797,6 @@ impl Inner {
             }
             if !group.is_empty() {
                 crate::timing::time(crate::timing::Stage::Rows, || self.write_group(group));
-            }
-            if derive_committed && self.serves() {
-                self.derive.request(derive_thread::Waiting::Nobody);
             }
             for (generation, write, reply) in derive_writes.drain(..) {
                 // Computed from the installed index: with none, nothing of
@@ -896,7 +879,18 @@ impl Inner {
                 let requested = pending.as_ref().is_ok_and(|pending| *pending);
                 // A caller with no new reading must not wait for an unrelated
                 // computation, including the work preparing that computation.
-                let _ = reply.send(pending);
+                match reply {
+                    Some(reply) => {
+                        let _ = reply.send(pending);
+                    }
+                    None => {
+                        if let Err(error) = pending {
+                            self.report
+                                .errors
+                                .push(polylogue_model::Failure::new("derive", &error));
+                        }
+                    }
+                }
                 if requested && self.serves() {
                     self.request_derive(derive_thread::Waiting::Nobody);
                 }
@@ -928,7 +922,7 @@ impl Inner {
                 }
                 let _ = reply.send(Ok(report));
             }
-            self.restart_full_logs();
+            self.restart_full_logs(crate::archive::WAL_AUTOCHECKPOINT);
 
             if stopping {
                 break;
@@ -979,7 +973,7 @@ impl Inner {
             |row| row.get(0),
         )?;
         if alternates {
-            crate::alternates::project(&tx)?;
+            crate::alternates::project(&tx, None)?;
         }
         let changed = tx.total_changes() != before;
         if changed {
@@ -1025,10 +1019,11 @@ impl Inner {
         }
     }
 
-    /// Between transactions, starts over a write-ahead log grown past its
-    /// checkpoint size ([`crate::archive::restart_full_log`]). A log still in
-    /// use by a reader is tried again after the next transaction.
-    fn restart_full_logs(&mut self) {
+    /// Between transactions, starts over a write-ahead log grown past `limit`
+    /// pages ([`crate::archive::restart_full_log`]); idle, any log that is
+    /// not empty (`limit` 0). A log still in use by a reader is tried again
+    /// after the next transaction.
+    fn restart_full_logs(&mut self, limit: i64) {
         if self.stop.is_cancelled() {
             return;
         }
@@ -1037,7 +1032,6 @@ impl Inner {
             return;
         };
         let wait = std::time::Duration::from_millis(100);
-        let limit = crate::archive::WAL_AUTOCHECKPOINT;
         let mut results = vec![crate::archive::restart_full_log(
             index,
             "main",
@@ -1343,9 +1337,6 @@ impl Inner {
                 ));
             }
             crate::fault::check("write.input", &b.input.id)?;
-            for p in &b.parse {
-                p.counts.check()?;
-            }
             if !matches!(b.change, Change::Reparse { .. })
                 || b.new_blob.is_some()
                 || b.observation.is_some()
@@ -1356,77 +1347,111 @@ impl Inner {
             }
             chains.push(stored_reading_chain(&self.archive, b)?);
         }
+        let indexed = batches.collect::<Vec<_>>();
+        let steps = indexed
+            .iter()
+            .zip(&chains)
+            .flat_map(|(b, chain)| b.parse.iter().map(move |step| (b, *chain, step)));
         let mut has_step = false;
-        let mut all_replayed = true;
-        'batches: for (batch, chain) in batches.clone().zip(&chains) {
-            for step in &batch.parse {
-                has_step = true;
-                if step.delivery.is_none()
-                    || crate::wire_shapes::admit_export(
-                        self.index.get()?,
-                        &batch.input.id,
-                        *chain,
-                        batch.length,
-                        step,
-                    )?
-                {
-                    all_replayed = false;
-                    break 'batches;
-                }
+        let mut all_applied = true;
+        for (b, chain, step) in steps {
+            has_step = true;
+            if !self.export_applied(&b.input.id, chain, b.length, step)? {
+                all_applied = false;
+                break;
             }
         }
-        if has_step && all_replayed {
+        if has_step && all_applied {
             return Ok(());
         }
-        let indexed = batches.collect::<Vec<_>>();
+        let inputs: Vec<&str> = indexed.iter().map(|b| b.input.id.as_str()).collect();
+        let messages = self.commit_parse_rows(&inputs, None, |tx, _, changes, touched| {
+            for (b, chain) in indexed.iter().zip(&chains) {
+                for p in &b.parse {
+                    let source_commit = crate::source::Source::reading_commit(
+                        tx,
+                        &b.input.id,
+                        *chain,
+                        p.parsed_upto,
+                    )?;
+                    rows::write_step(
+                        tx,
+                        b,
+                        p,
+                        rows::StepWrite {
+                            chain: *chain,
+                            source_commit: &source_commit,
+                            replacement: false,
+                            changes,
+                        },
+                        touched,
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+        self.report.batches += indexed.len() as u64;
+        self.report.messages += messages;
+        Ok(())
+    }
+
+    /// Whether `step` is an export delivery the index has already applied
+    /// ([`crate::wire_shapes::admit_export`]): a group of such steps changes
+    /// nothing and opens no transaction.
+    fn export_applied(
+        &self,
+        input: &str,
+        chain: i64,
+        length: u64,
+        step: &ParsePart,
+    ) -> Result<bool> {
+        Ok(step.delivery.is_some()
+            && !crate::wire_shapes::admit_export(self.index.get()?, input, chain, length, step)?)
+    }
+
+    /// Writes parse rows in one index transaction: `write` puts the steps'
+    /// rows into their chains' parse rows (given the attached archive and the
+    /// transaction's change record); then the shown rows of what they state
+    /// are composed and their sessions marked due. Returns the messages
+    /// composed. `reparsed` names the input of a chain replacement.
+    fn commit_parse_rows(
+        &mut self,
+        inputs: &[&str],
+        reparsed: Option<&str>,
+        write: impl FnOnce(
+            &Transaction<'_>,
+            &Connection,
+            &crate::change_summary::ChangeSummary,
+            &mut readings::Touched,
+        ) -> Result<()>,
+    ) -> Result<u64> {
         let scope = self.location.scope_token().ok();
-        let itx = self
+        let archive = &self.archive;
+        let tx = self
             .index
             .get_mut()?
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::fault::check("write.replay_rows", "")?;
-        let previous = crate::read::completeness::parsing_commit(&itx)?;
-        let counter = bump_counter(&itx)?;
-        let changes = crate::change_summary::ChangeSummary::start(&itx)?;
+        let previous = crate::read::completeness::parsing_commit(&tx)?;
+        let counter = bump_counter(&tx)?;
+        let changes = crate::change_summary::ChangeSummary::start(&tx)?;
         let mut touched = readings::Touched::default();
-        let mut batches = 0u64;
-        for (b, chain) in indexed.iter().zip(chains) {
-            for p in &b.parse {
-                let source_commit =
-                    crate::source::Source::reading_commit(&itx, &b.input.id, chain, p.parsed_upto)?;
-                rows::write_step(
-                    &itx,
-                    b,
-                    p,
-                    rows::StepWrite {
-                        chain,
-                        source_commit: &source_commit,
-                        replacement: false,
-                        changes: &changes,
-                    },
-                    &mut touched,
-                )?;
-            }
-            batches += 1;
-        }
-        let messages = rows::finish(&itx, touched, &changes, counter)?;
+        write(&tx, archive, &changes, &mut touched)?;
+        let messages = rows::finish(&tx, touched, &changes, counter)?;
         crate::fault::check("write.index_commit", "")?;
-        itx.commit()?;
+        if let Some(input) = reparsed {
+            crate::fault::check("reparse.commit", input)?;
+        }
+        crate::timing::time(crate::timing::Stage::Commit, || tx.commit())?;
         if let Some(scope) = scope {
-            self.census.parsing_committed(
-                scope,
-                previous,
-                counter,
-                indexed.iter().map(|batch| batch.input.id.as_str()),
-            );
+            self.census
+                .parsing_committed(scope, previous, counter, inputs.iter().copied());
         }
         self.commits
             .committed(crate::completion::Committed::CONTENT);
         self.search.wake();
-        self.report.batches += batches;
-        self.report.messages += messages;
         self.report.transactions += 1;
-        Ok(())
+        Ok(messages)
     }
 }
 
@@ -1456,17 +1481,20 @@ fn weight(b: &Batch) -> usize {
 #[cfg(test)]
 mod tests;
 
-/// Decoded blobs are outputs of stored input, not a new capture read.
-/// Spooling them can finish before the unfinished index reading is cancelled.
+/// Whether a batch only parses bytes stored before: no new bytes and no
+/// new observation, so its rows can be made again from stored bytes.
 fn replayed_input(batch: &Batch) -> bool {
     matches!(batch.change, Change::Reparse { .. })
         && batch.new_blob.is_none()
         && batch.observation.is_none()
 }
 
-/// Failure records still commit so a stop never erases their diagnosis.
+/// Whether a stop may drop the batch's rows. Every batch the index writer
+/// takes parses stored bytes ([`Inner::write_uninterrupted`] refuses any
+/// other); failure records still commit so a stop never erases their
+/// diagnosis.
 fn cancellable_replay(batch: &Batch) -> bool {
-    replayed_input(batch) && batch.parse.iter().all(|step| step.failure.is_none())
+    batch.parse.iter().all(|step| step.failure.is_none())
 }
 
 /// Packs each step's rows and settles its attachment references on the
@@ -1497,6 +1525,9 @@ fn prepare_batches(location: &Archive, batches: &mut [&mut Batch]) -> Result<()>
 /// How long what archive commits handed over waits for a batch whose
 /// transaction it can join.
 const FOLLOW_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How long the writer waits without work before it truncates its logs.
+const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Adds `other`'s figures to `report`.
 fn merge_report(report: &mut WriteReport, other: WriteReport) {

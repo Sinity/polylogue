@@ -334,19 +334,8 @@ impl<'a> Compiler<'a> {
             });
         }
         relation.program.params = self.params;
-        join(&mut relation.program.notes, &mut self.notes);
+        merge_recorded!(relation.program, self);
         join(&mut relation.program.snippet_terms, &mut self.snippet_terms);
-        join(&mut relation.program.incomplete, &mut self.incomplete);
-        join(&mut relation.program.id_checks, &mut self.id_checks);
-        join(&mut relation.program.definitions, &mut self.definitions);
-        join(
-            &mut relation.program.change_generations,
-            &mut self.change_generations,
-        );
-        join(
-            &mut relation.program.annotation_cutoffs,
-            &mut self.annotation_cutoffs,
-        );
         relation
             .program
             .resolved_times
@@ -505,7 +494,10 @@ impl<'a> Compiler<'a> {
                 );
             }
             TransformKind::Distinct => self.relation_distinct(relation),
-            TransformKind::Group { keys } => self.relation_group(relation, keys, at)?,
+            // `| group by K` alone is one row per group with its count.
+            TransformKind::Group { keys } => {
+                self.relation_aggregate(relation, Some(keys), &[], at)?
+            }
             TransformKind::Aggregate { aggregates } => {
                 self.relation_aggregate(relation, None, aggregates, at)?
             }
@@ -865,67 +857,6 @@ impl Compiler<'_> {
             .collect()
     }
 
-    /// `| group by K`: one row per group with its count.
-    fn relation_group(
-        &mut self,
-        relation: &mut Relation,
-        keys: &[query_language::ast::Column],
-        at: usize,
-    ) -> Result<(), QueryError> {
-        let input = self.input(relation);
-        let group_keys = self.group_keys(relation, keys, at)?;
-        let mut columns = vec![];
-        let mut select = vec![];
-        let mut slots = std::collections::BTreeMap::new();
-        for (column, slot, expression) in &group_keys {
-            select.push(format!("{expression} AS {}", column_sql(slot)));
-            slots.insert(column.name.clone(), slot.clone());
-            columns.push(column.clone());
-        }
-        let count_slot = self.slot();
-        select.push(format!("count(*) AS {}", column_sql(&count_slot)));
-        columns.push(Column {
-            name: "count".into(),
-            kind: ColKind::Number,
-            reference: None,
-        });
-        slots.insert("count".into(), count_slot.clone());
-        let expressions = group_keys
-            .iter()
-            .map(|(_, _, expression)| expression.clone())
-            .collect::<Vec<_>>()
-            .join(", ");
-        select.push(format!("json_array({expressions}) AS _pk"));
-        let key_slots = group_keys
-            .iter()
-            .map(|(_, slot, _)| slot.clone())
-            .collect::<Vec<_>>();
-        let mut order = vec![OrderKey {
-            column: count_slot,
-            descending: true,
-            ..Default::default()
-        }];
-        order.extend(key_slots.iter().map(|slot| OrderKey::ascending(slot)));
-        let sql = format!(
-            "SELECT {} FROM {input} r GROUP BY {expressions} ORDER BY {}",
-            select.join(", "),
-            relation_order(&order)
-        );
-        self.set_rows(relation, sql);
-        relation.program.columns = columns;
-        relation.program.column_slots = slots;
-        relation.program.time_text_columns.clear();
-        relation.program.order = order;
-        relation.program.row_kind = RowKind::Group { columns: key_slots };
-        relation.program.session_rows = SessionRows::Physical;
-        relation.program.shape = Shape::Groups;
-        relation.program.counts_near = false;
-        relation.program.ranked = false;
-        relation.sources.clear();
-        relation.open_fields = false;
-        Ok(())
-    }
-
     /// `| group by K | first N`: the first `count` rows of each group, in
     /// the order the rows entered the grouping.
     fn relation_group_first(
@@ -952,7 +883,8 @@ impl Compiler<'_> {
     }
 
     /// `| agg …` over the rows entering it, or with `group` (`| group by K
-    /// | agg …`) one row per group of them.
+    /// | agg …`, or `| group by K` alone with no aggregates) one row per
+    /// group of them, with its count unless an aggregate counts.
     fn relation_aggregate(
         &mut self,
         relation: &mut Relation,
@@ -962,7 +894,10 @@ impl Compiler<'_> {
     ) -> Result<(), QueryError> {
         let step = self.input(relation);
         let input = relation.clone();
-        let unit_rows = if input.open_fields
+        // Aggregates over a unit's own rows read its fields there; a bare
+        // grouping reads nothing more than the rows entering it.
+        let unit_rows = if !aggregates.is_empty()
+            && input.open_fields
             && input.sources.len() == 1
             && input.sources[0].prefix.is_empty()
         {
@@ -1205,18 +1140,7 @@ impl Compiler<'_> {
             relation.program.measure = Some(measure);
             return Ok(());
         }
-        join(&mut result.notes, &mut relation.program.notes);
-        join(&mut result.incomplete, &mut relation.program.incomplete);
-        join(&mut result.id_checks, &mut relation.program.id_checks);
-        join(&mut result.definitions, &mut relation.program.definitions);
-        join(
-            &mut result.change_generations,
-            &mut relation.program.change_generations,
-        );
-        join(
-            &mut result.annotation_cutoffs,
-            &mut relation.program.annotation_cutoffs,
-        );
+        merge_recorded!(result, relation.program);
         result
             .resolved_times
             .extend(relation.program.resolved_times.iter().cloned());
@@ -1444,18 +1368,7 @@ impl Compiler<'_> {
         )?;
         self.similar_text = program.near.clone();
         self.params = std::mem::take(&mut program.params);
-        join(&mut program.notes, &mut relation.program.notes);
-        join(&mut program.incomplete, &mut relation.program.incomplete);
-        join(&mut program.id_checks, &mut relation.program.id_checks);
-        join(&mut program.definitions, &mut relation.program.definitions);
-        join(
-            &mut program.change_generations,
-            &mut relation.program.change_generations,
-        );
-        join(
-            &mut program.annotation_cutoffs,
-            &mut relation.program.annotation_cutoffs,
-        );
+        merge_recorded!(program, relation.program);
         program
             .resolved_times
             .extend(relation.program.resolved_times.iter().cloned());

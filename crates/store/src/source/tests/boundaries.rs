@@ -70,13 +70,13 @@ fn source_rows_without_a_commit_position_stay_unknown() {
         .unwrap();
     let pool = crate::ReadPool::open(&archive).unwrap();
     let reader = pool.reader().unwrap();
-    let (status, observation) = reader
-        .source_observation(&crate::capture_read::SourceSelector {
+    let snapshot = reader
+        .source_snapshot(crate::capture_read::SourceSelector {
             origin: "synthetic".into(),
             machine: "machine".into(),
             path_bytes: b"native".to_vec(),
         })
         .unwrap();
-    assert_eq!(status, SourceStatus::MissingEvidence);
-    assert!(observation.is_some());
+    assert_eq!(snapshot.status, SourceStatus::MissingEvidence);
+    assert!(snapshot.confirmed.is_some());
 }

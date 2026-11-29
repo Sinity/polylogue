@@ -301,3 +301,5 @@ fn a_truncated_byte_form_is_refused() {
     }
     assert_eq!(InputRefRow::from_bytes(&mut bytes.as_slice()).unwrap(), row);
 }
+
+mod columns;

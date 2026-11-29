@@ -21,5 +21,14 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 3,
+    "used": {
+      "conversation": 1,
+      "multimodal_text": 2
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

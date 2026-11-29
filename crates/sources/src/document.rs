@@ -17,13 +17,13 @@ use std::io::{self, Read, Seek};
 /// It is part of the stored input and of every recorded byte offset, and is
 /// not part of the document: every reader starts after it, through the
 /// functions below.
-pub const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
+pub(crate) const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
 /// How many bytes of a document's start a recognizer sees, after the mark.
-pub const HEAD_LEN: usize = 64;
+pub(crate) const HEAD_LEN: usize = 64;
 
 /// `bytes` without a leading byte order mark.
-pub fn after_byte_order_mark(bytes: &[u8]) -> &[u8] {
+pub(crate) fn after_byte_order_mark(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(BYTE_ORDER_MARK).unwrap_or(bytes)
 }
 
@@ -77,6 +77,24 @@ impl<'a> Sink<'a> {
         let at = self.next;
         self.next += 1;
         at
+    }
+
+    /// Adds a message at the next position. The provider's own text, never
+    /// the browser extension's page text.
+    pub fn push_message(
+        &mut self,
+        id_kind: polylogue_model::IdKind,
+        message: polylogue_model::Message,
+    ) {
+        let offset = self.position();
+        self.out.messages.push(crate::parse::MessageRow {
+            response: None,
+            page_text: false,
+            id_kind,
+            offset,
+            end: offset + 1,
+            message,
+        });
     }
 }
 
@@ -183,6 +201,19 @@ impl<'a> Head<'a> {
             None => first_key(self.bytes).map(ShapeKey::from_str) == Some(key),
         }
     }
+
+    /// Whether the first element of the array under the top-level `array`
+    /// holds `key` with a value of `kind`. Known only when the whole document
+    /// was read.
+    pub(crate) fn first_element_holds(&self, array: ShapeKey, key: ShapeKey, kind: Kind) -> bool {
+        self.shape.is_some_and(|shape| {
+            shape
+                .first_elements
+                .get(&array)
+                .and_then(|keys| keys.get(&key))
+                == Some(&kind)
+        })
+    }
 }
 
 /// The kind of a JSON value.
@@ -202,6 +233,7 @@ pub(crate) enum ShapeKey {
     ChatMessages,
     #[serde(rename = "chunkedPrompt")]
     ChunkedPrompt,
+    Conversation,
     ConversationId,
     Conversations,
     CurrentNode,
@@ -212,6 +244,7 @@ pub(crate) enum ShapeKey {
     PromptTemplate,
     #[serde(rename = "resourceSpans")]
     ResourceSpans,
+    Responses,
     Turns,
     Uuid,
     Version,
@@ -234,6 +267,9 @@ pub struct Shape {
     /// The kind of the top-level value; `None` for an empty document.
     top: Option<Kind>,
     keys: BTreeMap<ShapeKey, Kind>,
+    /// For each known top-level key that holds an array, the keys of the
+    /// array's first element (empty when it is not an object).
+    first_elements: BTreeMap<ShapeKey, BTreeMap<ShapeKey, Kind>>,
 }
 
 impl Shape {
@@ -270,22 +306,31 @@ struct TopLevel(Shape);
 impl<'de> serde::Deserialize<'de> for TopLevel {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+        #[derive(Default)]
+        struct Object {
+            keys: BTreeMap<ShapeKey, Kind>,
+            first_elements: BTreeMap<ShapeKey, BTreeMap<ShapeKey, Kind>>,
+        }
         struct Fields;
         impl<'de> Visitor<'de> for Fields {
-            type Value = BTreeMap<ShapeKey, Kind>;
+            type Value = Object;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("a JSON value")
             }
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut keys = BTreeMap::new();
+                let mut object = Object::default();
                 while let Some(key) = map.next_key::<ShapeKey>()? {
                     if key == ShapeKey::Unknown {
                         map.next_value::<IgnoredAny>()?;
                     } else {
-                        keys.insert(key, map.next_value::<ValueKind>()?.0);
+                        let member = map.next_value::<Member>()?;
+                        object.keys.insert(key, member.kind);
+                        if let Some(first) = member.first_element {
+                            object.first_elements.insert(key, first);
+                        }
                     }
                 }
-                Ok(keys)
+                Ok(object)
             }
             fn visit_seq<S: SeqAccess<'de>>(self, _: S) -> Result<Self::Value, S::Error> {
                 Ok(Default::default())
@@ -316,9 +361,11 @@ impl<'de> serde::Deserialize<'de> for TopLevel {
                 f.write_str("a JSON value")
             }
             fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Shape, M::Error> {
+                let object = Fields.visit_map(map)?;
                 Ok(Shape {
                     top: Some(Kind::Object),
-                    keys: Fields.visit_map(map)?,
+                    keys: object.keys,
+                    first_elements: object.first_elements,
                 })
             }
             fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Shape, S::Error> {
@@ -330,12 +377,13 @@ impl<'de> serde::Deserialize<'de> for TopLevel {
                 Ok(Shape {
                     top: Some(Kind::Array),
                     keys,
+                    first_elements: Default::default(),
                 })
             }
             fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Shape, E> {
                 Ok(Shape {
                     top: Some(Kind::String),
-                    keys: Default::default(),
+                    ..Shape::default()
                 })
             }
             fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Shape, E> {
@@ -357,13 +405,123 @@ impl<'de> serde::Deserialize<'de> for TopLevel {
         fn other() -> Shape {
             Shape {
                 top: Some(Kind::Other),
-                keys: Default::default(),
+                ..Shape::default()
             }
         }
         struct Element(BTreeMap<ShapeKey, Kind>);
         impl<'de> serde::Deserialize<'de> for Element {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                d.deserialize_any(Fields).map(Element)
+                d.deserialize_any(Fields).map(|object| Element(object.keys))
+            }
+        }
+        /// A known key's value: its kind and, for an array, the keys of its
+        /// first element.
+        struct Member {
+            kind: Kind,
+            first_element: Option<BTreeMap<ShapeKey, Kind>>,
+        }
+        impl<'de> serde::Deserialize<'de> for Member {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct Of;
+                impl<'de> Visitor<'de> for Of {
+                    type Value = Member;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a JSON value")
+                    }
+                    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Member, S::Error> {
+                        let first = seq.next_element::<FirstElement>()?.map(|e| e.0);
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(Member {
+                            kind: Kind::Array,
+                            first_element: Some(first.unwrap_or_default()),
+                        })
+                    }
+                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Member, M::Error> {
+                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                        Ok(Member::of(Kind::Object))
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Member, E> {
+                        Ok(Member::of(Kind::String))
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Member, E> {
+                        Ok(Member::of(Kind::Other))
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Member, E> {
+                        Ok(Member::of(Kind::Other))
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Member, E> {
+                        Ok(Member::of(Kind::Other))
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Member, E> {
+                        Ok(Member::of(Kind::Other))
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Member, E> {
+                        Ok(Member::of(Kind::Other))
+                    }
+                }
+                d.deserialize_any(Of)
+            }
+        }
+        impl Member {
+            fn of(kind: Kind) -> Self {
+                Self {
+                    kind,
+                    first_element: None,
+                }
+            }
+        }
+        /// The keys of an array's first element with the kinds of their
+        /// values, one level deep; empty when the element is not an object.
+        struct FirstElement(BTreeMap<ShapeKey, Kind>);
+        impl<'de> serde::Deserialize<'de> for FirstElement {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct Keys;
+                impl<'de> Visitor<'de> for Keys {
+                    type Value = BTreeMap<ShapeKey, Kind>;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a JSON value")
+                    }
+                    fn visit_map<M: MapAccess<'de>>(
+                        self,
+                        mut map: M,
+                    ) -> Result<Self::Value, M::Error> {
+                        let mut keys = BTreeMap::new();
+                        while let Some(key) = map.next_key::<ShapeKey>()? {
+                            if key == ShapeKey::Unknown {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                keys.insert(key, map.next_value::<ValueKind>()?.0);
+                            }
+                        }
+                        Ok(keys)
+                    }
+                    fn visit_seq<S: SeqAccess<'de>>(
+                        self,
+                        mut seq: S,
+                    ) -> Result<Self::Value, S::Error> {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(Default::default())
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(Default::default())
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(Default::default())
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(Default::default())
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(Default::default())
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(Default::default())
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(Default::default())
+                    }
+                }
+                d.deserialize_any(Keys).map(FirstElement)
             }
         }
         d.deserialize_any(Top).map(TopLevel)
@@ -413,19 +571,20 @@ impl<'de> serde::Deserialize<'de> for ValueKind {
 }
 
 /// A time written either as epoch seconds or as an RFC 3339 string.
-pub fn time_of(v: &Json) -> Option<crate::time::SourceTime> {
+pub(crate) fn time_of(v: &Json) -> Option<crate::time::SourceTime> {
     crate::time::epoch_seconds(v).or_else(|| crate::time::rfc3339(v))
 }
 
-/// Text of `content`: a non-empty string, or the non-empty `text` of its
-/// parts joined by newlines.
+/// Text of `content`: a non-empty string, or the non-empty text of its
+/// parts (strings, or objects' `text`) joined by newlines.
 pub fn text_of(content: Option<&Json>) -> Option<String> {
     match content? {
         Json::String(s) if !s.is_empty() => Some(s.clone()),
         Json::Array(parts) => {
             let texts: Vec<&str> = parts
                 .iter()
-                .filter_map(|p| p.str("text").filter(|s| !s.is_empty()))
+                .filter_map(|p| p.as_str().or_else(|| p.str("text")))
+                .filter(|s| !s.is_empty())
                 .collect();
             (!texts.is_empty()).then(|| texts.join("\n"))
         }

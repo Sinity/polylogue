@@ -41,11 +41,10 @@ parser_modules! {}
 use crate::document::{first_key, session_id};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::lines::Record;
+use crate::lines::{NoState, Record};
 use crate::parse::{Output, Parse, Parser};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{Event, Json};
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const ORIGIN: &str = "hook-spool";
@@ -131,10 +130,6 @@ pub struct HookSpool {
     provider: Option<String>,
 }
 
-/// Each line stands alone; nothing carries from one step to the next.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ParserState {}
-
 static FIELDS: Fields = Fields::new(
     "record",
     &[
@@ -150,6 +145,10 @@ static FIELDS: Fields = Fields::new(
         ("provider", Rule::Read(T::String)),
         ("session_id", Rule::Read(T::String)),
         ("git_identity", Rule::Kept("stated Git snapshot")),
+        (
+            "repo_state",
+            Rule::Kept("repository state a prompt or stop saw"),
+        ),
         (
             "terminal_identity",
             Rule::Kept("stated terminal adapter identity"),
@@ -186,8 +185,13 @@ fn route_prefix(route: Option<&str>) -> Option<&'static str> {
 }
 
 fn routed_kind(prefix: &str, event_type: &str) -> String {
+    format!("{prefix}{}", snake_case(event_type))
+}
+
+/// `PreToolUse` as `pre_tool_use`, `file-changed` as `file_changed`.
+pub(crate) fn snake_case(name: &str) -> String {
     let mut snake = String::new();
-    for c in event_type.chars() {
+    for c in name.chars() {
         if c.is_ascii_uppercase() {
             if !snake.is_empty() && !snake.ends_with('_') {
                 snake.push('_');
@@ -199,7 +203,7 @@ fn routed_kind(prefix: &str, event_type: &str) -> String {
             snake.push(c);
         }
     }
-    format!("{prefix}{snake}")
+    snake
 }
 
 /// The hook event a line records: `event_type` in the per-session and dated
@@ -212,7 +216,7 @@ fn event_type(value: &Json) -> Option<&str> {
 }
 
 impl Parser for HookSpool {
-    type ParserState = ParserState;
+    type ParserState = NoState;
 
     fn kind(&self, value: &Json) -> String {
         event_type(value).unwrap_or("?").to_owned()
@@ -220,7 +224,7 @@ impl Parser for HookSpool {
 
     fn parse_record(
         &self,
-        _carry: &mut ParserState,
+        _carry: &mut NoState,
         record: Record<'_>,
         value: &Json,
         out: &mut Output,
@@ -307,8 +311,6 @@ impl Parser for HookSpool {
         });
         RecordOutcome::Used
     }
-
-    fn flush(&self, _carry: &mut ParserState, _out: &mut Output) {}
 }
 
 #[cfg(test)]

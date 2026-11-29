@@ -17,6 +17,28 @@ pub(crate) const STORING_FILES: &str = "storing files";
 /// How often a build logs its storing rate.
 const EVERY: Duration = Duration::from_secs(60);
 
+/// While a rebuild runs, moves its byte totals from what an input had
+/// stored and parsed to what it has now (`(before, now)` pairs). Every
+/// adjustment the loop makes to the rebuild's totals goes through here.
+pub(crate) fn recount_bytes(
+    archive: &polylogue_store::Archive,
+    stored: (u64, u64),
+    parsed: (u64, u64),
+) {
+    if let Some(build) = archive.index_build() {
+        archive.record_build_bytes(
+            build
+                .bytes
+                .saturating_sub(stored.0)
+                .saturating_add(stored.1),
+            build
+                .bytes_read
+                .saturating_sub(parsed.0)
+                .saturating_add(parsed.1),
+        );
+    }
+}
+
 impl Engine {
     /// Records the stages a rebuild runs once its files are stored.
     pub(crate) fn plan_build_steps(&self) {

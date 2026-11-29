@@ -5,19 +5,17 @@
 //! ```
 //!
 //! Each step finds its work by comparing what exists with what should
-//! exist. There is no to-do list and no repair path; `status` calls the
-//! same comparison.
+//! exist; there is no repair path, and `status` calls the same comparison.
 //!
-//! Parser working state lives with active input ranges. Continuation is restored
-//! from stored checkpoints when changed input starts; history-sized lookups use
-//! the disk-backed parser context.
+//! A parser's carried state is restored from the chain's committed parse
+//! state when a plan continues it.
 
 pub mod collect;
 mod compressed;
 mod local_files;
-pub mod pool;
-pub mod read;
-pub mod repo_lookup;
+mod pool;
+mod read;
+mod repo_lookup;
 pub mod resources;
 mod watch;
 
@@ -45,7 +43,6 @@ mod databases;
 mod failure_log;
 mod import;
 pub use import::python_polylogue::{ClassCount, PythonImportReport, RefusedRow};
-mod parser_checkpoint;
 mod pass;
 mod plan;
 
@@ -75,6 +72,21 @@ pub fn reading_contracts() -> Vec<polylogue_store::ReadingContract> {
                     version: origin.parse_version(),
                 }
             }
+        })
+        .collect()
+}
+
+/// Each parsed origin's name and current parse version: the origins whose
+/// chains planning judges due.
+pub(crate) fn parser_versions() -> Vec<(String, String)> {
+    reading_contracts()
+        .into_iter()
+        .filter_map(|contract| match contract {
+            polylogue_store::ReadingContract::Expected { origin, version } => {
+                Some((origin, version))
+            }
+            polylogue_store::ReadingContract::Kept { .. }
+            | polylogue_store::ReadingContract::RawOnly { .. } => None,
         })
         .collect()
 }
@@ -732,10 +744,10 @@ pub struct Engine {
     read_scope: Option<polylogue_store::ReadScopeToken>,
     blobs: Arc<polylogue_store::blobs::Blobs>,
     inputs: BTreeMap<PathBuf, InputState>,
-    /// Rejected writes awaiting checkpoint reload after their plans finish.
-    /// Paths excluded from every nested live scan until their readings commit.
+    /// Whole-chain replacements on the parse pool, counted by path: live
+    /// scans leave these paths alone until the replacement commits.
     reparsing: HashMap<PathBuf, usize>,
-    /// The executable and parser settings for stopped-work selection.
+    /// `inputs` holds the watched inputs the index knows, for this scope.
     watched_loaded: bool,
     readings_pending: bool,
     stored_planning: Option<pass::StoredPlanning>,
@@ -760,8 +772,6 @@ pub struct Engine {
     collectors_at: Option<Instant>,
     capture_checked: Option<Instant>,
     lookups: repo_lookup::Background,
-    /// How many bytes two stored chains share from their starts; each pair
-    /// is compared once per pass.
     /// When repository lookups were last refreshed; at most once a minute.
     lookups_at: Option<Instant>,
 }

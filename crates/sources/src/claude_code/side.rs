@@ -11,16 +11,13 @@ pub const VERSION: u32 = 3;
 
 parser_modules! {}
 
-use super::{ROOT, session_id};
+use super::session_id;
 use crate::lines::Record;
-use crate::origin::Root;
 use crate::parse::{DocumentParser, Output, Parse, Parser};
 use crate::time;
 use crate::{RecordOutcome, Records};
 use polylogue_model::{Event, Json, Link, LinkKind, Session, SessionKind, TitleSource};
 use std::path::Path;
-
-pub const SIDE_ROOT: Root = ROOT;
 
 /// Every side file layout, relative to the tool's directory.
 pub const SIDE_LOCATIONS: &[&str] = &[
@@ -40,7 +37,7 @@ pub const HISTORY_LOCATIONS: &[&str] = &["history.jsonl"];
 
 /// Which side file a path is, from its place in the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Side {
+pub(crate) enum Side {
     /// `todos/<session>.json` or `todos/<session>-agent-<agent>.json`.
     Todos {
         session: String,
@@ -405,8 +402,6 @@ impl Parser for History {
         });
         RecordOutcome::Used
     }
-
-    fn flush(&self, _carry: &mut (), _out: &mut Output) {}
 }
 
 #[cfg(test)]

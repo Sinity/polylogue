@@ -1,7 +1,7 @@
 //! The shown value of an item seen through several routes: a pure function of
 //! each input's latest reading and the route precedence (docs/sessions.md, one
-//! conversation through several routes). The writer's membership tables
-//! (`resolve/membership.rs`) gather the readings and apply the result.
+//! conversation through several routes). [`super::shown`] gathers the
+//! readings and writes the result.
 use polylogue_model::{Completion, FieldGroup, Message, Route, Timestamp};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -31,8 +31,7 @@ pub(super) struct Composition {
 
 type FieldOrder<'a> = (bool, Reverse<bool>, u8, Completion, &'a [u8], &'a str);
 
-/// Source precedence after the content's explicit-session preference. Both
-/// lazy source-fact resolution and final composition use this same order.
+/// Source precedence after the content's explicit-session preference.
 fn field_order<'a>(reading: &MessageReading<'a>, group: FieldGroup) -> FieldOrder<'a> {
     (
         !group.present(reading.message),

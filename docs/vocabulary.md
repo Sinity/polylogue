@@ -208,8 +208,6 @@ generated page of the thing they belong to, or on the area page that owns them.
   ([sessions.md](sessions.md#messages)).
 - **availability**: whether an attachment's bytes are `present`, `unfetched`,
   `failed` or `unavailable_at_source`.
-- **byte match**: a saved check that an export member's stored bytes hash to
-  an attachment's stated hash.
 - **visit start**: the position where a streaming read starts, including
   whether it walks forward or backward.
 - **message position**: a message's ordinal in a selection and its row key
@@ -462,9 +460,8 @@ generated page of the thing they belong to, or on the area page that owns them.
   installed with the hooks and carried as the brief's first section.
 - **capabilities**: `help capabilities`, every operation's argument and
   answer schemas, with the arguments the MCP tool list leaves out.
-- **unbuilt**: `help unbuilt`, the list of options and uses that are
-  designed and not built yet, each with the page that designs it; using one
-  is refused `not_built`.
+- **not built**: a designed use the build does not take yet; the branch
+  that meets it refuses `not_built`, naming the page that designs it.
 - **live state**: whether a session is `working`, `waiting`, `idle`,
   `stale`, `ended` or `unknown`.
 - **send**: deliver text to sessions. **answer**: reply to what a session is

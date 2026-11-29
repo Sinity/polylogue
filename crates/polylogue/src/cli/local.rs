@@ -17,9 +17,12 @@ pub fn daemon(
     startup: &crate::config::Startup,
     json: bool,
 ) -> ExitCode {
+    // `validate_local` has checked the arguments against their type.
+    let arguments: arguments::Daemon =
+        serde_json::from_value(v.request.arguments.clone()).unwrap_or_default();
     let run = crate::daemon::server::Run {
-        reads_sources: !v.request.arguments.bool("no_sources").unwrap_or(false),
-        lifetime: if v.request.arguments.bool("until_idle").unwrap_or(false) {
+        reads_sources: !arguments.no_sources,
+        lifetime: if arguments.until_idle {
             polylogue_engine::Lifetime::UntilIdle
         } else {
             polylogue_engine::Lifetime::UntilStopped
@@ -209,7 +212,6 @@ pub fn browser_host(
     crate::browser::native::run(
         &startup.engine,
         &polylogue_store::Archive::at(&startup.config.archive),
-        &startup.config.paths,
     )
 }
 
@@ -249,34 +251,20 @@ fn install_with_output(
     };
     let target = arguments.target.as_str();
     if arguments.instructions {
-        return match instructions::install(startup, &arguments, json, output) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => fail(
-                startup.client.output,
-                json,
-                if error.kind() == std::io::ErrorKind::InvalidInput {
-                    polylogue_model::Code::BadRequest
-                } else {
-                    polylogue_model::Code::Io
-                },
-                &error.to_string(),
-            ),
-        };
+        return installed(
+            startup,
+            json,
+            instructions::install(startup, &arguments, json, output),
+            polylogue_model::Code::BadRequest,
+        );
     }
     if matches!(target, "zsh" | "bash" | "fish") {
-        return match shell::install(startup, &arguments, json, output) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => fail(
-                startup.client.output,
-                json,
-                if error.kind() == std::io::ErrorKind::InvalidInput {
-                    polylogue_model::Code::BadRequest
-                } else {
-                    polylogue_model::Code::Io
-                },
-                &error.to_string(),
-            ),
-        };
+        return installed(
+            startup,
+            json,
+            shell::install(startup, &arguments, json, output),
+            polylogue_model::Code::BadRequest,
+        );
     }
     if target == "chrome" {
         return install_chrome(startup, &arguments, json, output);
@@ -295,12 +283,15 @@ fn install_with_output(
         );
     };
     if arguments.dry_run {
-        let unbuilt = crate::unbuilt::refusal("install", "HARNESS --dry-run");
+        let not_built = crate::protocol::not_built(
+            &format!("install {target} --dry-run"),
+            "installing.md#installing",
+        );
         return fail(
             startup.client.output,
             json,
             polylogue_model::Code::NotBuilt,
-            &unbuilt.message,
+            &not_built.message,
         );
     }
     let path = match arguments.settings {
@@ -440,13 +431,24 @@ fn install_drive(
         }
         Ok(())
     })();
+    installed(startup, json, result, polylogue_model::Code::BadValue)
+}
+
+/// The exit of an installation: success, or its failure, where input the
+/// caller can correct is `invalid` and anything else `io`.
+fn installed(
+    startup: &crate::config::Startup,
+    json: bool,
+    result: std::io::Result<()>,
+    invalid: polylogue_model::Code,
+) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(
             startup.client.output,
             json,
             if error.kind() == std::io::ErrorKind::InvalidInput {
-                polylogue_model::Code::BadValue
+                invalid
             } else {
                 polylogue_model::Code::Io
             },
@@ -462,11 +464,7 @@ fn completion_script(shell: &str, program: &str) -> Result<String, String> {
         .completer(shell)
         .ok_or_else(|| format!("unknown shell {shell:?}"))?;
     let mut registration = Vec::new();
-    // Shell function names are separate from the quoted command they run.
-    let name = format!(
-        "polylogue_{}",
-        &blake3::hash(program.as_bytes()).to_hex()[..12]
-    );
+    let name = super::completion::function_name(program);
     completer
         .write_registration("COMPLETE", &name, program, program, &mut registration)
         .map_err(|error| error.to_string())?;
@@ -569,7 +567,21 @@ fn install_chrome(
     };
     let result = (|| -> std::io::Result<()> {
         if dry_run && !remove {
-            return output.write_all(manifest.as_deref().expect("an install has a manifest"));
+            let manifest = manifest.as_deref().expect("an install has a manifest");
+            if json {
+                let files: Vec<_> = host_manifest_dirs(&startup.config.paths.config)
+                    .into_iter()
+                    .map(|directory| directory.join(format!("{}.json", crate::browser::HOST_NAME)))
+                    .collect();
+                let content: serde_json::Value =
+                    serde_json::from_slice(manifest).map_err(std::io::Error::other)?;
+                return writeln!(
+                    output,
+                    "{}",
+                    serde_json::json!({"dry_run": true, "files": files, "content": content})
+                );
+            }
+            return output.write_all(manifest);
         }
         let mut changed = Vec::new();
         let name = format!("{}.json", crate::browser::HOST_NAME);

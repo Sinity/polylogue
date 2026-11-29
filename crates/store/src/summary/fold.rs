@@ -38,7 +38,7 @@ const LATEST_KEPT: i64 = 4;
 /// `session_order`, 0 for a message or 1 for an event, and its ID. No
 /// order is a prefix of another, so nothing separates them. The empty key comes before every row and `FF` after every row.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Key(pub(crate) Vec<u8>);
+pub(crate) struct Key(pub(crate) Vec<u8>);
 
 impl Key {
     pub(crate) fn start() -> Self {
@@ -509,11 +509,14 @@ const PAGE: i64 = 256;
 /// A session's rows after a key, messages and events merged in key order,
 /// read a page at a time. The narrow columns of a page are read at once; a
 /// message's blocks, calls and readings when it is reached.
-struct Rows {
+struct Rows<'c> {
     session_pk: i64,
     after: Key,
     messages: Page<MessageRow>,
     events: Page<EventRow>,
+    /// The message IDs a shown message's readings name it by: a copy's
+    /// content-named messages keep the copy's ID in its readings.
+    ids: crate::writer::identity::Identities<'c>,
 }
 
 /// The rows of one table read so far and not yet folded, and where the
@@ -534,14 +537,15 @@ impl<R> Page<R> {
     }
 }
 
-impl Rows {
-    fn after(_: &Connection, session_pk: i64, after: &Key) -> Result<Self> {
+impl<'c> Rows<'c> {
+    fn after(conn: &'c Connection, session_pk: i64, after: &Key) -> Result<Self> {
         let order = after.order();
         Ok(Self {
             session_pk,
             after: after.clone(),
             messages: Page::new(order),
             events: Page::new(order),
+            ids: crate::writer::identity::Identities::new(conn),
         })
     }
 
@@ -549,16 +553,17 @@ impl Rows {
     fn fill_messages(&mut self, conn: &Connection) -> Result<()> {
         while self.messages.rows.is_empty() && !self.messages.done {
             let page: Vec<MessageRow> = conn
-                .prepare_cached(
+                .prepare_cached(&format!(
                     "SELECT m.pk, m.id, m.session_order, m.role, m.written_by, m.prompt_kind, m.model,
                             m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
-                            m.duplicate_of IS NULL AND coalesce(m.on_active_path, 1) = 1,
+                            {},
                             coalesce(json_extract(m.attrs_json, '$.production.response_boundary_unknown'), 0) <> 0,
                             m.at_until, m.at_precision
                      FROM message m INDEXED BY message_session
                      WHERE m.session_pk = ?1 AND (m.session_order, m.id) > (?2, ?3)
                      ORDER BY m.session_order, m.id LIMIT ?4",
-                )?
+                    crate::session_sql::own_messages("m", None)
+                ))?
                 .query_map(
                     params![self.session_pk, self.messages.from.0, self.messages.from.1, PAGE],
                     |r| {
@@ -675,18 +680,18 @@ impl Rows {
             })?
             .collect::<rusqlite::Result<_>>()?;
         m.calls = conn
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT t.pk, t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
                         t.run_by_script, coalesce(t.at, ?2), t.outcome, t.outcome_reason,
                         rm.session_order, rm.id,
-                        CASE WHEN rm.duplicate_of IS NULL AND coalesce(rm.on_active_path, 1) = 1
-                             THEN rm.at END,
+                        CASE WHEN {} THEN rm.at END,
                         t.result_message_id IS NOT NULL
                  FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
                  LEFT JOIN message rm ON rm.id = t.result_message_id
                  WHERE b.message_pk = ?1 AND t.session_pk = ?3
                  ORDER BY b.position, t.call_id, t.command_norm, t.tool",
-            )?
+                crate::session_sql::own_messages("rm", None)
+            ))?
             .query_map(params![m.pk, m.at, self.session_pk], |r| {
                 let order: Option<Vec<u8>> = r.get(10)?;
                 Ok(CallRow {
@@ -712,12 +717,15 @@ impl Rows {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        m.inputs = conn
-            .prepare_cached(
-                "SELECT DISTINCT input_pk FROM message_parse WHERE message_id = ?1 ORDER BY input_pk",
-            )?
-            .query_map([&m.id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut inputs = std::collections::BTreeSet::new();
+        let mut of_id = conn
+            .prepare_cached("SELECT DISTINCT input_pk FROM message_parse WHERE message_id = ?1")?;
+        for stated in self.ids.stated_messages(&m.id)? {
+            for input in of_id.query_map([&stated], |r| r.get::<_, i64>(0))? {
+                inputs.insert(input?);
+            }
+        }
+        m.inputs = inputs.into_iter().collect();
         Ok(Some(SessionRow::Message(Box::new(m))))
     }
 }

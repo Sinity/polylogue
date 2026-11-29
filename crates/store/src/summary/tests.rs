@@ -120,7 +120,7 @@ fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
     w.write("a", prose("a", 2, 2_000, "A later prompt"));
     let conn =
         crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
-    // A version-seven fold could forget the untitled prompt at a checkpoint.
+    // A checkpoint from an older title rule that lost the untitled prompt.
     conn.execute_batch(
         "UPDATE summary_resume SET state=CAST(json_set(CAST(state AS TEXT),'$.title',NULL) AS BLOB);
          UPDATE summary_state SET version='7' WHERE name='title';
@@ -338,33 +338,6 @@ fn session_read_preserves_every_recorded_fact() {
     assert_eq!(
         messages[0].at,
         polylogue_model::Timestamp::from_unix_ms(1234)
-    );
-}
-
-#[test]
-fn stored_products_declare_validity_and_tests() {
-    use polylogue_model::derived::Validity;
-    let products = super::products();
-    assert_eq!(
-        products.iter().map(|p| p.catalog).collect::<Vec<_>>(),
-        ["K6", "K23", "K15", "K16"]
-    );
-    for p in products {
-        assert!(!p.reads.is_empty());
-        assert!(!p.unknown.is_empty());
-        match p.validity {
-            Validity::Exact => assert!(!p.tests.is_empty()),
-            Validity::Parameterized => {
-                assert!(!p.tests.is_empty());
-                assert!(!p.parameters.is_empty());
-                assert!(!p.figures.is_empty());
-            }
-            Validity::Extracted | Validity::Judged => assert!(!p.figures.is_empty()),
-        }
-    }
-    assert_eq!(
-        polylogue_model::derived::markdown(&polylogue_model::derived::all()),
-        include_str!("../../../../docs/derived.md")
     );
 }
 

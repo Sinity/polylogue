@@ -1,8 +1,6 @@
 //! Saved definition lookup and typed parameter substitution.
 use super::*;
 pub fn saved_definition<'o>(
-    text: &str,
-    position: usize,
     name: &str,
     opts: &'o impl Definitions,
 ) -> Result<&'o SavedQuery, QueryError> {
@@ -32,10 +30,8 @@ pub fn saved_definition<'o>(
         }),
         _ => {
             let known: Vec<&str> = opts.saved_queries().keys().map(String::as_str).collect();
-            Err(QueryError::syntax(
-                text,
-                position,
-                format!(
+            Err(QueryError::NotFound {
+                message: format!(
                     "no saved query named {name:?}{}",
                     if known.is_empty() {
                         String::new()
@@ -43,8 +39,7 @@ pub fn saved_definition<'o>(
                         format!(" (saved: {})", known.join(", "))
                     }
                 ),
-                None,
-            ))
+            })
         }
     }
 }

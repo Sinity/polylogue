@@ -422,8 +422,8 @@ fn ensure_index_in(conn: &Connection, deferring: bool) -> Result<()> {
         // only those is completed rather than refused. A build file is always
         // created fresh, so only an installed index is opened here.
         if deferring {
-            return Err(StoreError::Invalid(
-                "a build file is created, never opened again".into(),
+            return Err(StoreError::internal(
+                "a build file is created, never opened again",
             ));
         }
         execute_index_sql(&tx, OPEN_INDEXES, false)?;
@@ -577,6 +577,32 @@ pub(crate) fn ensure_embeddings(conn: &Connection) -> Result<()> {
         }
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// What [`ensure_embeddings`] refuses, checked without changing the file:
+/// the archive's open runs it before its write connection sets the journal
+/// mode.
+pub(crate) fn check_embeddings(conn: &Connection) -> Result<()> {
+    let current = 1;
+    let found = version(conn)?;
+    if found > current {
+        return Err(StoreError::NewerSchema {
+            database: "embeddings",
+            found,
+            current,
+        });
+    }
+    if found == 0 {
+        return Ok(());
+    }
+    let stored = schema_rows(conn)?;
+    let earlier = embeddings_schemas()?;
+    if !earlier.contains(&stored) {
+        return Err(StoreError::EmbeddingsSchemaDiffers {
+            difference: nearest_difference(&stored, &earlier),
+        });
+    }
     Ok(())
 }
 

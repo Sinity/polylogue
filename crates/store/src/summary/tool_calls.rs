@@ -53,7 +53,8 @@ pub(super) fn apply_command_norm(
     Ok(())
 }
 
-/// The outcome reason of calls without a result. A call still without a
+/// The outcome reason of calls without a result, which this summary alone
+/// writes. A call still without a
 /// result once a later model response exists in its session never gets
 /// one, since a harness answers only after every call of the earlier
 /// response has its result. The reason is a fact of the records; whether a
@@ -99,11 +100,14 @@ impl Fold for Reasons {
             }
         }
         for call in &m.calls {
+            // The reason of an unanswered call is this summary's alone:
+            // composition writes none (`writer/shown.rs`, `Pairing`) and keeps
+            // the one given here.
             let open = !call.paired
                 && call.outcome == "unknown"
                 && matches!(
                     call.outcome_reason.as_deref(),
-                    Some("no_result" | "passed_without_result")
+                    None | Some("no_result" | "passed_without_result")
                 );
             if !open {
                 continue;

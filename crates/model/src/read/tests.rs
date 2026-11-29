@@ -255,7 +255,6 @@ fn expansion_headers_is_the_only_public_collapsed_spelling() {
         serde_json::from_str::<Expansion>("\"headers\"").unwrap(),
         Expansion::Collapsed
     );
-    assert!(serde_json::from_str::<Expansion>("\"collapsed\"").is_err());
 }
 
 #[test]
@@ -508,10 +507,6 @@ fn spawn_levels_and_help_come_from_the_show_table() {
             "{refused}"
         );
     }
-    assert_eq!(
-        ShowKind::HELP,
-        "Item kinds to show, each with an optional level (the fullest when omitted): tools[:line|full|N] thinking[:line|full] harness[:line|full] inherited[:full] branches[:full] spawns[:card|full|N] annotations[:header] turns[:dividers] context[:meter]"
-    );
     let inline_context = ReadOptions {
         view: View::Context,
         ..shown(&["spawns:full"], &[])

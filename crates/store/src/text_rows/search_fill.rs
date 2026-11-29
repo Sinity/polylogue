@@ -408,7 +408,8 @@ fn read_files(
     let mut entered = [Keys::default(), Keys::default()];
     let mut kept = [0; 2];
     for (n, file) in files.iter_mut().enumerate() {
-        for (bit, table) in [(0, "text_fts"), (1, "output_fts")] {
+        for (bit, index) in crate::search::INDEX_BITS {
+            let (slot, table) = (usize::from(bit - 1), crate::search::table(index));
             let mut select = file.prepare_cached(&format!(
                 "SELECT id FROM {table}_docsize WHERE id BETWEEN 1 AND ?1"
             ))?;
@@ -420,8 +421,8 @@ fn read_files(
                         "a full-text posting is in the wrong file",
                     ));
                 }
-                entered[bit].insert(id);
-                kept[bit] += 1;
+                entered[slot].insert(id);
+                kept[slot] += 1;
             }
             drop(rows);
             drop(select);
@@ -805,7 +806,7 @@ impl Coordinator {
                         .expect("the group was read")
                         .as_deref()
                         .map(|body| {
-                            let data = groups::decode(body)?;
+                            let data = crate::content::decode(body)?;
                             decoded_groups += 1;
                             compressed_bytes += body.len() as u64;
                             Ok::<_, StoreError>(data)
@@ -949,15 +950,16 @@ fn fill_file(
         for entry in &batch.entries {
             match entry {
                 Entry::Write { id, bits, folded } => {
-                    for (bit, table) in [(1u8, "text_fts"), (2, "output_fts")] {
+                    for (bit, index) in crate::search::INDEX_BITS {
                         if bits & bit != 0 {
+                            let table = crate::search::table(index);
                             write_entry(&file, "main", table, *id, Some(folded))?;
                             written += 1;
                         }
                     }
                 }
                 Entry::Remove { id, bit } => {
-                    let table = if *bit == 1 { "text_fts" } else { "output_fts" };
+                    let table = crate::search::table_of_bit(*bit);
                     write_entry(&file, "main", table, *id, None)?;
                     removed += 1;
                 }
@@ -1011,41 +1013,4 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
 }
 
 #[cfg(test)]
-#[test]
-fn stopping_wakes_search_fill_even_while_a_file_holds_its_batch() {
-    for held in [0, 32] {
-        let parent = Cancellation::default();
-        let stop = parent.child();
-        let (wake, work) = unbounded();
-        let _wake = wake_on_stop(&stop, &wake);
-        let (file, _blocked) = bounded(0);
-        let (result, done) = bounded(1);
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let mut coordinator = Coordinator {
-                    held: Held {
-                        measurements: Default::default(),
-                        queued: Arc::new(AtomicUsize::new(held)),
-                        memory: 64,
-                    },
-                    reader: Connection::open_in_memory().unwrap(),
-                    entered: Default::default(),
-                    files: vec![file],
-                    wake,
-                    stop,
-                    wanted: Vec::new(),
-                    settle: None,
-                };
-                let entry = Entry::Remove { id: 1, bit: 1 };
-                result
-                    .send(coordinator.send(0, vec![entry], &work))
-                    .unwrap();
-            });
-            parent.cancel();
-            assert!(matches!(
-                done.recv_timeout(Duration::from_secs(10)).unwrap(),
-                Err(StoreError::ReadCancelled)
-            ));
-        });
-    }
-}
+mod tests;

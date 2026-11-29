@@ -179,41 +179,7 @@ fn parent_lifetime_survives_context_conversion_and_replay_without_becoming_publi
 }
 
 #[test]
-fn sinex_context_records_its_settings_revision() {
-    let at = Timestamp::parse_rfc3339("2026-10-29T08:00:00Z").unwrap();
-    let invocation = Invocation::new(
-        at,
-        "synthetic-machine".into(),
-        Context::worker_authorship("polylogue-signals"),
-    );
-    let day = DaySetting::new(
-        jiff::tz::TimeZone::UTC,
-        jiff::civil::Time::constant(4, 0, 0, 0),
-    )
-    .unwrap();
-    let sinex = SinexContext::Primary {
-        settings_identity: "public-settings:17".into(),
-        settings_revision: 17,
-        observed_at: Timestamp::parse_rfc3339("2026-10-29T07:59:59Z").unwrap(),
-        received_seconds_ago: 1.0,
-    };
-    let context = Context::primary(invocation, day, sinex);
-    let wire = serde_json::to_value(context.run_context()).unwrap();
-    assert_eq!(wire["machine"], "synthetic-machine");
-    assert_eq!(
-        wire["sinex"],
-        serde_json::json!({
-            "mode": "primary",
-            "settings_identity": "public-settings:17",
-            "settings_revision": 17,
-            "observed_at": "2026-10-29T07:59:59Z",
-            "received_seconds_ago": 1.0
-        })
-    );
-}
-
-#[test]
-fn refreshed_observation_preserves_cursor_settings_and_its_replayed_cutoff() {
+fn a_later_invocation_keeps_cursor_versions_and_its_replayed_cutoff() {
     let before = Timestamp::parse_rfc3339("2026-10-29T08:00:00Z").unwrap();
     let after = Timestamp::parse_rfc3339("2026-10-29T08:00:10Z").unwrap();
     let day = DaySetting::new(
@@ -221,29 +187,19 @@ fn refreshed_observation_preserves_cursor_settings_and_its_replayed_cutoff() {
         jiff::civil::Time::constant(4, 0, 0, 0),
     )
     .unwrap();
-    let operation = |at, settings_revision| {
-        Context::primary(
+    let operation = |at| {
+        Context::standalone(
             Invocation::new(at, "fixture".into(), Context::worker_authorship("fixture")),
             day.clone(),
-            SinexContext::Primary {
-                settings_identity: "public-settings".into(),
-                settings_revision,
-                observed_at: at,
-                received_seconds_ago: 0.,
-            },
         )
     };
-    let first = operation(before, 17);
-    let refreshed = operation(after, 17);
+    let first = operation(before);
+    let refreshed = operation(after);
     assert_eq!(refreshed.cursor_versions(), first.cursor_versions());
     let continued = refreshed.replay_clock(first.clock.clone()).unwrap();
     assert_eq!(continued.clock.now, first.clock.now);
     assert_eq!(continued.ran_at, after);
     assert_eq!(continued.cursor_versions(), first.cursor_versions());
-    assert_ne!(
-        operation(after, 18).cursor_versions(),
-        first.cursor_versions()
-    );
 }
 
 #[test]

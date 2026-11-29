@@ -37,14 +37,10 @@ fn ids(f: &Fixture, text: &str, field: &str) -> Vec<String> {
     options.page_size = None;
     options.fields = vec![field.into()];
     let selected = reader.prepare_selection(text, &options).unwrap();
-    let mut ids = Vec::new();
-    reader
-        .visit_selection::<SelectionError>(&selected, crate::read::VisitFrom::First, None, |row| {
-            ids.push(row.values[field].as_str().unwrap_or_default().to_owned());
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
-    ids
+    all_rows(&reader, &selected)
+        .into_iter()
+        .map(|row| row.values[field].as_str().unwrap_or_default().to_owned())
+        .collect()
 }
 
 /// The steps of a default page's plan outside correlated subqueries: what

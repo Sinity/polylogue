@@ -368,6 +368,16 @@ pub fn failure(code: polylogue_model::Code, message: impl Into<String>) -> Failu
     failure
 }
 
+/// The refusal of a designed use the build does not have yet, at the branch
+/// that meets it: `what` as the caller wrote it, `page` the section of
+/// `docs/` that designs it.
+pub fn not_built(what: &str, page: &str) -> Failure {
+    failure(
+        polylogue_model::Code::NotBuilt,
+        format!("{what} is not built yet; docs/{page} designs it"),
+    )
+}
+
 /// A refusal under its reason's code, with the reason's sentence as the
 /// message and the reason itself, its name and fields, on the wire.
 pub fn refusal(reason: &polylogue_model::Reason) -> Failure {
@@ -390,8 +400,7 @@ pub fn query_failure(error: &polylogue_store::query::QueryError) -> Failure {
             failure.retryable = error.retryable;
             Some(error.position)
         }
-        QueryError::Syntax { position, .. }
-        | QueryError::UnknownField { position, .. }
+        QueryError::UnknownField { position, .. }
         | QueryError::BadValue { position, .. }
         | QueryError::Invalid { position, .. } => Some(*position),
         _ => None,
@@ -441,14 +450,20 @@ pub fn notes<T>(answer: &Answer<T>) -> impl Iterator<Item = &String> {
 pub fn suggestion_text(failure: &Failure) -> Option<std::borrow::Cow<'_, str>> {
     match failure.suggestion()? {
         command_surface::Suggestion::Query(text) => Some(text.as_str().into()),
+        // The command line a person can run, as the declarations spell the
+        // request; the typed request stays the suggestion over MCP and HTTP.
         command_surface::Suggestion::Request(request) => Some(
-            format!(
-                "polylogue --request {}",
-                polylogue_render::shell_quote(
-                    &serde_json::to_string(request).expect("request serializes")
-                )
-            )
-            .into(),
+            crate::commands::declarations()
+                .cli_command(request)
+                .unwrap_or_else(|_| {
+                    format!(
+                        "polylogue --request {}",
+                        polylogue_render::shell_quote(
+                            &serde_json::to_string(request).expect("request serializes")
+                        )
+                    )
+                })
+                .into(),
         ),
     }
 }

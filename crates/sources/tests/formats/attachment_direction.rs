@@ -101,7 +101,7 @@ fn ai_studio_uses_the_chunk_role_for_every_attachment_shape() {
 
 fn capture(turns: Value, attachments: Value) -> Value {
     json!({"polylogue_capture_kind": "browser_llm_session", "schema_version": 1, "capture_id": "gemini:direction",
-        "provenance": {"source_url": "https://example.test/chat", "captured_at": "2026-08-31T00:00:00Z", "adapter_name": "test"},
+        "provenance": {"source_url": "https://gemini.google.com/app/direction", "captured_at": "2026-08-31T00:00:00Z", "adapter_name": "test"},
         "session": {"provider": "gemini", "provider_session_id": "direction", "turns": turns, "attachments": attachments}})
 }
 

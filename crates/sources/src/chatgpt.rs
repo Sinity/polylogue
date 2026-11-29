@@ -28,7 +28,7 @@ pub mod assets;
 use crate::RecordOutcome;
 use crate::document::{Sink, message_id, session_id, time_of};
 use crate::fields::{Fields, Rule};
-use crate::parse::{MessageRow, Parse};
+use crate::parse::Parse;
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, ErrorReason, Event, Json, Link, LinkKind, Message,
     PromptKind, Role, Session, SessionKind, TitleSource, ToolAction, ToolOutcome, UnknownReason,
@@ -55,7 +55,11 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
         return true;
     }
     let head = head.bytes;
-    if !recognize_name(path) || first_byte(head) != Some(b'[') {
+    let named = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::origin::conversations_name);
+    if !named || first_byte(head) != Some(b'[') {
         return false;
     }
     match crate::document::first_key(head) {
@@ -80,12 +84,6 @@ const CONVERSATION_KEYS: &[&str] = &[
 
 pub fn open(_: &Path) -> Option<Parse> {
     Some(Parse::Export(Box::new(Export)))
-}
-
-fn recognize_name(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("conversations") && n.ends_with(".json"))
 }
 
 /// The export's conversation array.
@@ -238,7 +236,7 @@ static CONVERSATION_FIELDS: Fields = Fields::new(
 /// One conversation object: its session, messages and events. Shared by
 /// the export and by browser captures of the same conversation, so both
 /// arrivals produce the same IDs and unite.
-pub fn conversation(
+pub(crate) fn conversation(
     conv: &Json,
     sink: &mut Sink<'_>,
     first_sessions: &mut crate::export::MemoryState,
@@ -407,17 +405,7 @@ fn conversation_with_sessions(
                 });
                 branch = Some((first_session, message));
             }
-            _ => {
-                let offset = sink.position();
-                sink.out.messages.push(MessageRow {
-                    response: None,
-                    page_text: false,
-                    id_kind: polylogue_model::IdKind::Native,
-                    offset,
-                    end: offset + 1,
-                    message,
-                });
-            }
+            _ => sink.push_message(polylogue_model::IdKind::Native, message),
         }
     }
     if let Some((parent, at)) = branch {

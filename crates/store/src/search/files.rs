@@ -28,9 +28,6 @@ pub(crate) const SCHEMA: &str = include_str!("../schema/search.sql");
 /// The meta key naming an index's directory of full-text files.
 const META: &str = "search_files";
 const ID: &str = "search_set";
-/// A private file created for durable fill transactions. Older builds
-/// wrote with their journals in memory and synchronization disabled.
-const BUILD_VERSION: u32 = 1;
 
 /// The value of [`META`] for an index held in memory: its files are
 /// in-memory databases attached to its one connection.
@@ -133,9 +130,6 @@ pub(crate) fn create(conn: &Connection, building: bool) -> Result<()> {
             "INSERT INTO search_file(id, number) VALUES (?1, ?2)",
             rusqlite::params![id, number],
         )?;
-        if building {
-            file.pragma_update(None, "user_version", BUILD_VERSION)?;
-        }
         drop(file);
         std::fs::File::open(path)?.sync_all()?;
     }
@@ -217,12 +211,6 @@ pub(crate) fn build_files(
         crate::cancellation::interrupt_on(&file, move || cancelled.check())?;
         verify_file(&file, "main", &id, number)?;
         if recovering {
-            let version: u32 = file.scalar("PRAGMA user_version", [])?;
-            if version != BUILD_VERSION {
-                return Err(StoreError::stored_data(
-                    "the saved full-text files did not use durable fill transactions",
-                ));
-            }
             // Check the database's structure. The native journal proves
             // atomic postings, sizes and totals without retokenizing texts.
             let check: String = file.scalar("PRAGMA quick_check(1)", [])?;
@@ -250,7 +238,7 @@ pub(crate) fn build_files(
 }
 
 /// Gives a verified main database replacement files when its previous
-/// files did not survive or belonged to an older build format.
+/// files did not survive or do not match it.
 pub(crate) fn replace_build(index: &mut Connection) -> Result<()> {
     let path =
         main_path(index).ok_or_else(|| StoreError::internal("the build file has no pathname"))?;

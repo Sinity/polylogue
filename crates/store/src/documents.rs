@@ -189,7 +189,7 @@ impl DocumentRead<'_, '_> {
 fn decoded_block(row: DocumentBlockRow) -> Result<Block> {
     let mut block = unpack_block(&row.body)?;
     if let Some(body) = row.group_body {
-        let text = crate::text_rows::slice(
+        let text = crate::content::text(
             &body,
             row.start.unwrap_or_default(),
             row.length.unwrap_or_default(),

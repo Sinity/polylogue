@@ -74,7 +74,6 @@ fn capture(
         observed_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
         generation: None,
         raw_total: None,
-        previous_revision: None,
         chunks: Vec::new(),
     });
     let mut raw = batch.clone();

@@ -11,6 +11,38 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// No daemon listens on the socket: it is missing or refuses connections.
+pub(crate) fn is_down(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// Runs `call` (a connection), waiting while the archive's daemon is still
+/// opening it, until `deadline_ms`.
+fn when_ready<T>(
+    archive: &Archive,
+    deadline_ms: Option<i64>,
+    mut call: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut told = false;
+    let until = deadline_ms
+        .map(|deadline_ms| Instant::now() + crate::daemon::execution::remaining(deadline_ms));
+    loop {
+        match call() {
+            Err(e) if is_down(&e) && archive.lock_held() => {
+                if !told {
+                    eprintln!("polylogue: waiting for the daemon to finish opening the archive");
+                    told = true;
+                }
+                wait_for_socket(&archive.socket(), until)?;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Waits for a listening daemon or the end of the archive owner's startup.
 /// The watch is registered before connecting, so publication between the
 /// first failed connection and this wait cannot be lost.
@@ -25,7 +57,7 @@ pub(crate) fn wait_for_socket(path: &Path, until: Option<Instant>) -> io::Result
     loop {
         let last_error = match UnixStream::connect(path) {
             Ok(_) => return Ok(()),
-            Err(error) if crate::cli::is_down(&error) && archive.lock_held() => error.kind(),
+            Err(error) if is_down(&error) && archive.lock_held() => error.kind(),
             Err(error) => return Err(error),
         };
         loop {
@@ -135,7 +167,7 @@ pub(crate) fn connection_deadline(
     let budget = deadline.connection_timeout(crate::commands::deadlines().get(class));
     match (
         budget,
-        parent_deadline_ms.map(|deadline| crate::daemon::execution::remaining(Some(deadline))),
+        parent_deadline_ms.map(|deadline| crate::daemon::execution::remaining(deadline)),
     ) {
         (Some(request), Some(parent)) => Some(request.min(parent)),
         (request, parent) => request.or(parent),
@@ -261,7 +293,7 @@ impl<'a> Exchange<'a> {
     /// opening the archive within the budget.
     pub(crate) fn connect(&self, archive: &Archive) -> io::Result<UnixStream> {
         let deadline = self.budget.map(crate::daemon::execution::deadline);
-        crate::cli::when_ready(archive, deadline, || UnixStream::connect(archive.socket()))
+        when_ready(archive, deadline, || UnixStream::connect(archive.socket()))
     }
 
     /// [`Exchange::connect`], then the one answer; a deadline that passes,
@@ -307,14 +339,6 @@ pub(crate) fn receive(
             return Ok(Some(gone()));
         }
         if std::mem::take(&mut first) {
-            // A daemon from a build before framed replies answers with one
-            // JSON line; anything else that is not a frame is no answer.
-            if bytes[0] == b'{' {
-                return Ok(Some(Answer::error(crate::protocol::protocol_mismatch(
-                    "the request",
-                    "an unframed answer",
-                ))));
-            }
             if !matches!(bytes[0], b'e' | b'd' | b'i' | b'r' | b':') {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

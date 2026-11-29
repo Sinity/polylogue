@@ -163,6 +163,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
       status,
       page: tab ? await pageState(tab) : null,
       waiting: await outbox.count(),
+      refused: await outbox.refused(),
       importJob: [
         // The host lists jobs newest first.
         ...jobs.filter((job) => !JOB_ENDED.includes(job.state)),
@@ -258,6 +259,11 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
       return { ok: true };
     },
     "polylogue.popup": (message) => popup(message.tabId),
+    "polylogue.export-refused": async (message, sender) => {
+      // The popup is an extension page; content scripts have a tab.
+      if (sender.tab) return { error: "export is offered by the popup" };
+      return { text: await outbox.refusedText(message.key) };
+    },
     "polylogue.settings": async (message) => {
       const now = await settings();
       const next = { ...now };

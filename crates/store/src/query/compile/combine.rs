@@ -65,19 +65,8 @@ impl<'a> Compiler<'a> {
             .borrow_mut()
             .extend(program.resolved_times.iter().cloned());
         // A condition is compiled again for `--why`: what it adds is kept once.
-        join(&mut self.notes, &mut program.notes);
-        join(&mut self.incomplete, &mut program.incomplete);
+        merge_recorded!(*self, *program);
         join(&mut self.snippet_terms, &mut program.snippet_terms);
-        join(&mut self.id_checks, &mut program.id_checks);
-        join(
-            &mut self.annotation_cutoffs,
-            &mut program.annotation_cutoffs,
-        );
-        join(
-            &mut self.change_generations,
-            &mut program.change_generations,
-        );
-        join(&mut self.definitions, &mut program.definitions);
         match (
             similar.or(self.similar_text.as_ref().map(|near| near.text.as_str())),
             &program.near,

@@ -32,8 +32,9 @@ pub use polylogue_store::query::execute::Explanation;
 
 /// The query answer's shape is fixed. Row keys follow the declared columns;
 /// measure data belongs to the named measure's own result contract. The
-/// variants differ by their fields, and whether an answer is empty or
-/// incomplete is the answer's outcome, never a field here.
+/// variants differ by their fields. Whether an answer is empty is its
+/// outcome; a row answer also names what it could not finish in
+/// `Rows::incomplete`, and that list makes the outcome degraded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Answer {

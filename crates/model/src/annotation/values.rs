@@ -39,115 +39,26 @@ impl PartialEq for ClaimValue {
 }
 
 record!(Setting {machine:Option<String>,value:crate::settings::Value});
-/// Historical fields are a declaration carried beside the stored value.
-/// They never take part in its schema checks or its equality.
-#[derive(Debug, Clone)]
+/// The fields of a structured annotation value, serialized as the fields
+/// themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Structured<T> {
     pub fields: T,
-    pub predecessor: Option<Json>,
 }
 impl<T> Structured<T> {
     pub fn plain(fields: T) -> Self {
-        Self {
-            fields,
-            predecessor: None,
-        }
-    }
-}
-impl<T: PartialEq> PartialEq for Structured<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.fields == other.fields
-    }
-}
-impl<T: Eq> Eq for Structured<T> {}
-impl<T: Serialize> Serialize for Structured<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut value = serde_json::to_value(&self.fields).map_err(serde::ser::Error::custom)?;
-        let object = value.as_object_mut().ok_or_else(|| {
-            serde::ser::Error::custom("structured annotation fields must be an object")
-        })?;
-        if let Some(predecessor) = &self.predecessor {
-            object.insert("predecessor".into(), predecessor.clone());
-        }
-        value.serialize(serializer)
-    }
-}
-impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Structured<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut value = Json::deserialize(deserializer)?;
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| serde::de::Error::custom("expected structured annotation fields"))?;
-        let predecessor = object.remove("predecessor");
-        let fields = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            fields,
-            predecessor,
-        })
+        Self { fields }
     }
 }
 impl<T: schemars::JsonSchema> schemars::JsonSchema for Structured<T> {
     fn schema_name() -> std::borrow::Cow<'static, str> {
-        format!("Structured_{}", T::schema_name()).into()
+        T::schema_name()
     }
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let mut schema = T::json_schema(generator);
-        if let Some(object) = schema.as_object_mut() {
-            let properties = object
-                .entry("properties")
-                .or_insert_with(|| serde_json::json!({}));
-            if let Some(properties) = properties.as_object_mut() {
-                properties.insert("predecessor".into(), Json::Bool(true));
-            }
-        }
-        schema
+        T::json_schema(generator)
     }
 }
-record!(WithPrevious {
-    text: String,
-    predecessor: Json
-});
-record!(OptionalWithPrevious {text:Option<String>,predecessor:Json});
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum TextValue {
-    Plain(String),
-    WithPrevious(WithPrevious),
-}
-impl TextValue {
-    pub fn text(&self) -> &str {
-        match self {
-            Self::Plain(text) => text,
-            Self::WithPrevious(value) => &value.text,
-        }
-    }
-}
-impl PartialEq for TextValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.text() == other.text()
-    }
-}
-impl Eq for TextValue {}
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum OptionalTextValue {
-    Plain(Option<String>),
-    WithPrevious(OptionalWithPrevious),
-}
-impl OptionalTextValue {
-    pub fn text(&self) -> Option<&str> {
-        match self {
-            Self::Plain(text) => text.as_deref(),
-            Self::WithPrevious(value) => value.text.as_deref(),
-        }
-    }
-}
-impl PartialEq for OptionalTextValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.text() == other.text()
-    }
-}
-impl Eq for OptionalTextValue {}
 
 pub fn text(value: &Json) -> Option<&str> {
     value.as_str().or_else(|| value.str("text"))
@@ -233,31 +144,6 @@ crate::stored_names! {
         Abandoned => "abandoned",
     }
 }
-
-record!(OutcomeWithPrevious {
-    text: Outcome,
-    predecessor: Json
-});
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum OutcomeValue {
-    Plain(Outcome),
-    WithPrevious(OutcomeWithPrevious),
-}
-impl OutcomeValue {
-    pub fn outcome(&self) -> Outcome {
-        match self {
-            Self::Plain(value) => *value,
-            Self::WithPrevious(value) => value.text,
-        }
-    }
-}
-impl PartialEq for OutcomeValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.outcome() == other.outcome()
-    }
-}
-impl Eq for OutcomeValue {}
 
 /// A probability preserves its original JSON number rather than rounding at
 /// the zero/one boundary. Huge exponents are compared without allocating their
@@ -556,7 +442,7 @@ impl PartialEq for DecisionValue {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Absent,
-    Text(TextValue),
+    Text(String),
     Tag(Box<Structured<Tag>>),
     Outcome(Outcome),
     Claim(Box<ClaimValue>),
@@ -603,21 +489,11 @@ pub fn decode(
         Ok(match kind.spec().value {
             ValueShape::Text => Value::Text(parse(required()?)?),
             ValueShape::OptionalText => {
-                let value: OptionalTextValue = match value {
-                    None => OptionalTextValue::Plain(None),
+                let text: Option<String> = match value {
+                    None => None,
                     Some(value) => parse(value)?,
                 };
-                match value {
-                    OptionalTextValue::Plain(None) => Value::Absent,
-                    OptionalTextValue::Plain(Some(text)) => Value::Text(TextValue::Plain(text)),
-                    OptionalTextValue::WithPrevious(value) => match value.text {
-                        Some(text) => Value::Text(TextValue::WithPrevious(WithPrevious {
-                            text,
-                            predecessor: value.predecessor,
-                        })),
-                        None => Value::Absent,
-                    },
-                }
+                text.map_or(Value::Absent, Value::Text)
             }
             ValueShape::Tag => Value::Tag(Box::new(match value {
                 None | Some(Json::Null) => Structured::plain(Tag {
@@ -626,10 +502,7 @@ pub fn decode(
                 }),
                 Some(value) => parse(value)?,
             })),
-            ValueShape::Outcome => {
-                let value: OutcomeValue = parse(required()?)?;
-                Value::Outcome(value.outcome())
-            }
+            ValueShape::Outcome => Value::Outcome(parse(required()?)?),
             ValueShape::Claim | ValueShape::Finding | ValueShape::Question => {
                 let claim: ClaimValue = parse(required()?)?;
                 if let ClaimValue::Detail(detail) = &claim {
@@ -828,23 +701,4 @@ impl Check {
             _ => Err("check expectation must be rows, no_rows, count OP N or agg OP N".into()),
         }
     }
-}
-
-/// Writes use the live value form. Only the Python Polylogue import adds
-/// `predecessor` metadata; replay of stored records uses decode unchanged.
-pub fn decode_live(
-    kind: super::AnnotationKind,
-    key: Option<&str>,
-    value: Option<&Json>,
-) -> Result<Value, ShapeError> {
-    if value
-        .and_then(Json::as_object)
-        .is_some_and(|value| value.contains_key("predecessor"))
-    {
-        return Err(ShapeError {
-            kind: kind.as_str().into(),
-            message: "predecessor metadata belongs to the Python Polylogue import".into(),
-        });
-    }
-    decode(kind, key, value)
 }

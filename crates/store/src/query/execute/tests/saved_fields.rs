@@ -815,9 +815,7 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
         let object: polylogue_model::query_objects::QueryObject =
             serde_json::from_str(original).unwrap();
         assert_eq!(object.id.to_string(), record["hash"].as_str().unwrap());
-        let plan =
-            polylogue_query::plan::replay(&object, polylogue_query::plan::catalog_fingerprint())
-                .unwrap();
+        let plan = polylogue_query::plan::replay(&object).unwrap();
         assert_eq!(plan.query_object().unwrap(), object);
         f.saved_query(&format!("recorded-{n}"), &plan).unwrap();
         let pool = f.reads().unwrap();
@@ -831,9 +829,7 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
             original,
             "original sealed body bytes survive persistence"
         );
-        let restored_plan =
-            polylogue_query::plan::replay(&restored, polylogue_query::plan::catalog_fingerprint())
-                .unwrap();
+        let restored_plan = polylogue_query::plan::replay(&restored).unwrap();
         let program = crate::query::lower(&restored_plan, &all_columns_options()).unwrap();
         let mut got = reader.query_rows(&program).unwrap();
         for row in &mut got {

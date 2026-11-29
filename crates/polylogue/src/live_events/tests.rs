@@ -740,9 +740,11 @@ fn commit_in_the_worktree_names_its_edited_files() {
 
 #[test]
 fn commit_lists_parse_into_commits_and_files() {
-    let text = "\u{1}aaa 1790000000\0\nsrc/a.rs\0src/b \"c\".rs\0\u{1}bbb 1790000060\0";
+    // The raw-byte path in the first commit is skipped; its other paths stay.
+    let output =
+        b"\x01aaa 1790000000\0\nsrc/a.rs\0src/raw-\xff.rs\0src/b \"c\".rs\0\x01bbb 1790000060\0";
     assert_eq!(
-        parse_commits(text),
+        parse_commits(output),
         vec![
             (
                 "aaa".to_owned(),
@@ -752,4 +754,15 @@ fn commit_lists_parse_into_commits_and_files() {
             ("bbb".to_owned(), 1_790_000_060, vec![])
         ]
     );
+}
+
+#[test]
+fn a_failed_codex_connection_waits_longer_each_time_up_to_a_minute() {
+    let mut waits = Vec::new();
+    let mut wait = Duration::ZERO;
+    for _ in 0..9 {
+        wait = next_codex_backoff(wait);
+        waits.push(wait.as_secs());
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
 }

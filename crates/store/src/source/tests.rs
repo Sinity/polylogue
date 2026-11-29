@@ -155,7 +155,7 @@ fn later_chunks_keep_their_commit_when_a_revision_grows() {
         let mut other = row.clone();
         other.extents[0].length = 2;
         match other.insert(&conn, 21) {
-            Err(crate::StoreError::Invalid(reason)) => {
+            Err(crate::StoreError::Internal(reason)) => {
                 assert_eq!(reason, "a stored extent cannot be replaced")
             }
             result => panic!("expected the refusal, got {result:?}"),

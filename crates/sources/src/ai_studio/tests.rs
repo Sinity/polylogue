@@ -358,6 +358,29 @@ fn native_ids_content_ids_and_the_system_header_cannot_name_the_same_message() {
     }
 }
 
+/// A last chunk nested deeper than the JSON reader builds into a value is
+/// one unreadable chunk; the prompt still closes with its fork links.
+#[test]
+fn a_last_chunk_too_deep_to_decode_keeps_the_fork_links() {
+    let bytes = prompt(vec![
+        json!({"role":"user", "text":"hi", "branchParent":{"promptId":"parent"}}),
+        json!("DEEP"),
+    ]);
+    let deep = format!(
+        "{{\"role\":\"model\",\"deep\":{}{}}}",
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    let bytes = String::from_utf8(bytes)
+        .unwrap()
+        .replace("\"DEEP\"", &deep)
+        .into_bytes();
+    let step = parse("child", &bytes);
+    assert_eq!(step.output.links.len(), 1);
+    assert_eq!(step.output.links[0].parent.native().as_str(), "parent");
+    assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
+}
+
 #[test]
 fn metadata_waits_for_a_usable_chunk_but_fork_links_do_not() {
     let chunks = vec![

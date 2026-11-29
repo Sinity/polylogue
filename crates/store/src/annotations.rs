@@ -2,8 +2,8 @@
 //! resolves selectors before this layer receives immutable records; every
 //! record written here updates `revision_state` for exactly the roots it can
 //! affect, in the same transaction.
-use crate::encoding::{decode_hash, decode_id, decode_name, decode_time};
 use crate::row::{Rows as _, row};
+use crate::row::{decode_hash, decode_id, decode_name, decode_time};
 use crate::{Result, StoreError, source::Source};
 use authored::{Currency, CurrencyError, Holders, Links, Revision, Target, UniqueSlot};
 use polylogue_model::{
@@ -29,7 +29,8 @@ pub(crate) mod settings;
 mod write;
 pub(crate) use write::{WriteContext, revise_preparing, write_parts_preparing, write_preparing};
 
-pub const SCHEMA: &str = include_str!("schema/annotations.sql");
+#[cfg(test)]
+pub(crate) const SCHEMA: &str = include_str!("schema/annotations.sql");
 row! {
     struct AnnotationRow {
         id: String,
@@ -173,7 +174,7 @@ fn links(conn: &Connection, id: &str) -> Result<Vec<AnnotationLink>> {
 }
 
 /// One stored revision by its ID, with its links.
-pub fn get(conn: &Connection, id: &str) -> Result<Option<Annotation>> {
+pub(crate) fn get(conn: &Connection, id: &str) -> Result<Option<Annotation>> {
     let source = Source::reading(conn)?;
     let Some(row) = conn.maybe(&AnnotationRow::OF_ID.at_source(source), [id])? else {
         return Ok(None);
@@ -192,7 +193,7 @@ pub(crate) fn family_present(conn: &Connection, root: &str) -> Result<bool> {
 }
 
 /// Streams stored facts, current or not, in deterministic order.
-pub fn visit(
+pub(crate) fn visit(
     conn: &Connection,
     after: Option<u64>,
     mut visit: impl FnMut(Annotation) -> Result<()>,
@@ -353,7 +354,7 @@ fn target(revision: &RevisionReference) -> Target {
 /// date for every root they can affect. The caller owns the transaction,
 /// including its write counter. An exact repeat of a stored fact changes
 /// nothing; a different fact under a stored ID is refused.
-pub fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: i64) -> Result<()> {
+pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: i64) -> Result<()> {
     if counter < 0 {
         return Err(crate::StoreError::stored_data("negative commit position"));
     }
@@ -369,6 +370,7 @@ pub fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: i64) ->
             }
             continue;
         }
+        check_bases(conn, &annotation)?;
         let slots = slots_of(conn, &annotation)?;
         insert(conn, source, &annotation, &slots, counter)?;
         written.push(header(&annotation));
@@ -379,6 +381,44 @@ pub fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: i64) ->
         roots.extend(authored::affected_roots(&mut stored, record)?);
     }
     current_revisions::recompute(conn, roots)
+}
+
+/// A recorded revision obeys the rules a new one is accepted under
+/// (`write::accept`): each stored base it revises is stored under the root
+/// its reference names and has the revision's kind. Bases may span families
+/// (a revision that resolves a slot conflict). A base not stored yet (it
+/// arrives later in a bundle or the stream) is not judged.
+fn check_bases(conn: &Connection, fact: &AnnotationFact) -> Result<()> {
+    for link in &fact.links {
+        let (
+            LinkRole::Revises,
+            Reference::Annotation(RevisionReference {
+                root,
+                revision: Some(id),
+            }),
+        ) = (link.role, &link.reference)
+        else {
+            continue;
+        };
+        let Some(base) = get(conn, id)? else {
+            continue;
+        };
+        if base.fact.root != *root {
+            return Err(polylogue_model::Reason::BadAnnotation {
+                problem: format!(
+                    "revision {} names base {} stored in family {}",
+                    exact(&fact.root, &fact.id),
+                    link.reference,
+                    base.fact.root
+                ),
+            }
+            .into());
+        }
+        if base.fact.kind != fact.kind {
+            return Err(polylogue_model::Reason::RevisionChangesKind {}.into());
+        }
+    }
+    Ok(())
 }
 
 /// Inserts one fact, its links and its slots; the caller recomputes current revisions.
@@ -422,7 +462,7 @@ pub(crate) fn insert(
 
 /// A private preparation overlay has its own counter; copied annotations keep
 /// their original identities, authorship, timestamps and links.
-pub fn copy(from: &Connection, to: &Connection) -> Result<()> {
+pub(crate) fn copy(from: &Connection, to: &Connection) -> Result<()> {
     visit(from, None, |annotation| {
         apply(to, std::slice::from_ref(&annotation.fact), 0)
     })
@@ -709,7 +749,7 @@ pub(crate) fn currency_error(error: CurrencyError<StoreError>) -> StoreError {
 
 /// The current revisions of an annotation or alternate root, sorted. More than
 /// one is a conflict; none means every revision is withdrawn.
-pub fn heads(conn: &Connection, root: &Reference) -> Result<Vec<Reference>> {
+pub(crate) fn heads(conn: &Connection, root: &Reference) -> Result<Vec<Reference>> {
     match root {
         Reference::Annotation(RevisionReference {
             root,

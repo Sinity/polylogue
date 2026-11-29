@@ -17,10 +17,11 @@
 //! when the agent exits, removing its socket and its record.
 //!
 //! **Records.** Each hosted session has a record `hosts/<key>.json` in the
-//! archive's runtime directory: the session, harness, protocol and, for
-//! stdio protocols, the host's socket `hosts/<key>.sock`; for Codex, the
-//! thread on its shared app-server, which keeps the thread itself. At
-//! start the daemon reattaches to every recorded session.
+//! archive's runtime directory: the session, the protocol and the
+//! protocol's own session (for Codex, the thread on its shared app-server,
+//! which keeps the thread itself). A stdio host listens on
+//! `hosts/<key>.sock`. At start the daemon reattaches to every recorded
+//! session.
 //!
 //! **The daemon's side** ([`HostedStdio`]) speaks the protocol: a message is
 //! a user message (Claude) or a prompt (ACP; queued until the running
@@ -54,23 +55,25 @@ pub fn dir(paths: &crate::config::Paths, root: &Path) -> PathBuf {
     paths.runtime_dir(root).join("hosts")
 }
 
-/// What the daemon needs to reattach to a hosted session.
+/// What the daemon needs to reattach to a hosted session. A stdio host's
+/// socket is [`socket_path`] of the same key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Record {
     pub session: String,
     pub protocol: HostProtocol,
-    /// The `polylogue internal host` socket of a stdio protocol.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub socket: Option<PathBuf>,
-    /// The protocol's own session or thread ID, when it differs from the
-    /// session's native ID.
+    /// The protocol's own session or thread ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_session: Option<String>,
 }
 
 /// The record file of a host key.
-pub(crate) fn record_path(dir: &Path, key: &str) -> PathBuf {
+fn record_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.json"))
+}
+
+/// The `polylogue internal host` socket of a host key.
+pub(crate) fn socket_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.sock"))
 }
 
 pub(crate) fn write_record(dir: &Path, key: &str, record: &Record) -> std::io::Result<()> {
@@ -123,7 +126,7 @@ pub(crate) fn records(dir: &Path) -> Vec<std::io::Result<(String, Record)>> {
 /// Removes a host's record and socket.
 pub(crate) fn remove(dir: &Path, key: &str) {
     let _ = std::fs::remove_file(record_path(dir, key));
-    let _ = std::fs::remove_file(dir.join(format!("{key}.sock")));
+    let _ = std::fs::remove_file(socket_path(dir, key));
 }
 
 /// The command line `polylogue internal host` runs for a harness, from its
@@ -263,6 +266,8 @@ struct Relay {
     tracker: Tracker,
     session: Option<SessionId>,
     spool: crate::live_events::PendingLines,
+    /// This boot's identity, which names the spool file.
+    boot: String,
     stopping: Arc<AtomicBool>,
 }
 
@@ -305,14 +310,12 @@ fn status_line(
     }
     let line =
         crate::live_events::line("registry", event, session, jiff::Timestamp::now(), payload);
-    let boot = crate::live_events::boot_id().unwrap_or_else(|| "unknown".into());
-    let _ = relay.spool.append(&config.spool, &boot, &[line]);
+    let _ = relay.spool.append(&config.spool, &relay.boot, &[line]);
 }
 
 /// Writes out the spool's pending lines, adding none.
 fn flush_spool(relay: &mut Relay, config: &HostConfig) -> std::io::Result<()> {
-    let boot = crate::live_events::boot_id().unwrap_or_else(|| "unknown".into());
-    relay.spool.append(&config.spool, &boot, &[])
+    relay.spool.append(&config.spool, &relay.boot, &[])
 }
 
 /// Called under the relay lock, as is the stop decision and the final flush.
@@ -397,6 +400,7 @@ pub fn serve(config: &HostConfig) -> std::io::Result<()> {
         stopping: Arc::clone(&stopping),
         tracker: Tracker::new(config.protocol),
         spool: crate::live_events::PendingLines::new("registry", "host", Default::default()),
+        boot: crate::live_events::boot_id().unwrap_or_else(|| "unknown".into()),
         session: config
             .session_id
             .as_deref()
@@ -664,7 +668,7 @@ fn wait_for_host_socket(
         if probe {
             match crate::socket::connect(socket) {
                 Ok(stream) => return Ok(HostSocket::Listening(stream)),
-                Err(error) if crate::cli::is_down(&error) => {}
+                Err(error) if crate::client::is_down(&error) => {}
                 Err(error) => return Err(error),
             }
             probe = false;
@@ -904,16 +908,6 @@ pub(crate) struct HostedStdio {
 }
 
 impl HostedStdio {
-    #[cfg(test)]
-    fn connect(
-        socket: &Path,
-        protocol: HostProtocol,
-        protocol_session: String,
-    ) -> std::io::Result<Self> {
-        Self::connected(crate::socket::connect(socket)?, protocol, protocol_session)
-            .map(|(hosted, _)| hosted)
-    }
-
     fn connected(
         stream: UnixStream,
         protocol: HostProtocol,
@@ -1040,13 +1034,11 @@ impl HostedStdio {
         text: &str,
     ) -> std::io::Result<(Self, SessionId)> {
         let key = format!("{harness}-{}", uuid::Uuid::now_v7());
-        let socket = dir.join(format!("{key}.sock"));
+        let socket = socket_path(dir, &key);
         let claude_id =
             (protocol == HostProtocol::ClaudeStreamJson).then(|| uuid::Uuid::new_v4().to_string());
         let (host, stream) = spawn_host(harness, &socket, cwd, spool, claude_id.as_deref())?;
-        let started = Self::begin(
-            harness, protocol, dir, &key, &socket, cwd, claude_id, stream, text,
-        );
+        let started = Self::begin(harness, protocol, dir, &key, cwd, claude_id, stream, text);
         if started.is_err() {
             // A host that never became a session would hold its agent
             // with nobody to reattach to it.
@@ -1064,7 +1056,6 @@ impl HostedStdio {
         protocol: HostProtocol,
         dir: &Path,
         key: &str,
-        socket: &Path,
         cwd: &Path,
         claude_id: Option<String>,
         stream: UnixStream,
@@ -1096,7 +1087,6 @@ impl HostedStdio {
             &Record {
                 session: session.to_string(),
                 protocol,
-                socket: Some(socket.to_owned()),
                 protocol_session: (protocol == HostProtocol::Acp).then_some(native),
             },
         )?;
@@ -1130,13 +1120,9 @@ impl HostedStdio {
         Ok((hosted, session))
     }
 
-    /// Connects to the host and returns delivery IDs accepted by the relay
-    /// whose ACP prompts were active at reattachment.
-    pub(crate) fn reattach(record: &Record) -> std::io::Result<(Self, Vec<String>)> {
-        let socket = record
-            .socket
-            .as_deref()
-            .ok_or_else(|| std::io::Error::other("the record names no host socket"))?;
+    /// Connects to the host at `socket` and returns delivery IDs accepted by
+    /// the relay whose ACP prompts were active at reattachment.
+    pub(crate) fn reattach(socket: &Path, record: &Record) -> std::io::Result<(Self, Vec<String>)> {
         Self::connected(
             crate::socket::connect(socket)?,
             record.protocol,

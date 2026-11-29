@@ -105,15 +105,14 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
 }
 
 #[test]
-fn trace_of_file_line_and_other_rows_is_explicitly_not_built() {
+fn trace_of_file_line_is_not_built_and_of_a_session_is_invalid() {
     let d = test_daemon::start("trace target");
-    for target in ["file:src/main.rs#L12", "session:claude-code:s1"] {
+    for (target, code) in [
+        ("file:src/main.rs#L12", "not_built"),
+        ("session:claude-code:s1", "invalid_query"),
+    ] {
         let failure = crate::test_answers::refusal(read(target).answer(&d.daemon));
-        assert_eq!(
-            failure.code.as_deref(),
-            Some("not_built"),
-            "{target}: {failure:?}"
-        );
+        assert_eq!(failure.code.as_deref(), Some(code), "{target}: {failure:?}");
     }
     let failure =
         crate::test_answers::refusal(read("message:claude-code:missing").answer(&d.daemon));

@@ -169,24 +169,19 @@ pub struct ReadOptions {
 /// Head and tail lines of a tool's output when `tools` names no number.
 const OUTPUT_LINES: u64 = 100;
 
-/// One row per show kind: the alternate, its word and its levels, fullest
-/// last. The table gives the enum, its words and the `--show` help text, so
-/// the CLI, MCP and the web's show and hide keys cannot drift from it.
+/// One row per show kind: its word, its levels (fullest last) and whether
+/// it takes a number. The table gives the enum and its words, so the CLI,
+/// MCP and the web's show and hide keys cannot drift from it.
 macro_rules! show_hide_table {
     ($($kind:ident $name:literal [$($level:literal),+] $number:tt;)+) => {
         /// The closed set of item kinds a reading shows or hides, one table for the
         /// CLI's `--show`/`--hide`, MCP's `show`/`hide` and the web's show and hide keys.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum ShowKind {
+        pub(crate) enum ShowKind {
             $($kind,)+
         }
         impl ShowKind {
             pub const ALL: [Self; [$(stringify!($kind)),+].len()] = [$(Self::$kind,)+];
-            /// The `--show` help: every kind with its levels.
-            pub const HELP: &'static str = concat!(
-                "Item kinds to show, each with an optional level (the fullest when omitted):"
-                $(, " ", $name, "[:", show_hide_table!(@levels $($level),+), show_hide_table!(@number $number), "]")+
-            );
             pub const fn name(self) -> &'static str {
                 match self {
                     $(Self::$kind => $name,)+
@@ -206,15 +201,6 @@ macro_rules! show_hide_table {
                 }
             }
         }
-    };
-    (@levels $first:literal $(, $rest:literal)*) => {
-        concat!($first $(, "|", $rest)*)
-    };
-    (@number true) => {
-        "|N"
-    };
-    (@number false) => {
-        ""
     };
 }
 show_hide_table! {

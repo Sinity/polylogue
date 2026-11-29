@@ -496,43 +496,17 @@ impl Drive {
             Err(error) => return Err(error.into()),
         };
         let invalid = |error: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
-        match serde_json::from_slice::<RevisionState>(&bytes)
-            .map_err(|e| invalid(&e.to_string()))?
-        {
-            RevisionState::Accepted {
-                version: 1,
-                accepted,
-                modified,
-                change_token,
-                folder,
-            } => Ok(Cursor {
-                accepted,
-                modified,
-                change_token,
-                folder,
-            }),
-            RevisionState::Accepted { .. } => {
-                Err(invalid("unsupported Drive revision state version").into())
-            }
-            RevisionState::Downloaded(downloaded) => {
-                // The Python Polylogue cursor acknowledged downloads, not storage.
-                // Keep its last body before assigning the new meaning.
-                for (id, _) in downloaded {
-                    match std::fs::read(self.prompt_path(&id)?) {
-                        Ok(bytes) => {
-                            // Its cursor and body were separate writes, so their
-                            // revision pairing cannot be assumed after a crash.
-                            self.keep_revision(&id, None, &bytes)?;
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                let cursor = Cursor::default();
-                self.save_state(&cursor)?;
-                Ok(cursor)
-            }
+        let state =
+            serde_json::from_slice::<RevisionState>(&bytes).map_err(|e| invalid(&e.to_string()))?;
+        if state.version != 1 {
+            return Err(invalid("unsupported Drive revision state version").into());
         }
+        Ok(Cursor {
+            accepted: state.accepted,
+            modified: state.modified,
+            change_token: state.change_token,
+            folder: state.folder,
+        })
     }
 
     fn keep_revision(
@@ -707,7 +681,7 @@ impl Drive {
     }
 
     fn save_state(&self, state: &Cursor) -> Result<(), DriveError> {
-        let bytes = serde_json::to_vec_pretty(&RevisionState::Accepted {
+        let bytes = serde_json::to_vec_pretty(&RevisionState {
             version: 1,
             accepted: state.accepted.clone(),
             modified: state.modified.clone(),
@@ -719,24 +693,21 @@ impl Drive {
     }
 }
 
+/// The collector's saved cursor (`.revisions.json`).
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum RevisionState {
-    Accepted {
-        version: u32,
-        accepted: BTreeMap<String, String>,
-        /// The accepted revision's Drive `modifiedTime`, per prompt, when
-        /// known: it places the cursor once Drive prunes that revision.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        modified: BTreeMap<String, String>,
-        /// The changes-feed page token the next sync reads from.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        change_token: Option<String>,
-        /// The prompts folder's Drive ID.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        folder: Option<String>,
-    },
-    Downloaded(BTreeMap<String, String>),
+struct RevisionState {
+    version: u32,
+    accepted: BTreeMap<String, String>,
+    /// The accepted revision's Drive `modifiedTime`, per prompt, when
+    /// known: it places the cursor once Drive prunes that revision.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    modified: BTreeMap<String, String>,
+    /// The changes-feed page token the next sync reads from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change_token: Option<String>,
+    /// The prompts folder's Drive ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
 }
 
 /// The last revision the archive accepted for each prompt, and where the
@@ -844,7 +815,6 @@ pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
         .advance(accepted)
         .map_err(|e| e.to_string())
     }),
-    setting: None,
     sync: |paths, _stop| {
         if needs_authorization(paths.archive) {
             return Vec::new();

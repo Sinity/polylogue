@@ -22,11 +22,11 @@ fn restored_annotation_keys_keep_each_import_source() {
     if let Product::RestoredAnnotation { import, .. } = &mut second {
         *import = Some(ingress("two", 2));
     }
-    assert_ne!(key(&first, 0).unwrap(), key(&second, 0).unwrap());
+    assert_ne!(key(&first).unwrap(), key(&second).unwrap());
     if let Product::RestoredAnnotation { import, .. } = &mut second {
         *import = Some(ingress("one", 3));
     }
-    assert_eq!(key(&first, 0).unwrap(), key(&second, 0).unwrap());
+    assert_eq!(key(&first).unwrap(), key(&second).unwrap());
 }
 
 #[test]
@@ -109,7 +109,7 @@ fn the_save_transition_versions_changed_authored_kinds_and_keeps_the_old_manifes
             request: "declared-line".into(),
             repeat: false,
             pending: false,
-            saved_rows: polylogue_model::user::KeptPart {
+            saved_rows: polylogue_model::saved_queries::KeptSummary {
                 result: "result:declared-line".into(),
                 rows: 0,
                 at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
@@ -166,13 +166,13 @@ fn the_save_transition_versions_changed_authored_kinds_and_keeps_the_old_manifes
             .iter()
             .find(|kind| kind.kind.name == old_name)
             .unwrap();
-        let payload = payload(&product, 0).unwrap();
+        let payload = payload(&product).unwrap();
         let validator =
             jsonschema::validator_for(declaration.payload_schema.as_ref().unwrap()).unwrap();
         validator.validate(&payload).unwrap();
         assert!(
             validator
-                .validate(&super::payload(&old_product, 0).unwrap())
+                .validate(&super::payload(&old_product).unwrap())
                 .is_err()
         );
         assert!(
@@ -189,7 +189,7 @@ fn the_save_transition_versions_changed_authored_kinds_and_keeps_the_old_manifes
             decode_source(
                 &old.kind,
                 &old.definition_hash(),
-                super::payload(&old_product, 0).unwrap()
+                super::payload(&old_product).unwrap()
             )
             .is_err(),
             "an old declaration is not the new source format"
@@ -202,7 +202,7 @@ fn the_save_transition_versions_changed_authored_kinds_and_keeps_the_old_manifes
                 .filter(|kind| {
                     jsonschema::validator_for(kind.payload_schema.as_ref().unwrap())
                         .unwrap()
-                        .is_valid(&super::payload(&product, 0).unwrap())
+                        .is_valid(&super::payload(&product).unwrap())
                 })
                 .map(|kind| kind.kind.name.as_str())
                 .collect::<Vec<_>>();
@@ -261,7 +261,7 @@ fn live_markdown_links_validate_and_decode_through_the_authored_kind() {
         .into_iter()
         .find(|declaration| declaration.kind.name == kind(&product))
         .unwrap();
-    let payload = payload(&product, 0).unwrap();
+    let payload = payload(&product).unwrap();
     jsonschema::validator_for(declaration.payload_schema.as_ref().unwrap())
         .unwrap()
         .validate(&payload)

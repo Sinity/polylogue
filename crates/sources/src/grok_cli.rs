@@ -5,12 +5,13 @@
 //! `system`, `user`, `reasoning`, `assistant` (with tool calls) and
 //! `tool_result`. Lines hold no IDs and no times, so a message is named by
 //! its content (`content_ids`), which a rewritten or edited history keeps for
-//! every unchanged message; unknown times stay unknown. A `reasoning` line belongs to the assistant
-//! message after it.
+//! every unchanged message; unknown times stay unknown. A `reasoning` line
+//! belongs to the assistant message after it, and shows on its own when the
+//! run stopped before that message.
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 parser_modules! {}
 
@@ -32,9 +33,9 @@ pub const LOCATIONS: &[&str] = &[".grok/sessions/*/*/chat_history.jsonl"];
 
 /// The session and working directory a history file belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Place {
-    pub session: String,
-    pub cwd: Option<String>,
+pub(crate) struct Place {
+    pub(crate) session: String,
+    pub(crate) cwd: Option<String>,
 }
 
 impl Place {
@@ -83,16 +84,18 @@ pub fn open(path: &Path) -> Option<Parse> {
     Place::from_path(path).map(|place| Parse::Lines(Box::new(GrokCli { place })))
 }
 
-pub struct GrokCli {
-    pub place: Place,
+pub(crate) struct GrokCli {
+    pub(crate) place: Place,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ParserState {
+pub(crate) struct ParserState {
     /// The previous message, the next one's parent.
     last: Option<MessageId>,
-    /// Reasoning waiting for the assistant message it belongs to.
-    thinking: Vec<Block>,
+    /// The response key of reasoning waiting for the assistant message it
+    /// belongs to; the rows are joined into one message by that key.
+    #[serde(default)]
+    response: Option<String>,
     /// The session's facts were sent.
     announced: bool,
 }
@@ -137,7 +140,14 @@ static FIELDS: Fields = Fields::new(
     &[],
     &[crate::fields::KnownKinds {
         path: "type",
-        values: &["user", "assistant", "tool_result", "system", "reasoning"],
+        values: &[
+            "user",
+            "assistant",
+            "tool_result",
+            "system",
+            "reasoning",
+            "backend_tool_call",
+        ],
     }],
 );
 
@@ -187,21 +197,6 @@ impl Parser for GrokCli {
             parser_state.announced = true;
         }
         let end = record.offset + record.bytes.len() as u64;
-        if kind == "reasoning" {
-            let summaries: Vec<&str> = value
-                .array("summary")
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s.str("text").filter(|s| !s.is_empty()))
-                .collect();
-            let text = (!summaries.is_empty()).then(|| summaries.join("\n"));
-            parser_state.thinking.push(Block::Thinking {
-                redacted: text.is_none() && value.get("encrypted_content").is_some(),
-                text,
-                signature: None,
-            });
-            return RecordOutcome::Used;
-        }
         if kind == "backend_tool_call" {
             // A tool the provider ran itself (web search).
             out.events.push({
@@ -220,7 +215,38 @@ impl Parser for GrokCli {
             });
             return RecordOutcome::Used;
         }
+        // Reasoning is a row of its own as soon as it is read, so a run that
+        // stops before its answer still shows it; the assistant line after
+        // it carries the same response key and the rows join into one message.
+        let response = match kind.as_str() {
+            "reasoning" => Some(
+                parser_state
+                    .response
+                    .get_or_insert_with(|| format!("reasoning@{}", record.offset))
+                    .clone(),
+            ),
+            "assistant" => parser_state.response.take(),
+            _ => {
+                parser_state.response = None;
+                None
+            }
+        };
         let (role, prompt_kind, blocks) = match kind.as_str() {
+            "reasoning" => {
+                let summaries: Vec<&str> = value
+                    .array("summary")
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.str("text").filter(|s| !s.is_empty()))
+                    .collect();
+                let text = (!summaries.is_empty()).then(|| summaries.join("\n"));
+                let thinking = Block::Thinking {
+                    redacted: text.is_none() && value.get("encrypted_content").is_some(),
+                    text,
+                    signature: None,
+                };
+                (Role::Assistant, None, vec![thinking])
+            }
             "system" => (
                 Role::System,
                 None,
@@ -243,7 +269,7 @@ impl Parser for GrokCli {
                 )
             }
             "assistant" => {
-                let mut blocks = std::mem::take(&mut parser_state.thinking);
+                let mut blocks = Vec::new();
                 if let Some(text) = text_of(value.get("content")) {
                     blocks.push(Block::Text { text });
                 }
@@ -305,8 +331,14 @@ impl Parser for GrokCli {
                 .map(str::to_owned),
             ..Default::default()
         };
+        // The encrypted content of a reasoning line stays in the stored record.
+        let attrs = if kind == "reasoning" {
+            Default::default()
+        } else {
+            crate::fields::attributes(value, &FIELDS)
+        };
         out.messages.push(MessageRow {
-            response: None,
+            response,
             page_text: false,
             id_kind: polylogue_model::IdKind::Content,
             offset: record.offset,
@@ -332,15 +364,13 @@ impl Parser for GrokCli {
                     stop_reason: None,
                     reported_cost_usd: None,
                     duration_ms: None,
-                    attrs: crate::fields::attributes(value, &FIELDS),
+                    attrs,
                     production,
                 }
             },
         });
         RecordOutcome::Used
     }
-
-    fn flush(&self, _carry: &mut ParserState, _out: &mut Output) {}
 }
 
 #[cfg(test)]

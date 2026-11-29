@@ -3,10 +3,12 @@
 
 #[macro_use]
 mod stored_names;
+#[macro_use]
+mod time;
 pub use stored_names::StoredName;
 
 mod helpers;
-pub use helpers::{JsonExt, LockExt, hex, spawn_named, unpoisoned};
+pub use helpers::{JsonExt, LockExt, hex, spawn_named, unhex, unpoisoned};
 pub mod cause;
 pub use cause::{
     Cause, Caused, ChainFailure, ChainFailureKind, Failure, Panicked, caught, install_panic_hook,
@@ -39,7 +41,6 @@ pub mod injection;
 pub mod kept;
 pub mod live;
 pub mod markdown;
-pub mod sinex_event;
 pub use injection::{HookContextEmission, ParsedHookField};
 mod message;
 pub mod money;
@@ -59,7 +60,6 @@ pub use route::{Completion, FieldGroup, Route};
 mod alternate;
 mod session;
 pub mod settings;
-mod time;
 mod usage;
 pub mod user;
 pub use alternate::{

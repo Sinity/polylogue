@@ -3,7 +3,7 @@
 //! it left open, earlier deliveries and settings.
 
 use crate::ConnExt as _;
-use crate::encoding::Columns;
+use crate::row::Columns;
 use crate::{Reader, Result};
 use polylogue_model::Timestamp;
 
@@ -41,8 +41,8 @@ pub struct DeliveryRow {
     pub bytes: u64,
     /// The archive write counter of the transaction that wrote it.
     pub seq: i64,
-    /// The archive write counter of the read its content was prepared from;
-    /// absent for a delivery written before it was recorded.
+    /// The archive write counter of the read its content was prepared from,
+    /// when the sender recorded one.
     pub prepared_position: Option<i64>,
     /// What happened to it, in order: delivered, failed, not_sent, used.
     pub events: Vec<String>,
@@ -425,9 +425,6 @@ impl Reader<'_> {
         machine: &str,
     ) -> Result<Option<polylogue_model::settings::Value>> {
         let current = self.setting_current(key, machine)?;
-        if current.supplier == "sinex" {
-            return Err(polylogue_model::Reason::SettingOwnedBySinex { key: key.into() }.into());
-        }
         if !current.conflicts.is_empty() {
             return Err(crate::StoreError::Ambiguous {
                 reference: format!("setting {key}"),
@@ -488,10 +485,9 @@ impl Reader<'_> {
     /// Unacknowledged signal metadata in this directory scope or addressed
     /// to this session. No delivery body is loaded until its entry is fitted.
     /// Any outcome excludes a notice, including an uncertain or failed send.
-    /// The second value counts records needing scope/effect-state inspection.
-    /// NULL scope never proves a global target. Pending deliveries of
-    /// older signal effects keep their attempt/unknown state; they are not
-    /// inferred to be unsent context notices from missing delivery ACKs.
+    /// The second value counts signal deliveries this read cannot place: no
+    /// scope at all, or signal metadata the notice worker owns. A NULL scope
+    /// never proves a global target.
     pub fn pending_notice_candidates(
         &self,
         directories: &[String],

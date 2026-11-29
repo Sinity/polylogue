@@ -132,13 +132,7 @@ fn idless_responses_are_named_by_their_content_and_numbered_in_order() {
             .iter()
             .all(|row| row.id_kind == polylogue_model::IdKind::Content)
     );
-    assert_eq!(parsed.output.events.len(), 1);
-    assert_eq!(
-        parsed.output.events[0].data["warnings"],
-        json!([
-            "content-derived conversation: filename and ordering are stable, but append/edit continuity is unproved"
-        ])
-    );
+    assert!(parsed.output.events.is_empty());
 }
 
 #[test]
@@ -218,18 +212,52 @@ fn malformed_and_unknown_fields_are_not_read_and_invent_no_facts() {
     assert_eq!(
         parsed.output.events[0].data["warnings"],
         json!([
-            "a response is not an object; original bytes stay in the stored input",
-            "missing, null or structured message is not read as text; original bytes stay in the stored input",
             "non-string response model was not inferred",
-            "unrecognized Grok creation time; no time was inferred",
-            "unrecognized response sender; original bytes stay in the stored input"
+            "unrecognized Grok creation time; no time was inferred"
         ])
     );
 }
 
+/// The rule as an import meets it: the whole document's structure.
+fn recognize_whole(path: &str, bytes: &[u8]) -> bool {
+    let shape = crate::document::Shape::read(bytes).unwrap();
+    super::recognize(
+        Path::new(path),
+        &crate::document::Head {
+            bytes: &bytes[..bytes.len().min(64)],
+            shape: Some(&shape),
+        },
+    )
+}
+
+/// Read whole, a renamed export is recognized by its declared structure: a
+/// `conversations` array of Grok conversations, after metadata of any length.
+/// A `conversations` array of something else under another name is not it.
+#[test]
+fn a_renamed_export_is_recognized_by_its_structure() {
+    let export = serde_json::to_vec(&json!({"conversations":[conversation()]})).unwrap();
+    assert!(recognize_whole("prod-grok-backend.json", &export));
+    assert!(recognize_whole("grok-export (1).json", &export));
+    let long_metadata = serde_json::to_vec(&json!({
+        "user": {"note": "x".repeat(32 * 1024 * 1024)},
+        "conversations": [conversation()]
+    }))
+    .unwrap();
+    assert!(recognize_whole("renamed.json", &long_metadata));
+    let other = serde_json::to_vec(&json!({
+        "conversations": [{"id": "c1", "messages": [{"role": "user", "content": "hi"}]}]
+    }))
+    .unwrap();
+    assert!(!recognize_whole("renamed.json", &other));
+    let empty = serde_json::to_vec(&json!({"conversations": []})).unwrap();
+    assert!(recognize_whole("prod-grok-backend.json", &empty));
+    assert!(!recognize_whole("renamed.json", &empty));
+}
+
 /// The account export is its one file, `prod-grok-backend.json`
 /// (docs/capture.md, Import); read whole, its `conversations` array decides,
-/// whatever comes before it. Another name is not the export.
+/// whatever comes before it. From its first bytes alone another name is not
+/// the export.
 #[test]
 fn the_export_is_its_file_holding_a_conversations_array() {
     let bytes = serde_json::to_vec(&json!({"conversations":[conversation()]})).unwrap();

@@ -92,7 +92,7 @@ fn capture(provider_session: &str, text: &str) -> Vec<u8> {
     json!({
         "polylogue_capture_kind": "browser_llm_session",
         "schema_version": 1,
-        "provenance": {"captured_at": "2026-03-01T10:00:00Z", "source_url": "https://chatgpt.com/c/x"},
+        "provenance": {"captured_at": "2026-03-01T10:00:00Z", "source_url": format!("https://chatgpt.com/c/{provider_session}")},
         "session": {
             "provider": "chatgpt",
             "provider_session_id": provider_session,

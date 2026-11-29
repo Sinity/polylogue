@@ -184,9 +184,6 @@ fn prepare_inner(
     stack: &mut Vec<String>,
 ) -> Result<Plan, QueryError> {
     query_language::depth::deeper(|| {
-        for kept in options.kept.values() {
-            kept.validate_output_metadata()?;
-        }
         let mut catalog = options.catalog();
         let mut query = crate::parse::with_catalog(text, &catalog)?;
         let written = query.clone();
@@ -263,7 +260,7 @@ fn prepare_inner(
                 continue;
             }
             crate::compile::source::refuse_cycle(&name, stack, 0)?;
-            let definition = crate::compile::saved_definition(text, 0, &name, options)?;
+            let definition = crate::compile::saved_definition(&name, options)?;
             if let crate::SavedQueryBody::Available {
                 object: Some(object),
                 ..
@@ -272,16 +269,10 @@ fn prepare_inner(
                 let (node, dependency_nodes) =
                     objects::definition_with_dependencies(object, definition.hash)?;
                 for node in std::iter::once(node).chain(dependency_nodes) {
-                    if let Some(existing) = saved_definitions
+                    if !saved_definitions
                         .iter()
-                        .find(|existing| existing.query_id == node.query_id)
+                        .any(|existing| existing.query_id == node.query_id)
                     {
-                        if *existing != node {
-                            return Err(QueryError::invalid(
-                                "one saved question has conflicting captured bodies",
-                            ));
-                        }
-                    } else {
                         saved_definitions.push(node);
                     }
                 }
@@ -365,7 +356,7 @@ fn prepare_inner(
                 .map_err(|e| QueryError::language(e, text))?;
         let (expanded, expanded_text) = if splices_saved_source {
             let (expanded, _) =
-                crate::compile::source::expand_ast(original.query().clone(), text, options)?;
+                crate::compile::source::expand_ast(original.query().clone(), options)?;
             bind_spelled(&expanded, &catalog).map_err(|e| QueryError::language(e, text))?
         } else {
             (original.clone(), original_text)

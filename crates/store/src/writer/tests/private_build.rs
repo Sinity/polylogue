@@ -99,17 +99,26 @@ pub(in crate::writer) fn runs(
 ) -> Vec<std::path::PathBuf> {
     let mut run = crate::index::rebuild::RebuildWorker::create(archive, 0, 32 << 20).unwrap();
     for (input, &chain) in inputs.iter().zip(chains) {
-        let mut batch = one_message(input, &format!("{input}-m"), &format!("{input} text"));
-        let sender = writer.sender();
-        let mut open = run
-            .begin(&sender, &batch.input, chain, batch.length)
-            .unwrap();
-        for step in std::mem::take(&mut batch.parse) {
-            crate::parse::ParseSink::part(&mut open, step).unwrap();
-        }
-        crate::parse::ParseSink::end(Box::new(open)).unwrap();
+        let batch = one_message(input, &format!("{input}-m"), &format!("{input} text"));
+        parse_whole(&mut run, &writer.sender(), batch, chain);
     }
     run.finish().unwrap().into_iter().collect()
+}
+
+/// Parses `batch` whole into `worker` as chain `chain` of its input.
+pub(in crate::writer) fn parse_whole(
+    worker: &mut crate::index::rebuild::RebuildWorker,
+    sender: &crate::WriterSender,
+    mut batch: Batch,
+    chain: i64,
+) {
+    let mut open = worker
+        .begin(sender, &batch.input, chain, batch.length)
+        .unwrap();
+    for step in std::mem::take(&mut batch.parse) {
+        crate::parse::ParseSink::part(&mut open, step).unwrap();
+    }
+    crate::parse::ParseSink::end(Box::new(open)).unwrap();
 }
 
 /// Two chains whose texts compress to the same group bytes, split into texts
@@ -136,13 +145,7 @@ fn a_group_two_chains_bring_is_one_row_and_each_text_reads_from_it() {
             ];
         }
         let sender = writer.sender();
-        let mut open = run
-            .begin(&sender, &batch.input, chain, batch.length)
-            .unwrap();
-        for step in std::mem::take(&mut batch.parse) {
-            crate::parse::ParseSink::part(&mut open, step).unwrap();
-        }
-        crate::parse::ParseSink::end(Box::new(open)).unwrap();
+        parse_whole(&mut run, &sender, batch, chain);
     }
     crate::fixture::rebuild_from_runs(&archive, &writer.sender(), run.finish().unwrap()).unwrap();
     let index = crate::archive::open_read(&archive.index_db()).unwrap();
@@ -194,13 +197,7 @@ fn assembling_counts_up_to_its_total_when_a_message_names_an_unstated_session() 
             batch.parse[0].output.sessions.clear();
         }
         let sender = writer.sender();
-        let mut open = run
-            .begin(&sender, &batch.input, chain, batch.length)
-            .unwrap();
-        for step in std::mem::take(&mut batch.parse) {
-            crate::parse::ParseSink::part(&mut open, step).unwrap();
-        }
-        crate::parse::ParseSink::end(Box::new(open)).unwrap();
+        parse_whole(&mut run, &sender, batch, chain);
     }
     let runs: Vec<_> = run.finish().unwrap().into_iter().collect();
     // Held once assembly has ended, the rebuild's progress holds the
@@ -393,26 +390,19 @@ fn check_parse_group_recovery(damage: GroupDamage) {
         wrong_length: bool,
     ) -> u64 {
         let mut group = checkpoints.begin_group(archive, 32 << 20).unwrap();
-        let mut batch = one_message(input, &format!("{input}-m"), &format!("{input} text"));
-        let sender = writer.sender();
-        let mut open = group
-            .worker()
-            .begin(&sender, &batch.input, chain, batch.length)
-            .unwrap();
-        for step in std::mem::take(&mut batch.parse) {
-            crate::parse::ParseSink::part(&mut open, step).unwrap();
-        }
-        crate::parse::ParseSink::end(Box::new(open)).unwrap();
+        let batch = one_message(input, &format!("{input}-m"), &format!("{input} text"));
+        let length = batch.length;
+        parse_whole(group.worker(), &writer.sender(), batch, chain);
         group.record(
             input.to_owned(),
             chain,
-            batch.length + wrong_length as u64,
+            length + wrong_length as u64,
             None,
             Vec::new(),
             None,
         );
         group.seal().unwrap();
-        batch.length
+        length
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -665,7 +655,7 @@ fn private_build_crash_child() {
         for (input, chain) in inputs.into_iter().zip(chains) {
             let id = format!("{input}-m");
             let text = format!("{input} text");
-            let mut batch = if point == "index.build.after_finalization" && input == "crashed" {
+            let batch = if point == "index.build.after_finalization" && input == "crashed" {
                 let mut message = text_message(&id, input, Role::User, &text, None);
                 message.blocks.extend(call_message(&id, "test-call").blocks);
                 message.blocks.push(Block::ToolResult {
@@ -680,22 +670,9 @@ fn private_build_crash_child() {
             } else {
                 one_message(input, &id, &text)
             };
-            let mut open = group
-                .worker()
-                .begin(&sender, &batch.input, chain, batch.length)
-                .unwrap();
-            for step in std::mem::take(&mut batch.parse) {
-                crate::parse::ParseSink::part(&mut open, step).unwrap();
-            }
-            crate::parse::ParseSink::end(Box::new(open)).unwrap();
-            group.record(
-                input.to_owned(),
-                chain,
-                batch.length,
-                None,
-                Vec::new(),
-                None,
-            );
+            let length = batch.length;
+            parse_whole(group.worker(), &sender, batch, chain);
+            group.record(input.to_owned(), chain, length, None, Vec::new(), None);
         }
         group.seal().unwrap();
         finish_late_checkpoint(&archive, &writer, &checkpoints).unwrap();
@@ -703,15 +680,8 @@ fn private_build_crash_child() {
     }
     let mut runs = runs(&archive, &writer, &inputs[..1], &chains[..1]);
     let mut second = crate::index::rebuild::RebuildWorker::create(&archive, 1, 32 << 20).unwrap();
-    let mut batch = one_message("second", "second-m", "second text");
-    let sender = writer.sender();
-    let mut open = second
-        .begin(&sender, &batch.input, chains[1], batch.length)
-        .unwrap();
-    for step in std::mem::take(&mut batch.parse) {
-        crate::parse::ParseSink::part(&mut open, step).unwrap();
-    }
-    crate::parse::ParseSink::end(Box::new(open)).unwrap();
+    let batch = one_message("second", "second-m", "second text");
+    parse_whole(&mut second, &writer.sender(), batch, chains[1]);
     runs.extend(second.finish().unwrap());
     crate::fixture::rebuild_from_runs(&archive, &writer.sender(), runs).unwrap();
     panic!("the configured durability boundary was not reached");
@@ -1446,11 +1416,7 @@ fn a_replayed_event_cannot_collide_with_the_rebuilds_reading() {
         .unwrap();
         let mut worker =
             crate::index::rebuild::RebuildWorker::create(&archive, 0, 32 << 20).unwrap();
-        let mut open = worker
-            .begin(&sender, &reading.input, chain, reading.length)
-            .unwrap();
-        crate::parse::ParseSink::part(&mut open, reading.parse[0].clone()).unwrap();
-        crate::parse::ParseSink::end(Box::new(open)).unwrap();
+        parse_whole(&mut worker, &sender, reading.clone(), chain);
         let runs = worker.finish().unwrap();
 
         if replay {

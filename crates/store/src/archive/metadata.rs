@@ -48,6 +48,19 @@ pub(super) fn check(archive: &Archive) -> Result<()> {
             requested: REQUESTED.to_string(),
         }
         .into()),
+        // Stored bytes without their record: `archive.db` was lost or left
+        // out of a restore. A new record would treat them as an uncommitted
+        // tail and cut them.
+        Some(_)
+            if !archive.archive_db().try_exists()?
+                && fs::metadata(archive.root.join(crate::bytes::CURRENT_SEGMENT))
+                    .is_ok_and(|segment| segment.len() > 0) =>
+        {
+            Err(polylogue_model::Reason::ArchiveRecordMissing {
+                archive: archive.root.display().to_string(),
+            }
+            .into())
+        }
         Some(_) => Ok(()),
         // The index is derived and replaced when unreadable; only stores that
         // hold original bytes or paid vectors mark an older-format archive.

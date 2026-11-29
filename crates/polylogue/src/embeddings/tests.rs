@@ -26,7 +26,6 @@ fn provider_consumes_typed_settings_and_captured_credentials() {
                     kind: spec.kind,
                     default: None,
                     scope: spec.scope,
-                    supplier: "polylogue".into(),
                     value: settings::current(
                         spec.key,
                         match spec.key {

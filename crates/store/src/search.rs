@@ -44,7 +44,8 @@ pub fn words(text: &str) -> Vec<String> {
 /// Words around the first match in a query result's snippet.
 const WINDOW: usize = 12;
 
-/// The most characters a snippet's text carries, whatever the words' length.
+/// The most characters a snippet carries, its ellipses included, whatever
+/// the words' length.
 const MAX_CHARS: usize = 400;
 
 /// A query result's snippet: about 12 words around the first match, with
@@ -106,6 +107,19 @@ pub(crate) fn table(index: SnippetIndex) -> &'static str {
     match index {
         SnippetIndex::Prose => "text_fts",
         SnippetIndex::Output => "output_fts",
+    }
+}
+
+/// The search indexes with the bit each has in `text.indexed` and
+/// `search_pending.fts_table`.
+pub(crate) const INDEX_BITS: [(u8, SnippetIndex); 2] =
+    [(1, SnippetIndex::Prose), (2, SnippetIndex::Output)];
+
+/// The full-text table of the index whose bit is `bit`.
+pub(crate) fn table_of_bit(bit: impl Into<i64>) -> &'static str {
+    match bit.into() {
+        1 => table(SnippetIndex::Prose),
+        _ => table(SnippetIndex::Output),
     }
 }
 
@@ -299,47 +313,58 @@ impl Reader<'_> {
     }
 }
 
-/// `text` cut to [`WINDOW`] words around the first word matching one of
-/// `terms`, and the character ranges of every matching word in the cut. A
-/// term ending in `*` matches its last word as a prefix.
+/// `text` cut to [`WINDOW`] words around the first match of one of `terms`,
+/// and the character ranges of the matched words in the cut. A term of
+/// several words is a phrase, matched where its words follow one another,
+/// as the index matches it; a term ending in `*` matches its last word as a
+/// prefix. The cut is at most [`MAX_CHARS`] characters, its ellipses
+/// included.
 pub fn cut(text: &str, terms: &[impl AsRef<str>]) -> (String, Vec<(usize, usize)>) {
     // Each term's words, as the index compares them.
-    let mut wanted: Vec<(String, bool)> = vec![];
-    for term in terms {
-        let term = term.as_ref();
-        let prefix = term.ends_with('*');
-        let term = term.trim_end_matches('*');
-        let words: Vec<(usize, usize)> = tokens(term);
-        let n = words.len();
-        for (i, (s, e)) in words.into_iter().enumerate() {
-            wanted.push((key(&term[s..e]), prefix && i + 1 == n));
-        }
-    }
-    let words = tokens(text);
-    let matches = |w: &str| {
-        let k = key(w);
-        wanted.iter().any(|(t, prefix)| {
-            if *prefix {
-                k.starts_with(t.as_str())
-            } else {
-                k == *t
-            }
+    let phrases: Vec<(Vec<String>, bool)> = terms
+        .iter()
+        .filter_map(|term| {
+            let term = term.as_ref();
+            let prefix = term.ends_with('*');
+            let term = term.trim_end_matches('*');
+            let words: Vec<String> = tokens(term)
+                .into_iter()
+                .map(|(s, e)| key(&term[s..e]))
+                .collect();
+            (!words.is_empty()).then_some((words, prefix))
         })
-    };
+        .collect();
+    let words = tokens(text);
     if words.is_empty() {
         return (text.chars().take(80).collect(), vec![]);
     }
-    let first = words
-        .iter()
-        .position(|(s, e)| matches(&text[*s..*e]))
+    // How many words a phrase match starting at word `at` covers, if any.
+    let match_at = |at: usize| {
+        phrases.iter().find_map(|(phrase, prefix)| {
+            let n = phrase.len();
+            let hit = at + n <= words.len()
+                && phrase.iter().enumerate().all(|(i, wanted)| {
+                    let (s, e) = words[at + i];
+                    let found = key(&text[s..e]);
+                    if *prefix && i + 1 == n {
+                        found.starts_with(wanted.as_str())
+                    } else {
+                        found == *wanted
+                    }
+                });
+            hit.then_some(n)
+        })
+    };
+    let first = (0..words.len())
+        .find(|&at| match_at(at).is_some())
         .unwrap_or(0);
     let mut start = first.saturating_sub(WINDOW / 3);
     let mut end = (start + WINDOW).min(words.len());
     // A word is a run of letters and digits, so one of tool output can be a
     // whole encoded file: drop the words farthest from the match until the
-    // cut fits, and cut a single over-long word itself.
+    // cut and both ellipses fit, and cut a single over-long word itself.
     let length = |start: usize, end: usize| text[words[start].0..words[end - 1].1].chars().count();
-    while end - start > 1 && length(start, end) > MAX_CHARS {
+    while end - start > 1 && length(start, end) > MAX_CHARS - 2 {
         if end - 1 > first {
             end -= 1;
         } else {
@@ -348,26 +373,45 @@ pub fn cut(text: &str, terms: &[impl AsRef<str>]) -> (String, Vec<(usize, usize)
     }
     let from = words[start].0;
     let mut to = words[end - 1].1;
+    let lead = usize::from(start > 0);
+    let more = end < words.len();
     let mut clipped = false;
-    if let Some((bytes, _)) = text[from..to].char_indices().nth(MAX_CHARS) {
+    if text[from..to].chars().count() > MAX_CHARS - lead - usize::from(more)
+        && let Some((bytes, _)) = text[from..to].char_indices().nth(MAX_CHARS - lead - 1)
+    {
         to = from + bytes;
         clipped = true;
     }
     let mut out = String::new();
-    if start > 0 {
+    if lead > 0 {
         out.push('…');
     }
-    let offset = out.chars().count();
     out.push_str(&text[from..to]);
-    if clipped || end < words.len() {
+    if clipped || more {
         out.push('…');
+    }
+    // The words of every phrase match that reaches into the cut.
+    let longest = phrases
+        .iter()
+        .map(|(phrase, _)| phrase.len())
+        .max()
+        .unwrap_or(1);
+    let mut matched = vec![false; end - start];
+    for at in start.saturating_sub(longest - 1)..end {
+        if let Some(n) = match_at(at) {
+            for word in at.max(start)..(at + n).min(end) {
+                matched[word - start] = true;
+            }
+        }
     }
     let cut = &text[from..to];
-    let chars = |bytes: usize| cut[..bytes].chars().count() + offset;
-    let marks = words[start..end]
-        .iter()
-        .filter(|(s, e)| *s < to && matches(&text[*s..*e]))
-        .map(|(s, e)| (chars(s - from), chars((*e).min(to) - from)))
+    let chars = |bytes: usize| cut[..bytes].chars().count() + lead;
+    let marks = (start..end)
+        .filter(|&word| matched[word - start] && words[word].0 < to)
+        .map(|word| {
+            let (s, e) = words[word];
+            (chars(s - from), chars(e.min(to) - from))
+        })
         .collect();
     (out, marks)
 }

@@ -7,7 +7,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 parser_modules! {}
 
@@ -16,7 +16,7 @@ use crate::document::{Sink, first_key, message_id, session_id, text_of, time_of}
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{ExtractedBlob, MessageRow, Output, Parse, Step};
+use crate::parse::{ExtractedBlob, Output, Parse, Step};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Attachment, AttachmentDirection, BlobHash, Block, Event, Json, Message, PromptKind, Role,
@@ -66,7 +66,8 @@ static DOCUMENT_FIELDS: Fields = Fields::new(
         ),
         ("title", Rule::Read(T::String)),
         ("characters", Rule::Kept("complete room_models event")),
-        ("messages", Rule::Read(T::Array)),
+        // Messages keyed by ID; each is read as its own record.
+        ("messages", Rule::Read(T::Object)),
         ("artifacts", Rule::Kept("artifact panes, kept as an event")),
         (
             "artifactFiles",
@@ -200,15 +201,7 @@ impl ExportParser for OpenRouter {
         sink.records.fields(&kind, m, &MESSAGE_FIELDS);
         match message(sid, m, &self.characters, sink) {
             Ok(message) => {
-                let offset = sink.position();
-                sink.out.messages.push(MessageRow {
-                    response: None,
-                    page_text: false,
-                    id_kind: polylogue_model::IdKind::Native,
-                    offset,
-                    end: offset + 1,
-                    message,
-                });
+                sink.push_message(polylogue_model::IdKind::Native, message);
                 sink.records.record(&kind, &RecordOutcome::Used);
             }
             Err(outcome) => sink.records.record(&kind, &outcome),

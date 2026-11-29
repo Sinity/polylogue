@@ -6,14 +6,15 @@
 //! so the loop stores every revision as a revision of one input.
 //!
 //! A prompt is one session. Chunks are its messages in order; they carry no
-//! IDs unless AI Studio wrote one, so a chunk keeps its identity by its
-//! place, and an edited chunk becomes a new version of
-//! the same message. `parts` split a model chunk into thoughts and answer
-//! text; joined, they equal the chunk's `text`.
+//! IDs unless AI Studio wrote one, so a chunk without one is named by its
+//! content ([`crate::content_ids`]): inserting or deleting a chunk leaves the
+//! others' names alone, and an edited chunk is a new message. `parts` split a
+//! model chunk into thoughts and answer text; joined, they equal the chunk's
+//! `text`.
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 parser_modules! {}
 
@@ -43,7 +44,7 @@ pub const LOCATIONS: &[&str] = &["polylogue/drive/ai-studio/*.json"];
 /// entry offers its name as the title of the session `ai-studio:<id>`. An
 /// entry marked `"removed": true` is a prompt no longer in the folder, whose
 /// session is gone.
-pub const LISTING: &str = "files.json";
+pub(crate) const LISTING: &str = "files.json";
 
 fn is_listing(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n == LISTING)
@@ -67,7 +68,6 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
     }
     // Drive names a prompt by its title, with no extension, and titles
     // carry dots (`Notes. AI Contest`): the first key decides.
-    let _ = path;
     first_byte(head) == Some(b'{')
         && matches!(
             first_key(head),
@@ -85,22 +85,17 @@ pub fn open(path: &Path) -> Option<Parse> {
     let in_spool = path
         .parent()
         .is_some_and(|p| p.ends_with("polylogue/drive/ai-studio"));
-    Some(Parse::Export(Box::new(if in_spool {
-        AiStudio {
-            drive_id: Some(name),
-            native: String::new(),
-            content_key: String::new(),
-            title: None,
-            state: PromptState::default(),
-        }
+    let (drive_id, title) = if in_spool {
+        (Some(name), None)
     } else {
-        AiStudio {
-            drive_id: None,
-            native: String::new(),
-            content_key: String::new(),
-            title: Some(name),
-            state: PromptState::default(),
-        }
+        (None, Some(name))
+    };
+    Some(Parse::Export(Box::new(AiStudio {
+        drive_id,
+        native: String::new(),
+        content_key: String::new(),
+        title,
+        state: PromptState::default(),
     })))
 }
 
@@ -132,7 +127,7 @@ fn content_key(first_chunk: Option<&Json>, metadata: &Json) -> String {
     format!("content-{}", &hash.to_hex().as_str()[..32])
 }
 
-pub struct AiStudio {
+pub(crate) struct AiStudio {
     /// The Drive file ID, for a prompt the collector fetched.
     drive_id: Option<String>,
     /// The session's native ID, set when the document is scanned.
@@ -369,10 +364,37 @@ impl ExportParser for AiStudio {
         sink: &mut Sink<'_>,
         _: &mut dyn ExportState,
     ) -> Result<(), String> {
-        let chunk: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let chunk = &chunk;
         let sid = session_id(ORIGIN, &self.native).ok_or("unusable file name")?;
         self.state.position += 1;
+        // A chunk the full decoder refuses (nested past its depth limit) is
+        // one unreadable chunk; the last chunk still closes the prompt.
+        match serde_json::from_slice::<Json>(bytes) {
+            Ok(chunk) => self.chunk(&sid, &chunk, sink)?,
+            Err(error) => {
+                self.state.pending_call = None;
+                self.state.ambiguous_calls = false;
+                sink.records.record(
+                    "chunk",
+                    &RecordOutcome::unreadable(format!("malformed JSON: {error}")),
+                );
+            }
+        }
+        if self.state.position as u64 == self.state.chunks {
+            self.finish(&sid, sink);
+        }
+        Ok(())
+    }
+}
+
+impl AiStudio {
+    /// One decoded chunk: its message, and the prompt's own rows before the
+    /// first message.
+    fn chunk(
+        &mut self,
+        sid: &polylogue_model::SessionId,
+        chunk: &Json,
+        sink: &mut Sink<'_>,
+    ) -> Result<(), String> {
         let kind = chunk_role(chunk).unwrap_or("?").to_owned();
         sink.records.fields(&kind, chunk, &CHUNK_FIELDS);
         if let Some(parent) = chunk
@@ -382,75 +404,10 @@ impl ExportParser for AiStudio {
         {
             self.state.parents.insert(parent);
         }
-        match self.message(&sid, chunk, sink) {
+        match self.message(sid, chunk, sink) {
             Ok((mut message, id_kind)) => {
                 if !self.state.emitted {
-                    let doc = self
-                        .state
-                        .metadata
-                        .take()
-                        .ok_or("prompt metadata not scanned")?;
-                    let mut session = Session::new(sid.clone(), SessionKind::Main);
-                    if let Some(title) = &self.title {
-                        session.offer_title(title, TitleSource::FileName);
-                    }
-                    if self.drive_id.is_some() {
-                        session.aliases =
-                            session_id(ORIGIN, &self.content_key).into_iter().collect();
-                    }
-                    sink.out.sessions.push(session);
-                    sink.out.events.push({
-                        let (at, time_accuracy) = crate::time::parts(None);
-                        Event {
-                            session: Some(sid.clone()),
-                            kind: "run_settings".into(),
-                            at,
-                            at_quality: time_accuracy.quality,
-                            at_precision: time_accuracy.precision,
-                            at_until: time_accuracy.until,
-                            after: None,
-                            range: Some((0, self.state.length)),
-                            data: doc.get("runSettings").cloned().unwrap_or(Json::Null),
-                        }
-                    });
-                    let mut attrs = crate::fields::attributes(&doc, &DOCUMENT_FIELDS);
-                    attrs.remove("runSettings");
-                    if !attrs.is_empty() {
-                        sink.out.events.push({
-                            let (at, time_accuracy) = crate::time::parts(None);
-                            Event {
-                                session: Some(sid.clone()),
-                                kind: "prompt_metadata".into(),
-                                at,
-                                at_quality: time_accuracy.quality,
-                                at_precision: time_accuracy.precision,
-                                at_until: time_accuracy.until,
-                                after: None,
-                                range: Some((0, self.state.length)),
-                                data: Json::Object(attrs),
-                            }
-                        });
-                    }
-                    if let Some(text) = system_text(doc.get("systemInstruction")) {
-                        let id = message_id(ORIGIN, &message_key(&self.native, "system", ""))
-                            .ok_or("unusable system id")?;
-                        sink.out.messages.push(MessageRow {
-                            response: None,
-                            page_text: false,
-                            id_kind: polylogue_model::IdKind::Native,
-                            offset: 0,
-                            end: self.state.length,
-                            message: plain(
-                                id.clone(),
-                                sid.clone(),
-                                Role::System,
-                                vec![Block::Text { text }],
-                            ),
-                        });
-                        self.state.previous = Some(id);
-                    }
-                    sink.records.record("prompt", &RecordOutcome::Used);
-                    self.state.emitted = true;
+                    self.prompt_rows(sid, sink)?;
                 }
                 if !self.state.started
                     && let Some(at) = chunk.get("createTime").and_then(time_of)
@@ -469,15 +426,7 @@ impl ExportParser for AiStudio {
                     .and_then(|id| message_id(ORIGIN, &message_key(&self.native, "id", id)))
                     .or_else(|| self.state.previous.clone());
                 self.state.previous = Some(message.id.clone());
-                let offset = sink.position();
-                sink.out.messages.push(MessageRow {
-                    response: None,
-                    page_text: false,
-                    id_kind,
-                    offset,
-                    end: offset + 1,
-                    message,
-                });
+                sink.push_message(id_kind, message);
                 sink.records.record(&kind, &RecordOutcome::Used);
             }
             Err(d) => {
@@ -486,25 +435,96 @@ impl ExportParser for AiStudio {
                 sink.records.record(&kind, &d);
             }
         }
-        if self.state.position as u64 == self.state.chunks {
-            for parent in std::mem::take(&mut self.state.parents) {
-                sink.out.links.push(Link {
-                    kind: LinkKind::Fork,
-                    copies_prefix: false,
-                    reason: None,
-                    parent,
-                    child: sid.clone(),
-                    branch_point: None,
-                    call_id: None,
-                    evidence: "branchParent.promptId".into(),
-                });
-            }
+        Ok(())
+    }
+
+    /// The prompt's session, its run settings and metadata, and its system
+    /// instruction, before its first message.
+    fn prompt_rows(
+        &mut self,
+        sid: &polylogue_model::SessionId,
+        sink: &mut Sink<'_>,
+    ) -> Result<(), String> {
+        let doc = self
+            .state
+            .metadata
+            .take()
+            .ok_or("prompt metadata not scanned")?;
+        let mut session = Session::new(sid.clone(), SessionKind::Main);
+        if let Some(title) = &self.title {
+            session.offer_title(title, TitleSource::FileName);
         }
-        if !self.state.emitted && self.state.position as u64 == self.state.chunks {
+        if self.drive_id.is_some() {
+            session.aliases = session_id(ORIGIN, &self.content_key).into_iter().collect();
+        }
+        sink.out.sessions.push(session);
+        let whole_prompt = |kind: &str, data: Json| {
+            let (at, time_accuracy) = crate::time::parts(None);
+            Event {
+                session: Some(sid.clone()),
+                kind: kind.into(),
+                at,
+                at_quality: time_accuracy.quality,
+                at_precision: time_accuracy.precision,
+                at_until: time_accuracy.until,
+                after: None,
+                range: Some((0, self.state.length)),
+                data,
+            }
+        };
+        sink.out.events.push(whole_prompt(
+            "run_settings",
+            doc.get("runSettings").cloned().unwrap_or(Json::Null),
+        ));
+        let mut attrs = crate::fields::attributes(&doc, &DOCUMENT_FIELDS);
+        attrs.remove("runSettings");
+        if !attrs.is_empty() {
+            sink.out
+                .events
+                .push(whole_prompt("prompt_metadata", Json::Object(attrs)));
+        }
+        if let Some(text) = system_text(doc.get("systemInstruction")) {
+            let id = message_id(ORIGIN, &message_key(&self.native, "system", ""))
+                .ok_or("unusable system id")?;
+            sink.out.messages.push(MessageRow {
+                response: None,
+                page_text: false,
+                id_kind: polylogue_model::IdKind::Native,
+                offset: 0,
+                end: self.state.length,
+                message: plain(
+                    id.clone(),
+                    sid.clone(),
+                    Role::System,
+                    vec![Block::Text { text }],
+                ),
+            });
+            self.state.previous = Some(id);
+        }
+        sink.records.record("prompt", &RecordOutcome::Used);
+        self.state.emitted = true;
+        Ok(())
+    }
+
+    /// After the prompt's last chunk: its fork links, or the note that no
+    /// chunk made a message.
+    fn finish(&mut self, sid: &polylogue_model::SessionId, sink: &mut Sink<'_>) {
+        for parent in std::mem::take(&mut self.state.parents) {
+            sink.out.links.push(Link {
+                kind: LinkKind::Fork,
+                copies_prefix: false,
+                reason: None,
+                parent,
+                child: sid.clone(),
+                branch_point: None,
+                call_id: None,
+                evidence: "branchParent.promptId".into(),
+            });
+        }
+        if !self.state.emitted {
             sink.records
                 .record("prompt", &RecordOutcome::skipped("no usable chunks"));
         }
-        Ok(())
     }
 }
 
@@ -641,11 +661,7 @@ impl AiStudio {
                         .str("fileUri")
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned),
-                    direction: if role == Role::User {
-                        AttachmentDirection::Input
-                    } else {
-                        AttachmentDirection::Output
-                    },
+                    direction: direction(role),
                     ..Attachment::default()
                 }));
             }
@@ -806,9 +822,21 @@ fn store_inline_bytes(a: &mut Attachment, inline: &Json, sink: &mut Sink<'_>) {
     }
 }
 
-/// Inline bytes (`{mimeType, data}`), stored as a blob: an image when the
-/// type says so, else a file.
-fn inline_block(inline: &Json, role: Role, sink: &mut Sink<'_>) -> Block {
+/// Files the operator attached are input; the model's are output.
+fn direction(role: Role) -> AttachmentDirection {
+    if role == Role::User {
+        AttachmentDirection::Input
+    } else {
+        AttachmentDirection::Output
+    }
+}
+
+/// Inline bytes (`{mimeType, name, data}`), with the bytes stored as a blob.
+fn inline_attachment(
+    inline: &Json,
+    direction: AttachmentDirection,
+    sink: &mut Sink<'_>,
+) -> Attachment {
     let mut a = Attachment {
         media_type: inline
             .str("mimeType")
@@ -818,19 +846,21 @@ fn inline_block(inline: &Json, role: Role, sink: &mut Sink<'_>) -> Block {
             .str("name")
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
-        direction: if role == Role::User {
-            AttachmentDirection::Input
-        } else {
-            AttachmentDirection::Output
-        },
+        direction,
         ..Attachment::default()
     };
     store_inline_bytes(&mut a, inline, sink);
-    let image = a
-        .media_type
+    a
+}
+
+/// Inline bytes in a part (`inlineData`): an image when the type says so,
+/// else a file.
+fn inline_block(inline: &Json, role: Role, sink: &mut Sink<'_>) -> Block {
+    let a = inline_attachment(inline, direction(role), sink);
+    if a.media_type
         .as_deref()
-        .is_some_and(|m| m.starts_with("image/"));
-    if image {
+        .is_some_and(|m| m.starts_with("image/"))
+    {
         Block::Image(a)
     } else {
         Block::File(a)
@@ -839,11 +869,7 @@ fn inline_block(inline: &Json, role: Role, sink: &mut Sink<'_>) -> Block {
 
 /// Drive files, inline bytes and YouTube videos attached to a chunk.
 fn media_blocks(chunk: &Json, role: Role, sink: &mut Sink<'_>) -> Vec<Block> {
-    let direction = if role == Role::User {
-        AttachmentDirection::Input
-    } else {
-        AttachmentDirection::Output
-    };
+    let direction = direction(role);
     let mut blocks = Vec::new();
     for (key, image) in [
         ("driveImage", true),
@@ -888,19 +914,7 @@ fn media_blocks(chunk: &Json, role: Role, sink: &mut Sink<'_>) -> Vec<Block> {
     }
     for (key, image) in [("inlineImage", true), ("inlineFile", false)] {
         if let Some(inline) = chunk.get(key) {
-            let mut a = Attachment {
-                media_type: inline
-                    .str("mimeType")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                name: inline
-                    .str("name")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                direction,
-                ..Attachment::default()
-            };
-            store_inline_bytes(&mut a, inline, sink);
+            let a = inline_attachment(inline, direction, sink);
             blocks.push(if image {
                 Block::Image(a)
             } else {

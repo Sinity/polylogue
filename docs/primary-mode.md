@@ -4,7 +4,7 @@ Polylogue on Sinex: the one rule, the three parts primary mode adds (bytes kept 
 
 The ingress, frames and acknowledgments, the confirmed stream, refusals, kind registration and the lifecycle on the wire are Sinex's contract, in Sinex's [producers](https://github.com/Sinity/sinex/blob/master/docs/producers.md) and [lifecycle](https://github.com/Sinity/sinex/blob/master/docs/lifecycle.md) pages; this page states only Polylogue's side. Polylogue uses that contract as any outside program does: Sinex has no path that is Polylogue's alone. The two modes are introduced in [architecture.md#modes](architecture.md#modes).
 
-This page is the design; primary mode is not built in this version. A build with the `sinex` feature refuses to start on an archive recorded as primary or with a configuration asking for it ([installing.md](installing.md#deployment)), and the parts below are written on the four operations of the record and the bytes: put, open, commit, and read after a position.
+This page is the design; primary mode is not built in this version. Polylogue refuses to start on an archive recorded as primary or with a configuration asking for it ([installing.md](installing.md#deployment)), and the parts below are written on the four operations of the record and the bytes: put, open, commit, and read after a position.
 
 ## The rule
 
@@ -75,8 +75,7 @@ What a host keeps in primary mode:
 - `index.db` and its full-text files, the same as in standalone;
 - the embeddings store, local and backed up, since recomputing it costs money.
 
-Back up the local record, its unacknowledged bytes and the paid embeddings together. An atomic filesystem snapshot captures them at one instant. For a file copy, stop the daemon so that the shipper cannot remove a held file after the record has been copied, and include any SQLite WAL files. Sinex owns the backup of materials already handed over. NATS connections to non-loopback endpoints require built-in TLS before authentication, protecting original bytes as well as producer credentials. The Sinex adapter is the Cargo feature `sinex`, off in a plain `cargo build` and included in the Nix package; a build without it has no primary mode and no code that asks for one.
-
+Back up the local record, its unacknowledged bytes and the paid embeddings together. An atomic filesystem snapshot captures them at one instant. For a file copy, stop the daemon so that the shipper cannot remove a held file after the record has been copied, and include any SQLite WAL files. Sinex owns the backup of materials already handed over. NATS connections to non-loopback endpoints require built-in TLS before authentication, protecting original bytes as well as producer credentials.
 ## Write identity
 
 - Every write has one saved identity and immutable contents; a retry reuses both.

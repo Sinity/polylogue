@@ -1,5 +1,6 @@
-//! Saved query text is checked against the one original/scratch binder.
-//! Provisional objects provide syntax only; final acceptance requires the stored object.
+//! Saved query text is prepared against the index the request resolves on.
+//! During a write's trial run, query objects it defines are held provisionally
+//! (syntax only); the real write requires each object to be stored.
 use super::*;
 use crate::{
     selection::{Plan, ProvisionalQueries, SelectionError},
@@ -105,8 +106,7 @@ impl<'a> SavedPreparation<'a> {
     fn saved_plan(&mut self, hash: QuestionId) -> Result<Plan> {
         self.context()?;
         let object = self.object(hash)?;
-        let plan =
-            polylogue_query::plan::replay(&object, polylogue_query::plan::catalog_fingerprint())?;
+        let plan = polylogue_query::plan::replay(&object)?;
         self.admit_plan(&plan)?;
         Ok(plan)
     }

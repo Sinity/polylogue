@@ -1,7 +1,6 @@
 //! Polylogue's event kinds in Sinex: the kind declarations, and the encoders
-//! and decoders between Polylogue's records and Sinex event payloads. Primary
-//! mode is not built in this version (`docs/primary-mode.md`); its shipper and
-//! the reader of Sinex's log are written on these.
+//! and decoders between Polylogue's records and Sinex event payloads, for
+//! primary mode (`docs/primary-mode.md`).
 pub(crate) mod attribution;
 pub mod kinds;
 pub mod products;

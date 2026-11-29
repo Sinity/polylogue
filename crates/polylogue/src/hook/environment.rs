@@ -49,25 +49,158 @@ pub(super) fn snapshot(
                 .pointer("/extra/is_first_turn")
                 .and_then(Value::as_bool)
                 == Some(true));
+    let mut unstated: Vec<String> = Vec::new();
     if starting {
         if let Some(cwd) = payload.str("cwd") {
             match git_identity(Path::new(cwd), paths, deadline) {
                 Ok((identity, repository, unavailable)) => {
                     result["git_identity"] = identity;
-                    if !unavailable.is_empty() {
-                        result["unstated"] = json!(unavailable);
-                    }
+                    unstated.extend(unavailable);
                     if let Some(repository) = repository {
                         result["repository"] = json!(repository);
                     }
                 }
-                Err(reason) => result["unstated"] = json!([reason]),
+                Err(reason) => unstated.push(reason),
             }
         } else {
-            result["unstated"] = json!(["git identity: no source cwd"]);
+            unstated.push("git identity: no source cwd".into());
         }
     }
+    if records_repo_state(event) {
+        match payload.str("cwd") {
+            Some(cwd) => match repo_state(Path::new(cwd), deadline) {
+                Ok(state) => result["repo_state"] = state,
+                Err(reason) => unstated.push(reason),
+            },
+            None => unstated.push("repository state: no source cwd".into()),
+        }
+    }
+    if !unstated.is_empty() {
+        result["unstated"] = json!(unstated);
+    }
     result
+}
+
+/// The events whose line carries the repository state: each harness's
+/// prompt and its end of turn.
+fn records_repo_state(event: &str) -> bool {
+    matches!(
+        event,
+        "UserPromptSubmit" | "BeforeAgent" | "pre_llm_call" | "Stop" | "AfterAgent"
+    )
+}
+
+/// The repository state a prompt or a stop saw: HEAD, branch, the changed
+/// paths and a digest of the status entries. `git status` runs with
+/// optional locks off, so it refreshes no index and writes nothing to the
+/// repository.
+fn repo_state(cwd: &Path, deadline: Instant) -> Result<Value, String> {
+    git_status(cwd, deadline).map(|output| parse_status(&output))
+}
+
+/// `git status --porcelain=v2 -z --branch` in `cwd`, ended at `deadline`.
+fn git_status(cwd: &Path, deadline: Instant) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    if Instant::now() >= deadline {
+        return Err("repository state: git did not answer before the deadline".into());
+    }
+    let mut child = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+        ])
+        .current_dir(cwd)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("repository state: git: {error}"))?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return reader
+                    .join()
+                    .map_err(|_| "repository state: the output reader panicked".to_owned())?
+                    .map_err(|error| format!("repository state: {error}"));
+            }
+            Ok(Some(status)) => {
+                return Err(format!("repository state: git status failed ({status})"));
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                // Killing git closes its output, which ends the reader.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("repository state: git did not answer before the deadline".into());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
+            Err(error) => return Err(format!("repository state: {error}")),
+        }
+    }
+}
+
+/// The recorded state from `git status --porcelain=v2 -z --branch` output:
+/// `head` (none before the first commit), `branch` (none when detached),
+/// `changed_paths` in Git's order, and `status_digest`, the BLAKE3 hex of
+/// the status entries without the branch headers.
+pub(super) fn parse_status(output: &[u8]) -> Value {
+    let mut head = None;
+    let mut branch = None;
+    let mut changed_paths = Vec::new();
+    let mut digest = blake3::Hasher::new();
+    let mut tokens = output
+        .split(|byte| *byte == 0)
+        .filter(|token| !token.is_empty());
+    while let Some(token) = tokens.next() {
+        let text = String::from_utf8_lossy(token);
+        if let Some(header) = text.strip_prefix("# ") {
+            if let Some(oid) = header.strip_prefix("branch.oid ") {
+                head = (oid != "(initial)").then(|| oid.to_owned());
+            } else if let Some(name) = header.strip_prefix("branch.head ") {
+                branch = (name != "(detached)").then(|| name.to_owned());
+            }
+            continue;
+        }
+        digest.update(token);
+        digest.update(&[0]);
+        // The path is the last of a fixed number of space-separated fields,
+        // and may itself hold spaces.
+        let fields = match token.first() {
+            Some(b'1') => 9,
+            Some(b'2') => 10,
+            Some(b'u') => 11,
+            Some(b'?' | b'!') => 2,
+            _ => continue,
+        };
+        if let Some(path) = text.splitn(fields, ' ').nth(fields - 1) {
+            changed_paths.push(path.to_owned());
+        }
+        // A rename or copy is followed by its original path.
+        if token.first() == Some(&b'2')
+            && let Some(original) = tokens.next()
+        {
+            digest.update(original);
+            digest.update(&[0]);
+        }
+    }
+    json!({
+        "head": head,
+        "branch": branch,
+        "changed_paths": changed_paths,
+        "status_digest": digest.finalize().to_hex().to_string(),
+    })
 }
 
 fn parent(pid: u32) -> Option<u32> {

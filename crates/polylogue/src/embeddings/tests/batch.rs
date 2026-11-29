@@ -249,6 +249,37 @@ fn a_partial_purchase_resumes_only_the_missing_final_chunk() {
 }
 
 #[test]
+fn refused_credentials_reject_no_text_and_a_corrected_build_embeds_both() {
+    let daemon = crate::test_daemon::start(&"x".repeat(CHUNK_CHARS + 4));
+    let (provider, server) = provider(vec![
+        (403, "{}".into()),
+        (
+            200,
+            answer(json!([
+                {"index":0,"embedding":[1,0]},
+                {"index":1,"embedding":[0,1]}
+            ])),
+        ),
+    ]);
+    let clock = polylogue_model::WallClock::new(jiff::Timestamp::now);
+    let reader = daemon.daemon.reads.reader().unwrap();
+    assert!(matches!(
+        build(&clock, &reader, &provider, None),
+        Err(EmbedError::Config(_))
+    ));
+    // Nothing was recorded against the texts: both chunks are still due.
+    let due = preview(&reader, &provider, None).unwrap();
+    assert_eq!((due.texts, due.chunks), (1, 2));
+    let built = build(&clock, &reader, &provider, None).unwrap();
+    assert_eq!((built.vectors, built.failed), (2, 0));
+    drop(reader);
+    let requests = server.join().unwrap();
+    // The refused batch was not split into single-text retries.
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["input"].as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn singleton_fallback_dimensions_are_checked_before_any_put() {
     let daemon = crate::test_daemon::start(&"x".repeat(CHUNK_CHARS + 4));
     let (provider, server) = provider(vec![

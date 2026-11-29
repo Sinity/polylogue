@@ -494,7 +494,7 @@ fn named_context_budget_and_identity_survive_the_socket() {
     // A hook's brief records its delivery, so it writes; its read phase
     // still has a deadline.
     let hook = policy("rows", envelope.arguments.clone(), Channel::Hook).unwrap();
-    assert!(hook.changes_archive && hook.bound == Bound::UntilHandOver);
+    assert!(hook.changes_archive && hook.bound == Bound::Whole);
     let person = policy("rows", envelope.arguments.clone(), Channel::Cli).unwrap();
     assert!(!person.changes_archive);
     for (budget, option) in [

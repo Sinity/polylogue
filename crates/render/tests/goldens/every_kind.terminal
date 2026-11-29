@@ -23,17 +23,13 @@ block:test:session:message#0
 · as recorded
 · as recorded
 ▸ result for unknown call call-0  unknown  ok
-null
 out
 ▸ result for unknown call call-1  unknown  error  exit 2
 exit 2
-null
 out
 ▸ result for unknown call call-2  unknown  unknown (status field unreadable)
-null
 out
 ▸ result for unknown call call-3  unknown  unknown (running in the background)
-null
 out
 
 2026-11-09

@@ -139,40 +139,6 @@ pub fn new_request_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-/// Applies one request in `tx`, which the writer commits. `seq` is the
-/// archive's write counter for this transaction.
-#[cfg(test)]
-pub(crate) fn apply(tx: &Transaction<'_>, r: &UserRequest, seq: i64) -> Result<UserOutcome> {
-    apply_resolving(tx, tx, r, seq, Preparation::plain(None)).map(|receipt| receipt.outcome)
-}
-
-pub(crate) fn apply_resolving(
-    tx: &Transaction<'_>,
-    original: &rusqlite::Connection,
-    r: &UserRequest,
-    seq: i64,
-    preparation: Preparation<'_>,
-) -> Result<WriteResult> {
-    let source = crate::source::Source::of(tx)?;
-    apply_using(
-        tx,
-        original,
-        r,
-        seq,
-        &|attachment| {
-            Ok(tx
-                .prepare_cached(
-                    &source.sql("SELECT 1 FROM @source.blob WHERE hash=?1 AND size=?2"),
-                )?
-                .exists(params![
-                    &attachment.blob.0[..],
-                    crate::to_i64(attachment.size, "attachment size is out of range")?
-                ])?)
-        },
-        preparation,
-    )
-}
-
 /// These deliveries already carry their complete body. They need no authored
 /// snapshot, target selection or post-write readback to fix their effect.
 pub(crate) fn prepare_delivery(
@@ -222,12 +188,14 @@ pub(crate) fn prepare_delivery(
     })
 }
 
-pub(crate) fn apply_using(
+/// Applies one request in `tx`, which the writer commits. `seq` is the
+/// archive's write counter for this transaction; `original` is the index
+/// snapshot the request's references resolve against.
+pub(crate) fn apply_resolving(
     tx: &Transaction<'_>,
     original: &rusqlite::Connection,
     r: &UserRequest,
     seq: i64,
-    available: &dyn Fn(&polylogue_model::user::ChatAttachment) -> Result<bool>,
     preparation: Preparation<'_>,
 ) -> Result<WriteResult> {
     let source = crate::source::Source::of(tx)?;
@@ -447,10 +415,16 @@ pub(crate) fn apply_using(
             if !known {
                 return Err(StoreError::NotFound(format!("delivery {delivery}")));
             }
-            tx.execute(
-                &source.sql("INSERT OR IGNORE INTO @source.delivery_event(delivery, outcome, at, detail, request, commit_seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)"),
-                params![delivery, outcome.as_str(), at, detail, r.id, seq],
+            crate::authored_records::insert_delivery_event(
+                tx,
+                delivery,
+                &polylogue_model::authored::DeliveryEvent {
+                    request: r.id.clone(),
+                    outcome: *outcome,
+                    at: r.at,
+                    detail: detail.clone(),
+                },
+                seq,
             )?;
             Ok(UserOutcome {
                 pending: false,
@@ -459,7 +433,7 @@ pub(crate) fn apply_using(
             })
         }
         UserWrite::ChatEnqueue(new) => {
-            let id = crate::chat_actions::enqueue(tx, new, at, seq, &r.id, available)?;
+            let id = crate::chat_actions::enqueue(tx, new, at, seq, &r.id)?;
             Ok(UserOutcome {
                 pending: false,
                 repeat: id != new.id,
@@ -601,4 +575,4 @@ pub(crate) fn apply_using(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

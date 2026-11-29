@@ -4,10 +4,9 @@
 
 use polylogue_store::Reader;
 use polylogue_store::query::{Options, Program, RowKind, Shape};
-#[cfg(test)]
-use polylogue_store::{SqlValue, query::ColKind};
 use query_language::time::DaySetting;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Failure;
@@ -37,6 +36,39 @@ pub struct Ask<'a> {
     pub fields: &'a [String],
 }
 
+impl<'a> Ask<'a> {
+    /// `text` under `context`, from its first page, unranked, without an
+    /// explanation and with the unit's default columns.
+    pub fn new(
+        text: &'a str,
+        context: std::sync::Arc<polylogue_reading::operation::Context>,
+    ) -> Self {
+        Self {
+            text,
+            cursor: None,
+            page_size: None,
+            why: false,
+            session: None,
+            context,
+            embeddings: false,
+            ranking_identity: None,
+            near: None,
+            fields: &[],
+        }
+    }
+
+    /// The same query ranked for `similar:` by the provider whose identity
+    /// is `ranking_identity`.
+    pub fn ranked(self, ranking_identity: Option<String>, near: &'a NearFn<'a>) -> Self {
+        Self {
+            embeddings: true,
+            ranking_identity,
+            near: Some(near),
+            ..self
+        }
+    }
+}
+
 /// Texts' similarity to a text, for `similar:`.
 pub use polylogue_store::selection::NearFn;
 
@@ -45,7 +77,7 @@ pub(crate) fn with_ranking<T>(
     reader: &Reader<'_>,
     warm: &super::warm::Warm,
     config: &crate::config::Config,
-    run: impl FnOnce(bool, Option<String>, &NearFn<'_>) -> T,
+    run: impl FnOnce(Option<String>, &NearFn<'_>) -> T,
 ) -> T {
     // A settings error stays the reason a `similar:` query cannot rank.
     let provider = reader
@@ -57,7 +89,7 @@ pub(crate) fn with_ranking<T>(
     let identity =
         crate::embeddings::ranking_key(reader, provider.as_ref().ok().and_then(Option::as_ref));
     let near = |text: &str| ranking_similarity(reader, warm, &provider, text);
-    run(true, identity, &near)
+    run(identity, &near)
 }
 
 /// Classify unavailable semantic rankings without losing read control failures.
@@ -104,16 +136,9 @@ pub(crate) fn prefetch_ranking(call: &super::handler::Call<'_>, query: &str) {
         .flatten()?;
         let ranking_identity = Some(crate::embeddings::ranking_key(&reader, Some(&provider))?);
         let ask = Ask {
-            text: query,
-            cursor: None,
-            page_size: None,
-            why: false,
-            session: None,
-            context,
-            embeddings: ranking_identity.is_some(),
+            embeddings: true,
             ranking_identity,
-            near: None,
-            fields: &[],
+            ..Ask::new(query, context)
         };
         let text = ranking_text(&reader, &ask).ok().flatten()?;
         Some((provider, text))
@@ -129,7 +154,7 @@ fn ranking_text(reader: &Reader<'_>, ask: &Ask<'_>) -> Result<Option<String>, Fa
     let opts = execution_options(reader, ask, 0)?;
     let plan = reader.prepare_query_plan(ask.text, &opts)?;
     let program = reader.lower_plan(&plan, &opts)?;
-    validate(reader, &program)?;
+    reader.validate_selection(&program)?;
     Ok(program.near.map(|near| near.text))
 }
 
@@ -140,15 +165,6 @@ pub(crate) fn selects_rows(reader: &Reader<'_>, ask: &Ask<'_>) -> Result<bool, F
     let plan = reader.prepare_query_plan(ask.text, &opts)?;
     let program = reader.lower_plan(&plan, &opts)?;
     Ok(program.shape == Shape::Rows && program.measure.is_none())
-}
-
-fn with_similarity<T>(
-    reader: &Reader<'_>,
-    program: &Program,
-    near: Option<&NearFn<'_>>,
-    read: impl FnOnce() -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    reader.with_query_context(program, near, read)
 }
 
 /// Options for the compiler entry points that take text and definitions
@@ -202,53 +218,59 @@ pub(crate) fn save_selected(
     retained: &polylogue_model::user::LineSelection,
     references: Option<&[polylogue_model::Reference]>,
 ) -> Result<Value, Failure> {
-    save_with_rows(reader, ask, retained, references, None)
+    serde_json::to_value(saved_rows(reader, ask, retained, references, None)?)
+        .map_err(Failure::internal)
 }
 
-/// Already visited relation values feed the same kept-result producer.
-pub(crate) fn save_captured(
-    reader: &Reader<'_>,
-    ask: Ask<'_>,
-    retained: &polylogue_model::user::LineSelection,
+/// A query's rows as a save keeps them: what was shown, read back later and
+/// never run again. This is the stored `rows_json`, in its stored key order.
+#[derive(Serialize, Deserialize)]
+struct SavedRows {
+    unit: String,
+    shape: Shape,
+    columns: Vec<polylogue_query::Column>,
     rows: Vec<Value>,
+    query: String,
+    now: jiff::Timestamp,
+    read_position: crate::protocol::query::Position,
+    definitions: Vec<polylogue_query::Definition>,
+    /// Absent for a measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ranked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incomplete: Option<Vec<String>>,
+    /// Each row's native identity, for rows of a unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     identities: Option<Vec<Vec<Value>>>,
-) -> Result<Value, Failure> {
-    save_with_rows(
-        reader,
-        ask,
-        retained,
-        None,
-        Some(CapturedRows { rows, identities }),
-    )
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    match_columns: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    matches: Option<Value>,
+    output_metadata: polylogue_model::kept::OutputMetadata,
 }
 
+/// Rows a caller already visited, kept as they were shown.
 struct CapturedRows {
     rows: Vec<Value>,
     identities: Option<Vec<Vec<Value>>>,
 }
 
-fn save_with_rows(
+fn saved_rows(
     reader: &Reader<'_>,
     ask: Ask<'_>,
     retained: &polylogue_model::user::LineSelection,
     references: Option<&[polylogue_model::Reference]>,
     captured: Option<CapturedRows>,
-) -> Result<Value, Failure> {
-    // A line accepted under a read scope (primary mode's grant) is from a
-    // scope this archive does not have.
-    if retained.binding.replay.access_fingerprint.is_some() {
-        return Err(Failure::new(
-            polylogue_model::Code::ScopeChanged,
-            "the accepted line's read scope changed",
-        ));
-    }
+) -> Result<SavedRows, Failure> {
     if ask.ranking_identity != retained.binding.query_options.ranking_identity {
         return Err(Failure::stale_cursor(
             "the accepted line's ranking provider changed",
         ));
     }
     if let Some(relation) = retained.relation.as_ref() {
-        return Ok(relation.clone());
+        return serde_json::from_value(relation.clone()).map_err(Failure::internal);
     }
     let binding = &retained.binding;
     let clock = binding
@@ -272,12 +294,12 @@ fn save_with_rows(
     let schema = plan.output_schema_for_columns(&program.columns)?;
     let mut match_schema = None;
     let mut match_columns = vec![];
-    validate(reader, &program)?;
+    reader.validate_selection(&program)?;
     let captured_values = captured.is_some();
     let (mut rows, identities) = match captured {
         Some(CapturedRows { rows, identities }) => (rows, identities),
         None => {
-            let rows = with_similarity(reader, &program, ask.near, || {
+            let rows = reader.with_query_context(&program, ask.near, || {
                 Ok(match references {
                     Some(references) => reader.query_fixed_rows(&program, references)?,
                     None => reader.query_rows(&program)?,
@@ -299,23 +321,14 @@ fn save_with_rows(
             present(&program, row)?;
         }
     }
-    let mut kept = json!({
-        "unit": if program.shape == Shape::Matches { "matches" } else { program.unit.name() },
-        "shape": program.shape,
-        "columns": program.columns,
-        "rows": rows,
-        "query": ask.text,
-        "now": program.clock.now,
-        "read_position": read_position(reader)?,
-        "definitions": program.definitions,
-        "ranked":program.ranked,"notes":program.notes,"incomplete":program.incomplete,
-    });
-    if let Some(identities) = identities {
-        kept["identities"] = json!(identities);
-    }
+    let unit = if program.shape == Shape::Matches {
+        "matches"
+    } else {
+        program.unit.name()
+    };
+    let mut kept_matches = None;
     if let Some(matches) = retained.matches.as_ref() {
-        kept["match_columns"] = matches["columns"].clone();
-        kept["matches"] = matches["rows"].clone();
+        kept_matches = Some((matches["columns"].clone(), matches["rows"].clone()));
         match_columns =
             serde_json::from_value(matches["columns"].clone()).map_err(Failure::internal)?;
         match_schema =
@@ -334,16 +347,15 @@ fn save_with_rows(
     {
         let matches_program = polylogue_store::query::lower(&match_plan, &opts)?;
         match_schema = Some(match_plan.output_schema_for_columns(&matches_program.columns)?);
-        validate(reader, &matches_program)?;
-        let mut matches = with_similarity(reader, &matches_program, ask.near, || {
+        reader.validate_selection(&matches_program)?;
+        let mut matches = reader.with_query_context(&matches_program, ask.near, || {
             Ok(reader.query_rows(&matches_program)?)
         })?;
         for row in &mut matches {
             present(&matches_program, row)?;
         }
         match_columns = matches_program.columns.clone();
-        kept["match_columns"] = json!(matches_program.columns);
-        kept["matches"] = json!(matches);
+        kept_matches = Some((json!(matches_program.columns), json!(matches)));
     }
     let output_metadata = polylogue_model::kept::OutputMetadata::captured(schema, match_schema);
     polylogue_query::Kept {
@@ -351,14 +363,29 @@ fn save_with_rows(
         shape: Some(program.shape),
         row_identity: program.shape == Shape::Rows
             && matches!(&program.row_kind, RowKind::UnitRows { .. }),
-        unit: kept["unit"].as_str().expect("producer unit").into(),
+        unit: unit.into(),
         columns: program.columns.clone(),
         match_columns,
     }
     .validate_output_metadata()?;
-    kept["output_metadata"] =
-        serde_json::to_value(output_metadata).expect("kept metadata serializes");
-    Ok(kept)
+    let (match_columns, matches) = kept_matches.unzip();
+    Ok(SavedRows {
+        unit: unit.into(),
+        shape: program.shape,
+        columns: program.columns.clone(),
+        rows,
+        query: ask.text.into(),
+        now: program.clock.now,
+        read_position: read_position(reader)?,
+        definitions: program.definitions.clone(),
+        ranked: Some(program.ranked),
+        notes: Some(program.notes.clone()),
+        incomplete: Some(program.incomplete.clone()),
+        identities,
+        match_columns,
+        matches,
+        output_metadata,
+    })
 }
 
 /// Resolve a line population and capture only the relation values that cannot
@@ -449,19 +476,23 @@ pub(crate) fn capture_selection(
             relation: None,
             matches: None,
         };
-        let value = save_captured(reader, ask.clone(), &retained, rows, identities)?;
-        let count = if measure {
-            None
-        } else {
-            value["rows"].as_array().map(|rows| rows.len() as u64)
-        };
+        let saved = saved_rows(
+            reader,
+            ask.clone(),
+            &retained,
+            None,
+            Some(CapturedRows { rows, identities }),
+        )?;
+        let count = (!measure).then_some(saved.rows.len() as u64);
         let exact = count.is_some() && prepared.program().incomplete.is_empty();
         if derived || references.as_ref().is_none_or(Vec::is_empty) {
-            retained.relation = Some(value);
-        } else if value.get("matches").is_some() {
-            retained.matches = Some(
-                serde_json::json!({"rows":value["matches"], "columns":value["match_columns"], "schema":value["output_metadata"]["matches"]}),
-            );
+            retained.relation = Some(serde_json::to_value(saved).map_err(Failure::internal)?);
+        } else if let Some(matches) = saved.matches {
+            retained.matches = Some(json!({
+                "rows": matches,
+                "columns": saved.match_columns,
+                "schema": saved.output_metadata.matches,
+            }));
         }
         Ok(polylogue_reading::execution::Completed {
             value: (retained, references),
@@ -488,27 +519,28 @@ pub(crate) fn accepted_population(
         .as_deref()
         .ok_or_else(|| Failure::internal("the accepted selection has no binding"))?;
     let context = ask.context.clone();
-    let value = save_selected(reader, ask, retained, selected.resolved.as_deref())?;
-    let rows: Vec<serde_json::Map<String, Value>> =
-        serde_json::from_value(value["rows"].clone()).map_err(Failure::internal)?;
+    let saved = saved_rows(reader, ask, retained, selected.resolved.as_deref(), None)?;
+    let rows: Vec<serde_json::Map<String, Value>> = saved
+        .rows
+        .into_iter()
+        .map(|row| match row {
+            Value::Object(fields) => Ok(fields),
+            _ => Err(Failure::internal("a kept row is not a record")),
+        })
+        .collect::<Result<_, _>>()?;
     let empty = rows.is_empty();
-    let incomplete: Vec<String> =
-        serde_json::from_value(value["incomplete"].clone()).map_err(Failure::internal)?;
+    let incomplete = saved.incomplete.unwrap_or_default();
     let answer = crate::protocol::query::Answer::Rows(Box::new(crate::protocol::query::Rows {
-        read_position: serde_json::from_value(value["read_position"].clone())
-            .map_err(Failure::internal)?,
-        unit: value["unit"]
-            .as_str()
-            .ok_or_else(|| Failure::internal("the accepted population has no unit"))?
-            .into(),
-        shape: serde_json::from_value(value["shape"].clone()).map_err(Failure::internal)?,
-        columns: serde_json::from_value(value["columns"].clone()).map_err(Failure::internal)?,
+        read_position: saved.read_position,
+        unit: saved.unit,
+        shape: saved.shape,
+        columns: saved.columns,
         count: Some(rows.len() as u64),
         rows,
         references: selected.resolved.clone(),
         next: None,
-        ranked: value["ranked"].as_bool().unwrap_or(false),
-        notes: serde_json::from_value(value["notes"].clone()).map_err(Failure::internal)?,
+        ranked: saved.ranked.unwrap_or(false),
+        notes: saved.notes.unwrap_or_default(),
         incomplete: incomplete.clone(),
         resolved: crate::protocol::query::Resolved {
             context: context.run_context(),
@@ -522,8 +554,7 @@ pub(crate) fn accepted_population(
                     parameters: Vec::new(),
                 }),
         },
-        definitions: serde_json::from_value(value["definitions"].clone())
-            .map_err(Failure::internal)?,
+        definitions: saved.definitions,
         unknown: Default::default(),
         why: None,
     }));
@@ -550,7 +581,7 @@ fn save_measure(
     options: &Options,
     plan: &polylogue_query::plan::Plan,
     program: &Program,
-) -> Result<Value, Failure> {
+) -> Result<SavedRows, Failure> {
     use crate::protocol::query::Answer;
     let mut program = program.clone();
     prepare_measure(&mut program, options.page_size)?;
@@ -589,7 +620,7 @@ fn save_measure(
     let mut after = None;
     let mut data = None;
     loop {
-        let page = with_similarity(reader, &program, ask.near, || {
+        let page = reader.with_query_context(&program, ask.near, || {
             answer(
                 reader,
                 &program,
@@ -607,7 +638,7 @@ fn save_measure(
         };
         match &mut data {
             Some(data) => super::measure::append_page(
-                definition.paging.ok_or_else(|| {
+                definition.paging().ok_or_else(|| {
                     Failure::internal("an unpaged measure returned a continuation")
                 })?,
                 data,
@@ -646,12 +677,25 @@ fn save_measure(
         match_columns: vec![],
     }
     .validate_output_metadata()?;
-    Ok(
-        json!({"unit":program.unit.name(),"shape":Shape::Summary,"columns":columns,
-        "rows":[{"measure":what,"data":data.expect("a measure returns at least one page")}],
-        "query":ask.text,"now":program.clock.now,"read_position":read_position(reader)?,"definitions":program.definitions,
-        "output_metadata":output_metadata}),
-    )
+    Ok(SavedRows {
+        unit: program.unit.name().into(),
+        shape: Shape::Summary,
+        columns,
+        rows: vec![
+            json!({"measure": what, "data": data.expect("a measure returns at least one page")}),
+        ],
+        query: ask.text.into(),
+        now: program.clock.now,
+        read_position: read_position(reader)?,
+        definitions: program.definitions.clone(),
+        ranked: None,
+        notes: None,
+        incomplete: None,
+        identities: None,
+        match_columns: None,
+        matches: None,
+        output_metadata,
+    })
 }
 
 /// How a query answered, decided where the answer is assembled.
@@ -776,16 +820,13 @@ pub fn run(reader: &Reader<'_>, ask: Ask<'_>) -> Result<QueryAnswer, Failure> {
     prepare(reader, ask)?.complete()
 }
 
+/// A stale cursor names the query to run again from its first page, in
+/// words and as a ready query; this is the one place that says so.
 fn cursor_failure(mut failure: Failure, text: &str) -> Failure {
-    if failure.code() == "stale_cursor" {
-        if !failure
-            .message
-            .ends_with("; run the query again without its cursor")
-        {
-            failure
-                .error
-                .message
-                .push_str("; run the query again without its cursor");
+    const AGAIN: &str = "; run the query again without its cursor";
+    if failure.code() == polylogue_model::Code::StaleCursor.as_str() {
+        if !failure.message.ends_with(AGAIN) {
+            failure.error.message.push_str(AGAIN);
         }
         failure.error = failure
             .error
@@ -868,17 +909,8 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
                 .map_err(|failure| cursor_failure(failure, ask.text))
         })
         .transpose()?;
-    let mut operation_versions = ask.context.cursor_versions();
-    operation_versions.insert(
-        "catalog".into(),
-        polylogue_query::plan::catalog_fingerprint().to_owned(),
-    );
-    if let Some(identity) = &ask.ranking_identity {
-        operation_versions.insert(
-            "ranking_identity".into(),
-            blake3::hash(identity.as_bytes()).to_hex().to_string(),
-        );
-    }
+    let operation_versions =
+        page::operation_versions(&ask.context, ask.ranking_identity.as_deref());
     let previous = if let Some(cursor) = &cursor {
         Some(&cursor.context.versions)
     } else if let Some(run) = waiting_run {
@@ -896,14 +928,8 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         None
     };
     if let Some(previous) = previous {
-        for key in ["operation_context", "catalog", "access", "ranking_identity"] {
-            if previous.get(key) != operation_versions.get(key) {
-                return Err(cursor_failure(
-                    Failure::stale_cursor("the settings or data used by this query changed"),
-                    ask.text,
-                ));
-            }
-        }
+        page::same_operation(previous, &operation_versions)
+            .map_err(|failure| cursor_failure(failure, ask.text))?;
     }
     let seed = cursor.as_ref().map_or_else(
         || {
@@ -918,7 +944,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     }
     opts.random_seed = Some(seed);
     let mut program = reader.lower_plan(&plan, &opts)?;
-    validate(reader, &program)?;
+    reader.validate_selection(&program)?;
     prepare_measure(&mut program, ask.page_size)?;
     let after = cursor
         .as_ref()
@@ -954,6 +980,10 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         .transpose()
         .map_err(Failure::internal)?;
     let execute = || {
+        let similarity = program.ranking(reader, ask.near)?;
+        let mut context = context;
+        page::ranking_state(&mut context, program.near.is_some(), similarity.is_some())
+            .map_err(|failure| cursor_failure(failure, ask.text))?;
         let paging = page::Paging {
             seal: &seal,
             context,
@@ -967,17 +997,13 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             }),
             run,
         };
-        let similarity = program.ranking(reader, ask.near)?;
         let ready = |_: &str| {
             similarity.clone().ok_or_else(|| {
                 polylogue_store::StoreError::from(polylogue_model::Reason::EmbeddingsOff {})
             })
         };
-        let mut answer = with_similarity(
-            reader,
-            &program,
-            ask.near.map(|_| &ready as &NearFn<'_>),
-            || {
+        let mut answer =
+            reader.with_query_context(&program, ask.near.map(|_| &ready as &NearFn<'_>), || {
                 answer(
                     reader,
                     &program,
@@ -987,8 +1013,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
                     ask.why,
                     resolved,
                 )
-            },
-        )?;
+            })?;
         if ask.cursor.is_some() && call.is_some() {
             answer.value.set_count(original_count);
         }
@@ -1034,106 +1059,10 @@ fn answer(
     if let Some(measure) = &program.measure {
         polylogue_store::read::limit::ReadLimit::set_stage("measure");
         let (definition, _) = super::measure::find_checked(&measure.what)?;
-        if let Some(measure_paging) = definition.paging {
+        let window = (measure.since, measure.until);
+        if definition.paging().is_some() {
             let (rows, next) = read_page(reader, program, &after, paging)?;
-            let session_order: std::collections::BTreeMap<_, _> = rows
-                .iter()
-                .enumerate()
-                .filter_map(|(i, r)| r["_session_id"].as_str().map(|id| (id.to_owned(), i)))
-                .collect();
-            let keys = rows.iter().filter_map(|r| r["_pk"].as_i64()).collect();
-            let selection = polylogue_store::measure::Selection {
-                sessions: Some(keys),
-                ..Default::default()
-            };
-            let data = match measure_paging {
-                super::measure::Paging::Facets => {
-                    let selected = reader.query_keys(
-                        program,
-                        polylogue_store::query::execute::QueryPopulation::MeasureSelection,
-                    )?;
-                    let population = reader.query_keys(
-                        program,
-                        polylogue_store::query::execute::QueryPopulation::MeasurePopulation,
-                    )?;
-                    let scope = polylogue_store::measure::Selection {
-                        sessions: Some(selected),
-                        population: Some(population),
-                        ..Default::default()
-                    };
-                    let summary = polylogue_store::measure::facets::summary(reader, &scope)?;
-                    let mut facets = rows;
-                    polylogue_store::measure::facets::weights(&mut facets, &summary);
-                    json!({"summary":summary,"values":facets})
-                }
-                super::measure::Paging::Responses => {
-                    let responses: Vec<Value> = rows
-                        .into_iter()
-                        .map(|mut row| {
-                            if let Some(row) = row.as_object_mut() {
-                                row.remove("time_order");
-                                // Amounts travel as nano-USD and exact dollars.
-                                for (stored, shown) in [
-                                    ("cost_nusd", "cost"),
-                                    ("provider_cost_nusd", "provider_cost"),
-                                ] {
-                                    let amount = row
-                                        .remove(stored)
-                                        .and_then(|v| v.as_i64())
-                                        .map(polylogue_model::money::Amount);
-                                    row.insert(shown.into(), json!(amount));
-                                }
-                            }
-                            row
-                        })
-                        .collect();
-                    json!({ "responses": responses })
-                }
-                super::measure::Paging::Sessions => {
-                    let mut data = super::measure::run(
-                        reader,
-                        &measure.what,
-                        selection.sessions,
-                        (measure.since, measure.until),
-                        program.clock.now.as_millisecond(),
-                        day,
-                        None,
-                    )?;
-                    let sessions = if data.is_array() {
-                        data.as_array_mut()
-                    } else {
-                        data["sessions"].as_array_mut()
-                    };
-                    if let Some(sessions) = sessions {
-                        sessions.sort_by_key(|p| {
-                            session_order
-                                .get(p["session"].as_str().unwrap_or(""))
-                                .copied()
-                        });
-                    }
-                    if definition.name == "time" {
-                        data = json!({"sessions":data});
-                    }
-                    let selected = reader.query_keys(
-                        program,
-                        polylogue_store::query::execute::QueryPopulation::MeasureSelection,
-                    )?;
-                    let all = polylogue_store::measure::Selection {
-                        sessions: Some(selected),
-                        ..Default::default()
-                    };
-                    data["pending"] = json!(polylogue_store::measure::time::pending(reader, &all)?);
-                    if definition.name == "compare" {
-                        let (_, options) = super::measure::find_checked(&measure.what)?;
-                        let (varies, unknown, pending) =
-                            polylogue_store::measure::comparison::summary(reader, &all, options)?;
-                        data["varies"] = json!(varies);
-                        data["unknown"] = json!(unknown);
-                        data["pending"] = json!(pending);
-                    }
-                    data
-                }
-            };
+            let data = super::measure::page(reader, &measure.what, program, rows, window, day)?;
             return Ok(QueryAnswer::measure(Answer::PagedMeasure(PagedMeasure {
                 measure: measure.what.clone(),
                 data,
@@ -1151,22 +1080,13 @@ fn answer(
                 polylogue_store::query::execute::QueryPopulation::Answer,
             )?)
         };
-        let population = if definition.name == "facets" {
-            Some(reader.query_keys(
-                program,
-                polylogue_store::query::execute::QueryPopulation::MeasurePopulation,
-            )?)
-        } else {
-            None
-        };
         let data = super::measure::run(
             reader,
             &measure.what,
             sessions,
-            (measure.since, measure.until),
+            window,
             program.clock.now.as_millisecond(),
             day,
-            population,
         )?;
         return Ok(QueryAnswer::measure(Answer::Measure(Measure {
             measure: measure.what.clone(),
@@ -1269,7 +1189,7 @@ fn prepare_measure(program: &mut Program, page_size: Option<u64>) -> Result<(), 
     let (definition, options) = super::measure::find_checked(&measure.what)?;
     polylogue_store::query::execute::prepare_measure(
         program,
-        definition.paging,
+        definition.paging(),
         options,
         page_size,
     )?;
@@ -1308,16 +1228,9 @@ fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position
     })
 }
 
-pub(crate) use polylogue_store::selection::values;
+use polylogue_store::selection::values;
 
-/// Validation uses the same store check as prepared reads and paging.
-fn validate(reader: &Reader<'_>, program: &Program) -> Result<(), Failure> {
-    Ok(reader.validate_selection(program)?)
-}
-
-#[cfg(test)]
-pub(crate) use polylogue_store::query::execute::shape_value;
-pub(crate) use polylogue_store::query::execute::{attach, present, snippets, why};
+use polylogue_store::query::execute::{attach, present, snippets, why};
 
 #[cfg(test)]
 mod tests;

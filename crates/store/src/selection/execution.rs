@@ -134,7 +134,7 @@ pub fn bind_execution(
             read_positions: context.read_positions.clone(),
             versions,
         },
-        access_fingerprint: context.versions.get("access").cloned(),
+        access_fingerprint: None,
         original_text: plan.text().to_owned(),
     };
     Ok(ExecutionBinding {

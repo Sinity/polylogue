@@ -20,7 +20,7 @@ fn line(row: Json) -> Vec<u8> {
 fn antigravity_summary_offers_title_workspaces_parent_and_source_time() {
     let row = json!({"conversation_id":"child", "title":"Check the fixture", "parent_conversation_id":"parent", "workspace_uris":"[\"file:///work/one\",\"file:///work/two\",\"https://example.invalid/remote\"]", "last_modified_time":"2026-03-05 05:21:34.123456789+01:00", "preview":"summary only"});
     let bytes = line(row.clone());
-    let step = run(&Summaries, &mut NoState, &bytes, 50).unwrap();
+    let step = run(&Summaries, &mut NoState {}, &bytes, 50).unwrap();
     let session = &step.output.sessions[0];
     assert_eq!(session.id.to_string(), "antigravity:child");
     assert_eq!(session.kind, SessionKind::Subagent);
@@ -57,7 +57,7 @@ fn missing_or_local_summary_times_stay_unknown_and_invalid_rows_are_accounted() 
         b"{\"t\":\"future_table\",\"r\":{\"unknown\":1}}\n".to_vec(),
         b"{\"t\":\"conversation_summaries\",\"k\":[\"gone\"],\"gone\":true}\n".to_vec(),
     ].concat();
-    let step = run(&Summaries, &mut NoState, &bytes, 0).unwrap();
+    let step = run(&Summaries, &mut NoState {}, &bytes, 0).unwrap();
     assert_eq!(step.output.sessions.len(), 1);
     assert!(step.output.sessions[0].cwd.is_empty());
     assert!(step.output.events[0].at.is_none());

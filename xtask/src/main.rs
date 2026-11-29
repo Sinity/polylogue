@@ -14,10 +14,7 @@ use std::process::ExitCode;
 /// Every workspace package's test features: the whole workspace's test build
 /// enables all of them, and a build of selected packages the ones Cargo
 /// reaches from them (`selection`), which compiles the same units.
-/// The standalone Clippy pass also covers `cfg(not(feature = "sinex"))`.
-const FEATURES: &str = "polylogue/sinex,polylogue-model/fixture,polylogue-query/fixture,polylogue-sources/fixture,polylogue-engine/faults,polylogue-store/faults,polylogue-store/fixture";
-/// The standalone Clippy pass: the same features without `sinex`.
-const STANDALONE_FEATURES: &str = "polylogue-model/fixture,polylogue-query/fixture,polylogue-engine/faults,polylogue-store/faults,polylogue-store/fixture";
+const FEATURES: &str = "polylogue-model/fixture,polylogue-query/fixture,polylogue-sources/fixture,polylogue-engine/faults,polylogue-store/faults,polylogue-store/fixture";
 
 /// Clippy over every target with every test feature.
 const CLIPPY: &[&str] = &[
@@ -27,21 +24,6 @@ const CLIPPY: &[&str] = &[
     "--all-targets",
     "--features",
     FEATURES,
-    "--",
-    "-D",
-    "warnings",
-];
-/// Only the code behind the `sinex` feature differs; the units below the
-/// application are the ones the first pass checked.
-const CLIPPY_STANDALONE: &[&str] = &[
-    "clippy",
-    "--locked",
-    "--workspace",
-    "--exclude",
-    "polylogue-sinex",
-    "--all-targets",
-    "--features",
-    STANDALONE_FEATURES,
     "--",
     "-D",
     "warnings",
@@ -62,12 +44,12 @@ const BUILD_XTASK: &[&str] = &["build", "--locked", "-p", "xtask"];
 #[derive(Parser)]
 #[command(name = "xtask", about = "Polylogue development checks")]
 enum Cli {
-    /// Formatting and Clippy of every target, with and without the `sinex`
-    /// feature. Verify workspace-hack when the shared crates are unlinked.
+    /// Formatting and Clippy of every target. Verify workspace-hack when the
+    /// shared crates are unlinked.
     Fast,
     /// Every part of the hosted check in sequence: formatting, the
-    /// workspace-hack verification when unlinked, the Nix checks, both Clippy
-    /// configurations and the tests. With `--changed` or `--base` it runs the
+    /// workspace-hack verification when unlinked, the Nix checks, Clippy and
+    /// the tests. With `--changed` or `--base` it runs the
     /// tests those changes can affect and the Nix checks when their inputs
     /// changed. Clippy reuses
     /// every unchanged crate's result, so `check --changed` costs what the
@@ -76,8 +58,8 @@ enum Cli {
         #[command(flatten)]
         base: Base,
     },
-    /// Build every test binary and both clippy configurations without
-    /// running any test: the warm target that new checkouts copy.
+    /// Build every test binary and run Clippy without running any test:
+    /// the warm target that new checkouts copy.
     Warm,
     /// The end-to-end tests: the real daemon, CLI and MCP server.
     Scenarios,
@@ -103,8 +85,8 @@ enum Cli {
         #[command(flatten)]
         base: Base,
     },
-    /// Remove from the target directory every artifact that Clippy's two
-    /// configurations, the test build and xtask's own build do not use:
+    /// Remove from the target directory every artifact that Clippy, the test
+    /// build and xtask's own build do not use:
     /// master's saved build, before it is saved.
     PruneBuild,
     /// Corpus builds and interactive read measurements of the real binary.
@@ -151,8 +133,7 @@ fn workspace_hack_skip_reason(root: &Path) -> Option<&'static str> {
 }
 
 fn clippy(run: &mut Run) -> devkit::Result {
-    run.cargo("clippy", CLIPPY)?;
-    run.cargo("clippy-standalone", CLIPPY_STANDALONE)
+    run.cargo("clippy", CLIPPY)
 }
 
 fn build_tests(run: &mut Run) -> devkit::Result {
@@ -294,13 +275,50 @@ fn run(command: &str, args: &[String], steps: impl FnOnce(&mut Run) -> devkit::R
     run.finish()
 }
 
-/// The sccache server the development shell routes compilations through,
-/// when it does. A run starts its own server, which outlives pauses between
-/// compilations, zeroes its counters, and at the end reports how much of the
-/// run's compiling the cache answered and stops it. The server's start
-/// creates a socket in its temporary directory, so it gets the short runtime
-/// directory; the compilations keep the run's.
-struct CompilerCache;
+/// The counters of the sccache server the development shell routes
+/// compilations through, when it does. A run neither starts, replaces nor
+/// stops that server: other runs in the checkout share it, and it stops
+/// itself after its idle time, so no run's job is held by a server it
+/// left behind. A server that stopped during the run costs the next
+/// compilation a cache lookup. At the end the run reports what changed in
+/// the counters while it ran, when the same server served all of it.
+struct CompilerCache {
+    before: CacheCounts,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CacheCounts {
+    hits: u64,
+    misses: u64,
+    not_cacheable: u64,
+}
+
+impl CacheCounts {
+    /// The server's counters, or `None` when it does not answer. A server
+    /// started by this read has the shell's idle time, so it stops by itself.
+    fn read() -> Option<Self> {
+        let output = std::process::Command::new("sccache")
+            .args(["--show-stats", "--stats-format", "json"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        let stats: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        let stats = &stats["stats"];
+        let total = |counts: &serde_json::Value| {
+            counts["counts"].as_object().map_or(0, |counts| {
+                counts.values().filter_map(|n| n.as_u64()).sum::<u64>()
+            })
+        };
+        Some(Self {
+            hits: total(&stats["cache_hits"]),
+            misses: total(&stats["cache_misses"]),
+            not_cacheable: stats["requests_not_cacheable"].as_u64().unwrap_or(0)
+                + stats["non_cacheable_compilations"].as_u64().unwrap_or(0),
+        })
+    }
+}
 
 impl CompilerCache {
     fn start() -> Option<Self> {
@@ -308,55 +326,28 @@ impl CompilerCache {
         if !wrapper.to_string_lossy().contains("sccache") {
             return None;
         }
-        let sccache = |args: &[&str]| {
-            let mut command = std::process::Command::new("sccache");
-            command
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            command
-        };
-        // The server `cargo xtask` itself started stops after 10 idle
-        // seconds; replace it with one that waits through the test run.
-        let _ = sccache(&["--stop-server"]).status();
-        let mut start = sccache(&["--start-server"]);
-        start.env("SCCACHE_IDLE_TIMEOUT", "0");
-        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-            start.env("TMPDIR", runtime);
-        }
-        let _ = start.status();
-        let zeroed = sccache(&["--zero-stats"]).status();
-        zeroed.is_ok_and(|status| status.success()).then_some(Self)
+        Some(Self {
+            before: CacheCounts::read().unwrap_or_default(),
+        })
     }
 
     fn report(self) {
-        let output = std::process::Command::new("sccache")
-            .args(["--show-stats", "--stats-format", "json"])
-            .output();
-        let _ = std::process::Command::new("sccache")
-            .arg("--stop-server")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let Some(stats) = output
-            .ok()
-            .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
-        else {
+        let Some(after) = CacheCounts::read() else {
             return;
         };
-        let stats = &stats["stats"];
-        let total = |counts: &serde_json::Value| {
-            counts["counts"].as_object().map_or(0, |counts| {
-                counts.values().filter_map(|n| n.as_u64()).sum::<u64>()
-            })
-        };
+        let before = self.before;
+        // Lower counters mean another server took over during the run.
+        if after.hits < before.hits
+            || after.misses < before.misses
+            || after.not_cacheable < before.not_cacheable
+        {
+            return;
+        }
         eprintln!(
-            "compiler cache: {} hits, {} misses, {} not cacheable",
-            total(&stats["cache_hits"]),
-            total(&stats["cache_misses"]),
-            stats["requests_not_cacheable"].as_u64().unwrap_or(0)
-                + stats["non_cacheable_compilations"].as_u64().unwrap_or(0)
+            "compiler cache (shared by this checkout's runs): {} hits, {} misses, {} not cacheable",
+            after.hits - before.hits,
+            after.misses - before.misses,
+            after.not_cacheable - before.not_cacheable
         );
     }
 }
@@ -464,7 +455,7 @@ fn main() -> ExitCode {
                 Ok(prune::prune(
                     &run.root,
                     &target,
-                    &[CLIPPY, CLIPPY_STANDALONE, BUILD_TESTS, BUILD_XTASK],
+                    &[CLIPPY, BUILD_TESTS, BUILD_XTASK],
                 )?)
             })
         }),

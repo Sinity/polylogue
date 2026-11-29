@@ -1,5 +1,68 @@
 use super::*;
 
+impl Captured {
+    /// Bytes that can be read only once, prepared as an import's are.
+    pub(crate) fn stream(
+        archive: &Archive,
+        mut reader: impl std::io::Read,
+    ) -> polylogue_store::Result<Self> {
+        Ok(Self {
+            prepared: archive.prepare_bytes(&mut reader)?,
+            member: None,
+            container: None,
+        })
+    }
+}
+
+impl Engine {
+    /// Stores one captured import and reads it.
+    pub(crate) fn import_captured(
+        &mut self,
+        path: &Path,
+        origin: &'static OriginSpec,
+        captured: Captured,
+        facts: Option<FileFacts>,
+        report: &mut ImportReport,
+    ) -> Result<(), EngineError> {
+        if let Some(plan) = self.import_plan(path, origin, captured, facts, report)? {
+            self.execute_plans(vec![plan], &mut report.pass, false)?;
+        }
+        Ok(())
+    }
+
+    /// Stores the complete import once, then plans its reading from stored bytes.
+    pub(crate) fn import_plan(
+        &mut self,
+        path: &Path,
+        origin: &'static OriginSpec,
+        captured: Captured,
+        facts: Option<FileFacts>,
+        report: &mut ImportReport,
+    ) -> Result<Option<Plan>, EngineError> {
+        let size = captured.prepared.len();
+        let hash = captured.prepared.hash();
+        let batch = self.import_batch(path, origin, captured.member, facts, hash, size);
+        let input = batch.input.clone();
+        let stored = match self.writer.store_bytes(captured.prepared, batch) {
+            Ok(stored) => stored,
+            Err(error) => {
+                report
+                    .pass
+                    .errors
+                    .push(polylogue_model::Failure::new(path.display(), &error));
+                return Ok(None);
+            }
+        };
+        if stored.already_stored {
+            report.already_stored.push(path.to_path_buf());
+        } else {
+            report.imported.push(path.to_path_buf());
+            report.pass.bytes_stored += size;
+        }
+        self.stored_import_plan(path, origin, input, &stored, facts)
+    }
+}
+
 #[test]
 fn capture_keeps_original_identity_after_the_source_is_rewritten_or_deleted() {
     use polylogue_testkit::{ClaudeHome, claude_user};
@@ -521,7 +584,6 @@ fn import_reads_bounded_frames_and_keeps_only_a_recognition_prefix() {
     };
     let captured = Captured::stream(&engine.archive, &mut generated).unwrap();
     assert_eq!(captured.prepared.len(), size);
-    assert_eq!(captured.head, vec![b'x'; 64]);
     assert_eq!(generated.left, 0);
     assert!(generated.max_request <= hashed_blobs::DEFAULT_FRAME);
 }

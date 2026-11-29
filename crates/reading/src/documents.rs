@@ -15,13 +15,7 @@ fn stale() -> Error {
     Error::stale_cursor("the block this page continues from is no longer in this document")
 }
 
-fn check(reader: &Reader<'_>) -> Result<(), Error> {
-    reader.check()?;
-    if let Some(limit) = polylogue_store::read::limit::ReadLimit::current() {
-        limit.check()?;
-    }
-    Ok(())
-}
+use crate::still_wanted;
 
 fn position(row: u64, ordinal: u64) -> SelectionLocator {
     SelectionLocator {
@@ -67,7 +61,7 @@ fn emit_items(
         }) {
             continue;
         }
-        check(reader)?;
+        still_wanted(reader)?;
         if !emit(
             &ReadRecord::Presentation {
                 parts: vec![ReadPart::Item(value)],
@@ -88,7 +82,7 @@ fn block_items(
     block: Block,
     layout: &layout_facts::Layout<'_>,
 ) -> Result<Vec<ReadItem>, Error> {
-    check(reader)?;
+    still_wanted(reader)?;
     let source = Source {
         block: Some(ordinal),
         ..Source::record(reference)
@@ -132,7 +126,7 @@ pub(super) fn visit(
     layout: &layout_facts::Layout<'_>,
     emit: &mut Emit<'_>,
 ) -> Result<bool, Error> {
-    check(reader)?;
+    still_wanted(reader)?;
     let selected = reader
         .select_document(id)?
         .ok_or_else(|| Error::not_found(format!("no document {id}")))?;
@@ -223,7 +217,7 @@ pub(super) fn visit(
             &mut visit_block,
         )
     };
-    check(reader)?;
+    still_wanted(reader)?;
     result?;
     if let Some(error) = failure {
         return Err(error);

@@ -37,7 +37,6 @@ fn fragment(start: u64, text: &str) -> TextFragment {
 fn overlap_union_is_commutative_and_keeps_gaps() {
     let left = fragment(0, "A😀");
     let right = fragment(1, "😀B");
-    assert_eq!(left.validate_overlap(&right).unwrap(), Some(()));
     let merged = left.merge(&right).unwrap().unwrap();
     assert_eq!(merged.text, "A😀B");
     assert_eq!(
@@ -58,7 +57,7 @@ fn overlap_union_is_commutative_and_keeps_gaps() {
 #[test]
 fn conflicting_overlaps_and_totals_are_refused() {
     assert_eq!(
-        fragment(0, "A😀").validate_overlap(&fragment(1, "xxxxB")),
+        fragment(0, "A😀").merge(&fragment(1, "xxxxB")),
         Err(TextFragmentError::Conflict)
     );
     let mut left = fragment(0, "A");
@@ -70,10 +69,6 @@ fn conflicting_overlaps_and_totals_are_refused() {
     let mut short = fragment(0, "AB");
     short.coverage.total_bytes = Some(3);
     let long = fragment(1, "BCD");
-    assert_eq!(
-        short.validate_overlap(&long),
-        Err(TextFragmentError::Coverage)
-    );
     assert_eq!(short.merge(&long), Err(TextFragmentError::Coverage));
     let mut different = fragment(0, "A");
     different.source_version = TextSourceVersion::ContentHash {
@@ -140,7 +135,7 @@ fn fragment_refuses_a_boundary_inside_a_character() {
         Err(TextFragmentError::CharacterBoundary)
     );
     assert_eq!(
-        fragment(0, "A😀").validate_overlap(&fragment(2, "X")),
+        fragment(0, "A😀").merge(&fragment(2, "X")),
         Err(TextFragmentError::CharacterBoundary)
     );
 }

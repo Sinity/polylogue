@@ -208,15 +208,8 @@ impl BlobHash {
     }
 
     pub fn parse(hex: &str) -> Result<Self, IdError> {
-        let bad = || IdError::BadHash(hex.to_owned());
-        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(bad());
-        }
         let mut out = [0u8; 32];
-        for (i, pair) in hex.as_bytes().chunks(2).enumerate() {
-            let text = std::str::from_utf8(pair).map_err(|_| bad())?;
-            out[i] = u8::from_str_radix(text, 16).map_err(|_| bad())?;
-        }
+        ::hex::decode_to_slice(hex, &mut out).map_err(|_| IdError::BadHash(hex.to_owned()))?;
         Ok(Self(out))
     }
 }

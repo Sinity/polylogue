@@ -2,6 +2,13 @@ use super::*;
 use std::fs;
 use std::time::Duration;
 
+impl Roots {
+    /// Whether the watcher has recorded a change at `path` not yet taken.
+    pub(crate) fn saw(&self, path: &std::path::Path) -> bool {
+        self.changes.locked().paths.contains(path)
+    }
+}
+
 #[test]
 fn missing_roots_advance_without_watching_unrelated_subtrees_or_reads() {
     let home = tempfile::tempdir().unwrap();

@@ -12,15 +12,15 @@ use rusqlite::Connection;
 /// session added, removed or turned to or from a stub, can change. The code
 /// that makes the change calls it in the change's transaction.
 pub(crate) fn mark_due(conn: &Connection, id: &str) -> Result<()> {
-    conn.prepare_cached(
+    conn.prepare_cached(&format!(
         "INSERT INTO summary_due(session_pk,from_order,lineage)
          WITH RECURSIVE affected(id) AS (
            SELECT ?1
            UNION SELECT l.child_id FROM session_link l JOIN affected a ON l.parent_id=a.id
-             WHERE l.kind IN ('spawn','fork','continuation','resume')
+             WHERE l.kind IN ({STRUCTURAL_KINDS})
          ) SELECT s.pk,X'FF',1 FROM affected a JOIN session s ON s.id=a.id WHERE true
-         ON CONFLICT(session_pk) DO UPDATE SET lineage=1,marked=marked+1",
-    )?
+         ON CONFLICT(session_pk) DO UPDATE SET lineage=1,marked=marked+1"
+    ))?
     .execute([id])?;
     Ok(())
 }

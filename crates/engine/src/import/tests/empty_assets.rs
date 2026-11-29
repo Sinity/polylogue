@@ -88,11 +88,6 @@ fn available(engine: &Engine) -> (AssetMatch, ObservedMember) {
     assert!(reader.attachment_range(&asset, 0..0).unwrap().is_empty());
     assert!(reader.attachment_range(&asset, 0..1).is_err());
     let member = observed(&reader, MEMBER);
-    let checked_member = reader
-        .validate_attachment_member(&member, BlobHash::of(b""), 0)
-        .unwrap();
-    assert_eq!(checked_member.identity().hash, BlobHash::of(b""));
-    assert_eq!(checked_member.identity().size, 0);
     (asset, member)
 }
 
@@ -134,7 +129,7 @@ fn missing_or_corrupt_empty_frames_are_refused() {
         let provider = package(&home, false, true);
         let (mut engine, _lock) = engine(&home, 1024);
         import(&mut engine, &provider);
-        let (asset, member) = available(&engine);
+        let (asset, _) = available(&engine);
         let extent = engine
             .blobs
             .extent(&hashed_blobs::Hash(BlobHash::of(b"").0))
@@ -163,9 +158,6 @@ fn missing_or_corrupt_empty_frames_are_refused() {
             [
                 reader.attachment_hash(&asset).is_err(),
                 reader.attachment_range(&asset, 0..0).is_err(),
-                reader
-                    .validate_attachment_member(&member, BlobHash::of(b""), 0)
-                    .is_err(),
             ]
         };
         // Restore this synthetic filesystem fault before annotations or teardown.
@@ -218,29 +210,6 @@ fn unrelated_empty_blob_does_not_supply_a_missing_import_member() {
     import(&mut engine, &provider);
     unrelated_empty_blob(&engine);
     unavailable(&engine);
-}
-
-#[test]
-fn empty_member_namespaces_must_match_the_receiving_observation() {
-    let home = ClaudeHome::new();
-    let provider = package(&home, false, true);
-    let (mut engine, _lock) = engine(&home, 1024);
-    import(&mut engine, &provider);
-    let (_, member) = available(&engine);
-    let reader = engine.reads.reader().unwrap();
-    for change_namespace in [false, true] {
-        let mut forged = member.clone();
-        if change_namespace {
-            forged.membership.import_id = "unrelated-namespace".into();
-        } else {
-            forged.membership.member = "different-empty.dat".into();
-        }
-        assert!(
-            reader
-                .validate_attachment_member(&forged, BlobHash::of(b""), 0)
-                .is_err()
-        );
-    }
 }
 
 #[test]
@@ -308,13 +277,6 @@ fn mismatched_source_reads_cannot_borrow_an_empty_body() {
             engine
                 .refresh_import_assets(&mut Pass::default(), None)
                 .unwrap();
-            let reader = engine.reads.reader().unwrap();
-            let member = observed(&reader, MEMBER);
-            assert!(
-                reader
-                    .validate_attachment_member(&member, BlobHash::of(b""), 0)
-                    .is_err()
-            );
         }
         unavailable(&engine);
         no_empty_input(&engine);

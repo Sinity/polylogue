@@ -920,23 +920,11 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
                 files.extend(file);
             }
             let (step, cursor) = item.into_parse(plan, blobs)?;
+            let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
+            batch.blobs = decoded;
             keep(
                 sink,
-                PreparedBatch {
-                    batch: Batch {
-                        input: plan.input.clone(),
-                        change: plan.change.clone(),
-                        observation: None,
-                        continues: false,
-                        new_blob: None,
-                        blobs: decoded,
-                        length: plan.size,
-                        parse: Vec::new(),
-                        capture_read: None,
-                        release: Default::default(),
-                    },
-                    files,
-                },
+                PreparedBatch { batch, files },
                 std::slice::from_ref(&step),
             )?;
             polylogue_store::timing::time(polylogue_store::timing::Stage::Store, || {

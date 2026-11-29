@@ -123,7 +123,8 @@ fn block_rows_separate_text_and_data_and_restore_the_complete_value() {
         let block: Block = serde_json::from_value(value).unwrap();
         let text = block_text(&block).map(str::to_owned);
         let data = block_data(&block).cloned();
-        let mut restored = unpack_block(&pack_block(&block).unwrap()).unwrap();
+        let packed = pack_bytes(&block_bytes(&block).unwrap()).unwrap();
+        let mut restored = unpack_block(&packed).unwrap();
         assert!(block_data(&restored).is_none());
         if let Some(text) = text {
             assert!(block_text(&restored).is_none());
@@ -358,7 +359,6 @@ fn boundary_suppliedness_and_unassociated_usage_survive_row_codecs() {
     assert_eq!(fields, event);
 }
 
-mod columns;
 mod dictionary;
 
 proptest::proptest! {

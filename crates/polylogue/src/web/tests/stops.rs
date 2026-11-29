@@ -66,8 +66,7 @@ fn a_hang_up_stops_a_read_on_the_socket() {
     .unwrap();
     daemon.wait_for_a_read();
     drop(socket);
-    let elapsed = daemon.assert_reads_released();
-    eprintln!("the socket hang-up released the reader in {elapsed:?}");
+    daemon.assert_reads_released();
 }
 
 /// The daemon's HTTP port for `daemon` and a raw GET on it.
@@ -113,8 +112,7 @@ fn a_hang_up_stops_a_read_on_http() {
     let peer = http_get(&server, &sql_path("null"));
     daemon.wait_for_a_read();
     drop(peer);
-    let elapsed = daemon.assert_reads_released();
-    eprintln!("the HTTP hang-up released the reader in {elapsed:?}");
+    daemon.assert_reads_released();
     server.shutdown().unwrap();
 }
 

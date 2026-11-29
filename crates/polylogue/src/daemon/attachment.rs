@@ -30,22 +30,32 @@ const SEAL_DOMAIN: &[u8] = b"polylogue.attachment-cursor\0";
 #[serde(deny_unknown_fields)]
 struct Cursor {
     binding: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    input: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    source: Option<CursorSource>,
+    source: CursorSource,
     offset: u64,
     blob: polylogue_model::BlobHash,
 }
 
+/// Where the bytes a cursor continues come from.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum CursorSource {
+    /// A stored file the attachment matched, named by its input.
+    Input { input: String },
+    /// The bytes held inline in the message's block.
     Inline {
         message: polylogue_model::MessageId,
         block: usize,
         attachment: usize,
     },
+}
+
+impl Cursor {
+    fn input(&self) -> Option<&str> {
+        match &self.source {
+            CursorSource::Input { input } => Some(input),
+            CursorSource::Inline { .. } => None,
+        }
+    }
 }
 
 /// One checked byte range of an attachment.
@@ -116,27 +126,19 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
         block,
         attachment,
     };
-    if let Some(cursor) = &decoded {
-        if let Some(source) = &cursor.source {
-            if source != &inline
-                || cursor.input.is_some()
-                || resolution.source.blob != Some(cursor.blob)
-            {
-                return error(
-                    polylogue_model::Code::StaleCursor,
-                    "the inline attachment source changed; read the attachment again from its start",
-                );
-            }
-            if input.is_some() {
-                return error(
-                    polylogue_model::Code::BadRequest,
-                    "an inline attachment cursor does not select an input",
-                );
-            }
-        } else if cursor.input.is_none() {
+    if let Some(cursor) = &decoded
+        && let CursorSource::Inline { .. } = &cursor.source
+    {
+        if cursor.source != inline || resolution.source.blob != Some(cursor.blob) {
+            return error(
+                polylogue_model::Code::StaleCursor,
+                "the inline attachment source changed; read the attachment again from its start",
+            );
+        }
+        if input.is_some() {
             return error(
                 polylogue_model::Code::BadRequest,
-                "attachment cursor has no source selection",
+                "an inline attachment cursor does not select an input",
             );
         }
     }
@@ -145,13 +147,13 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
         && resolution.source.blob.is_some()
         && decoded
             .as_ref()
-            .is_none_or(|cursor| cursor.source.as_ref() == Some(&inline))
+            .is_none_or(|cursor| cursor.source == inline)
     {
         return inline_page(&reader, resolution, &seal, decoded, length, inline);
     }
     let chosen = input
         .as_deref()
-        .or_else(|| decoded.as_ref().and_then(|cursor| cursor.input.as_deref()));
+        .or_else(|| decoded.as_ref().and_then(Cursor::input));
     let found = match chosen {
         Some(input) => resolution.matches.iter().find(|found| found.input == input),
         None if resolution.matches.len() == 1 => resolution.matches.first(),
@@ -180,7 +182,7 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
     };
     if decoded
         .as_ref()
-        .is_some_and(|cursor| cursor.input.as_deref() != Some(found.input.as_str()))
+        .is_some_and(|cursor| cursor.input() != Some(found.input.as_str()))
     {
         return error(
             polylogue_model::Code::BadRequest,
@@ -219,8 +221,9 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
             SEAL_DOMAIN,
             &Cursor {
                 binding: resolution.binding.clone(),
-                input: Some(found.input.clone()),
-                source: None,
+                source: CursorSource::Input {
+                    input: found.input.clone(),
+                },
                 offset: end,
                 blob,
             },
@@ -324,8 +327,7 @@ fn inline_page(
                 SEAL_DOMAIN,
                 &Cursor {
                     binding: resolution.binding.clone(),
-                    input: None,
-                    source: Some(source),
+                    source,
                     offset: end,
                     blob: hash,
                 },

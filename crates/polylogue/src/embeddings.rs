@@ -309,6 +309,13 @@ impl Provider {
         }
         let response = request.send().await.map_err(failed)?;
         let code = response.status().as_u16();
+        // Missing credentials or access refuse the whole request, whatever
+        // the input; they are never a rejection of the texts sent.
+        if matches!(code, 401 | 403 | 407) {
+            return Err(EmbedError::Config(format!(
+                "HTTP {code}: the provider refused the credentials or access"
+            )));
+        }
         if (400..500).contains(&code) && code != 429 {
             return Err(EmbedError::Rejected(format!("HTTP {code}")));
         }
@@ -741,16 +748,9 @@ fn query_sessions(
     let mut cursor: Option<String> = None;
     loop {
         let ask = crate::daemon::query::Ask {
-            text: query,
             cursor: cursor.as_deref(),
             page_size: Some(1_000),
-            why: false,
-            session: None,
-            context: std::sync::Arc::clone(context),
-            embeddings: false,
-            ranking_identity: None,
-            near: None,
-            fields: &[],
+            ..crate::daemon::query::Ask::new(query, std::sync::Arc::clone(context))
         };
         let answer = crate::daemon::query::run(reader, ask)?;
         let crate::protocol::query::Answer::Rows(page) = &answer.value else {

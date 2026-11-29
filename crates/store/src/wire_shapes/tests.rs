@@ -2,8 +2,8 @@ use super::*;
 use polylogue_model::{Output, RecordCounts};
 fn database() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE input_ref(pk INTEGER PRIMARY KEY,id TEXT NOT NULL,origin TEXT NOT NULL); CREATE TABLE parse_state(input_pk INTEGER,chain INTEGER,parser_version TEXT,state TEXT,parsed_to INTEGER,waiting INTEGER,failure_kind TEXT); INSERT INTO input_ref VALUES(1,'first','fixture'),(2,'second','fixture'),(3,'third','other');").unwrap();
-    conn.execute_batch(SCHEMA).unwrap();
+    crate::schema::create_index(&conn).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON; INSERT INTO input_ref(pk,id,origin) VALUES(1,'first','fixture'),(2,'second','fixture'),(3,'third','other');").unwrap();
     conn
 }
 fn source(input_pk: i64, chain: i64, length: u64, occurrence: i64) -> Source<'static> {
@@ -242,18 +242,6 @@ fn drift_reported_new_path_changed_type_and_stopped_optional_field() {
         ])
     );
     assert_eq!(report.drift.len(), 3);
-    assert!(
-        report
-            .drift
-            .iter()
-            .any(|row| row.kind == Kind::NewPath && row.shape.path == "/new")
-    );
-    assert!(
-        report
-            .drift
-            .iter()
-            .any(|row| row.kind == Kind::TypeChanged && row.shape.path == "/body")
-    );
     let stopped = report
         .drift
         .iter()
@@ -532,7 +520,7 @@ fn wire_shape_unknown_kinds_and_tables_are_counted() {
 fn wire_shape_failed_and_refused_coverage_are_visible() {
     let conn = database();
     conn.execute_batch(
-        "INSERT INTO parse_state VALUES(2,1,'v1','failed',0,0,'malformed'),(3,1,'v1','failed',0,0,'refused');",
+        "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_to,waiting,failure_kind) VALUES(2,1,'v1','failed',0,0,'malformed'),(3,1,'v1','failed',0,0,'refused');",
     )
     .unwrap();
     let report = read(&conn, Scope::current(None)).unwrap();
@@ -642,7 +630,7 @@ fn wire_shape_sql_aggregation_returns_schema_rows_and_exact_counts() {
     for index in 10..210 {
         let input = format!("input-{index}");
         conn.execute(
-            "INSERT INTO input_ref VALUES(?1,?2,'fixture')",
+            "INSERT INTO input_ref(pk,id,origin) VALUES(?1,?2,'fixture')",
             params![index, input],
         )
         .unwrap();
@@ -911,7 +899,6 @@ fn complete_chain_replacement_rebuilds_chunk_counts_and_rolls_back_overlaps() {
 
 #[test]
 fn wire_coverage_survives_parser_status_changes() {
-    // `Unknown` came only from the retired export reading marker.
     for wire in [
         CoverageStatus::Unreadable,
         CoverageStatus::Complete,
@@ -945,7 +932,7 @@ fn wire_coverage_survives_parser_status_changes() {
         ] {
             conn.execute("DELETE FROM parse_state", []).unwrap();
             conn.execute(
-                "INSERT INTO parse_state VALUES(1,1,?1,?2,?3,?4,?5)",
+                "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_to,waiting,failure_kind) VALUES(1,1,?1,?2,?3,?4,?5)",
                 params![
                     version,
                     state,

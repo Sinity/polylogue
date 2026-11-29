@@ -256,7 +256,7 @@ fn signal_source_schema_is_shared_by_archive_and_cache() {
     let r = request("rolled-back", initial());
     {
         let tx = conn.transaction().unwrap();
-        crate::user_writes::apply(&tx, &r, 1).unwrap();
+        crate::user_writes::tests::apply(&tx, &r, 1).unwrap();
     }
     assert!(
         checkpoint(&conn, Source::Standalone, "host")
@@ -271,7 +271,7 @@ fn signal_source_schema_is_shared_by_archive_and_cache() {
     let mut committed = initial();
     committed.pending_delivery[0].metadata.notice.delivery_id = "forged".into();
     let tx = conn.transaction().unwrap();
-    assert!(crate::user_writes::apply(&tx, &request("invalid", committed), 2).is_err());
+    assert!(crate::user_writes::tests::apply(&tx, &request("invalid", committed), 2).is_err());
 }
 
 #[test]
@@ -304,8 +304,8 @@ fn pending_signal_notice_must_follow_its_route() {
     current.pending_delivery[0].metadata.notice.current = true;
     for (id, commit) in [("outlets", shown_on_desktop), ("current", current)] {
         let tx = conn.transaction().unwrap();
-        assert!(crate::user_writes::apply(&tx, &request(id, commit), 1).is_err());
+        assert!(crate::user_writes::tests::apply(&tx, &request(id, commit), 1).is_err());
     }
     let tx = conn.transaction().unwrap();
-    crate::user_writes::apply(&tx, &request("agreeing", initial()), 1).unwrap();
+    crate::user_writes::tests::apply(&tx, &request("agreeing", initial()), 1).unwrap();
 }

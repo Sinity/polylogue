@@ -2,8 +2,8 @@
 //! Only the writer's bounded byte queue applies backpressure to a reader.
 use crate::*;
 use polylogue_store::activity;
+use polylogue_store::staging::PreparedBatch;
 use polylogue_store::tool_databases::{DatabaseError, DatabaseReader};
-use polylogue_store::{Batch, staging::PreparedBatch};
 use std::sync::mpsc::{TryRecvError, sync_channel};
 use std::thread::JoinHandle;
 
@@ -303,26 +303,20 @@ impl<'a> InputWriter<'a> {
                 blob.hash,
             )
         });
-        let batch = Batch {
-            input: self.source.input.clone(),
-            change: if !self.exists {
-                Change::First
-            } else if size > 0 {
-                Change::Appended {
-                    from: self.length - size,
-                }
-            } else {
-                Change::Unchanged
-            },
-            observation: Some(observation.clone()),
-            continues: !self.staged.is_empty(),
-            new_blob,
-            blobs: vec![],
-            length: self.length,
-            parse: vec![],
-            capture_read: source_read,
-            release: Default::default(),
+        let change = if !self.exists {
+            Change::First
+        } else if size > 0 {
+            Change::Appended {
+                from: self.length - size,
+            }
+        } else {
+            Change::Unchanged
         };
+        let mut batch = crate::plan::batch(self.source.input.clone(), change, self.length);
+        batch.observation = Some(observation.clone());
+        batch.continues = !self.staged.is_empty();
+        batch.new_blob = new_blob;
+        batch.capture_read = source_read;
         self.exists = true;
         // Only closed encodings and small batch metadata survive a callback;
         // no provider payload or open body descriptor accumulates in memory.
@@ -360,7 +354,6 @@ impl<'a> InputWriter<'a> {
                                 source: source_read.source.clone(),
                                 input: part.batch.input.clone(),
                                 role: polylogue_store::capture_read::RawStreamRole::DatabaseDump,
-                                namespace: None,
                             },
                             snapshot: snapshot.clone(),
                             window,

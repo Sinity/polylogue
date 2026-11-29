@@ -13,5 +13,13 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 1,
+    "used": {
+      "USER_INPUT": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

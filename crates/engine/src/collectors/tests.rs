@@ -3,7 +3,6 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 static WAITING: Collector = Collector {
-    setting: None,
     background: true,
     advance: None,
     sync: |paths, _stop| {
@@ -43,7 +42,6 @@ fn a_waiting_collector_runs_off_the_loop_thread_and_does_not_start_twice() {
 }
 
 static STOPPING: Collector = Collector {
-    setting: None,
     background: true,
     advance: None,
     sync: |paths, stop| {
@@ -83,7 +81,6 @@ fn dropping_collectors_signals_stop_before_joining_the_workers() {
 }
 
 static ARCHIVE_ACCEPTANCE: Collector = Collector {
-    setting: None,
     background: false,
     sync: |_, _| Vec::new(),
     advance: Some(|paths, accepted| {

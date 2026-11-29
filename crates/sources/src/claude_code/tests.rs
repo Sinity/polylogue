@@ -269,6 +269,46 @@ fn an_agent_calls_result_links_the_agent_it_started() {
 }
 
 #[test]
+fn two_parallel_agent_results_each_link_their_own_call() {
+    // One record answering two agent calls; its metadata is keyed by call.
+    let records = vec![json!({"type":"user","uuid":"r1","sessionId":"s1",
+               "toolUseResult":[
+                   {"tool_use_id":"toolu_b","agentId":"b2","status":"async_launched"},
+                   {"tool_use_id":"toolu_a","agentId":"a1","status":"async_launched"}],
+               "message":{"role":"user","content":[
+                   {"type":"tool_result","tool_use_id":"toolu_a","content":"launched"},
+                   {"type":"tool_result","tool_use_id":"toolu_b","content":"launched"}]}})];
+    let mut parser_state = ParserState::default();
+    let out = run(&main_file("s1"), &mut parser_state, &jsonl(&records), 0)
+        .unwrap()
+        .output;
+    let calls: BTreeMap<String, Option<String>> = out
+        .links
+        .iter()
+        .filter(|l| l.evidence == "toolUseResult.agentId")
+        .map(|l| (l.child.native().to_string(), l.call_id.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        BTreeMap::from([
+            ("agent-a1".to_owned(), Some("toolu_a".to_owned())),
+            ("agent-b2".to_owned(), Some("toolu_b".to_owned())),
+        ])
+    );
+}
+
+#[test]
+fn the_prompt_source_is_kept_on_the_message() {
+    let records = vec![json!({"type":"user","uuid":"u1","sessionId":"s1",
+        "promptSource":"typed","message":{"role":"user","content":"hello"}})];
+    let mut parser_state = ParserState::default();
+    let out = run(&main_file("s1"), &mut parser_state, &jsonl(&records), 0)
+        .unwrap()
+        .output;
+    assert_eq!(out.messages[0].message.attrs["prompt_source"], "typed");
+}
+
+#[test]
 fn titles_follow_precedence() {
     let records = vec![
         json!({"type":"custom-title","customTitle":"Mine","sessionId":"s1"}),

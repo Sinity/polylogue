@@ -508,7 +508,6 @@ impl Binder<'_> {
         let (body, definition) = crate::compile::source::saved_body(
             name,
             arguments,
-            self.text,
             span.start,
             self.saved,
             self.catalog,
@@ -607,7 +606,6 @@ impl Binder<'_> {
         let (body, _) = crate::compile::source::saved_body(
             name,
             arguments,
-            self.text,
             0,
             self.saved,
             self.catalog,
@@ -632,25 +630,12 @@ impl Binder<'_> {
         }
     }
 
+    /// A reference where a condition stands. A `kind:value` reference goes
+    /// through [`Self::field`], which holds every reference form.
     fn reference(&self, reference: &str, unit: Unit, span: Span) -> Result<Filter, QueryError> {
-        let kind = reference.split_once(':').map(|(kind, _)| kind);
-        if matches!(
-            kind,
-            Some("block" | "document" | "event" | "span" | "annotation" | "delivery")
-        ) || (reference.starts_with("message:") && reference.contains(".."))
-        {
-            return Ok(Filter::Rows {
-                reference: reference.into(),
-                span,
-            });
-        }
         // Membership in a kept result is designed and has no producer yet.
         if reference.starts_with("in:result:") {
             return Err(not_built("in:result: conditions"));
-        }
-        // Pages and commits are designed reference forms with no producer yet.
-        if let Some(kind @ ("page" | "file")) = kind {
-            return Err(not_built(&format!("{kind} references")));
         }
         if reference.starts_with("http") {
             let invalid = || QueryError::Invalid {
@@ -781,11 +766,7 @@ impl Binder<'_> {
                 span,
             });
         }
-        let Some(id) = fields::lookup(unit, &lower).or_else(|| {
-            fields::has_session(unit)
-                .then(|| fields::lookup(Unit::Sessions, &lower))
-                .flatten()
-        }) else {
+        let Some(id) = fields::lookup_with_session(unit, &lower) else {
             return Err(unknown_field(self.text, field, unit, span));
         };
         let def = id.declaration();
@@ -981,18 +962,12 @@ impl Binder<'_> {
 /// relation; otherwise it is a computed comparison.
 fn compares_as_field(unit: Unit, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let numeric = fields::lookup(unit, &lower)
-        .or_else(|| {
-            fields::has_session(unit)
-                .then(|| fields::lookup(Unit::Sessions, &lower))
-                .flatten()
-        })
-        .is_some_and(|id| {
-            matches!(
-                id.declaration().kind,
-                Kind::Number | Kind::Money | Kind::Duration | Kind::Time
-            )
-        });
+    let numeric = fields::lookup_with_session(unit, &lower).is_some_and(|id| {
+        matches!(
+            id.declaration().kind,
+            Kind::Number | Kind::Money | Kind::Duration | Kind::Time
+        )
+    });
     numeric || names_time(unit, &lower)
 }
 
@@ -1006,16 +981,10 @@ fn names_time(unit: Unit, name: &str) -> bool {
     {
         return names_time(target, rest);
     }
-    fields::lookup(unit, name)
-        .or_else(|| {
-            fields::has_session(unit)
-                .then(|| fields::lookup(Unit::Sessions, name))
-                .flatten()
-        })
-        .is_some_and(|id| {
-            let def = id.declaration();
-            def.kind != Kind::Special && def.column_kind() == crate::ColKind::Time
-        })
+    fields::lookup_with_session(unit, name).is_some_and(|id| {
+        let def = id.declaration();
+        def.kind != Kind::Special && def.column_kind() == crate::ColKind::Time
+    })
 }
 
 fn search_word(text: &str, mode: TextMode) -> Result<String, QueryError> {
@@ -1054,7 +1023,7 @@ pub fn bind_unit(name: &str) -> Result<Unit, QueryError> {
         .ok_or_else(|| not_built(&format!("unit {name}")))
 }
 
-fn not_built(what: &str) -> QueryError {
+pub(crate) fn not_built(what: &str) -> QueryError {
     QueryError::NotBuilt {
         what: what.to_owned(),
     }

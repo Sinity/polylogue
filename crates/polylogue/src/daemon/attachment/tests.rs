@@ -116,11 +116,11 @@ fn explicit_inputs_and_inline_cursor_sources_never_fall_back_to_other_bytes() {
     );
     let seal = seal(&daemon);
     let mut changed: Cursor = seal.open(SEAL_DOMAIN, &cursor).unwrap();
-    changed.source = Some(CursorSource::Inline {
+    changed.source = CursorSource::Inline {
         message: message.clone(),
         block: 1,
         attachment: 0,
-    });
+    };
     let changed = seal.seal(SEAL_DOMAIN, &changed);
     let refused = read(request(&message, None, Some(changed), 1), &daemon.daemon);
     assert!(

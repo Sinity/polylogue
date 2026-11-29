@@ -1,5 +1,37 @@
 use super::*;
 
+/// One coverage entry with the root it belongs to.
+#[derive(Debug)]
+struct Row {
+    root: PathBuf,
+    class: Class,
+    pattern: String,
+    reason: Option<String>,
+    files: u64,
+    bytes: u64,
+    newest_mtime_ms: Option<u64>,
+}
+
+/// Every root's coverage entries, flattened.
+fn coverage(scan: &Scan) -> Vec<Row> {
+    use std::os::unix::ffi::OsStringExt;
+    scan.roots
+        .iter()
+        .flat_map(|root| {
+            let path = PathBuf::from(std::ffi::OsString::from_vec(root.path_bytes.clone()));
+            root.entries.iter().map(move |entry| Row {
+                root: path.clone(),
+                class: entry.class,
+                pattern: entry.pattern.clone(),
+                reason: entry.reason.clone(),
+                files: entry.files,
+                bytes: entry.bytes,
+                newest_mtime_ms: entry.newest_mtime_ms,
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn read_access_does_not_wake_collection_but_changes_and_unknown_events_do() {
     use notify::EventKind;
@@ -243,7 +275,7 @@ fn classes_partition_files_and_rename_moves_class() {
     let c = config(home.path());
     let first = scan_with_coverage(&c);
     let totals = |scan: &Scan, class| {
-        scan.coverage
+        coverage(scan)
             .iter()
             .filter(|row| row.root == root && row.class == class)
             .map(|row| row.files)
@@ -257,10 +289,12 @@ fn classes_partition_files_and_rename_moves_class() {
         ),
         (1, 1, 1)
     );
-    assert_eq!(first.coverage.iter().map(|row| row.bytes).sum::<u64>(), 19);
+    assert_eq!(
+        coverage(&first).iter().map(|row| row.bytes).sum::<u64>(),
+        19
+    );
     assert!(
-        first
-            .coverage
+        coverage(&first)
             .iter()
             .all(|row| row.newest_mtime_ms.is_some())
     );
@@ -292,7 +326,7 @@ fn root_follows_tool_variable_and_hermes_profiles_are_full_homes() {
     let scan = scan_with_coverage(&c);
     assert_eq!(scan.found.len(), 2);
     assert!(scan.found.iter().all(|file| file.path.starts_with(&own)));
-    assert_eq!(scan.coverage.iter().map(|row| row.files).sum::<u64>(), 2);
+    assert_eq!(coverage(&scan).iter().map(|row| row.files).sum::<u64>(), 2);
 }
 
 #[test]
@@ -308,14 +342,13 @@ fn a_symlinked_hermes_profile_is_not_followed_by_the_walk_or_its_coverage() {
     let scan = scan_with_coverage(&config(home.path()));
     let found: Vec<_> = scan.found.iter().map(|file| file.path.clone()).collect();
     assert_eq!(found, [own.join("SOUL.md")]);
-    let links: Vec<_> = scan
-        .coverage
+    let links: Vec<_> = coverage(&scan)
         .iter()
         .filter(|row| row.reason.as_deref() == Some("symbolic link is not followed"))
         .map(|row| (row.root.clone(), row.files))
         .collect();
     assert_eq!(links, [(own, 1)]);
-    assert_eq!(scan.coverage.iter().map(|row| row.files).sum::<u64>(), 2);
+    assert_eq!(coverage(&scan).iter().map(|row| row.files).sum::<u64>(), 2);
 }
 
 #[test]
@@ -333,17 +366,16 @@ fn known_locations_fully_recognized() {
         }
     }
     let scan = scan_with_coverage(&c);
+    let rows = coverage(&scan);
     let total = |class| {
-        scan.coverage
-            .iter()
+        rows.iter()
             .filter(|row| row.class == class)
             .map(|row| row.files)
             .sum::<u64>()
     };
     assert_eq!(total(Class::Collected), written.len() as u64);
     assert_eq!(total(Class::Ignored), 0);
-    let unknown: Vec<_> = scan
-        .coverage
+    let unknown: Vec<_> = rows
         .iter()
         .filter(|row| row.class == Class::Unrecognized)
         .collect();
@@ -364,8 +396,8 @@ fn a_user_project_inside_claude_home_is_ignored_with_its_reason() {
     let c = config(home.path());
     let scan = scan_with_coverage(&c);
     assert!(scan.found.is_empty());
-    let mut rows: Vec<_> = scan
-        .coverage
+    let entries = coverage(&scan);
+    let mut rows: Vec<_> = entries
         .iter()
         .map(|row| {
             (
@@ -420,8 +452,8 @@ fn transcripts_inside_a_git_repository_are_collected() {
     let mut expected = transcripts.to_vec();
     expected.sort();
     assert_eq!(found, expected);
-    let ignored: Vec<_> = scan
-        .coverage
+    let entries = coverage(&scan);
+    let ignored: Vec<_> = entries
         .iter()
         .filter(|row| row.class != Class::Collected)
         .map(|row| {
@@ -509,16 +541,15 @@ fn unknown_directories_share_a_bounded_bucket_and_links_are_explicitly_ignored()
     std::os::unix::fs::symlink(&external, &directory_link).unwrap();
     std::os::unix::fs::symlink(external.join("rollout-outside.jsonl"), &file_link).unwrap();
     let scan = scan_with_coverage(&config);
-    let unknown = scan
-        .coverage
+    let entries = coverage(&scan);
+    let unknown = entries
         .iter()
         .filter(|row| row.root == root && row.class == Class::Unrecognized)
         .collect::<Vec<_>>();
     assert_eq!(unknown.len(), 1);
     assert_eq!(unknown[0].files, 20);
     assert_eq!(unknown[0].bytes, 140);
-    let ignored = scan
-        .coverage
+    let ignored = entries
         .iter()
         .filter(|row| {
             row.root == root

@@ -754,6 +754,11 @@ fields! {
         "connected",
         "every session connected to the given one through links",
     ),
+    SessionsFamily = sp(
+        Sessions,
+        "family",
+        "the given session's parent and the parent's other children",
+    ),
     SessionsPath = sp(
         Sessions,
         "path",
@@ -1434,6 +1439,16 @@ pub fn lookup(unit: Unit, name: &str) -> Option<FieldId> {
     FieldId::ALL.iter().copied().find(|id| {
         let field = id.declaration();
         field.unit == unit && field.name.eq_ignore_ascii_case(name)
+    })
+}
+
+/// The field a unit declares under `name`, else the same field of the
+/// row's session when the unit's rows belong to a session.
+pub fn lookup_with_session(unit: Unit, name: &str) -> Option<FieldId> {
+    lookup(unit, name).or_else(|| {
+        has_session(unit)
+            .then(|| lookup(Unit::Sessions, name))
+            .flatten()
     })
 }
 

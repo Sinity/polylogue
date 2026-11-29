@@ -435,14 +435,8 @@ fn replies(w: &TestArchive) -> Vec<String> {
             }
         }
         // The session's entries in reading order, events placed by the
-        // messages they follow. A session left with no rows reads the same
-        // with an empty index or none.
-        let items = r
-            .item_index(&id)
-            .ok()
-            .flatten()
-            .map(|items| items.entries)
-            .unwrap_or_default();
+        // messages they follow; a stored session with no lines reads empty.
+        let items = r.item_index(&id).unwrap().map(|items| items.entries);
         out.push(format!("  items {items:?}"));
         let mut events = Vec::new();
         r.visit_event_records(&id, 0, |mut event| {
@@ -568,14 +562,8 @@ fn build_from_record(
     ];
     for (i, (&(n, chain), &stored)) in chains.iter().enumerate() {
         let records = stored_records[&(n, chain)];
-        let mut batch = step(n, &inputs[n], chain, 0, records);
-        let mut open = runs[i % 2]
-            .begin(&sender, &batch.input, stored, batch.length)
-            .unwrap();
-        for step in std::mem::take(&mut batch.parse) {
-            crate::parse::ParseSink::part(&mut open, step).unwrap();
-        }
-        crate::parse::ParseSink::end(Box::new(open)).unwrap();
+        let batch = step(n, &inputs[n], chain, 0, records);
+        super::private_build::parse_whole(&mut runs[i % 2], &sender, batch, stored);
     }
     let paths = runs
         .into_iter()

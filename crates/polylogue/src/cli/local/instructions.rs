@@ -42,6 +42,13 @@ pub(super) fn install(
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let path = default_settings.with_file_name(filename);
     if arguments.dry_run && !arguments.remove {
+        if json {
+            return writeln!(
+                output,
+                "{}",
+                serde_json::json!({"dry_run": true, "files": [path], "content": block()})
+            );
+        }
         return output.write_all(block().as_bytes());
     }
     let settings = arguments
@@ -73,7 +80,14 @@ pub(super) fn install(
     let file = File::read(&path).map_err(|error| io::Error::new(error.kind(),format!(
         "{error}; print the managed block with `polylogue install {} --instructions --dry-run`", arguments.target,
     )))?;
-    let bytes = edit(file.current().unwrap_or_default(), arguments.remove)?;
+    let bytes = crate::installation::edit_marked_block(
+        file.current().unwrap_or_default(),
+        OPEN,
+        CLOSE,
+        &block(),
+        arguments.remove,
+        "instructions",
+    )?;
     let restore = arguments.remove
         && match file.backup() {
             Some(original) => {
@@ -136,51 +150,4 @@ pub(super) fn install(
         }
         Ok(())
     }
-}
-
-fn edit(current: &[u8], remove: bool) -> io::Result<Vec<u8>> {
-    let text = std::str::from_utf8(current)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let (mut start, mut end) = (None, None);
-    let mut at = 0;
-    for line in text.split_inclusive('\n') {
-        let marker = line.strip_suffix('\n').unwrap_or(line);
-        let marker = marker.strip_suffix('\r').unwrap_or(marker);
-        let repeated = match marker {
-            OPEN => start.replace(at).is_some(),
-            CLOSE => end.replace(at + line.len()).is_some(),
-            _ => false,
-        };
-        if repeated {
-            return Err(markers());
-        }
-        at += line.len();
-    }
-    match (start, end) {
-        (None, None) if remove => Ok(current.to_vec()),
-        (None, None) => Ok(format!(
-            "{text}{}{}",
-            if text.is_empty() || text.ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            },
-            block()
-        )
-        .into_bytes()),
-        (Some(from), Some(until)) if from < until => Ok(format!(
-            "{}{}{}",
-            &text[..from],
-            if remove { String::new() } else { block() },
-            &text[until..]
-        )
-        .into_bytes()),
-        _ => Err(markers()),
-    }
-}
-fn markers() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "the Polylogue instructions block has incomplete, reversed or repeated markers",
-    )
 }

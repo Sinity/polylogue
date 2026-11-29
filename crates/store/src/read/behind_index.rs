@@ -331,44 +331,6 @@ impl Reader<'_> {
         Ok(ids)
     }
 
-    /// A page of inputs whose stored contents or observations changed in
-    /// (after, through]. A continued read can change only the extents in
-    /// this range. A database row stream's observation can also change
-    /// whether its original database needs a reading.
-    pub fn changed_input_ids(
-        &self,
-        after: Position,
-        through: Position,
-        after_input: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<String>> {
-        let token = self.scope_token();
-        let database_rows = crate::source::database_rows("member");
-        let conn = self.conn()?;
-        let mut query = conn.prepare_cached(&format!(
-            "WITH changes AS MATERIALIZED (
-                SELECT input, id FROM source_observation WHERE commit_seq > ?1 AND commit_seq <= ?2
-             )
-             SELECT input FROM (
-                SELECT input FROM source_revision WHERE commit_seq > ?1 AND commit_seq <= ?2
-                UNION SELECT input FROM source_extent WHERE commit_seq > ?1 AND commit_seq <= ?2
-                UNION SELECT input FROM changes
-                UNION SELECT member.container_input FROM changes o
-                JOIN source_observation_container member ON member.observation_id = o.id
-                WHERE {database_rows}
-             )
-             WHERE ?3 IS NULL OR input > ?3 ORDER BY input LIMIT ?4"
-        ))?;
-        let ids = query
-            .query_map(
-                params![after.0, through.0, after_input, limit as u64],
-                |row| row.get(0),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        token.check()?;
-        Ok(ids)
-    }
-
     /// Bytes the newest readable chains hold and their committed parser positions.
     pub fn newest_parse_bytes(&self, versions: &[(String, String)]) -> Result<(u64, u64)> {
         let token = self.scope_token();
@@ -403,16 +365,8 @@ impl Reader<'_> {
     }
 
     /// How many chains of the inputs up to `through` with a parser in
-    /// `versions` are due, and their stored bytes.
-    pub fn count_chains_behind_index(
-        &self,
-        versions: &[(String, String)],
-        through: &str,
-    ) -> Result<(u64, u64)> {
-        self.count_chains_behind_index_at(versions, through, None)
-    }
-
-    /// Counts only archive rows committed through the supplied position.
+    /// `versions` are due, and their stored bytes; with `cut`, counting only
+    /// archive rows committed through it.
     pub fn count_chains_behind_index_at(
         &self,
         versions: &[(String, String)],
@@ -534,14 +488,15 @@ impl Reader<'_> {
         if after == through {
             return Ok(Vec::new());
         }
+        let database_rows = crate::source::database_rows("member");
         self.conn()?.values(
-            "SELECT r.input FROM source_revision r WHERE r.commit_seq > ?1 AND r.commit_seq <= ?2
-             UNION SELECT o.input FROM source_observation o WHERE o.commit_seq > ?1 AND o.commit_seq <= ?2
-             UNION SELECT member.container_input FROM source_observation o
-                 CROSS JOIN source_observation_container member ON member.observation_id=o.id
-                 WHERE o.commit_seq > ?1 AND o.commit_seq <= ?2
-                   AND member.kind='sqlite' AND member.member_position=0
-                   AND member.path_bytes=CAST('rows.jsonl' AS BLOB)",
+            &format!(
+                "SELECT r.input FROM source_revision r WHERE r.commit_seq > ?1 AND r.commit_seq <= ?2
+                 UNION SELECT o.input FROM source_observation o WHERE o.commit_seq > ?1 AND o.commit_seq <= ?2
+                 UNION SELECT member.container_input FROM source_observation o
+                     CROSS JOIN source_observation_container member ON member.observation_id=o.id
+                     WHERE o.commit_seq > ?1 AND o.commit_seq <= ?2 AND {database_rows}"
+            ),
             params![after, through],
         )
     }

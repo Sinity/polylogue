@@ -94,7 +94,7 @@ pub(crate) fn write(
         }
         let at = polylogue_model::Timestamp::from_unix_ms(pending.metadata.delivery.at)
             .or_stored("signal time is out of range")?;
-        crate::authored_records::store_delivery(
+        crate::authored_records::insert_delivery(
             conn,
             &DeliveryRecord {
                 id,

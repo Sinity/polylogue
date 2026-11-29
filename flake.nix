@@ -44,6 +44,7 @@
             pkgs.fish
             pkgs.zip
             pkgs.nodejs_22
+            pkgs.mold
           ];
         };
       };

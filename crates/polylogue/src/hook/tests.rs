@@ -1,5 +1,15 @@
-use super::settings::merge_hooks;
 use super::*;
+
+/// The settings edit over a settings value.
+pub(super) fn merge_hooks(
+    settings: Value,
+    harness: Harness,
+    version: Option<&HarnessVersion>,
+    install: bool,
+) -> std::io::Result<Value> {
+    let text = settings::edit(&settings.to_string(), harness, version, install)?;
+    serde_json::from_str(&text).map_err(std::io::Error::other)
+}
 
 pub(super) fn startup() -> Startup {
     let engine = polylogue_engine::Config::new(
@@ -303,7 +313,7 @@ fn context_uses_the_configured_archive_socket_and_clock() {
     assert_eq!(
         reply,
         Some(HookContext {
-            deliveries: "context-1".into(),
+            deliveries: vec!["context-1".into()],
             text: "configured archive".into(),
             session_start: true
         })
@@ -311,26 +321,28 @@ fn context_uses_the_configured_archive_socket_and_clock() {
 }
 
 #[test]
-fn pasted_and_search_briefs_use_rows() {
+fn pasted_session_briefs_use_rows() {
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
     let recipient = SessionId::parse("codex:receiving-session").unwrap();
     for (ask, expected) in [
         (
-            Ask::Session {
+            BriefAsk::Session {
                 session: SessionId::parse("claude-code:parser-session").unwrap(),
                 for_session: Some(recipient.clone()),
             },
             json!({"selection":"session:claude-code:parser-session", "steps":[{"verb":"brief", "for":"codex:receiving-session"}]}),
         ),
         (
-            Ask::Words {
-                text: "date parser".into(),
-                cwd: Some("/synthetic/project".into()),
+            BriefAsk::Sessions {
+                sessions: vec![
+                    SessionId::parse("claude-code:first").unwrap(),
+                    SessionId::parse("claude-code:second").unwrap(),
+                    SessionId::parse("claude-code:third").unwrap(),
+                ],
                 for_session: Some(recipient.clone()),
-                cursor: Some("next-page".into()),
             },
-            json!({"selection":"date parser", "steps":[{"verb":"brief", "cwd":"/synthetic/project", "for":"codex:receiving-session", "cursor":"next-page"}]}),
+            json!({"references":["session:claude-code:first", "session:claude-code:second", "session:claude-code:third"], "steps":[{"verb":"brief", "for":"codex:receiving-session"}]}),
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -377,7 +389,14 @@ fn pasted_and_search_briefs_use_rows() {
         });
         let reply = context(&startup, ask, Some(1000), Instant::now() + CONTEXT_BUDGET);
         peer.join().unwrap();
-        assert_eq!(reply, Some(("brief-1".into(), "prepared context".into())));
+        assert_eq!(
+            reply,
+            Some(Context {
+                deliveries: vec!["brief-1".into()],
+                text: "prepared context".into(),
+                timed_out: false,
+            })
+        );
     }
 }
 
@@ -751,7 +770,7 @@ fn context_output_records_a_parsable_emission() {
         assert!(polylogue_sources::hook_spool::open(&path).is_some());
         let step = polylogue_sources::parse::run(
             &polylogue_sources::hook_spool::HookSpool::default(),
-            &mut polylogue_sources::hook_spool::ParserState::default(),
+            &mut polylogue_sources::lines::NoState::default(),
             &bytes,
             0,
         )
@@ -929,9 +948,9 @@ fn a_context_timeout_emits_an_unreferenced_notice_and_names_only_the_original_pr
         )
         .unwrap();
     });
-    let (deliveries, text) = context(
+    let reply = context(
         &startup,
-        Ask::SessionStart {
+        BriefAsk::SessionStart {
             cwd: "/synthetic/project".into(),
             session: None,
             source: StartSource::Startup,
@@ -941,8 +960,7 @@ fn a_context_timeout_emits_an_unreferenced_notice_and_names_only_the_original_pr
     )
     .unwrap();
     peer.join().unwrap();
-    assert!(deliveries.is_empty());
-    assert_eq!(text, TIMEOUT_NOTICE);
+    assert_eq!(reply, Context::timed_out());
 }
 
 #[test]
@@ -1089,7 +1107,7 @@ fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
     assert_eq!(
         result,
         Some(HookContext {
-            deliveries: String::new(),
+            deliveries: Vec::new(),
             text: TIMEOUT_NOTICE.into(),
             session_start: false
         })
@@ -1120,7 +1138,7 @@ fn expired_multi_session_context_emits_one_unreferenced_notice() {
     assert_eq!(
         result,
         Some(HookContext {
-            deliveries: String::new(),
+            deliveries: Vec::new(),
             text: TIMEOUT_NOTICE.into(),
             session_start: false
         })
@@ -1353,7 +1371,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     assert_eq!(
         context(
             &startup,
-            Ask::SessionStart {
+            BriefAsk::SessionStart {
                 cwd: "/home/op/morrow".into(),
                 session: Some(session.clone()),
                 source: StartSource::Startup,

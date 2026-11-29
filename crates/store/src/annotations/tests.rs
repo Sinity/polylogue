@@ -349,3 +349,60 @@ fn annotation_links_store_and_read_their_reference_text() {
         serde_json::json!(stored)
     );
 }
+
+#[test]
+fn recorded_revisions_keep_their_base_kind_and_family() {
+    let conn = archive();
+    apply(
+        &conn,
+        &[annotation("base", "base", AnnotationKind::Note, &[])],
+        1,
+    )
+    .unwrap();
+    let same = annotation(
+        "base",
+        "next",
+        AnnotationKind::Note,
+        &[(LinkRole::Revises, "annotation:base@base")],
+    );
+    let other_kind = annotation(
+        "base",
+        "claimed",
+        AnnotationKind::Claim,
+        &[(LinkRole::Revises, "annotation:base@base")],
+    );
+    let wrong_root = annotation(
+        "elsewhere",
+        "moved",
+        AnnotationKind::Note,
+        &[(LinkRole::Revises, "annotation:elsewhere@base")],
+    );
+    assert!(matches!(
+        apply(&conn, &[other_kind], 2),
+        Err(StoreError::Refused(
+            polylogue_model::Reason::RevisionChangesKind {}
+        ))
+    ));
+    assert!(matches!(
+        apply(&conn, &[wrong_root], 2),
+        Err(StoreError::Refused(
+            polylogue_model::Reason::BadAnnotation { .. }
+        ))
+    ));
+    assert!(get(&conn, "claimed").unwrap().is_none());
+    assert!(get(&conn, "moved").unwrap().is_none());
+    // A base that has not arrived yet is not judged; the revision waits in
+    // its family like any fork.
+    let early = annotation(
+        "later",
+        "early",
+        AnnotationKind::Note,
+        &[(LinkRole::Revises, "annotation:later@later")],
+    );
+    apply(&conn, &[early], 3).unwrap();
+    apply(&conn, &[same], 4).unwrap();
+    assert_eq!(
+        current_revisions::stored_heads(&conn, "base").unwrap(),
+        vec![r("annotation:base@next")]
+    );
+}

@@ -35,3 +35,45 @@ fn quoted_whole_query_uses_its_original_utf8_offsets() {
     assert!(text.is_char_boundary(position));
     assert_eq!(&text[start..end], "messages where body:żółw");
 }
+
+#[test]
+fn verb_positions_complete_verbs_and_their_closed_words() {
+    let words = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let values = |found: Vec<(String, String)>| {
+        found
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect::<Vec<_>>()
+    };
+    // After the selection: every verb, each with a description.
+    let verbs = step_words(&words(&["repo:sinex since:7d"]), "");
+    assert!(
+        verbs
+            .iter()
+            .any(|(verb, help)| verb == "read" && !help.is_empty())
+    );
+    assert!(verbs.iter().any(|(verb, _)| verb == "pick"));
+    assert_eq!(
+        values(step_words(&words(&["repo:sinex since:7d"]), "ta")),
+        ["tag"]
+    );
+    // After a completed step, the next verb.
+    assert!(
+        values(step_words(&words(&["sessions", "tag", "later"]), "")).contains(&"read".to_owned())
+    );
+    // A verb's closed words; a verb owed free text is offered nothing.
+    assert_eq!(
+        values(step_words(&words(&["annotation:x", "judge"]), "")),
+        ["accept", "reject", "defer"]
+    );
+    assert_eq!(
+        values(step_words(&words(&["session:codex:x", "answer"]), "a")),
+        ["allow"]
+    );
+    assert!(step_words(&words(&["sessions", "note"]), "").is_empty());
+}

@@ -57,8 +57,14 @@ fn install_shell_remove_restores_original_bytes_and_repeats() {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"# original shell configuration\n").unwrap();
         }
-        let (code, script) = invoke(&startup, shell, &["--dry-run"]);
+        // `invoke` asks for JSON: the preview names the file and carries
+        // the script.
+        let (code, preview) = invoke(&startup, shell, &["--dry-run"]);
         assert_eq!(code, ExitCode::SUCCESS);
+        let preview: serde_json::Value = serde_json::from_slice(&preview).unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["files"][0], completion.to_str().unwrap());
+        let script = preview["content"].as_str().unwrap().as_bytes().to_vec();
         assert_eq!(
             std::fs::read(&completion).unwrap(),
             b"# original shell configuration\n"

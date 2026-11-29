@@ -167,7 +167,14 @@ fn gemini_cli_and_hermes_files_are_read_and_so_are_their_changes_found_during_a_
         .unwrap();
     let mut live = Pass::default();
     engine
-        .execute_pool(vec![claude_plan], Vec::new(), &[], &mut live)
+        .execute_pool(
+            vec![claude_plan],
+            Vec::new(),
+            &[],
+            &mut live,
+            false,
+            &mut None,
+        )
         .unwrap();
     assert!(live.errors.is_empty(), "{:?}", live.errors);
     assert_eq!(texts(&engine), expected_texts(2));

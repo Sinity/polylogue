@@ -1,7 +1,8 @@
 //! The acts on live sessions: `send`, `answer` and `interrupt`. A web-chat
 //! session's turns go through [`acts::web_chat`]. Each recipient's act is
-//! its own request, `<step>-<n>` when the step has several.
-use super::{RowRule, Selection, StepCall, StepDone, Verb, sessions};
+//! its own request: the step's own ID alone, `<step>-<n>` when the step has
+//! several.
+use super::{RowRule, Selection, StepDone, Verb, sessions};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
@@ -22,28 +23,20 @@ impl Verb for Send {
     const NAME: &'static str = "send";
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Act;
-    fn run(
-        step: SendStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure> {
+    fn run(step: SendStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let targets = recipients(selection)?;
-        send(&step, &targets, &call.call).map(|answer| answer.map(StepAnswer::Sent).into())
+        send(&step, &targets, call).map(|answer| answer.map(StepAnswer::Sent).into())
     }
-    fn would(
-        step: &SendStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<String, Failure> {
+    fn would(step: &SendStep, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
         let targets = recipients(selection)?;
         let several = targets.len() > 1;
         targets
             .iter()
             .map(|target| {
-                let d = call.call.daemon;
+                let d = call.daemon;
                 let now = d.config.requests.now().unix_ms();
                 let session = if let Some(name) = target.strip_prefix("role:") {
-                    acts::role(d, call.call.invocation, name)?;
+                    acts::role(d, call.invocation, name)?;
                     match acts::role_instance(d, name, now)? {
                         Some(session) => session,
                         None => {
@@ -69,24 +62,10 @@ impl Verb for Send {
                         step.text
                     ));
                 }
-                let state = acts::session_state(d, &session, now)?;
-                let delivery = match state {
-                    Some((state, _, _)) if several && !state.running() => {
-                        format!("skipped: {}", state.as_str())
-                    }
-                    Some((state, facts, _)) => match channel(
-                        Act::Send { live: several },
-                        state,
-                        &crate::live_acts::probe(&d.acts, &session, &facts),
-                    ) {
-                        Ok(Channel::Protocol) => "hosted".to_owned(),
-                        Ok(Channel::Hook) => "mailbox".to_owned(),
-                        Ok(Channel::Resume) => "resumed headlessly".to_owned(),
-                        Err(reason) => format!("refused: {}: {}", reason.reason, reason.detail),
-                    },
-                    None if several => "skipped: ended".to_owned(),
-                    None => "refused: session missing".to_owned(),
-                };
+                let delivery =
+                    would_reach(call, &session, Act::Send { live: several }, several, |_, way| {
+                        channel_words(way).to_owned()
+                    })?;
                 Ok(format!(
                     "would send {:?} to {target}: {delivery}",
                     step.text
@@ -95,6 +74,44 @@ impl Verb for Send {
             .collect::<Result<Vec<_>, Failure>>()
             .map(|lines| lines.join("\n"))
     }
+}
+
+/// How a dry run names the channel an act would take.
+fn channel_words(way: Channel) -> &'static str {
+    match way {
+        Channel::Protocol => "hosted",
+        Channel::Hook => "mailbox",
+        Channel::Resume => "resumed headlessly",
+    }
+}
+
+/// What a dry run says a live act on `session` would meet: `describe` words
+/// the channel it would take; a refusal and a missing session read the same
+/// for every act. With `only_running`, a session not running is skipped.
+fn would_reach(
+    call: &Call<'_>,
+    session: &SessionId,
+    act: Act,
+    only_running: bool,
+    describe: impl FnOnce(&polylogue_model::live::LiveFacts, Channel) -> String,
+) -> Result<String, Failure> {
+    let d = call.daemon;
+    let now = d.config.requests.now().unix_ms();
+    Ok(match acts::session_state(d, session, now)? {
+        Some((state, _, _)) if only_running && !state.running() => {
+            format!("skipped: {}", state.as_str())
+        }
+        Some((state, facts, _)) => match channel(
+            act,
+            state,
+            &crate::live_acts::probe(&d.acts, session, &facts),
+        ) {
+            Ok(way) => describe(&facts, way),
+            Err(reason) => format!("refused: {}: {}", reason.reason, reason.detail),
+        },
+        None if only_running => "skipped: ended".to_owned(),
+        None => "refused: session missing".to_owned(),
+    })
 }
 
 /// A session reference as an act takes it.
@@ -123,12 +140,11 @@ fn send(
     let mut envelope = Envelope::default();
     let mut outcome = Outcome::Empty(());
     for (n, target) in targets.iter().enumerate() {
-        let request_id = format!("{}-{}", call.request_id, n + 1);
-        let child = Call {
+        let request_id = recipient_request(call, n, targets.len());
+        let one = &Call {
             request_id: &request_id,
-            ..call.copy()
+            ..*call
         };
-        let one = if several { &child } else { call };
         let web_chat = SessionId::parse(target)
             .ok()
             .filter(|session| acts::web_chat::conversation(session).is_some());
@@ -136,9 +152,11 @@ fn send(
             acts::web_chat::send(one, &session, &step.text, &step.attach)?.map(Reached::WebChat)
         } else {
             if !step.attach.is_empty() {
-                return Err(
-                    crate::unbuilt::refusal("send", "--attach to a harness session").into(),
-                );
+                return Err(crate::protocol::not_built(
+                    "send --attach to a harness session",
+                    "session-control.md#send",
+                )
+                .into());
             }
             if several {
                 // The same notion of running as `would`: a session just
@@ -232,11 +250,7 @@ impl Verb for Answer {
     const NAME: &'static str = "answer";
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Act;
-    fn run(
-        step: AnswerStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure> {
+    fn run(step: AnswerStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let approve = approves(&step)?;
         each_session(Self::NAME, selection, call, |session, call| {
             if acts::web_chat::conversation(&session).is_some() {
@@ -260,11 +274,7 @@ impl Verb for Answer {
             .map(Acted::Answered))
         })
     }
-    fn would(
-        step: &AnswerStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<String, Failure> {
+    fn would(step: &AnswerStep, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
         approves(step)?;
         sessions("answer", selection)?
             .iter()
@@ -275,30 +285,16 @@ impl Verb for Answer {
                         step.value
                     ));
                 }
-                let state = acts::session_state(
-                    call.call.daemon,
-                    session,
-                    call.call.daemon.config.requests.now().unix_ms(),
-                )?;
-                let result = match state {
-                    Some((state, facts, _)) => {
-                        let waiting = call.call.daemon.acts.host_request(session).is_some()
-                            || facts.pending_request.is_some();
-                        match channel(
-                            Act::Answer,
-                            state,
-                            &crate::live_acts::probe(&call.call.daemon.acts, session, &facts),
-                        ) {
-                            Ok(Channel::Hook) if !step.standing => "refused: the harness already shows its own prompt for this request; answer it in the terminal or use --standing".to_owned(),
-                            Ok(_) if waiting => "waiting on a permission".to_owned(),
-                            Ok(_) => "not waiting on a permission".to_owned(),
-                            Err(reason) => {
-                                format!("refused: {}: {}", reason.reason, reason.detail)
-                            }
-                        }
+                let result = would_reach(call, session, Act::Answer, false, |facts, way| {
+                    let waiting = call.daemon.acts.host_request(session).is_some()
+                        || facts.pending_request.is_some();
+                    match way {
+                        Channel::Hook if !step.standing => "refused: the harness already shows its own prompt for this request; answer it in the terminal or use --standing",
+                        _ if waiting => "waiting on a permission",
+                        _ => "not waiting on a permission",
                     }
-                    None => "refused: session missing".to_owned(),
-                };
+                    .to_owned()
+                })?;
                 Ok(format!("would answer {} for {session}: {result}", step.value))
             })
             .collect::<Result<Vec<_>, Failure>>()
@@ -311,7 +307,9 @@ fn approves(step: &AnswerStep) -> Result<bool, Failure> {
     match step.value.as_str() {
         "allow" => Ok(true),
         "deny" => Ok(false),
-        _ => Err(crate::unbuilt::refusal("answer", "with text").into()),
+        _ => {
+            Err(crate::protocol::not_built("answer with text", "session-control.md#answer").into())
+        }
     }
 }
 
@@ -321,11 +319,7 @@ impl Verb for Interrupt {
     const NAME: &'static str = "interrupt";
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Act;
-    fn run(
-        _: InterruptStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure> {
+    fn run(_: InterruptStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         each_session(Self::NAME, selection, call, |session, call| {
             Ok(
                 acts::interrupt(call.daemon, call.invocation, call.request_id, &session)?
@@ -333,30 +327,13 @@ impl Verb for Interrupt {
             )
         })
     }
-    fn would(
-        _: &InterruptStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<String, Failure> {
+    fn would(_: &InterruptStep, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
         sessions("interrupt", selection)?
             .iter()
             .map(|session| {
-                let state = acts::session_state(
-                    call.call.daemon,
-                    session,
-                    call.call.daemon.config.requests.now().unix_ms(),
-                )?;
-                let result = match state {
-                    Some((state, facts, _)) => match channel(
-                        Act::Interrupt,
-                        state,
-                        &crate::live_acts::probe(&call.call.daemon.acts, session, &facts),
-                    ) {
-                        Ok(_) => "hosted".to_owned(),
-                        Err(reason) => format!("refused: {}: {}", reason.reason, reason.detail),
-                    },
-                    None => "refused: session missing".to_owned(),
-                };
+                let result = would_reach(call, session, Act::Interrupt, false, |_, way| {
+                    channel_words(way).to_owned()
+                })?;
                 Ok(format!("would interrupt {session}: {result}"))
             })
             .collect::<Result<Vec<_>, Failure>>()
@@ -364,23 +341,35 @@ impl Verb for Interrupt {
     }
 }
 
-/// One act per session, request `<step>-<n>`; the first failure stops the step.
+/// The request ID of recipient `n` of `of`: the step's own when it is the
+/// only one, `<step>-<n>` when the step has several.
+fn recipient_request(call: &Call<'_>, n: usize, of: usize) -> String {
+    if of > 1 {
+        format!("{}-{}", call.request_id, n + 1)
+    } else {
+        call.request_id.to_owned()
+    }
+}
+
+/// One act per session, each its own request; the first failure stops the step.
 fn each_session(
     verb: &str,
     selection: &Selection,
-    call: &StepCall<'_>,
+    call: &Call<'_>,
     one: impl Fn(SessionId, &Call<'_>) -> Result<Answered<Acted>, Failure>,
 ) -> Result<StepDone, Failure> {
     let mut acted = Vec::new();
     let mut envelope = Envelope::default();
     let mut outcome = Outcome::Empty(());
-    for (n, session) in sessions(verb, selection)?.into_iter().enumerate() {
-        let request_id = format!("{}-{}", call.call.request_id, n + 1);
+    let sessions = sessions(verb, selection)?;
+    let of = sessions.len();
+    for (n, session) in sessions.into_iter().enumerate() {
+        let request_id = recipient_request(call, n, of);
         let answer = one(
             session,
             &Call {
                 request_id: &request_id,
-                ..call.call.copy()
+                ..*call
             },
         )?;
         acted.push(super::gather(answer, &mut outcome, &mut envelope)?);

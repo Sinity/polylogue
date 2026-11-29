@@ -109,7 +109,7 @@ pub struct ParsePart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<polylogue_model::ChainFailure>,
     /// Packed message, text and event rows produced together on the parse pool.
-    /// Default leaves the complete parsed values available for writer fallback.
+    /// Empty until [`Self::prepare`] runs; the writer refuses a step without them.
     #[serde(skip)]
     pub(crate) prepared: PreparedRows,
     pub(crate) comparison: Option<crate::tool_databases::RowComparison>,

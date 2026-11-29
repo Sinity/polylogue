@@ -12,7 +12,7 @@
 //! - task claims observed here with no observed close or release, labelled
 //!   as observations rather than verified external tracker state;
 //! - what the recent sessions here did: commits, pull requests, files
-//!   changed, Beads, what they left open, the last answer;
+//!   changed, task claims, what they left open, the last answer;
 //! - pending signal notices;
 //! - on resume, only what changed since the session's last brief; after
 //!   compaction, every prompt the operator typed in the session, verbatim.
@@ -24,7 +24,7 @@
 //!
 //! A brief's reads are bounded by what it reports, not by how much work
 //! happened under its directory: which sessions are under the directory,
-//! working there now or holding Beads comes from the daemon's scope index
+//! working there now or holding task claims comes from the daemon's scope index
 //! in memory, and only fitted expansions read stored summaries and requests. Sections
 //! run cheapest first within the request's deadline; a section that meets
 //! the deadline is left out with reason `deadline`, and the brief answers
@@ -76,15 +76,12 @@ impl StartSource {
 }
 
 /// What context is wanted.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "ask", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Ask {
     /// The brief at session start, resume, clear or after compaction.
     SessionStart {
         cwd: PathBuf,
-        #[serde(default)]
         session: Option<SessionId>,
-        #[serde(default)]
         source: StartSource,
     },
     /// A judged file-targeted pointer for a prompt, with no archived body.
@@ -96,25 +93,20 @@ pub enum Ask {
     /// Taking over from another session named by its ID or a pasted session link.
     Session {
         session: SessionId,
-        #[serde(default)]
         for_session: Option<SessionId>,
     },
     /// Three or more sessions named together: one line each, never a
     /// brief of each.
     Sessions {
         sessions: Vec<SessionId>,
-        #[serde(default)]
         for_session: Option<SessionId>,
     },
     /// Past work relevant to a text, with a summary of how it was found.
     /// `cursor` continues from a previous page's `next`.
     Words {
         text: String,
-        #[serde(default)]
         cwd: Option<PathBuf>,
-        #[serde(default)]
         for_session: Option<SessionId>,
-        #[serde(default)]
         cursor: Option<String>,
     },
 }
@@ -203,7 +195,7 @@ pub struct SearchSummary {
 
 /// The directories a working directory belongs to: itself and, when it is
 /// inside a Git checkout, the checkout's root.
-pub fn scope_dirs(cwd: &Path) -> Vec<String> {
+fn scope_dirs(cwd: &Path) -> Vec<String> {
     let mut dirs = vec![cwd.to_string_lossy().into_owned()];
     if let Some(root) = git_identity::repository_of(cwd) {
         let root = root.to_string_lossy().into_owned();
@@ -249,7 +241,7 @@ fn repo_names(dirs: &[String], recorded: Vec<String>) -> Vec<String> {
 /// The deliveries that set the point a resume or compaction brief reports
 /// changes since, once delivered: session briefs, messages and other hand-overs to
 /// the session do not.
-pub(crate) const BRIEF_EVENTS: [polylogue_model::DeliveryEvent; 3] = [
+const BRIEF_EVENTS: [polylogue_model::DeliveryEvent; 3] = [
     polylogue_model::DeliveryEvent::SessionStart,
     polylogue_model::DeliveryEvent::Resume,
     polylogue_model::DeliveryEvent::Compaction,
@@ -258,9 +250,9 @@ pub(crate) const BRIEF_EVENTS: [polylogue_model::DeliveryEvent; 3] = [
 /// The latest brief a session received: when, and the archive's write
 /// counter then. Annotations written after it are the next brief's delta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LastBrief {
-    pub at: Timestamp,
-    pub seq: i64,
+struct LastBrief {
+    at: Timestamp,
+    seq: i64,
 }
 
 impl LastBrief {
@@ -1140,6 +1132,55 @@ fn session_item(
     }
 }
 
+/// The latest brief `recipient` was delivered, committed or still queued
+/// with a queued `delivered` outcome.
+fn last_brief(
+    reader: &Reader<'_>,
+    pending: &[polylogue_model::user::UserRequest],
+    recipient: &str,
+) -> Result<Option<LastBrief>, StoreError> {
+    use polylogue_model::user::UserWrite;
+    let delivered = |id: &str| {
+        pending.iter().any(|request| {
+            matches!(&request.write, UserWrite::DeliveryEvent {
+                delivery, outcome: polylogue_model::DeliveryOutcome::Delivered, ..
+            } if delivery == id)
+        })
+    };
+    let stored = reader.deliveries_to(recipient)?;
+    let committed = stored
+        .iter()
+        .find(|delivery| {
+            BRIEF_EVENTS.contains(&delivery.event)
+                && (delivery.events.iter().any(|what| what == "delivered")
+                    || delivered(&delivery.id))
+        })
+        .map(|delivery| LastBrief {
+            at: delivery.at,
+            // A delivery written before its read position was
+            // recorded counts from its own commit.
+            seq: delivery.prepared_position.unwrap_or(delivery.seq),
+        });
+    let queued = pending
+        .iter()
+        .rev()
+        .find_map(|request| match &request.write {
+            UserWrite::Deliver(delivery)
+                if delivery.recipient_id.as_deref() == Some(recipient)
+                    && BRIEF_EVENTS.contains(&delivery.event)
+                    && delivered(&request.id)
+                    && !stored.iter().any(|delivery| delivery.id == request.id) =>
+            {
+                delivery.prepared_position.map(|seq| LastBrief {
+                    at: request.at,
+                    seq,
+                })
+            }
+            _ => None,
+        });
+    Ok(LastBrief::newest(committed, queued))
+}
+
 fn session_start(
     brief: &BriefContext<'_, '_>,
     scope: &SharedScopeIndex,
@@ -1163,49 +1204,7 @@ fn session_start(
     // session's last delivered brief, committed or still queued.
     let previous = match (source, &me) {
         (StartSource::Resume | StartSource::Compact, Some(recipient)) => {
-            use polylogue_model::user::UserWrite;
-            let pending = brief.pending_deliveries;
-            let delivered = |id: &str| {
-                pending.iter().any(|request| {
-                    matches!(&request.write, UserWrite::DeliveryEvent {
-                        delivery, outcome: polylogue_model::DeliveryOutcome::Delivered, ..
-                    } if delivery == id)
-                })
-            };
-            let stored = reader.deliveries_to(recipient)?;
-            let committed = stored
-                .iter()
-                .find(|delivery| {
-                    BRIEF_EVENTS.contains(&delivery.event)
-                        && (delivery.events.iter().any(|what| what == "delivered")
-                            || delivered(&delivery.id))
-                })
-                .map(|delivery| LastBrief {
-                    at: delivery.at,
-                    // A delivery written before its read position was
-                    // recorded counts from its own commit.
-                    seq: delivery.prepared_position.unwrap_or(delivery.seq),
-                });
-            let mut previous = committed;
-            for request in pending.iter().rev() {
-                if let UserWrite::Deliver(delivery) = &request.write
-                    && delivery.recipient_id.as_deref() == Some(recipient.as_str())
-                    && BRIEF_EVENTS.contains(&delivery.event)
-                    && delivered(&request.id)
-                    && let Some(prepared_position) = delivery.prepared_position
-                    && !stored.iter().any(|delivery| delivery.id == request.id)
-                {
-                    previous = LastBrief::newest(
-                        previous,
-                        Some(LastBrief {
-                            at: request.at,
-                            seq: prepared_position,
-                        }),
-                    );
-                    break;
-                }
-            }
-            previous
+            last_brief(reader, brief.pending_deliveries, recipient)?
         }
         _ => None,
     };
@@ -1775,20 +1774,6 @@ fn session_brief(
                 .collect::<Result<Vec<_>, StoreError>>()
         })
         .unwrap_or_default();
-    let correction_prefix = note_items
-        .iter()
-        .map(|item| item.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let correction_refs: Vec<String> = note_items
-        .iter()
-        .flat_map(|item| item.refs.iter().cloned())
-        .collect();
-    let correction_attribution = note_items
-        .iter()
-        .filter_map(|item| item.attribution.as_deref())
-        .collect::<Vec<_>>()
-        .join("; ");
     let mut fit = Fitter::new(budget, text)?;
     deadline.show_failures(&mut fit);
     for what in deadline.late {
@@ -1818,12 +1803,12 @@ fn session_brief(
             .map(|p| Item {
                 expansion: None,
                 attribution: Some(format!(
-                    "written_by:human; author:operator; session:{id}; message:{}; at:{}; contrary context: {correction_attribution}",
+                    "written_by:human; author:operator; session:{id}; message:{}; at:{}",
                     p.message_id,
                     day(p.at, context.clock.day.zone())
                 )),
-                text: format!("{correction_prefix}\n{}", p.text),
-                refs: correction_refs.iter().cloned().chain(std::iter::once(format!("message:{}", p.message_id))).collect(),
+                text: p.text.clone(),
+                refs: vec![format!("message:{}", p.message_id)],
             })
             .collect(),
         "operator prompts",
@@ -1836,11 +1821,9 @@ fn session_brief(
             .into_iter()
             .map(|text| Item {
                 expansion: None,
-                attribution: Some(format!(
-                    "written_by:model; last answer; contrary context: {correction_attribution}"
-                )),
-                text: format!("{correction_prefix}\n{text}"),
-                refs: correction_refs.clone(),
+                attribution: Some("written_by:model; last answer".into()),
+                text,
+                refs: Vec::new(),
             })
             .collect(),
         "last answer",
@@ -1941,18 +1924,14 @@ fn search_brief(
         let answer = crate::daemon::query::run(
             reader,
             crate::daemon::query::Ask {
-                text: &query,
                 cursor,
                 page_size: Some(SEARCH_PAGE),
-                why: false,
-                session: None,
-                context: std::sync::Arc::clone(context),
                 embeddings: similarity,
                 ranking_identity: similarity
                     .then(|| ranking_identity.map(str::to_owned))
                     .flatten(),
                 near: if similarity { near } else { None },
-                fields: &[],
+                ..crate::daemon::query::Ask::new(&query, std::sync::Arc::clone(context))
             },
         );
         match answer {

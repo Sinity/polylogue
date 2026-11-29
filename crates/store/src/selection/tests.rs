@@ -6,25 +6,14 @@ use super::*;
 use crate::fixture::{Fixture, MessageFacts, SessionFacts};
 pub(super) fn options() -> Options {
     Options {
-        clock: query_language::time::Clock::new(
-            "2026-10-29T12:00:00Z".parse().unwrap(),
-            query_language::time::DaySetting::new(
-                jiff::tz::TimeZone::get("Europe/Warsaw").unwrap(),
-                jiff::civil::time(4, 0, 0, 0),
-            )
-            .unwrap(),
-        ),
-        origins: vec!["test".into()],
         page_size: Some(1),
         random_seed: Some(7),
-        embeddings: false,
-        self_session: None,
-        here: None,
-        seen_marks_of: None,
-        saved: Default::default(),
-        fields: vec![],
-        kept: Default::default(),
-        provider_catalog: None,
+        ..crate::fixture::options::query_options(
+            "2026-10-29T12:00:00Z",
+            "Europe/Warsaw",
+            4,
+            &["test"],
+        )
     }
 }
 fn save_definition(f: &mut Fixture, name: &str, text: &str) -> String {
@@ -93,16 +82,26 @@ fn prepared_selection_streams_total_answer_and_stops_at_callback() {
         ["session:test:three", "session:test:two", "session:test:one"]
     );
 }
-fn targets(reader: &crate::Reader<'_>, text: &str, options: &Options) -> Vec<String> {
-    let prepared = reader.prepare_selection(text, options).unwrap();
-    let mut refs = vec![];
+/// Every row `selection` selects, from its first.
+pub(super) fn all_rows(
+    reader: &crate::Reader<'_>,
+    selection: &PreparedSelection<'_>,
+) -> Vec<SelectionRow> {
+    let mut rows = Vec::new();
     reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
-            refs.push(row.target.unwrap().to_string());
+        .visit_selection::<SelectionError>(selection, crate::read::VisitFrom::First, None, |row| {
+            rows.push(row);
             Ok(ControlFlow::Continue(()))
         })
         .unwrap();
-    refs
+    rows
+}
+fn targets(reader: &crate::Reader<'_>, text: &str, options: &Options) -> Vec<String> {
+    let prepared = reader.prepare_selection(text, options).unwrap();
+    all_rows(reader, &prepared)
+        .into_iter()
+        .map(|row| row.target.unwrap().to_string())
+        .collect()
 }
 #[test]
 fn latest_is_the_newest_session_and_its_identity_ignores_execution() {
@@ -167,13 +166,10 @@ fn prepared_selection_keeps_block_reference() {
     let reader = pool.reader().unwrap();
     let target = "block:test:one:m#0";
     let prepared = reader.prepare_selection(target, &options()).unwrap();
-    let mut refs = vec![];
-    reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
-            refs.push(row.target.unwrap().to_string());
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let refs: Vec<_> = all_rows(&reader, &prepared)
+        .into_iter()
+        .map(|row| row.target.unwrap().to_string())
+        .collect();
     assert_eq!(refs, [target]);
 }
 
@@ -187,13 +183,7 @@ fn selected_reference_survives_and_membership_keeps_offset() {
     let prepared = reader
         .prepare_selection("sessions | offset 1 | limit 1", &options)
         .unwrap();
-    let mut rows = vec![];
-    reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
-            rows.push(row);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let rows = all_rows(&reader, &prepared);
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].target.as_ref().unwrap().to_string(),
@@ -226,13 +216,7 @@ fn group_identity_excludes_counts_and_unknown_observation_stays_unknown() {
     let prepared = reader
         .prepare_selection("sessions | group by origin", &options())
         .unwrap();
-    let mut rows = vec![];
-    reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
-            rows.push(row);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let rows = all_rows(&reader, &prepared);
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].identity,
@@ -292,13 +276,7 @@ fn no_hook_or_activity_events_means_unknown_live_state() {
     let mut options = options();
     options.fields = vec!["id".into(), "live".into()];
     let selected = reader.prepare_selection("sessions", &options).unwrap();
-    let mut rows = vec![];
-    reader
-        .visit_selection::<SelectionError>(&selected, crate::read::VisitFrom::First, None, |row| {
-            rows.push(row);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let rows = all_rows(&reader, &selected);
     assert_eq!(rows[0].values["live"], "unknown");
 }
 #[test]
@@ -496,13 +474,10 @@ fn annotation_reference_keeps_its_family_and_revision() {
     let selected = reader
         .prepare_selection("annotations where current:* | sort by id", &options)
         .unwrap();
-    let mut rows = vec![];
-    reader
-        .visit_selection::<SelectionError>(&selected, crate::read::VisitFrom::First, None, |row| {
-            rows.push((row.target.unwrap().to_string(), row.values));
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let rows: Vec<_> = all_rows(&reader, &selected)
+        .into_iter()
+        .map(|row| (row.target.unwrap().to_string(), row.values))
+        .collect();
     assert_eq!(
         rows,
         vec![
@@ -519,13 +494,10 @@ fn annotation_reference_keeps_its_family_and_revision() {
     let exact = reader
         .prepare_selection(&format!("annotation:{first}@{first}"), &options)
         .unwrap();
-    let mut exact_values = vec![];
-    reader
-        .visit_selection::<SelectionError>(&exact, crate::read::VisitFrom::First, None, |row| {
-            exact_values.push(row.values);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let exact_values: Vec<_> = all_rows(&reader, &exact)
+        .into_iter()
+        .map(|row| row.values)
+        .collect();
     assert_eq!(exact_values, vec![serde_json::json!({"value":"first"})]);
     assert_eq!(
         reader
@@ -542,13 +514,7 @@ fn annotation_reference_keeps_its_family_and_revision() {
         )
         .unwrap();
     assert!(family.direct_target().is_none());
-    let mut count = 0;
-    reader
-        .visit_selection::<SelectionError>(&family, crate::read::VisitFrom::First, None, |_| {
-            count += 1;
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let count = all_rows(&reader, &family).len();
     assert_eq!(count, 2);
 }
 
@@ -659,13 +625,10 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
         .prepare_selection("query:literal-target", &options)
         .unwrap();
     assert!(saved.direct_target().is_none());
-    let mut saved_ids = Vec::new();
-    reader
-        .visit_selection::<SelectionError>(&saved, crate::read::VisitFrom::First, None, |row| {
-            saved_ids.push(row.target.unwrap().to_string());
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let saved_ids: Vec<_> = all_rows(&reader, &saved)
+        .into_iter()
+        .map(|row| row.target.unwrap().to_string())
+        .collect();
     assert_eq!(saved_ids, ["message:test:a"]);
     let object = opaque.query_object().unwrap();
     polylogue_query::plan::validate_object(&object).unwrap();
@@ -686,25 +649,16 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
         )
         .unwrap();
     assert!(sorted.direct_target().is_none());
-    let mut selected = vec![];
-    reader
-        .visit_selection::<SelectionError>(&sorted, crate::read::VisitFrom::First, None, |row| {
-            selected.push(row.target.unwrap().to_string());
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let selected: Vec<_> = all_rows(&reader, &sorted)
+        .into_iter()
+        .map(|row| row.target.unwrap().to_string())
+        .collect();
     assert_eq!(selected, ["message:test:a", "message:test:b"]);
     let query_rows = reader
         .prepare_query_selection("messages where message:test:a..test:b", &options)
         .unwrap();
     assert!(query_rows.direct_target().is_none());
-    let mut query_count = 0;
-    reader
-        .visit_selection::<SelectionError>(&query_rows, crate::read::VisitFrom::First, None, |_| {
-            query_count += 1;
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let query_count = all_rows(&reader, &query_rows).len();
     assert_eq!(query_count, 2);
     let range = reader
         .prepare_selection("message:test:a..test:b", &options)
@@ -728,13 +682,10 @@ fn direct_authored_reference_uses_family_revision_membership() {
     let reader = pool.reader().unwrap();
     let reference = format!("annotation:{first}@{first}");
     let prepared = reader.prepare_selection(&reference, &options()).unwrap();
-    let mut selected = Vec::new();
-    reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
-            selected.push(row.target.unwrap().to_string());
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let selected: Vec<_> = all_rows(&reader, &prepared)
+        .into_iter()
+        .map(|row| row.target.unwrap().to_string())
+        .collect();
     assert_eq!(selected, [reference]);
     let missing = format!("annotation:{first}@{second}");
     assert!(
@@ -743,18 +694,7 @@ fn direct_authored_reference_uses_family_revision_membership() {
     let wrong_family = reader
         .prepare_query_selection(&missing, &options())
         .unwrap();
-    let mut count = 0;
-    reader
-        .visit_selection::<SelectionError>(
-            &wrong_family,
-            crate::read::VisitFrom::First,
-            None,
-            |_| {
-                count += 1;
-                Ok(ControlFlow::Continue(()))
-            },
-        )
-        .unwrap();
+    let count = all_rows(&reader, &wrong_family).len();
     assert_eq!(count, 0);
 }
 
@@ -789,31 +729,20 @@ fn event_read_target_uses_event_grain() {
     let query_rows = reader
         .prepare_query_selection("events", &options())
         .unwrap();
-    let mut references = vec![];
-    reader
-        .visit_selection::<SelectionError>(
-            &query_rows,
-            crate::read::VisitFrom::First,
-            None,
-            |row| {
-                references.push(row.target.unwrap());
-                Ok(ControlFlow::Continue(()))
-            },
-        )
-        .unwrap();
+    let references: Vec<_> = all_rows(&reader, &query_rows)
+        .into_iter()
+        .map(|row| row.target.unwrap())
+        .collect();
     assert_eq!(references.len(), 1);
     assert!(matches!(references[0], ReadTarget::Event(_)));
     let target = references[0].to_string();
     let direct = reader.prepare_selection(&target, &options()).unwrap();
     assert_eq!(direct.program().unit, Unit::Events);
     assert_eq!(direct.direct_target(), Some(&references[0]));
-    let mut selected = vec![];
-    reader
-        .visit_selection::<SelectionError>(&direct, crate::read::VisitFrom::First, None, |row| {
-            selected.push(row.target.unwrap());
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let selected: Vec<_> = all_rows(&reader, &direct)
+        .into_iter()
+        .map(|row| row.target.unwrap())
+        .collect();
     assert_eq!(selected, references);
     let plan = reader.prepare_query_plan(&target, &options()).unwrap();
     assert!(matches!(&plan.bound_query().query().source,
@@ -835,13 +764,10 @@ fn annotation_values_are_decoded_once_and_predicates_match_recorded_text() {
     let selected = reader
         .prepare_query_selection("annotations | sort by id", &opts)
         .unwrap();
-    let mut values = vec![];
-    reader
-        .visit_selection::<SelectionError>(&selected, crate::read::VisitFrom::First, None, |row| {
-            values.push(row.values["value"].clone());
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let values: Vec<_> = all_rows(&reader, &selected)
+        .into_iter()
+        .map(|row| row.values["value"].clone())
+        .collect();
     assert_eq!(
         values,
         vec![
@@ -852,13 +778,10 @@ fn annotation_values_are_decoded_once_and_predicates_match_recorded_text() {
     let selected = reader
         .prepare_query_selection("annotations where value:quoted", &opts)
         .unwrap();
-    let mut values = vec![];
-    reader
-        .visit_selection::<SelectionError>(&selected, crate::read::VisitFrom::First, None, |row| {
-            values.push(row.values["value"].clone());
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let values: Vec<_> = all_rows(&reader, &selected)
+        .into_iter()
+        .map(|row| row.values["value"].clone())
+        .collect();
     assert_eq!(values, vec![serde_json::json!("quoted \"body\"\nnext")]);
 }
 
@@ -873,19 +796,10 @@ fn selection_and_listing_agree_when_every_row_is_committed() {
     options.page_size = Some(10);
     let selected = |text: &str| {
         let prepared = reader.prepare_query_selection(text, &options).unwrap();
-        let mut targets = vec![];
-        reader
-            .visit_selection::<SelectionError>(
-                &prepared,
-                crate::read::VisitFrom::First,
-                None,
-                |row| {
-                    targets.push(row.target.unwrap().to_string());
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
-            .unwrap();
-        targets
+        all_rows(&reader, &prepared)
+            .into_iter()
+            .map(|row| row.target.unwrap().to_string())
+            .collect()
     };
     let listed = |text: &str| {
         let plan = reader.prepare_query_plan(text, &options).unwrap();
@@ -916,32 +830,6 @@ fn selection_and_listing_agree_when_every_row_is_committed() {
     ] {
         assert_eq!(selected(text), expected, "{text}");
         assert_eq!(listed(text), expected, "{text}");
-    }
-}
-
-#[test]
-fn a_selection_failure_carries_the_store_code_every_surface_uses() {
-    let cases = [
-        (
-            StoreError::Conflict("request-1".into()),
-            polylogue_model::Code::Conflict,
-        ),
-        (
-            StoreError::Stale {
-                reference: "note:1".into(),
-                current: vec!["note:2".into()],
-            },
-            polylogue_model::Code::Stale,
-        ),
-        (
-            StoreError::NotFound("session".into()),
-            polylogue_model::Code::NotFound,
-        ),
-        (StoreError::ReadCancelled, polylogue_model::Code::Cancelled),
-    ];
-    for (error, code) in cases {
-        assert_eq!(error.code(), code, "{error}");
-        assert_eq!(SelectionError::from(error).code(), code);
     }
 }
 
@@ -1009,18 +897,10 @@ fn cwd_searches_recorded_directories_and_never_scans_sessions() {
     options.fields = vec!["id".into()];
     let ids = |text: &str| {
         let selected = reader.prepare_selection(text, &options).unwrap();
-        let mut ids = Vec::new();
-        reader
-            .visit_selection::<SelectionError>(
-                &selected,
-                crate::read::VisitFrom::First,
-                None,
-                |row| {
-                    ids.push(row.values["id"].as_str().unwrap().to_owned());
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
-            .unwrap();
+        let mut ids: Vec<_> = all_rows(&reader, &selected)
+            .into_iter()
+            .map(|row| row.values["id"].as_str().unwrap().to_owned())
+            .collect();
         ids.sort();
         ids
     };
@@ -1045,18 +925,7 @@ fn unseeded_random_windows_keep_rows_and_their_order() {
                 &options,
             )
             .unwrap();
-        let mut rows = Vec::new();
-        reader
-            .visit_selection::<SelectionError>(
-                &selection,
-                crate::read::VisitFrom::First,
-                None,
-                |row| {
-                    rows.push(row);
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
-            .unwrap();
+        let rows = all_rows(&reader, &selection);
         assert_eq!(rows.len(), count);
         let targets = rows
             .iter()
@@ -1083,18 +952,7 @@ fn matches_evaluate_selected_parents_once_and_keep_their_order() {
                 &format!("sessions where exists messages(role:assistant) | sort by {order} | limit 2 | matches"),
                 &options
             ).unwrap();
-            let mut rows = Vec::new();
-            reader
-                .visit_selection::<SelectionError>(
-                    &selection,
-                    crate::read::VisitFrom::First,
-                    None,
-                    |row| {
-                        rows.push(row);
-                        Ok(ControlFlow::Continue(()))
-                    },
-                )
-                .unwrap();
+            let rows = all_rows(&reader, &selection);
             assert_eq!(rows.len(), 2, "{order}");
             let parents = rows
                 .iter()
@@ -1243,13 +1101,7 @@ fn fixed_populations_keep_zero_one_many_grains_and_cursor_order() {
         let selected = reader
             .prepare_fixed_selection("sessions", &references, &options())
             .unwrap();
-        let mut rows = Vec::new();
-        reader
-            .visit_selection::<SelectionError>(&selected, VisitFrom::First, None, |row| {
-                rows.push(row);
-                Ok(ControlFlow::Continue(()))
-            })
-            .unwrap();
+        let rows = all_rows(&reader, &selected);
         assert_eq!(
             rows.iter()
                 .map(|row| row.target.as_ref().unwrap().reference())

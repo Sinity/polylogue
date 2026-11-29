@@ -77,7 +77,8 @@ pub(crate) fn publish_mcp_link(path: &Path, target: &Path) -> io::Result<()> {
 /// The caller owns the path through its archive lock or hosted-session identity.
 /// Publish only after bind has also made the socket listen.
 pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
-    // A longer path would be published but no client could connect to it.
+    // The archive's socket is reached by its own path; a caller binding a
+    // longer one goes through `with_short_path`.
     if path.as_os_str().as_bytes().len() > SOCKET_PATH_LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

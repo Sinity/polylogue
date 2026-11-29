@@ -29,7 +29,7 @@ pub fn open(_path: &Path) -> Option<Parse> {
     Some(Parse::Document(Box::new(Lookup)))
 }
 
-pub struct Lookup;
+pub(crate) struct Lookup;
 
 impl DocumentParser for Lookup {
     fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {

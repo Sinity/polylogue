@@ -125,7 +125,6 @@ fn gemini_start_and_prompt_events_request_context_through_respond() {
                     .is_some_and(|milliseconds| (1..1_500).contains(&milliseconds)),
                 "{request}"
             );
-            assert!(request.get("op").is_none());
             let delivery = format!("{}-1", request["request_id"].as_str().unwrap());
             let prepared = json!({
                 "event": delivery_event,

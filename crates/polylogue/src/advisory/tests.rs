@@ -229,24 +229,29 @@ fn an_expired_request_prepares_nothing_where_a_live_one_prepares_the_judged_file
         Some("cwd:/synthetic/repo"),
         true,
     );
-    let advisory = |id: &str| {
-        crate::test_daemon::Call::new("internal advisory", serde_json::json!({"prompt": "Inspect src/parser.rs", "cwd": CWD, "session": SessionId::parse("codex:advisory-test").unwrap()})).id(id).channel(command_surface::Via::Hook)
-    };
-    let live = polylogue_store::read::limit::ReadLimit::new(
-        std::time::Duration::from_secs(60),
-        Default::default(),
-    );
-    let answer = advisory("live-advisory").within(&live).answer(&w.daemon);
-    assert!(answer.failure().is_none(), "{answer:?}");
-    let value = crate::test_answers::ok(answer);
+    // The live half prepares directly, so the product's 20 ms wall-clock
+    // cap on the daemon surface cannot end it on a slow runner.
+    let reader = w.daemon.reads.reader().unwrap();
+    let prepared = prepare(
+        &reader,
+        &scope_at(&reader),
+        "Inspect src/parser.rs",
+        Path::new(CWD),
+        &SessionId::parse("codex:advisory-test").unwrap(),
+        "live-advisory",
+        &[],
+        &operation(&w),
+    )
+    .unwrap();
+    drop(reader);
     assert_eq!(
-        value["prepared"]["refs"],
-        serde_json::json!([
+        prepared.refs,
+        [
             Reference::Annotation(judged).to_string(),
-            "file:src/parser.rs@fixture-commit"
-        ])
+            "file:src/parser.rs@fixture-commit".to_owned()
+        ]
     );
-    let request = advisory("expired-advisory");
+    let request = crate::test_daemon::Call::new("internal advisory", serde_json::json!({"prompt": "Inspect src/parser.rs", "cwd": CWD, "session": SessionId::parse("codex:advisory-test").unwrap()})).id("expired-advisory").channel(command_surface::Via::Hook);
     let limit =
         polylogue_store::read::limit::ReadLimit::at(std::time::Instant::now(), Default::default());
     // docs/agents.md, Advisories: "preparation is capped at 20 ms, intersected
@@ -303,13 +308,23 @@ fn cooldown_is_per_session_and_expires_at_ten_minutes() {
     let cooldowns = Cooldowns::default();
     let first = SessionId::parse("codex:first").unwrap();
     let second = SessionId::parse("codex:second").unwrap();
-    cooldowns
-        .available(&first, 100)
-        .unwrap()
-        .insert(first.to_string(), 100);
-    assert!(cooldowns.available(&first, 100 + 600_000 - 1).is_none());
-    assert!(cooldowns.available(&second, 100 + 600_000 - 1).is_some());
-    assert!(cooldowns.available(&first, 100 + 600_000).is_some());
+    cooldowns.reserve(&first, 100).unwrap().delivered(100);
+    assert!(cooldowns.reserve(&first, 100 + 600_000 - 1).is_none());
+    assert!(cooldowns.reserve(&second, 100 + 600_000 - 1).is_some());
+    assert!(cooldowns.reserve(&first, 100 + 600_000).is_some());
+}
+
+#[test]
+fn an_advisory_being_prepared_holds_back_only_its_own_session() {
+    let cooldowns = Cooldowns::default();
+    let first = SessionId::parse("codex:first").unwrap();
+    let second = SessionId::parse("codex:second").unwrap();
+    let preparing = cooldowns.reserve(&first, 100).unwrap();
+    assert!(cooldowns.reserve(&first, 100).is_none());
+    assert!(cooldowns.reserve(&second, 100).is_some());
+    drop(preparing);
+    // An advisory that recorded nothing leaves no cooldown.
+    assert!(cooldowns.reserve(&first, 100).is_some());
 }
 
 #[test]

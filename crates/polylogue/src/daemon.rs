@@ -5,18 +5,18 @@
 //! arguments and the request's identity and deadline.
 
 pub(crate) mod attachment;
-pub mod execution;
+pub(crate) mod execution;
 mod failure;
 pub(crate) mod handler;
 pub(crate) mod hangup;
 pub(crate) mod here;
+mod idle;
 pub(crate) mod lifecycle;
-pub mod measure;
+pub(crate) mod measure;
 pub(crate) mod output;
-pub mod query;
+pub(crate) mod query;
 pub(crate) mod schema;
-pub mod scope;
-pub mod seen;
+pub(crate) mod scope;
 pub mod server;
 pub mod service;
 pub(crate) mod storage_stop;

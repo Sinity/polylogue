@@ -313,40 +313,23 @@ impl Reader<'_> {
         message: &MessageId,
         original_block_ordinal: u64,
     ) -> Result<Option<(bool, u64)>> {
-        self.check()?;
         let Some(fact) = self.tool_pair_fact(message, original_block_ordinal)? else {
             return Ok(None);
         };
         let Some(result) = fact.result else {
             return Ok(None);
         };
-        self.check()?;
         let conn = self.conn()?;
         let piece = block_piece(conn, result.pk)?;
         let data = piece.data_length.is_some();
-        let Block::ToolResult {
-            call_id,
-            attachments,
-            ..
-        } = crate::ordered_blocks::body(
+        let block = crate::ordered_blocks::body(
             conn,
             &mut crate::content::Reader::default(),
             piece,
             false,
-        )?
-        else {
-            return Err(crate::StoreError::stored(
-                0,
-                "indexed result is not a tool result",
-            ));
-        };
-        if call_id != fact.call.call_id {
-            return Err(crate::StoreError::stored(
-                0,
-                "indexed result identity differs from its stored block",
-            ));
-        }
-        let count = u64::try_from(attachments.len()).map_err(|_| {
+        )?;
+        indexed_as(&block, &fact.call.call_id, true)?;
+        let count = u64::try_from(block.attachments().len()).map_err(|_| {
             crate::StoreError::stored(0, "attachment count exceeds its address space")
         })?;
         self.check()?;
@@ -360,17 +343,14 @@ impl Reader<'_> {
         message: &MessageId,
         original_block_ordinal: u64,
     ) -> Result<Option<(Source, Option<Source>)>> {
-        self.check()?;
-        let pair = self
+        Ok(self
             .tool_pair_fact(message, original_block_ordinal)?
             .map(|fact| {
                 (
                     fact.call.source(),
                     fact.result.map(|result| result.source()),
                 )
-            });
-        self.check()?;
-        Ok(pair)
+            }))
     }
 
     fn message_tool_pair_detail(
@@ -380,41 +360,18 @@ impl Reader<'_> {
         full_call: bool,
         full_result: bool,
     ) -> Result<Option<ToolPair>> {
-        self.check()?;
         let Some(fact) = self.tool_pair_fact(message, ordinal)? else {
             return Ok(None);
         };
         let call = self.tool_pair_block(&fact.call, full_call)?;
-        let Block::ToolCall { call_id, .. } = &call.block else {
-            return Err(crate::StoreError::stored(
-                0,
-                "indexed call is not a tool call",
-            ));
-        };
-        if call_id != &fact.call.call_id {
-            return Err(crate::StoreError::stored(
-                0,
-                "indexed call identity differs from its stored block",
-            ));
-        }
+        indexed_as(&call.block, &fact.call.call_id, false)?;
         let result = fact
             .result
             .as_ref()
             .map(|result| self.tool_pair_block(result, full_result))
             .transpose()?;
         if let Some(result) = &result {
-            let Block::ToolResult { call_id, .. } = &result.block else {
-                return Err(crate::StoreError::stored(
-                    0,
-                    "indexed result is not a tool result",
-                ));
-            };
-            if call_id != &fact.call.call_id {
-                return Err(crate::StoreError::stored(
-                    0,
-                    "indexed result identity differs from its stored block",
-                ));
-            }
+            indexed_as(&result.block, &fact.call.call_id, true)?;
         }
         let duration_ms = match result.as_ref().map(|result| &result.block) {
             Some(Block::ToolResult {
@@ -466,13 +423,11 @@ impl Reader<'_> {
     }
 
     fn tool_pair_fact(&self, message: &MessageId, ordinal: u64) -> Result<Option<PairFact>> {
-        self.check()?;
         let fact = tool_pair_fact(self.conn()?, message, ordinal)?;
         self.check()?;
         Ok(fact)
     }
     fn tool_pair_block(&self, fact: &BlockFact, full: bool) -> Result<SourceBlock> {
-        self.check()?;
         let conn = self.conn()?;
         let mut block = if full {
             crate::ordered_blocks::one_with(conn, fact.pk.0, true)?
@@ -504,7 +459,24 @@ impl Reader<'_> {
     }
 }
 
-/// The rows this module declares statements for, for the every-statement test.
+/// Checks that a stored block is the call (or, with `result`, the result)
+/// the index names for `call_id`.
+fn indexed_as(block: &Block, call_id: &Option<String>, result: bool) -> Result<()> {
+    let (stored, kind) = match block {
+        Block::ToolCall { call_id, .. } if !result => (call_id, "call"),
+        Block::ToolResult { call_id, .. } if result => (call_id, "result"),
+        _ if result => return Err(StoreError::stored(0, "indexed result is not a tool result")),
+        _ => return Err(StoreError::stored(0, "indexed call is not a tool call")),
+    };
+    if stored != call_id {
+        return Err(StoreError::stored(
+            0,
+            format!("indexed {kind} identity differs from its stored block"),
+        ));
+    }
+    Ok(())
+}
+
 fn tool_pair_fact(
     conn: &Connection,
     message: &MessageId,
@@ -599,7 +571,6 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
 }
 
 #[cfg(test)]
-#[path = "tool_pairs/tests.rs"]
 mod tests;
 
 /// Where a block's piece is stored.

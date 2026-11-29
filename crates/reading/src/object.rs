@@ -135,7 +135,6 @@ fn execute<T>(
                 authored: if matches!(&reference, Reference::Request(_)) {
                     Some(AuthoredSelection {
                         selected: reference.clone(),
-                        coverage: AuthoredCoverage::WholeRequest,
                     })
                 } else {
                     None

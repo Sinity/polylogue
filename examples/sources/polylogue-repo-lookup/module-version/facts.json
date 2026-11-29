@@ -9,5 +9,13 @@
         "def"
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 1,
+    "used": {
+      "repo_lookup": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

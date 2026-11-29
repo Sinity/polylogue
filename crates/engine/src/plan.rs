@@ -5,7 +5,7 @@ use crate::pool::{self, Done, Job, Priority};
 use polylogue_model::Json;
 use polylogue_model::chain::ChainState;
 use polylogue_sources::OriginSpec;
-use polylogue_store::{Change, FileFacts, InputKey, LatestChain, Observation};
+use polylogue_store::{Batch, Change, FileFacts, InputKey, LatestChain, Observation};
 use std::path::{Path, PathBuf};
 
 /// The cursor the loop keeps for a chain of `stored` bytes in `state`:
@@ -342,3 +342,62 @@ pub(crate) fn whole(origin: &OriginSpec, path: &Path) -> bool {
 pub(crate) fn span(origin: &OriginSpec, path: &Path, chunk: u64) -> u64 {
     if whole(origin, path) { u64::MAX } else { chunk }
 }
+
+/// The key of input `id` read by `origin`; an imported input takes the
+/// origin's imported route.
+pub(crate) fn input_key(id: impl Into<String>, origin: &OriginSpec, imported: bool) -> InputKey {
+    InputKey {
+        id: id.into(),
+        format: origin.name.into(),
+        route: if imported {
+            origin.route.imported()
+        } else {
+            origin.route
+        },
+    }
+}
+
+/// A batch for `input` that carries no observation, bytes or rows: callers
+/// set the fields they carry.
+pub(crate) fn batch(input: InputKey, change: Change, length: u64) -> Batch {
+    Batch {
+        input,
+        change,
+        observation: None,
+        continues: false,
+        new_blob: None,
+        blobs: Vec::new(),
+        length,
+        parse: Vec::new(),
+        capture_read: None,
+        release: Default::default(),
+    }
+}
+
+impl crate::Engine {
+    /// The parser state a plan continuing `chain` at `cursor` resumes from:
+    /// the state the chain's committed parse recorded there, when that parse
+    /// is under `version` and stands exactly at `cursor`.
+    pub(crate) fn restored_parser_state(
+        &self,
+        reader: &polylogue_store::Reader<'_>,
+        input: &str,
+        chain: i64,
+        cursor: u64,
+        version: &str,
+    ) -> Result<Option<Json>, crate::EngineError> {
+        let state = reader.chain_state(input, chain)?;
+        if state.version() != Some(version) || state.parsed_to() != cursor {
+            return Ok(None);
+        }
+        let Some(resume) = state.resume() else {
+            return Ok(None);
+        };
+        // Metadata validates the existing byte prefix without rereading it.
+        reader.stored_chain(input, chain, cursor)?;
+        Ok(Some(resume.0.clone().unwrap_or(Json::Null)))
+    }
+}
+
+#[cfg(test)]
+mod tests;

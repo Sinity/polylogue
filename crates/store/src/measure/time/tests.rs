@@ -106,12 +106,7 @@ fn span_and_parties_match_a_hand_computed_session() {
             serde_json::to_value(&span).unwrap()
         ),
         (
-            // 2: the human party is unknown without a provider turn end.
-            // 3: a stored prefix ends at a session order of the message.
-            // 4: folded from the session summary's stored state.
-            // 5: a stored prefix holds the session order as bytes.
-            // 6: a compound shell call has one timing key.
-            // 7: untimed messages can end a stored prefix.
+            // A change to the stored span moves the fold's version with it.
             7,
             serde_json::json!({
                 "first_at":0,"last_at":4500000,"time_source":"messages","wall_ms":4500000,"clustered_ms":3720000,"tool_sum_ms":3434000,"tool_union_ms":1704000,"tool_overlap_ms":1730000,

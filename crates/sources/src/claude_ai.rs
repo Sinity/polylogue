@@ -33,7 +33,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 pub const ORIGIN: &str = "claude-ai";
-pub const DESIGN_ORIGIN: &str = "claude-design";
+pub(crate) const DESIGN_ORIGIN: &str = "claude-design";
 
 /// The parent the export writes for a conversation's first message.
 const ROOT_PARENT: &str = "00000000-0000-4000-8000-000000000000";
@@ -66,7 +66,7 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 
 /// A project of the export: `projects.json`, or a file under `projects/`.
 /// Its path alone declares no export around it.
-pub fn project_path(path: &Path) -> bool {
+pub(crate) fn project_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension == "json")
         && (path.file_name().is_some_and(|name| name == "projects.json")
@@ -81,14 +81,14 @@ pub fn open(path: &Path) -> Option<Parse> {
 }
 
 /// `design_chats/<uuid>.json`: one Claude Design chat.
-pub fn recognize_design(path: &Path, head: &crate::document::Head<'_>) -> bool {
+pub(crate) fn recognize_design(path: &Path, head: &crate::document::Head<'_>) -> bool {
     use crate::document::{Kind, ShapeKey};
     in_design_dir(path)
         && head.top() == Some(Kind::Object)
         && head.holds(ShapeKey::Uuid, Kind::String)
 }
 
-pub fn open_design(path: &Path) -> Option<Parse> {
+pub(crate) fn open_design(path: &Path) -> Option<Parse> {
     in_design_dir(path).then(|| Parse::Document(Box::new(Design)))
 }
 
@@ -270,7 +270,7 @@ static CONVERSATION_FIELDS: Fields = Fields::new(
 );
 
 /// One claude.ai conversation object, shared with browser captures.
-pub fn conversation(conv: &Json, sink: &mut Sink<'_>) {
+pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
     let Some(native) = conv.str("uuid").filter(|s| !s.is_empty()) else {
         sink.records
             .record("conversation", &RecordOutcome::unreadable("no uuid"));
@@ -374,7 +374,7 @@ pub fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                             )
                         })
                         .flatten();
-                    if let Some(id) = summary_id {
+                    if let Some(id) = &summary_id {
                         let mut summary_message = context_summary(
                             sid.clone(),
                             id.clone(),
@@ -389,48 +389,24 @@ pub fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                                 .attrs
                                 .insert("content".into(), Json::Array(details));
                         }
-                        let offset = sink.position();
-                        sink.out.messages.push(MessageRow {
-                            response: None,
-                            page_text: false,
-                            id_kind: IdKind::Content,
-                            offset,
-                            end: offset + 1,
-                            message: summary_message,
-                        });
-                        let time_accuracy = msg.time_accuracy();
-                        sink.out.events.push(Event {
-                            session: Some(sid.clone()),
-                            kind: "compaction".into(),
-                            at: msg.at,
-                            at_quality: time_accuracy.quality,
-                            at_precision: time_accuracy.precision,
-                            at_until: time_accuracy.until,
-                            after: msg.parent.clone(),
-                            range: None,
-                            data: serde_json::to_value(polylogue_model::CompactionBoundary {
-                                summary: Some(id),
-                                ..Default::default()
-                            })
-                            .expect("boundary is JSON"),
-                        });
-                    } else {
-                        let accuracy = msg.time_accuracy();
-                        sink.out.events.push(Event {
-                            session: Some(sid.clone()),
-                            kind: "compaction".into(),
-                            at: msg.at,
-                            at_quality: accuracy.quality,
-                            at_precision: accuracy.precision,
-                            at_until: accuracy.until,
-                            after: msg.parent.clone(),
-                            range: None,
-                            data: serde_json::to_value(
-                                polylogue_model::CompactionBoundary::default(),
-                            )
-                            .expect("boundary is JSON"),
-                        });
+                        sink.push_message(IdKind::Content, summary_message);
                     }
+                    let accuracy = msg.time_accuracy();
+                    sink.out.events.push(Event {
+                        session: Some(sid.clone()),
+                        kind: "compaction".into(),
+                        at: msg.at,
+                        at_quality: accuracy.quality,
+                        at_precision: accuracy.precision,
+                        at_until: accuracy.until,
+                        after: msg.parent.clone(),
+                        range: None,
+                        data: serde_json::to_value(polylogue_model::CompactionBoundary {
+                            summary: summary_id,
+                            ..Default::default()
+                        })
+                        .expect("boundary is JSON"),
+                    });
                 }
                 // Compaction boundaries are separate observations. Each
                 // native message takes its first array statement.
@@ -608,10 +584,7 @@ fn content_details(parts: &[Json]) -> Vec<Json> {
 fn content_block(b: &Json, direction: AttachmentDirection) -> Option<Block> {
     let kind = b.str("type").filter(|s| !s.is_empty()).unwrap_or("");
     Some(match kind {
-        "text" => Block::Text {
-            text: b.str("text").filter(|s| !s.is_empty()).map(str::to_owned)?,
-        },
-        "voice_note" => Block::Text {
+        "text" | "voice_note" => Block::Text {
             text: b.str("text").filter(|s| !s.is_empty()).map(str::to_owned)?,
         },
         "thinking" => {
@@ -919,7 +892,7 @@ fn attachments(m: &Json, direction: AttachmentDirection) -> Vec<Block> {
 }
 
 /// One Claude Design chat file.
-pub struct Design;
+pub(crate) struct Design;
 
 impl DocumentParser for Design {
     fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
@@ -1070,24 +1043,10 @@ fn design_chat(chat: &Json, sink: &mut Sink<'_>) {
                 production: Default::default(),
             }
         };
-        let offset = sink.position();
-        sink.out.messages.push(MessageRow {
-            response: None,
-            page_text: false,
-            id_kind: polylogue_model::IdKind::Native,
-            offset,
-            end: offset + 1,
-            message,
-        });
+        sink.push_message(polylogue_model::IdKind::Native, message);
         sink.records.record(&role_name, &RecordOutcome::Used);
     }
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod sidecars_tests;
 
 /// A provider's context summary is harness material, not another model turn.
 fn context_summary(
@@ -1118,3 +1077,9 @@ fn context_summary(
         production: Default::default(),
     }
 }
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod sidecars_tests;

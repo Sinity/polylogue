@@ -70,6 +70,30 @@ fn open_refuses_mode_mismatch_before_creating_files() {
 }
 
 #[test]
+fn a_segment_log_without_its_record_is_refused_and_left_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    fs::create_dir_all(root.join("segments")).unwrap();
+    fs::write(root.join("meta.json"), "{\"mode\":\"standalone\"}\n").unwrap();
+    let segment = root.join(crate::bytes::CURRENT_SEGMENT);
+    fs::write(&segment, b"synthetic stored bytes").unwrap();
+    let refused = Archive::open_for_serving(&root).unwrap_err().to_string();
+    assert_eq!(
+        refused,
+        format!(
+            "archive {} has a segment log but no archive.db; put archive.db back from the backup it was taken with",
+            root.display()
+        )
+    );
+    assert!(!root.join("archive.db").exists());
+    assert_eq!(fs::read(&segment).unwrap(), b"synthetic stored bytes");
+
+    // An archive whose first open stopped before any bytes were stored opens.
+    fs::write(&segment, b"").unwrap();
+    Archive::open_for_serving(&root).unwrap();
+}
+
+#[test]
 fn a_new_archive_records_the_same_standalone_mode_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
@@ -135,6 +159,12 @@ fn an_archive_newer_or_with_unknown_tables_is_refused_and_left_as_it_is() {
         conn.execute_batch(change).unwrap();
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .unwrap();
+        // A rollback-journal file, as a backup copy can be: the refusal must
+        // come before a write connection switches it to WAL.
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
         drop(conn);
         let before = std::fs::read(archive.archive_db()).unwrap();
         let error = Archive::open_or_create(dir.path()).unwrap_err();

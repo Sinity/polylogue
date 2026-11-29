@@ -41,7 +41,7 @@ pub struct Series {
 /// Splits a series where its mean shifts, by binary segmentation: a split
 /// is kept when it lowers the squared error by more than a BIC-style
 /// penalty, and each side is searched again. Returns the split indices.
-pub fn changepoints(xs: &[f64], min_len: usize) -> Vec<usize> {
+fn changepoints(xs: &[f64], min_len: usize) -> Vec<usize> {
     fn cost(xs: &[f64]) -> f64 {
         let n = xs.len() as f64;
         let mean = xs.iter().sum::<f64>() / n;

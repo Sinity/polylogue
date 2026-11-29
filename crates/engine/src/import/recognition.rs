@@ -51,20 +51,22 @@ pub(super) fn declared(
     };
     if let Some(name) = named_origin {
         return Ok(polylogue_sources::origin::by_name(name).filter(|o| {
-            importable(o) && ((o.recognize)(path, &head) || o.arrival == Arrival::Import)
+            o.importable() && ((o.recognize)(path, &head) || o.arrival == Arrival::Import)
         }));
     }
     // A declared structure wherever it lies; then a tool's file outside its
     // root, by its preserved layout.
     let structure = ORIGINS.iter().find(|o| {
-        matches!(o.import.alone, Alone::Structure(_)) && importable(o) && (o.recognize)(path, &head)
+        matches!(o.import.alone, Alone::Structure(_))
+            && o.importable()
+            && (o.recognize)(path, &head)
     });
     // A path that keeps the tool's own directory with the location
     // (`.codex/history.jsonl`) names that tool before a bare location match.
     let layout = |rooted: bool| {
         ORIGINS.iter().find(|o| {
             matches!(o.import.alone, Alone::Layout)
-                && importable(o)
+                && o.importable()
                 && o.locations.iter().any(|p| {
                     if rooted {
                         !o.root.default.is_empty()
@@ -77,15 +79,6 @@ pub(super) fn declared(
         })
     };
     Ok(structure.or_else(|| layout(true)).or_else(|| layout(false)))
-}
-
-/// An origin whose files an import stores: a parsed one, or one whose
-/// files are kept as bytes until it has a parser, as the live path keeps
-/// them. A row-dump origin is a database read row by row, never a file.
-fn importable(origin: &OriginSpec) -> bool {
-    origin.support == Support::Parsed
-        || (origin.support == Support::NoParser
-            && matches!(origin.capture, polylogue_sources::Capture::Bytes))
 }
 
 pub(super) fn refuse(report: &mut ImportReport, path: &Path, reason: impl Into<String>) {

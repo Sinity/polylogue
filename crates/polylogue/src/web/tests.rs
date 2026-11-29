@@ -301,7 +301,13 @@ fn access_rules() {
         assert_eq!(s, StatusCode::SEE_OTHER);
         assert_eq!(h[header::LOCATION], "/auth");
         let req = get("/api/v1/status").body(Body::empty()).unwrap();
-        assert_eq!(send(&r, req).await.0, StatusCode::UNAUTHORIZED);
+        let (s, h, body) = send(&r, req).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        // The API's refusal is the shared JSON error envelope with its code.
+        assert_eq!(h[header::CONTENT_TYPE], "application/json");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["outcome"], "error", "{body}");
+        assert_eq!(answer["error"]["code"], "refused", "{body}");
         let req = get("/api/v1/status")
             .header(header::AUTHORIZATION, "Bearer nope")
             .body(Body::empty())
@@ -597,32 +603,6 @@ fn web_start_needs_the_origin_and_token() {
 }
 
 #[test]
-fn an_unavailable_browser_permission_is_not_reported_as_disabled() {
-    let r = reader();
-    let archive = rusqlite::Connection::open(r.w.daemon.archive.archive_db()).unwrap();
-    archive
-        .execute_batch("ALTER TABLE annotation RENAME TO unavailable_annotation")
-        .unwrap();
-    let body = serde_json::json!({
-        "in": "chatgpt",
-        "text": "Neutral synthetic draft",
-        "model": "X",
-    });
-    let response = rt().block_on(async { send(&r, web_start(&body)).await });
-    archive
-        .execute_batch("ALTER TABLE unavailable_annotation RENAME TO annotation")
-        .unwrap();
-    assert_eq!(
-        response.0,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "{}",
-        response.2
-    );
-    let body: serde_json::Value = serde_json::from_str(&response.2).unwrap();
-    assert_eq!(body["error"], "store");
-}
-
-#[test]
 fn web_start_answer_preserves_draft_credentials_as_data() {
     let r = reader();
     r.w.set("browser.actions", "on");
@@ -897,7 +877,7 @@ fn day_page_equals_month_day_query() {
             );
             assert!(
                 html.contains(&polylogue_render::html::escape(&format!(
-                    "polylogue {}",
+                    "polylogue -- {}",
                     polylogue_render::shell_quote(query)
                 ))),
                 "{html}"
@@ -946,7 +926,7 @@ fn cost_uses_public_accounting_and_session_scope() {
             assert_copy_command(
                 &html,
                 &format!(
-                    "polylogue {}",
+                    "polylogue -- {}",
                     polylogue_render::shell_quote(&format!("{scope} | measure usage"))
                 ),
             );
@@ -958,7 +938,7 @@ fn cost_uses_public_accounting_and_session_scope() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{html}");
         // Accounting is checked against the exact scoped cost report above;
-        // the typed reading declares lineage rather than a retired cost panel.
+        // the typed reading declares the session's lineage.
         use polylogue_model::read::{Card, ItemKind, ValueState};
         let items = read_items(&r, "session:claude-code:s1", &[("show", "inherited")]).await;
         assert!(items.iter().any(|item| matches!(&item.kind,
@@ -1290,106 +1270,6 @@ async fn read_items(
     }
     assert!(partial.is_empty(), "delivery ended within an encoded item");
     values
-}
-
-#[test]
-fn setting_http_keeps_typed_write_repeat_and_current_results() {
-    let reader = reader();
-    rt().block_on(async {
-        let invoke = || {
-            authed(own_origin(post("/api/v1/set")))
-                .body(Body::from(setting_request("http-setting-write-result")))
-                .unwrap()
-        };
-        let (status, _, first) = send(&reader, invoke()).await;
-        assert_eq!(status, StatusCode::OK, "{first}");
-        let crate::protocol::setting::Answer::Outcome(first) =
-            serde_json::from_str(&first).unwrap()
-        else {
-            panic!("write must return a write result")
-        };
-        assert!(!first.pending);
-        let (status, _, repeat) = send(&reader, invoke()).await;
-        assert_eq!(status, StatusCode::OK, "{repeat}");
-        let crate::protocol::setting::Answer::Outcome(repeat) =
-            serde_json::from_str(&repeat).unwrap()
-        else {
-            panic!("repeat must return a write result")
-        };
-        assert_eq!(repeat.id, first.id);
-        assert!(repeat.repeat);
-        assert!(!repeat.pending);
-        let request = command_surface::Request {
-            operation: "set".into(),
-            arguments: serde_json::json!({"key":"reading.alternates"}),
-            request_id: "http-setting-current".into(),
-            deadline: command_surface::Deadline::None,
-            budget_tokens: Default::default(),
-            cursor: None,
-            fresh: false,
-            format: Default::default(),
-        };
-        let call = authed(own_origin(post("/api/v1/set")))
-            .body(Body::from(serde_json::to_vec(&request).unwrap()))
-            .unwrap();
-        let (status, _, shown) = send(&reader, call).await;
-        assert_eq!(status, StatusCode::OK, "{shown}");
-        let crate::protocol::setting::Answer::Current(current) =
-            serde_json::from_str(&shown).unwrap()
-        else {
-            panic!("read must return a current setting")
-        };
-        assert_eq!(current.current.key, "reading.alternates");
-        assert!(current.allowed_values.is_empty());
-        assert_eq!(current.history.len(), 1);
-        assert_eq!(
-            current.history[0].value,
-            polylogue_model::settings::Value::Alternates(vec![])
-        );
-        assert_eq!(
-            current.current.authored.as_ref().unwrap().reference,
-            current.history[0].authored.reference
-        );
-    });
-}
-
-#[test]
-fn status_vector_details_use_the_http_route_but_verification_is_cli_only() {
-    let r = reader();
-    rt().block_on(async {
-        for (path, expected) in [
-            ("/api/v1/status?vectors=true", StatusCode::OK),
-            ("/api/v1/status?verify=true", StatusCode::BAD_REQUEST),
-        ] {
-            // Inspect the normal HTTP wire response, before application_body
-            // unwraps successful values for other domain tests.
-            let response = router(Arc::clone(&r.web))
-                .oneshot(authed(get(path)).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), expected);
-            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            // Socket and CLI consumers decode the wire envelope as JSON, then
-            // the domain payload. Directly buffering flattened f64 fields in
-            // Serde's tagged enum conflicts with arbitrary-precision numbers.
-            let answer: command_surface::Answer<serde_json::Value> =
-                serde_json::from_slice(&bytes).unwrap();
-            if expected == StatusCode::OK {
-                let value = answer.value().unwrap();
-                assert!(value["last_pass"]["seconds"].is_number(), "{value}");
-                let status: crate::protocol::status::Answer =
-                    serde_json::from_value(value.clone()).unwrap();
-                assert_eq!(
-                    status.vectors,
-                    Some(polylogue_store::vectors::VectorStatus::default())
-                );
-            } else {
-                let error = answer.failure().expect("HTTP refuses archive verification");
-                assert_eq!(error.kind, command_surface::FailureKind::BadRequest);
-                assert!(error.message.contains("command line"), "{error:?}");
-            }
-        }
-    });
 }
 
 mod failure_pages;

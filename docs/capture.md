@@ -109,14 +109,17 @@ Hooks are a capture channel: every event each harness emits is recorded whole. H
 - **The spool line** is the payload plus:
 
   ```json
-  {"harness": "claude-code", "event": "PreToolUse", "at_ms": 1791588190000, "session_id": "…",
-   "proc": {"harness_pid": 41237, "harness_start": 98213377, "boot_id": "7b1e…", "cwd": "/home/op/morrow"},
-   "inherited": {"claude_code_session_id": "…"}}
+  {"event_id": "…", "at_ns": "1791588190000000000", "event": "PreToolUse", "provider": "claude-code",
+   "harness_pid": 41237, "harness_start": 98213377, "boot_id": "7b1e…", "session_id": "…",
+   "payload": {…}}
   ```
 
-  - `proc` is the **process identity**: `harness_pid` is the hook's parent (the harness runs the hook directly), `harness_start` the process start time, `boot_id` the kernel's boot ID. PID reuse and reboots never let a new process inherit an old session.
-  - `inherited` records another harness's session variables present in the environment (a Codex run launched from a Claude Code shell). It records how a delegation was launched, never the child's identity. No other environment variable is read or stored.
+  - `event_id` names this invocation, so equal payloads at the same time stay two events; `at_ns` is when the hook ran, in nanoseconds; `provider` is the harness's origin.
+  - `harness_pid`, `harness_start` and `boot_id` are the **process identity**: the hook's parent (the harness runs the hook directly), the process start time, and the kernel's boot ID. PID reuse and reboots never let a new process inherit an old session.
+  - `payload` is the hook's input as the harness sent it. An input that is not JSON is kept instead as `unreadable_payload` with its bytes in base64 and the reason.
+  - When the harness runs in a terminal Polylogue can identify, the line carries `terminal_identity` (host, adapter, process and window).
   - At session start the line carries `git_identity` (`common_dir`, `root_commits`, `head`, `branch`) and `repository`, read by common's `git-identity` within the hook's one 1.5 s context deadline: the roots are every root reachable from `HEAD`, sorted, shallow-clone boundaries left out (the set Polylogue's repository lookup and Sinex's shell-session capture also record), and `repository` is the `origin` URL with any user and password removed. Roots are cached per working tree under the cache directory. An unchanged HEAD and shallow state reuse them; a fast-forward adds only new roots, and unrelated history or changed shallow boundaries require a full walk. Branch and remote metadata are read afresh. The cache is disposable and a failed write never discards the observation. A shallow clone whose history reaches no root, a missed deadline, or no `git` on the hook's PATH records the reason in `unstated` instead.
+  - At each prompt and end of turn (`UserPromptSubmit`, `Stop`; Gemini CLI `BeforeAgent`, `AfterAgent`; Hermes `pre_llm_call`) the line carries `repo_state`: `head` (null before the first commit), `branch` (null when detached), `changed_paths` and `status_digest` (the BLAKE3 hex of the status entries), from `git --no-optional-locks status --porcelain=v2 -z --branch` in the payload's `cwd`, so Git refreshes no index and writes nothing to the repository. The read shares the hook's 1.5 s context deadline; a missed deadline, a directory outside a repository or no `cwd` records the reason in `unstated`. What these events cost to record has not been measured yet.
   - Hermes's `conversation_history` is left out of the line, because its transcript is read from `state.db`.
 - **A hook event belongs to its session and never creates one.** The daemon reads spool files like any growing file; a hook line keeps its identity across re-storage.
 - **Hooks complete transcripts** where the transcript is incomplete: `PreCompact` gives the pre-compaction context and `UserPromptSubmit` gives paste bodies as typed. `PostToolUse` records the reported tool event.
@@ -176,7 +179,7 @@ A mistyped `--origin` gives one `bad_value` error listing the importable origins
 | ChatGPT single conversation | the conversation API shape (`mapping`, `current_node`, `conversation_id`) | `chatgpt` |
 | claude.ai export | `conversations.json`, `users.json`, `projects/`, `memories.json`, `design_chats/` | `claude-ai`, `claude-design` |
 | claude.ai single conversation | the `chat_messages` and `uuid` shape | `claude-ai` |
-| Grok account export | `prod-grok-backend.json`, shape-checked while streaming | `grok` |
+| Grok account export | a top-level `conversations` array whose first element holds a `conversation` object and a `responses` array, under any file name; `prod-grok-backend.json` with an empty array | `grok` |
 | Google Takeout | `Takeout/My Activity/Gemini Apps/`; `Drive/Google AI Studio/*`; `Gemini/` (Gems); `NotebookLM/` | `gemini-app`, a session named by the conversation ID in its entry's caption link (an entry with no link is a session of its own, named by a hash of the entry); `ai-studio`, each prompt named by its content (its first chunk), never by its file name, which is its title; Gems as documents; NotebookLM stored without a parser. Other Takeout products are refused members, counted and not stored |
 | AI Studio archive | prompt JSON members, extensionless ones included | `ai-studio` |
 | OpenRouter chat-room export | its JSON shape | `openrouter` |
@@ -207,7 +210,6 @@ AI Studio stores its prompts in Google Drive, which is a known location like a h
 - `driveDocument` and `driveImage` attachments are fetched by Drive ID as attachment bytes. Revision lineage and `branchParent` edges are recorded; a Drive mode that cannot give lineage fails closed.
 - **Sign-in.** `polylogue install drive` runs the one-time Google OAuth consent. It needs an OAuth client registered under the operator's Google account, read from the setting `drive.client_id`; until that is set it refuses with the instruction and the line that sets it, `polylogue set drive.client_id CLIENT_ID`.
 - The collector reads only the archive’s `drive-token.json`, written by `install drive`. The collector is on whenever the user has authorized that token; the one-time consent is the only gate, because a known location is never dark behind a setting. Without a token, collection stays idle and status shows "not authorized" with the line to run, `polylogue install drive`; that absence is not an ingestion fault. An unreadable or invalid token remains a collector error.
-- Historical `drive.ai-studio` settings remain readable and replayable as authored history. They no longer control collection; new writes direct the user to `install drive` or `install drive --remove`.
 - A prompt deleted in Drive keeps its archived revisions and is marked gone ([archive.md](archive.md#no-deletion)): the newest listing that names it marks it `removed`, and its session reads `source: gone`. A prompt restored to the folder is present again.
 - The collector's prompts are named by Drive file ID, which the listing and `branchParent` also use. A Takeout or downloaded copy carries no file ID and is named by its content (its first chunk). Each Drive revision records, as an alias of its session, the content name a copy of that revision would carry (`session_alias`), so a copy taken at any revision the collector saw joins its Drive session.
 - **A copy is one session with its Drive prompt.** A copy's reading states its own content session and messages, and stays as parsed. The Drive prompt records the copy's content name as an alias, so the copy's session, its messages (each the one with the same content and place in the Drive prompt), its tool calls and the events it names by their content are the Drive session's: the shown session is `ai-studio:<file id>` with the copy's readings composed by route precedence ([sessions.md](sessions.md#sessions)). This is decided from the alias rows present, so the Drive prompt arriving before or after its copies gives the same rows, and nothing is read again or moved. A content name that two Drive prompts record (a copied prompt) names neither, and its copies are a session of their own, whichever prompt arrived first.
@@ -225,7 +227,7 @@ Gemini activity times keep their original text and zone. Explicit offsets are re
 ## Capture status
 
 `polylogue status` (CLI, MCP, HTTP and web) says whether everything is being captured, in one place. Its capture section holds:
-- **per origin:** state (`live`, `collector off`, `not authorized`, `no parser yet`), newest input time, input and session counts, and refusals;
+- **per origin:** state (`live`, `not authorized`, `no parser yet`), newest input time, input and session counts, and refusals;
 - **per root:** the coverage classes with their reasons and counts;
 - **hooks:** per harness and event, whether it is wired and whether events arrived recently;
 - **extension:** the native-messaging host manifest present and pointing at this binary; per provider, the last capture and its state; running provider imports;

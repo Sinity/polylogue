@@ -11,11 +11,9 @@ pub struct AlternateMatch {
     pub part: AlternatePart,
 }
 
-pub fn project(conn: &Connection) -> Result<()> {
-    project_through(conn, None)
-}
-
-pub(crate) fn project_through(conn: &Connection, cut: Option<Position>) -> Result<()> {
+/// Brings `alternate_text` up to the stored alternates committed through `cut`
+/// (all of them when `None`).
+pub(crate) fn project(conn: &Connection, cut: Option<Position>) -> Result<()> {
     let through = cut.map(|position| position.0);
     conn.execute(
         "DELETE FROM alternate_text WHERE NOT EXISTS(

@@ -22,7 +22,7 @@ pub fn encode_path_segment(id: &str) -> String {
 }
 /// Only web URLs and local references may enter an href. Control
 /// characters and protocol-relative URLs are refused before scheme checks.
-pub fn safe_url(url: &str) -> bool {
+pub(crate) fn safe_url(url: &str) -> bool {
     if url.is_empty()
         || url.chars().any(|c| c.is_control() || c.is_whitespace())
         || url.starts_with("//")
@@ -38,7 +38,7 @@ pub fn safe_url(url: &str) -> bool {
         None => true,
     }
 }
-pub fn value<T: Display>(state: &ValueState<T>) -> Markup {
+pub(crate) fn value<T: Display>(state: &ValueState<T>) -> Markup {
     let name = match state {
         ValueState::Value { .. } => "known",
         ValueState::Unknown { .. } => "unknown",
@@ -55,12 +55,16 @@ pub fn value<T: Display>(state: &ValueState<T>) -> Markup {
     html! { span class="value-state" data-state=(name) { (value_text(state)) } }
 }
 
-pub fn header(header: &ReadHeader) -> Markup {
+pub(crate) fn header(header: &ReadHeader) -> Markup {
     visible_controls(header_markup(header))
 }
 fn header_markup(header: &ReadHeader) -> Markup {
-    html! { header class="read-header" { h1 { @if let Some(title) = header.title.value() { (title) } @else { (&header.target) } } p class="meta" { code { (&header.target) } " · " (header.view) } @if let Some(line) = crate::encode::logical_line(&header.kind) { p class="meta" { (line) } } dl { @for figure in &header.figures { dt { (&figure.name) } dd { (value(&figure.value)) @if let Some(unit)=&figure.unit { " " (unit) } } } } }
+    html! { header class="read-header" { h1 { @if let Some(title) = header.title.value() { (title) } @else { (&header.target) } } p class="meta" { code { (&header.target) } " · " (header.view) } @if let Some(line) = crate::encode::logical_line(&header.kind) { p class="meta" { (line) } } @if let Some(line) = crate::encode::saved_query_header_line(&header.kind) { p { (line) } } (figures(&header.figures)) }
     }
+}
+/// Named figures as a definition list, each value with its state.
+fn figures(figures: &[Figure]) -> Markup {
+    html! { dl { @for figure in figures { dt { (&figure.name) } dd { (value(&figure.value)) @if let Some(unit) = &figure.unit { " " (unit) } } } } }
 }
 /// Archived Markdown is parsed with raw HTML disabled and link destinations
 /// checked. Images become links so an export never fetches archive text URLs.
@@ -132,7 +136,7 @@ fn attachment_notes(
     notes
 }
 fn edit(edit: &EditView) -> Markup {
-    html! { section class="edit" { h3 { (&edit.path) } p { @if edit.applied { "applied" } @else { "failed, may have changed the file" } " · " (edit.failed_edits) " failed edits" } pre { (value_text(&edit.diff)) } } }
+    html! { section class="edit" { h3 { (&edit.path) } p { (crate::encode::edit_status(edit)) } pre { (value_text(&edit.diff)) } } }
 }
 fn card(
     card: &Card,
@@ -143,8 +147,8 @@ fn card(
         Card::SavedQuery { item } => { @for line in crate::encode::saved_query_item_lines(item, zone) { p { (line) } } @if let SavedQueryItem::Dependent { resave, .. } = item.as_ref() { @for call in resave { (ready(call, commands)?) } } },
         Card::Trace(card) => { @for line in crate::encode::trace_lines(card) {p {(line)} } },
         Card::Run { query_id,read_position,author,count,exact,outcome } => { @for line in crate::encode::run_lines(query_id.as_ref(), read_position, author, *count, *exact, outcome.as_ref()) { p { (line) } } },
-        Card::Fields { title,figures } => { h3 { (title) } dl { @for figure in figures { dt { (&figure.name) } dd { (value(&figure.value)) @if let Some(unit)=&figure.unit { " " (unit) } } } } },
-        Card::Session { session,open,lineage_complete,annotations } => { @if lineage_complete == &ValueState::known(false) { p class="lineage-incomplete" { "Parents incomplete" } } h3 { "session:" (&session.id) " · " (session.title.as_ref().map(|title| title.text.as_str()).unwrap_or("title unknown")) } @for line in crate::encode::session_lines(session, zone) { p { (line) } } @for annotation in annotations { aside { (crate::encode::annotation_text(annotation, crate::Format::Html)) } } @if let Some(call)=open { (ready(call, commands)?) } },
+        Card::Fields { title,figures: shown } => { h3 { (title) } (figures(shown)) },
+        Card::Session { session,open,lineage_complete,annotations } => { @if lineage_complete == &ValueState::known(false) { p class="lineage-incomplete" { "Parents incomplete" } } h3 { (crate::encode::session_heading(session)) } @for line in crate::encode::session_lines(session, zone) { p { (line) } } @for annotation in annotations { aside { (crate::encode::annotation_text(annotation, crate::Format::Html)) } } @if let Some(call)=open { (ready(call, commands)?) } },
         Card::LinkNode { reference,lineage,title,parents,own_messages,inherited_messages,own_cost,tree_cost,asked,open } => { h3 { @if *asked { "▶ " } (reference) " · " (value(title)) } p { "parents: " (parents.join(", ")) } @if let Some(lineage)=lineage { p { (crate::encode::lineage_text(lineage)) } } p { (value(own_messages)) " own + " (value(inherited_messages)) " inherited · cost " (value(own_cost)) " own / " (value(tree_cost)) " tree" } @if let Some(call)=open { (ready(call, commands)?) } },
         Card::LinkEdge { from,to,relation,reason,branch_point,spawning_call,copies_prefix,cross_link } => {
             // Stable session object URLs keep recorded references without wrapping
@@ -186,35 +190,36 @@ fn item_markup(
 ) -> Result<Markup, Failure> {
     Ok(
         html! { section class="read-item" data-row="" tabindex="-1" data-reference=(&item.source.reference) data-block=[item.source.block] { @match &item.kind {
-            ItemKind::MessageHeader { header } => { h2 { time { (crate::encode::message_time(&header.time, zone, false)) } " " (value(&header.author)) @if let Some(model)=header.model.value() { " · " (model) } @if header.inherited { " · inherited" } @match &header.branch { BranchState::Abandoned { n,total } => { " · abandoned branch " (n.map(|n|n.to_string()).unwrap_or_else(||"unknown".into())) " of " (total.map(|n|n.to_string()).unwrap_or_else(||"unknown".into())) }, BranchState::Unknown { versions:Some(n) } => { " · active version unknown: " (n) " versions" }, _ => {} } @if let Some(alternate)=&header.alternate { " · ≈ " (&alternate.key) @if alternate.stale { " (stale)" } @if let Some(call)=&alternate.show_original { " " (ready(call, commands)?) } } } code { (&item.source.reference) } @for annotation in &header.annotations { aside { (crate::encode::annotation_text(annotation, crate::Format::Html)) } } },
+            ItemKind::MessageHeader { header } => { h2 { time { (crate::encode::message_time(&header.time, zone, false)) } " " (value(&header.author)) @if let Some(model)=header.model.value() { " · " (model) } @if header.inherited { " · inherited" } @if let Some(context) = &header.context { " · " span class="context" { (crate::encode::context_note(context)) } } @if let Some(note) = crate::encode::branch_note(&header.branch) { " · " (note) } @if let Some(alternate)=&header.alternate { " · ≈ " (&alternate.key) @if alternate.stale { " (stale)" } @if let Some(call)=&alternate.show_original { " " (ready(call, commands)?) } } } code { (&item.source.reference) } @for annotation in &header.annotations { aside { (crate::encode::annotation_text(annotation, crate::Format::Html)) } } },
             ItemKind::Text { text } => { div class="archived-text" { (markdown(text)) } },
             ItemKind::Thinking { words,content } => { @match content {
                 ThinkingContent::Text { text } => { details class="thinking" { summary { "thinking (" (value(words)) " words)" } pre { (text) } } },
                 ThinkingContent::Collapsed => { p class="thinking" { "thinking (" (value(words)) " words)" } },
                 ThinkingContent::Encrypted => { p class="thinking" { "thinking (encrypted)" } }, ThinkingContent::Redacted => { p class="thinking" { "thinking (redacted)" } }, ThinkingContent::Absent { blocks } => { p class="thinking" { "thinking absent · " (blocks) " blocks" } }
             } },
-            ItemKind::Call { call } => { details class="tool-call" open[call.input.is_some() || call.output.is_some()] { summary { "▸ " (crate::encode::call_label(call)) "  " code { @if let Some(target) = call.target.value() { (crate::encode::cut_target(&target.to_string())) } @else { (value(&call.target)) } } "  " (value(&call.outcome)) @for part in [crate::encode::call_exit(call), crate::encode::call_duration(call)].into_iter().flatten() { "  " (part) } } @if let Some(error)=&call.error_line { p class="error" { (error) } } @if let Some(input)=&call.input { pre class="input" { (serde_json::to_string_pretty(input).expect("JSON serializes")) } } @if let Some(output)=&call.output { pre class="output" { (output) } } @if let Some(excerpt)=&call.output_excerpt { @for part in &excerpt.parts { @match part { OutputPart::Text {text,..}=>{ pre { (text) } }, OutputPart::Omission {lines,characters,..}=>{ p class="omission" { "… " (lines) " lines / " (characters) " characters skipped" } } } } @if let Some(open)=&excerpt.open { (ready(open, commands)?) } } @if let Some(e)=&call.edit { (edit(e)) } @if let Some(child)=&call.child { (card(&Card::Delegation { card:child.clone() }, zone, commands)?) } } },
-            ItemKind::Attachment { attachment,supplied_by,availability,link,inline_bytes,verified_hash,open } => { @if let Some(src)=inline_image(attachment,inline_bytes.as_deref(),verified_hash.as_ref(),inline_limit) { img src=(src) alt=(attachment.name.as_deref().unwrap_or("attachment")); } p class="attachment" { "▣ " @if let Some(url)=link.as_deref().filter(|url|safe_url(url)) { a href=(url) { (attachment.name.as_deref().unwrap_or("attachment")) } } @else { (attachment.name.as_deref().unwrap_or("attachment")) } " (" (attachment.media_type.as_deref().unwrap_or("media type unknown")) ", " (attachment.size.map(|n|format!("{n} bytes")).unwrap_or_else(||"size unknown".into())) ")" @for note in attachment_notes(supplied_by, availability) { " · " (note) } @if let Some(open)=open { " " (ready(open, commands)?) } } },
-            ItemKind::TextFragment { record,origin } => { aside class="partial-source" { p { "Selected source text · " code { (&record.reference) } " · bytes " (record.fragment.coverage.start) ".." (record.fragment.coverage.end) } p { "Source classification: " (crate::encode::value_text(origin)) " · recorded source length: " (record.fragment.coverage.total_bytes.map_or_else(||"unknown".into(),|total|total.to_string())) } pre class="archived-text" { (&record.fragment.text) } } },
+            ItemKind::Call { call } => { details class="tool-call" open[call.input.is_some() || call.output.is_some()] { summary { "▸ " (crate::encode::call_label(call)) "  " code { @if let Some(target) = call.target.value() { (crate::encode::cut_target(&target.to_string())) } @else { (value(&call.target)) } } "  " (value(&call.outcome)) @for part in [crate::encode::call_exit(call), crate::encode::call_duration(call)].into_iter().flatten() { "  " (part) } } @if let Some(error)=&call.error_line { p class="error" { (error) } } @if let Some(input)=&call.input { pre class="input" { (serde_json::to_string_pretty(input).expect("JSON serializes")) } } @if let Some(output)=&call.output { pre class="output" { (output) } } @if let Some(excerpt)=&call.output_excerpt { @for part in &excerpt.parts { @match part { OutputPart::Text {text,..}=>{ pre { (text) } }, OutputPart::Omission {lines,characters,..}=>{ p class="omission" { (crate::encode::skipped_text(*lines, *characters)) } } } } @if let Some(open)=&excerpt.open { (ready(open, commands)?) } } @if let Some(e)=&call.edit { (edit(e)) } @if let Some(child)=&call.child { (card(&Card::Delegation { card:child.clone() }, zone, commands)?) } } },
+            ItemKind::Attachment { attachment,supplied_by,availability,link,inline_bytes,verified_hash,open } => { @if let Some(src)=inline_image(attachment,inline_bytes.as_deref(),verified_hash.as_ref(),inline_limit) { img src=(src) alt=(attachment.name.as_deref().unwrap_or("attachment")); } p class="attachment" { "▣ " @if let Some(url)=link.as_deref().filter(|url|safe_url(url)) { a href=(url) { (attachment.name.as_deref().unwrap_or("attachment")) } } @else { (attachment.name.as_deref().unwrap_or("attachment")) } " (" (crate::encode::attachment_details(attachment)) ")" @for note in attachment_notes(supplied_by, availability) { " · " (note) } @if let Some(open)=open { " " (ready(open, commands)?) } } },
+            ItemKind::TextFragment { record,origin } => { aside class="partial-source" { p { "Selected source text · " code { (&record.reference) } " · bytes " (record.fragment.coverage.start) ".." (record.fragment.coverage.end) } p { (crate::encode::source_classification(origin, record.fragment.coverage.total_bytes)) } pre class="archived-text" { (&record.fragment.text) } } },
             ItemKind::LinkIssue { issue } => { aside class="indicator link-issue" { "Parents incomplete: " (issue) } },
             ItemKind::Other { type_name,data } => { details { summary { (type_name) } pre { (serde_json::to_string_pretty(data).expect("JSON serializes")) } } },
             ItemKind::Indicator { indicator,text,expand } => { aside class="indicator" data-kind=(indicator.as_str()) { (crate::encode::indicator_line(*indicator, text)) @if let Some(call)=expand { " " (ready(call, commands)?) } } },
             ItemKind::Omission { count,unit,why,continue_call } => { aside class="omission" { "… " (value(count)) " " (unit) ": " (why) @if let Some(call)=continue_call { " " (ready(call, commands)?) } } },
             ItemKind::Card { card:c } => { (card(c, zone, commands)?) },
             ItemKind::Raw { record } => { p { (&record.reference) " · " (&record.input) " · " (&record.media_type) } @if let Ok(text)=std::str::from_utf8(&record.bytes) { pre { (text) } } @else { @let encoded = { use base64::Engine; base64::engine::general_purpose::STANDARD.encode(&record.bytes) }; p { "binary bytes (base64)" } pre { (encoded) } } },
-            ItemKind::Fragment { text,position,until,total } => { p { "Encoded ReadItem JSON fragment" } pre data-encoding="read_item_json" { (text) } p class="fragment-position" { "… encoded characters " (position.character) ".." (until) " of " (total) } },
+            ItemKind::Fragment { text,position,until,total } => { p { "Encoded ReadItem JSON fragment" } pre data-encoding="read_item_json" { (text) } p class="fragment-position" { (crate::encode::fragment_position(position, *until, *total)) } },
         } } },
     )
 }
-/// Navigation consumes the daemon's sealed calls, never guesses URLs.
-pub fn footer(
+/// What the reading left out and what cites it. Paging links are the
+/// surrounding page's (`web::read`).
+fn footer(
     footer: &ReadFooter,
     commands: Option<&OperationDeclarations>,
 ) -> Result<Markup, Failure> {
     Ok(visible_controls(footer_markup(footer, commands)?))
 }
 /// The block every reading ends with, under one heading in every format.
-pub fn cited_and_linked(
+pub(crate) fn cited_and_linked(
     footer: &ReadFooter,
     commands: Option<&OperationDeclarations>,
 ) -> Result<Markup, Failure> {
@@ -227,10 +232,10 @@ fn footer_markup(
     commands: Option<&OperationDeclarations>,
 ) -> Result<Markup, Failure> {
     Ok(
-        html! { footer class="read-footer" { @for coverage in &footer.coverage { p { (coverage.omitted) " " (coverage.target.as_str()) " omitted from " (coverage.view) } } (cited_and_linked(footer, commands)?) @if let Some(call)=&footer.previous { nav aria-label="Previous page" { (ready(call, commands)?) } } @if let Some(call)=&footer.next { nav aria-label="Next page" { (ready(call, commands)?) } } } },
+        html! { footer class="read-footer" { @for coverage in &footer.coverage { p { (coverage.omitted) " " (coverage.target.as_str()) " omitted from " (coverage.view) } } (cited_and_linked(footer, commands)?) } },
     )
 }
-pub fn document(
+pub(crate) fn document(
     document: &ReadDocument,
     commands: Option<&OperationDeclarations>,
 ) -> Result<Markup, Failure> {
@@ -260,7 +265,7 @@ pub(crate) fn export_css() -> String {
 pub const DEFAULT_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Raster types permitted in an archive HTML image data URL.
-pub fn inline_media_type(mime: &str) -> bool {
+pub(crate) fn inline_media_type(mime: &str) -> bool {
     matches!(
         mime,
         "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"

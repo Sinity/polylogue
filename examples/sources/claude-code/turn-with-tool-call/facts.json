@@ -83,5 +83,14 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 9,
+    "used": {
+      "assistant": 4,
+      "user": 5
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

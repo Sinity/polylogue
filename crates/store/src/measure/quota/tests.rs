@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const FIVE_HOURS: i64 = 300;
+pub(crate) const WEEK: i64 = 10_080;
 const T0: i64 = 1_790_000_000_000;
 
 #[test]

@@ -153,35 +153,207 @@ pub(super) fn answer(
     // Counted first, so a change while the answer is composed counts after it.
     let changes = d.status.changes();
     let build = d.archive.build_progress();
+    let parts = Parts {
+        vectors,
+        whole_log,
+        details,
+        changes,
+    };
     // A snapshot from before a build that serves no index is of an index
     // that can no longer be read.
     if build_serves_no_index(d, &build) {
-        return unread(
-            d,
-            AnswersFrom::Build,
-            build,
-            vectors,
-            whole_log,
-            details,
-            changes,
-        );
+        return compose(d, AnswersFrom::Build, None, build, parts);
     }
     let snapshot = match d.status_snapshot.latest() {
         Latest::Read(snapshot) => snapshot,
         Latest::NotRead(since) => {
-            return unread(
-                d,
-                AnswersFrom::NotReadYet { since },
-                build,
-                vectors,
-                whole_log,
-                details,
-                changes,
-            );
+            return compose(d, AnswersFrom::NotReadYet { since }, None, build, parts);
         }
     };
+    let reply = compose(
+        d,
+        AnswersFrom::Snapshot {
+            read_at: snapshot.read_at,
+        },
+        Some(snapshot.as_ref()),
+        build,
+        parts,
+    );
+    // A plain wait spans index installs, so validate the snapshot it composed
+    // from instead of the scope in use when the request was accepted.
+    if snapshot.scope.check().is_ok() {
+        return reply;
+    }
+    let build = d.archive.build_progress();
+    let source = if build_serves_no_index(d, &build) {
+        AnswersFrom::Build
+    } else {
+        AnswersFrom::NotReadYet {
+            since: crate::protocol::status::NotReadSince::Install,
+        }
+    };
+    let vectors = reply.value().and_then(|status| {
+        status
+            .vectors
+            .clone()
+            .map(Ok)
+            .or_else(|| status.vectors_error.clone().map(Err))
+    });
+    compose(
+        d,
+        source,
+        None,
+        build,
+        Parts {
+            vectors,
+            whole_log,
+            details,
+            changes,
+        },
+    )
+}
+
+/// What a status request asked for beside the daemon's state.
+struct Parts {
+    /// The counts a deep request read, or why they could not be read.
+    vectors: Option<Result<polylogue_store::vectors::VectorStatus, String>>,
+    whole_log: bool,
+    details: bool,
+    /// The changes counted before the reply was composed.
+    changes: u64,
+}
+
+/// One status reply from the daemon's own state, and from `snapshot` when
+/// one is read. Without a snapshot (while `index.db` is built and no index
+/// can be read, or before a snapshot is read since the daemon started or an
+/// index was installed) it holds the daemon's own state and the build's
+/// progress, has no archive figures, and is degraded.
+fn compose(
+    d: &Daemon,
+    answers_from: crate::protocol::status::AnswersFrom,
+    snapshot: Option<&Snapshot>,
+    build: Option<Build>,
+    parts: Parts,
+) -> command_surface::Answer<crate::protocol::status::Answer> {
+    use polylogue_model::freshness::{
+        CompletenessDimension, CompletenessReason, CountedReason, IndexFreshness, ReadCompleteness,
+        ReadFreshness,
+    };
+    let Parts {
+        vectors,
+        whole_log,
+        details,
+        changes,
+    } = parts;
     let now = d.clock.now_ms();
     let loop_status = loop_status(d, details);
+    let signals = d.signals.locked().clone();
+    let (signals, signals_error) = match serde_json::from_value(signals) {
+        Ok(signals) => (signals, None),
+        Err(problem) => (None, Some(format!("signals: {problem}"))),
+    };
+    let (vectors, vectors_error) = split(vectors);
+    let freshness = match snapshot.map(|snapshot| &snapshot.reading) {
+        Some(Ok(local)) => d.freshness_at(local.clone(), &loop_status),
+        Some(Err(_)) => {
+            let mut local = ReadCompleteness::empty();
+            local.parsing = CompletenessDimension::Unknown(Vec::new());
+            local.kept_chains = None;
+            local.raw_only_chains = None;
+            local.derivation = CompletenessDimension::Unknown(Vec::new());
+            local.search = CompletenessDimension::Unknown(Vec::new());
+            d.freshness_at(local, &loop_status)
+        }
+        // Before a snapshot nothing is known; a build names itself, and its
+        // session figures are one of its steps.
+        None => {
+            let building = answers_from == crate::protocol::status::AnswersFrom::Build;
+            let dimension = || {
+                if building {
+                    CompletenessDimension::Incomplete(vec![CountedReason::new(
+                        CompletenessReason::IndexBuilding,
+                    )])
+                } else {
+                    CompletenessDimension::Unknown(Vec::new())
+                }
+            };
+            ReadFreshness {
+                local: ReadCompleteness {
+                    parsing: dimension(),
+                    derivation: dimension(),
+                    search: dimension(),
+                    ..ReadCompleteness::empty()
+                },
+                sinex: IndexFreshness::Standalone,
+            }
+        }
+    };
+    // A failed or refused parse leaves reads up to date, since waiting does
+    // not end it; status names it until its bytes or its parser change.
+    let mut missing = if snapshot.is_some() {
+        freshness.status_notes()
+    } else {
+        freshness.notes()
+    };
+    missing.extend(loop_status.last_pass.errors.iter().map(ToString::to_string));
+    missing.extend(
+        loop_status
+            .last_pass
+            .unreadable_roots
+            .iter()
+            .map(|path| format!("{}: unreadable", path.display())),
+    );
+    if let Some(Err(problem)) = snapshot.map(|snapshot| &snapshot.reading) {
+        missing.push(format!("index completeness: {problem}"));
+    }
+    missing.extend(signals_error);
+    missing.extend(answers_from.words().map(str::to_owned));
+    let blocked = if let super::ModeState::Blocked { path, error, .. } = &d.mode {
+        missing.push(format!("{}: {error}", path.display()));
+        true
+    } else {
+        false
+    };
+    let Some(snapshot) = snapshot else {
+        let index = index_status(d, details);
+        return finish(
+            d,
+            crate::protocol::status::Answer {
+                archive: Some(d.archive.root.clone()),
+                pid: std::process::id(),
+                uptime_seconds: d.started.elapsed().as_secs(),
+                answers_from,
+                changes,
+                caught_up: false,
+                store: None,
+                index_build: None,
+                index,
+                build_progress: None,
+                totals_error: None,
+                quota: Vec::new(),
+                quota_error: None,
+                vectors,
+                vectors_error,
+                verification: None,
+                pending_writes: pending_writes(d),
+                session_starts_without_context: None,
+                loop_status,
+                signals,
+                notices: None,
+                running: None,
+                warm: d.warm.summary(d.scope.is_loaded()),
+                mode: mode(d),
+                freshness,
+                recent_log: recent_log(whole_log),
+                threads: Vec::new(),
+                slow_statements: Vec::new(),
+            },
+            build,
+            whole_log,
+            blocked,
+            missing,
+        );
+    };
     let (mut store, totals_error) = match &snapshot.store {
         Ok(store) => (
             Some(crate::protocol::status::Store::from_snapshot(
@@ -212,12 +384,6 @@ pub(super) fn answer(
         ),
         Err(error) => (Vec::new(), Some(error.clone())),
     };
-    let (vectors, vectors_error) = split(vectors);
-    let signals = d.signals.locked().clone();
-    let (signals, signals_error) = match serde_json::from_value(signals) {
-        Ok(signals) => (signals, None),
-        Err(problem) => (None, Some(format!("signals: {problem}"))),
-    };
     let notices = match &snapshot.notices {
         Ok(notices) => notices.clone(),
         Err(problem) => crate::protocol::status::Notices::Unavailable {
@@ -239,44 +405,10 @@ pub(super) fn answer(
             error: error.clone(),
         },
     };
-    let freshness = match &snapshot.reading {
-        Ok(local) => d.freshness_at(local.clone(), &loop_status),
-        Err(_) => {
-            let mut local = polylogue_model::freshness::ReadCompleteness::empty();
-            local.parsing = polylogue_model::freshness::CompletenessDimension::Unknown(Vec::new());
-            local.kept_chains = None;
-            local.raw_only_chains = None;
-            local.derivation =
-                polylogue_model::freshness::CompletenessDimension::Unknown(Vec::new());
-            local.search = polylogue_model::freshness::CompletenessDimension::Unknown(Vec::new());
-            d.freshness_at(local, &loop_status)
-        }
-    };
     let caught_up = build.is_none()
         && !loop_status.busy
         && !freshness.local.background_work_pending()
         && snapshot.commits_read >= d.writes.as_ref().map_or(0, |writes| writes.commits_made());
-    // A failed or refused parse leaves reads up to date, since waiting does
-    // not end it; status names it until its bytes or its parser change.
-    let mut missing = freshness.status_notes();
-    missing.extend(loop_status.last_pass.errors.iter().map(ToString::to_string));
-    missing.extend(
-        loop_status
-            .last_pass
-            .unreadable_roots
-            .iter()
-            .map(|path| format!("{}: unreadable", path.display())),
-    );
-    if let Err(problem) = &snapshot.reading {
-        missing.push(format!("index completeness: {problem}"));
-    }
-    missing.extend(signals_error);
-    let blocked = if let super::ModeState::Blocked { path, error, .. } = &d.mode {
-        missing.push(format!("{}: {error}", path.display()));
-        true
-    } else {
-        false
-    };
     if let Some(error) = &totals_error {
         missing.push(format!("archive totals: {error}"));
     }
@@ -299,79 +431,76 @@ pub(super) fn answer(
     if let crate::protocol::status::Notices::Unavailable { error } = &notices {
         missing.push(format!("notices: {error}"));
     }
-    let threads = polylogue_store::activity::threads(crate::protocol::status::STATEMENTS_AFTER);
-    let (index_build, build_progress) = build.unzip();
-    let status = crate::protocol::status::Answer {
-        archive: Some(d.archive.root.clone()),
-        pid: std::process::id(),
-        uptime_seconds: d.started.elapsed().as_secs(),
-        answers_from: AnswersFrom::Snapshot {
-            read_at: snapshot.read_at,
+    finish(
+        d,
+        crate::protocol::status::Answer {
+            archive: Some(d.archive.root.clone()),
+            pid: std::process::id(),
+            uptime_seconds: d.started.elapsed().as_secs(),
+            answers_from,
+            changes,
+            caught_up,
+            store,
+            index_build: None,
+            index,
+            build_progress: None,
+            totals_error,
+            quota,
+            quota_error,
+            vectors,
+            vectors_error,
+            verification: None,
+            pending_writes: pending_writes(d),
+            session_starts_without_context: snapshot.missing_context.clone(),
+            loop_status,
+            signals,
+            notices: Some(notices),
+            running: Some(running),
+            warm: d.warm.summary(d.scope.is_loaded()),
+            mode: mode(d),
+            freshness,
+            recent_log: recent_log(whole_log),
+            threads: Vec::new(),
+            slow_statements: Vec::new(),
         },
-        changes,
-        caught_up,
-        store,
-        index_build,
-        index,
-        build_progress,
-        totals_error,
-        quota,
-        quota_error,
-        vectors,
-        vectors_error,
-        verification: None,
-        pending_writes: pending_writes(d),
-        session_starts_without_context: snapshot.missing_context.clone(),
-        loop_status,
-        signals,
-        notices: Some(notices),
-        running: Some(running),
-        warm: d.warm.summary(d.scope.is_loaded()),
-        mode: mode(d),
-        freshness: freshness.clone(),
-        recent_log: recent_log(whole_log),
-        threads,
-        slow_statements: if whole_log {
-            polylogue_store::activity::slow_statements()
-        } else {
-            Vec::new()
-        },
-    };
+        build,
+        whole_log,
+        blocked,
+        missing,
+    )
+}
+
+/// Adds the build's progress, the threads and the slow statements to
+/// `status`, with each worker's problem among what is `missing`, and gives
+/// the reply its outcome.
+fn finish(
+    d: &Daemon,
+    mut status: crate::protocol::status::Answer,
+    build: Option<Build>,
+    whole_log: bool,
+    blocked: bool,
+    mut missing: Vec<String>,
+) -> command_surface::Answer<crate::protocol::status::Answer> {
+    (status.index_build, status.build_progress) = build.unzip();
+    status.threads = polylogue_store::activity::threads(crate::protocol::status::STATEMENTS_AFTER);
+    if whole_log {
+        status.slow_statements = polylogue_store::activity::slow_statements();
+    }
     missing.extend(
         status
             .threads
             .iter()
             .filter_map(|thread| thread.worker.as_ref()?.problem(&thread.name)),
     );
-    let reply = capture_note(
+    let up_to_date = !blocked && status.freshness.up_to_date() && missing.is_empty();
+    capture_note(
         d,
-        if !blocked && freshness.up_to_date() && missing.is_empty() {
+        if up_to_date {
             command_surface::Answer::ok(status)
         } else {
             command_surface::Answer::degraded(status, missing)
         },
-    );
-    // A plain wait spans generations, so validate the snapshot it composed
-    // from instead of the scope in use when the request was accepted.
-    if snapshot.scope.check().is_ok() {
-        return reply;
-    }
-    let build = d.archive.build_progress();
-    let source = if build_serves_no_index(d, &build) {
-        AnswersFrom::Build
-    } else {
-        AnswersFrom::NotReadYet {
-            since: crate::protocol::status::NotReadSince::Install,
-        }
-    };
-    let vectors = reply.value().and_then(|status| {
-        status
-            .vectors
-            .clone()
-            .map(Ok)
-            .or_else(|| status.vectors_error.clone().map(Err))
-    });
-    unread(d, source, build, vectors, whole_log, details, changes)
+    )
 }
 
 /// Answers with `answer` once the status it composes has caught up after
@@ -385,11 +514,9 @@ pub(super) fn wait(
     answer: impl Fn() -> command_surface::Answer<crate::protocol::status::Answer>,
 ) -> Result<command_surface::Answer<crate::protocol::status::Answer>, super::Failure> {
     use polylogue_store::read::limit::ReadLimit;
-    let mut wait = wait;
-    if let Some(left) = call.limit.remaining() {
-        wait = wait.min(left.saturating_sub(super::follow::REPLY_MARGIN));
-    }
-    let until = std::time::Instant::now() + wait;
+    // The rule of every wait inside a request (`super::wait`); this one wakes
+    // on changes to what status reports rather than on commits.
+    let until = super::wait::until(wait, Some(call.limit));
     loop {
         call.limit.check()?;
         let current = answer();
@@ -463,122 +590,6 @@ fn index_status(
         index.rebuild_search = None;
     }
     Some(index)
-}
-
-/// Status without a snapshot: while `index.db` is being built and no index
-/// can be read, or before a snapshot is read since the daemon started or an
-/// index was installed. It holds the daemon's own state and the build's
-/// progress, has no archive figures, and is degraded.
-fn unread(
-    d: &Daemon,
-    answers_from: crate::protocol::status::AnswersFrom,
-    build: Option<Build>,
-    vectors: Option<Result<polylogue_store::vectors::VectorStatus, String>>,
-    whole_log: bool,
-    details: bool,
-    changes: u64,
-) -> command_surface::Answer<crate::protocol::status::Answer> {
-    use polylogue_model::freshness::{
-        CompletenessDimension, CompletenessReason, CountedReason, IndexFreshness, ReadCompleteness,
-        ReadFreshness,
-    };
-    let building = answers_from == crate::protocol::status::AnswersFrom::Build;
-    let loop_status = loop_status(d, details);
-    let signals = d.signals.locked().clone();
-    let (signals, signals_error) = match serde_json::from_value(signals) {
-        Ok(signals) => (signals, None),
-        Err(problem) => (None, Some(format!("signals: {problem}"))),
-    };
-    let mode = mode(d);
-    // Before a snapshot nothing is known; a build names itself, and its
-    // session figures are one of its steps.
-    let dimension = || {
-        if building {
-            CompletenessDimension::Incomplete(vec![CountedReason::new(
-                CompletenessReason::IndexBuilding,
-            )])
-        } else {
-            CompletenessDimension::Unknown(Vec::new())
-        }
-    };
-    let freshness = ReadFreshness {
-        local: ReadCompleteness {
-            parsing: dimension(),
-            derivation: dimension(),
-            search: dimension(),
-            ..ReadCompleteness::empty()
-        },
-        sinex: IndexFreshness::Standalone,
-    };
-    let (vectors, vectors_error) = split(vectors);
-    let words = answers_from.words();
-    let (index_build, build_progress) = build.unzip();
-    let threads = polylogue_store::activity::threads(crate::protocol::status::STATEMENTS_AFTER);
-    let status = crate::protocol::status::Answer {
-        archive: Some(d.archive.root.clone()),
-        pid: std::process::id(),
-        uptime_seconds: d.started.elapsed().as_secs(),
-        answers_from,
-        changes,
-        caught_up: false,
-        store: None,
-        index_build,
-        index: index_status(d, details),
-        build_progress,
-        totals_error: None,
-        quota: Vec::new(),
-        quota_error: None,
-        vectors,
-        vectors_error,
-        verification: None,
-        pending_writes: pending_writes(d),
-        session_starts_without_context: None,
-        loop_status,
-        signals,
-        notices: None,
-        running: None,
-        warm: d.warm.summary(d.scope.is_loaded()),
-        mode: mode.clone(),
-        freshness: freshness.clone(),
-        recent_log: recent_log(whole_log),
-        threads,
-        slow_statements: if whole_log {
-            polylogue_store::activity::slow_statements()
-        } else {
-            Vec::new()
-        },
-    };
-    let mut problems = status
-        .loop_status
-        .last_pass
-        .errors
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    problems.extend(
-        status
-            .loop_status
-            .last_pass
-            .unreadable_roots
-            .iter()
-            .map(|path| format!("{}: unreadable", path.display())),
-    );
-    problems.extend(
-        status
-            .threads
-            .iter()
-            .filter_map(|thread| thread.worker.as_ref()?.problem(&thread.name)),
-    );
-    let mut answer = crate::protocol::read(status, &freshness);
-    if let command_surface::Outcome::Degraded { missing, .. } = &mut answer.outcome {
-        missing.extend(problems);
-        missing.extend(signals_error);
-        missing.extend(words.map(str::to_owned));
-        if let crate::protocol::status::Mode::Blocked { path, error, .. } = &mode {
-            missing.push(format!("{}: {error}", path.display()));
-        }
-    }
-    capture_note(d, answer)
 }
 
 fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {
