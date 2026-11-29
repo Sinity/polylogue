@@ -696,8 +696,7 @@ impl Binder<'_> {
             {
                 return Ok(rows(format!("tool:{text}")));
             }
-            if (lower == "message" && text.contains(".."))
-                || (lower == "event" && unit != Unit::Deliveries)
+            if (lower == "event" && unit != Unit::Deliveries)
                 || matches!(
                     lower.as_str(),
                     "block" | "document" | "span" | "annotation" | "delivery"

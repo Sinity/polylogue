@@ -17,9 +17,13 @@
 //! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`, `pl_weekday(ms)`,
 //!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
 //!   numbers of an instant on the logical day ([`register_calendar`]);
-//! - `pl_annotation_ref(root, id)`, `pl_summary_current(name, version)`,
-//!   `pl_is_prompt(role, kind)`, `pl_source_alias(values, fallback)`:
-//!   model rules over stored names;
+//! - `pl_summary_current(name, version)`, `pl_is_prompt(role, kind)`,
+//!   `pl_source_alias(values, fallback)`: model rules over stored names;
+//! - `pl_reference(…)`, `pl_reference_message(reference)`,
+//!   `pl_reference_session(reference)`: references printed and read by the
+//!   one parser (`sql_functions/references.rs`);
+//! - `pl_renamed_message(id, from, to)`: a session-named message ID with its
+//!   session `from` replaced by `to` (the writer's rule), NULL for any other;
 //! - `pl_live(live_facts, grew_at, now, part)`: one part of a session's live
 //!   view at `now` ([`polylogue_model::live::view`]): `state`, `until`,
 //!   `since`, `waiting_on`, `stall`, `process_alive` or `rank`;
@@ -102,15 +106,12 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
             }
         })
     })?;
-    conn.create_scalar_function("pl_annotation_ref", 2, FLAGS, |ctx| {
-        let root: String = ctx.get(0)?;
-        let id: String = ctx.get(1)?;
-        Ok(
-            polylogue_model::Reference::Annotation(polylogue_model::RevisionReference::exact(
-                root, id,
-            ))
-            .to_string(),
-        )
+    references::register(conn)?;
+    conn.create_scalar_function("pl_renamed_message", 3, FLAGS, |ctx| {
+        let id: String = ctx.get(0)?;
+        let from: String = ctx.get(1)?;
+        let to: String = ctx.get(2)?;
+        Ok(crate::writer::identity::renamed(&id, &from, &to))
     })?;
     let versions = crate::summary::current_versions()
         .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
@@ -362,4 +363,5 @@ mod tests;
 
 mod aggregates;
 mod extension_states;
+mod references;
 mod temporal;

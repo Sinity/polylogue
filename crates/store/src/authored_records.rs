@@ -105,7 +105,12 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
         let rows: serde_json::Value = serde_json::from_str(&save.rows_json)?;
         if parts.request != prepared.request.id
             || parts.repeat
-            || parts.saved_rows.result != format!("result:{}", kept.id)
+            || parts.saved_rows.result
+                != (polylogue_model::Reference::Result {
+                    id: kept.id.clone(),
+                    row: None,
+                })
+                .to_string()
             || parts.saved_rows.at != kept.ran_at
             || Some(parts.saved_rows.rows) != rows["rows"].as_array().map(|rows| rows.len() as u64)
             || (save.watch.is_some() && parts.watch.is_none())

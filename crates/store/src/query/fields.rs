@@ -285,7 +285,7 @@ pub const SESSION_HAS: [Has; 8] = [
         sql: |s| {
             format!(
                 "EXISTS (SELECT 1 FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
-                 WHERE (ht.ref = 'session:' || {s}.id OR ht.ref IN (SELECT 'message:' || xm.id FROM message xm WHERE xm.session_pk = {s}.pk)) \
+                 WHERE (ht.ref = 'session:' || {s}.id OR ht.ref IN (SELECT pl_reference('message', xm.id) FROM message xm WHERE xm.session_pk = {s}.pk)) \
                  AND {})",
                 current_annotation("hn")
             )
@@ -665,7 +665,7 @@ pub fn rule(id: FieldId) -> Rule {
         SessionLinksEvidence => Rule::NONE.sql("{r}.evidence"),
         SessionLinksBranchPoint => Rule::NONE.sql("{r}.branch_point"),
         AnnotationsId => Rule::NONE.sql("{r}.id"),
-        AnnotationsReference => Rule::NONE.sql("pl_annotation_ref({r}.root,{r}.id)"),
+        AnnotationsReference => Rule::NONE.sql("pl_reference('annotation',{r}.root,{r}.id)"),
         AnnotationsKind => Rule::NONE.sql("{r}.kind"),
         AnnotationsKey => Rule::NONE.sql("{r}.key"),
         AnnotationsValue => Rule::NONE.sql("{r}.value"),
@@ -879,7 +879,7 @@ fn deliveries_detail(a: &Aliases) -> String {
 fn turns_corrected(a: &Aliases) -> String {
     format!(
         "EXISTS (SELECT 1 FROM authored.annotation nc JOIN authored.annotation_link nct ON nct.annotation = nc.id AND nct.role = 'about' \
-         WHERE nc.kind = 'correction' AND nct.ref = 'message:' || {r}.answer \
+         WHERE nc.kind = 'correction' AND nct.ref = pl_reference('message', {r}.answer) \
          AND {} AND NOT {})",
         current_annotation("nc"),
         withdrawn_annotation("nc"),
@@ -984,7 +984,7 @@ fn notes_current(a: &Aliases) -> String {
 /// family holds it; several current values that differ are `conflict`.
 fn notes_judged(a: &Aliases) -> String {
     format!(
-        "(SELECT CASE WHEN count(DISTINCT j.key) > 1 THEN 'conflict' ELSE min(j.key) END FROM authored.annotation j JOIN authored.annotation_link jt ON jt.annotation=j.id AND jt.role='about' WHERE jt.ref='annotation:' || {r}.root || '@' || {r}.id AND j.kind='judgment' AND j.author='operator' AND {live})",
+        "(SELECT CASE WHEN count(DISTINCT j.key) > 1 THEN 'conflict' ELSE min(j.key) END FROM authored.annotation j JOIN authored.annotation_link jt ON jt.annotation=j.id AND jt.role='about' WHERE jt.ref=pl_reference('annotation',{r}.root,{r}.id) AND j.kind='judgment' AND j.author='operator' AND {live})",
         r = a.row,
         live = current_annotation("j"),
     )
@@ -1060,8 +1060,8 @@ pub fn hidden(s: &str) -> String {
 /// sessions [`hidden`] holds for, without visiting every session.
 pub fn hidden_session_ids() -> String {
     format!(
-        "SELECT substr(ht.ref, 9) FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
-         WHERE hn.kind = 'hidden' AND ht.ref LIKE 'session:%' AND {}",
+        "SELECT pl_reference_session(ht.ref) FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
+         WHERE hn.kind = 'hidden' AND ht.ref >= 'session:' AND ht.ref < 'session;' AND {}",
         current_annotation("hn")
     )
 }
@@ -1113,9 +1113,11 @@ pub fn logical_root(s: &str) -> String {
 #[cfg(test)]
 mod tests;
 
+/// The alternate's source is the message, or one of its parts' sources is the
+/// message or a block or span inside it.
 pub(crate) fn message_alternate_match(alternate: &str, part: &str, message: &str) -> String {
     format!(
-        "({alternate}.source='message:'||{message}.id OR ({alternate}.source>'message:'||{message}.id||'#' AND {alternate}.source<'message:'||{message}.id||'$') OR {part}.source='message:'||{message}.id OR ({part}.source>'block:'||{message}.id||'#' AND {part}.source<'block:'||{message}.id||'$'))"
+        "({alternate}.source=pl_reference('message',{message}.id) OR pl_reference_message({part}.source)={message}.id)"
     )
 }
 fn message_alternate(a: &Aliases) -> String {

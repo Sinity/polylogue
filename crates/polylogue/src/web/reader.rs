@@ -178,7 +178,13 @@ pub(super) async fn message(
     UrlPath(id): UrlPath<String>,
     Query(parameters): Query<Vec<(String, String)>>,
 ) -> HttpResponse {
-    object(&web, &lifetime, format!("message:{id}"), parameters).await
+    object(
+        &web,
+        &lifetime,
+        polylogue_model::message_reference(&id),
+        parameters,
+    )
+    .await
 }
 
 pub(super) async fn annotation(

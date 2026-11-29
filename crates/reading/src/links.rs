@@ -297,7 +297,10 @@ fn items(reader: &Reader<'_>, seed: &SessionId, step: &Step) -> Result<Vec<ReadI
                 relation: link.kind.clone(),
                 reason: link.reason.clone(),
                 cross_link: cross,
-                branch_point: link.branch_point.as_ref().map(|at| format!("message:{at}")),
+                branch_point: link
+                    .branch_point
+                    .as_ref()
+                    .map(|at| polylogue_model::message_reference(&at.to_string())),
                 spawning_call: link.spawning_call.clone(),
                 copies_prefix: link.copies_prefix,
             }),

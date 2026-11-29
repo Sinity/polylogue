@@ -200,18 +200,14 @@ fn item_key(item: &ReadItem) -> Option<EntryKey> {
             block,
         }),
         (None, _) => {
-            let reference = &item.source.reference;
-            if let Some(event) = reference.strip_prefix("event:") {
-                Some(EntryKey::Event {
-                    event: event.to_owned(),
-                })
-            } else {
+            match polylogue_model::Reference::parse(&item.source.reference) {
+                Ok(polylogue_model::Reference::Event(event)) => Some(EntryKey::Event { event }),
                 // A line beside a message (a collapsed harness message's
                 // indicator) belongs to that message's header.
-                reference
-                    .strip_prefix("message:")
-                    .and_then(|id| MessageId::parse(id).ok())
-                    .map(|message| EntryKey::header(&message))
+                Ok(polylogue_model::Reference::Message(message)) => {
+                    Some(EntryKey::header(&message))
+                }
+                _ => None,
             }
         }
     }

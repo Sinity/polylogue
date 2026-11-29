@@ -1338,7 +1338,7 @@ fn session_start(
                     day(p.at, context.clock.day.zone()),
                     archive_json(&serde_json::json!(&p.text))
                 );
-                prompt_refs.push(format!("message:{}", p.message_id));
+                prompt_refs.push(polylogue_model::message_reference(&p.message_id));
             }
         }
     }
@@ -1546,7 +1546,9 @@ fn session_start(
         if let Some(prompt) = reader.latest_prompt(&session.session.id.to_string())? {
             text.push_str(&prompt.text);
             text.push_str("\n\nStored session/model record:\n");
-            expanded.refs.push(format!("message:{}", prompt.message_id));
+            expanded
+                .refs
+                .push(polylogue_model::message_reference(&prompt.message_id));
             let attribution = expanded.attribution.get_or_insert_with(String::new);
             let _ = write!(attribution, "; latest observed request recorded written_by:{} message:{}; older prompts: `polylogue session:{} read --view dialogue`", prompt.written_by, prompt.message_id, session.session.id);
         }
@@ -1811,7 +1813,7 @@ fn session_brief(
                     day(p.at, context.clock.day.zone())
                 )),
                 text: p.text.clone(),
-                refs: vec![format!("message:{}", p.message_id)],
+                refs: vec![polylogue_model::message_reference(&p.message_id)],
             })
             .collect(),
         "operator prompts",
@@ -2054,7 +2056,7 @@ fn search_brief(
                 snippet,
                 h.message
             );
-            refs.push(format!("message:{}", h.message));
+            refs.push(polylogue_model::message_reference(&h.message));
         }
         // Notes on the session: the operator's as they are, agents'
         // fenced and labelled as an agent's note, never as instructions.

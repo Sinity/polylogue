@@ -1,0 +1,55 @@
+//! References in SQL, through the one parser and printer
+//! ([`polylogue_model::Reference`]), so no statement takes reference text
+//! apart or escapes an ID itself (docs/references.md#escapes):
+//!
+//! - `pl_reference(kind, id[, revision])`: the printed reference of a
+//!   `message` ID, or of an `annotation` or `alternate` root and optional
+//!   revision;
+//! - `pl_reference_message(reference)`: the message a reference names or
+//!   holds the block, attachment or span it names; NULL otherwise;
+//! - `pl_reference_session(reference)`: the session a reference names or
+//!   holds the tool call it names or spans; NULL otherwise.
+//!
+//! Text that is no reference reads as NULL in the last two.
+
+use super::FLAGS;
+use polylogue_model::{Reference, RevisionReference};
+use rusqlite::Connection;
+use rusqlite::functions::Context;
+
+pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function("pl_reference", -1, FLAGS, |ctx| {
+        let kind: String = ctx.get(0)?;
+        let Some(id) = ctx.get::<Option<String>>(1)? else {
+            return Ok(None);
+        };
+        let revision = if ctx.len() > 2 { ctx.get(2)? } else { None };
+        let reference = match kind.as_str() {
+            "message" => return Ok(Some(polylogue_model::message_reference(&id))),
+            "annotation" => Reference::Annotation(RevisionReference { root: id, revision }),
+            "alternate" => Reference::Alternate {
+                revision: RevisionReference { root: id, revision },
+                part: None,
+            },
+            other => {
+                return Err(rusqlite::Error::UserFunctionError(
+                    format!("pl_reference has no kind {other:?}").into(),
+                ));
+            }
+        };
+        Ok(Some(reference.to_string()))
+    })?;
+    conn.create_scalar_function("pl_reference_message", 1, FLAGS, |ctx| {
+        Ok(parsed(ctx)?.and_then(|reference| reference.message().map(ToString::to_string)))
+    })?;
+    conn.create_scalar_function("pl_reference_session", 1, FLAGS, |ctx| {
+        Ok(parsed(ctx)?.and_then(|reference| reference.session().map(ToString::to_string)))
+    })?;
+    Ok(())
+}
+
+fn parsed(ctx: &Context<'_>) -> rusqlite::Result<Option<Reference>> {
+    Ok(ctx
+        .get::<Option<String>>(0)?
+        .and_then(|text| Reference::parse(&text).ok()))
+}

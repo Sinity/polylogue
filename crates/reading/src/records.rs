@@ -156,7 +156,7 @@ pub(super) fn message(
         .message_with_block_selection(id)
         .map_err(Error::from)?
         .ok_or_else(|| Error::not_found(format!("no message {id}")))?;
-    let reference = format!("message:{id}");
+    let reference = polylogue_model::message_reference(&id.to_string());
     let commit = required_commit(reader.message_commit(id).map_err(Error::from)?, &reference)?;
     let order = reader
         .message_order(id)
@@ -309,7 +309,7 @@ fn session(
                      on_active_path,
                  }| {
                     ReadLimit::set_stage("read records: messages");
-                    let reference = format!("message:{}", message.id);
+                    let reference = polylogue_model::message_reference(&message.id.to_string());
                     let next = required_commit(commit, &reference).and_then(|commit| {
                         // The view filter hides an abandoned branch unless
                         // `--show branches`, as a session reading does.
@@ -467,7 +467,7 @@ pub(super) fn message_record(
         }
     }
     Ok(Record::Message(Box::new(MessageRecord {
-        reference: format!("message:{}", message.id),
+        reference: polylogue_model::message_reference(&message.id.to_string()),
         commit,
         order,
         source_version: block_selection.source_version,

@@ -324,7 +324,14 @@ impl Record {
                 Ok(())
             }
             Self::Alternate(r) => {
-                if r.reference != format!("alternate:{}@{}", r.alternate.root, r.alternate.id) {
+                let printed = crate::Reference::Alternate {
+                    revision: crate::RevisionReference::exact(
+                        r.alternate.root.clone(),
+                        r.alternate.id.clone(),
+                    ),
+                    part: None,
+                };
+                if r.reference != printed.to_string() {
                     return Err(BundleError::ReferenceMismatch);
                 }
                 Ok(())
@@ -572,7 +579,7 @@ impl SessionRecord {
 
 impl MessageRecord {
     pub fn validate(&self) -> Result<(), BundleError> {
-        if self.reference != format!("message:{}", self.message.id) {
+        if self.reference != crate::Reference::Message(self.message.id.clone()).to_string() {
             return Err(BundleError::ReferenceMismatch);
         }
         self.message.time_accuracy().validate(self.message.at)?;

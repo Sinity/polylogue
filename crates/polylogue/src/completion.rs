@@ -205,7 +205,11 @@ pub(crate) fn complete(
         }
         for kept in reader.completion_kept(prefix)? {
             let source = query_language::ast::Source::Result {
-                reference: format!("result:{}", kept.id),
+                reference: polylogue_model::Reference::Result {
+                    id: kept.id.clone(),
+                    row: None,
+                }
+                .to_string(),
                 part: ResultPart::Rows,
                 condition: None,
                 output: query_language::ast::SourceColumns::Unknown,

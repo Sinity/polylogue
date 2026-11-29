@@ -2099,6 +2099,7 @@ dependencies = [
  "command-surface",
  "hex",
  "jiff",
+ "proptest",
  "pulldown-cmark",
  "query-language",
  "references",

@@ -1038,8 +1038,10 @@ impl Fixture {
         let links = match revises {
             Some((root, revision)) => vec![AnnotationLink {
                 role: LinkRole::Revises,
-                reference: Reference::parse(&format!("annotation:{root}@{revision}"))
-                    .map_err(|error| crate::StoreError::Invalid(error.to_string()))?,
+                reference: Reference::Annotation(polylogue_model::RevisionReference::exact(
+                    root.into(),
+                    revision.into(),
+                )),
                 seen_hash: None,
                 quote: None,
             }],

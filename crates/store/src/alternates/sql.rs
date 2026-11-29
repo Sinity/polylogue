@@ -9,7 +9,7 @@ pub(crate) fn withdrawn_sql(alternate: &str) -> String {
         "EXISTS(SELECT 1 FROM authored.annotation_link alternate_withdrawal \
          JOIN authored.annotation_current alternate_withdrawal_state ON alternate_withdrawal_state.id=alternate_withdrawal.annotation AND alternate_withdrawal_state.withdrawn=0 \
          WHERE alternate_withdrawal.role='withdraws' AND \
-         (alternate_withdrawal.ref='alternate:'||{alternate}.root OR alternate_withdrawal.ref='alternate:'||{alternate}.root||'@'||{alternate}.id))"
+         (alternate_withdrawal.ref=pl_reference('alternate',{alternate}.root) OR alternate_withdrawal.ref=pl_reference('alternate',{alternate}.root,{alternate}.id)))"
     )
 }
 

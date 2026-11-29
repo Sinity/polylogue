@@ -143,6 +143,8 @@ mod calendar;
 
 mod numeric;
 
+mod references;
+
 #[test]
 fn glob_patterns_keep_case_unicode_and_sql_pattern_characters_literal() {
     let conn = Connection::open_in_memory().unwrap();

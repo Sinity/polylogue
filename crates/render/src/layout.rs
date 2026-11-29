@@ -471,7 +471,7 @@ fn link_edge(row: &polylogue_model::bundle::LinkRecord, source: Source) -> ReadI
                     .link
                     .branch_point
                     .as_ref()
-                    .map(|at| format!("message:{at}")),
+                    .map(|at| polylogue_model::message_reference(&at.to_string())),
                 spawning_call: row.link.call_id.clone(),
                 copies_prefix: row.link.copies_prefix,
                 cross_link: false,

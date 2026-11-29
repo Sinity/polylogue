@@ -752,7 +752,7 @@ static ANNOTATIONS: UnitSpec = UnitSpec {
         ("id", T("{r}.id"), Text),
         (
             "reference",
-            Expr::Template("pl_annotation_ref({r}.root,{r}.id)"),
+            Expr::Template("pl_reference('annotation',{r}.root,{r}.id)"),
             Text,
         ),
         ("kind", T("{r}.kind"), Text),
@@ -983,7 +983,7 @@ static CHANGES: UnitSpec = UnitSpec {
            NULL AS annotation_kind, 'session:' || cs.id AS target FROM session cs \
          UNION ALL SELECT 'removed', rs.session_id, NULL, rs.commit_number, rs.commit_number, NULL, NULL, NULL, 'session:' || rs.session_id \
            FROM removed_session rs \
-         UNION ALL SELECT 'annotation', cn.id, NULL, cn.commit_number, NULL, NULL, NULL, cn.kind, 'annotation:' || cn.root \
+         UNION ALL SELECT 'annotation', cn.id, NULL, cn.commit_number, NULL, NULL, NULL, cn.kind, pl_reference('annotation', cn.root) \
            FROM authored.annotation cn \
 ) {r}",
     ),

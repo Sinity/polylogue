@@ -328,32 +328,16 @@ WHERE (SELECT count(DISTINCT b.session_id) FROM session_alias b WHERE b.alias = 
 GROUP BY s.pk, a.alias;
 
 -- Each message parse a message is composed from: those naming its ID, and
--- those of a copy its session is shown for, whose content-named messages
--- carry the copy's ID where the shown one carries the session's, in both
--- forms writer/identity.rs renames: `<origin>:<session>~...` and the
--- session-scoped native `<origin>:<byte length>:<session>#...`.
+-- those of a copy its session is shown for, whose session-named messages
+-- carry the copy's ID where the shown one carries the session's
+-- (`pl_renamed_message`, the writer's renaming rule).
 CREATE VIEW composed_message_parse AS
 SELECT m.pk AS message_pk, r.* FROM message m JOIN current_message_parse r ON r.message_id = m.id
 UNION ALL
 SELECT m.pk, r.* FROM message m JOIN session s ON s.pk = m.session_pk
 JOIN session_name x ON x.session_pk = s.pk AND x.stated_id <> s.id
 JOIN current_message_parse r ON r.session_id = x.stated_id
-  AND r.message_id = x.stated_id || substr(m.id, length(s.id) + 1)
-WHERE substr(m.id, 1, length(s.id) + 1) = s.id || '~'
-UNION ALL
-SELECT m.pk, r.* FROM message m
-JOIN (SELECT s.pk AS session_pk, x.stated_id,
-        substr(s.id, 1, instr(s.id, ':'))
-          || length(CAST(substr(s.id, instr(s.id, ':') + 1) AS BLOB)) || ':'
-          || substr(s.id, instr(s.id, ':') + 1) || '#' AS shown_prefix,
-        substr(x.stated_id, 1, instr(x.stated_id, ':'))
-          || length(CAST(substr(x.stated_id, instr(x.stated_id, ':') + 1) AS BLOB)) || ':'
-          || substr(x.stated_id, instr(x.stated_id, ':') + 1) || '#' AS stated_prefix
-      FROM session s JOIN session_name x ON x.session_pk = s.pk AND x.stated_id <> s.id
-      WHERE substr(x.stated_id, 1, instr(x.stated_id, ':')) = substr(s.id, 1, instr(s.id, ':'))) c
-  ON c.session_pk = m.session_pk AND substr(m.id, 1, length(c.shown_prefix)) = c.shown_prefix
-JOIN current_message_parse r ON r.session_id = c.stated_id
-  AND r.message_id = c.stated_prefix || substr(m.id, length(c.shown_prefix) + 1);
+  AND r.message_id = pl_renamed_message(m.id, s.id, x.stated_id);
 
 -- Copied-prefix relations: from links that say a child copies its parent's
 -- prefix, and from recorded shared prefixes. Never a logical-session edge.

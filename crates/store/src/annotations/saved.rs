@@ -496,7 +496,11 @@ impl crate::Reader<'_> {
         let mut kept = Vec::new();
         let _ = conn.each(&KeptSummaryRow::OF_NAME, [name], |row| {
             kept.push(KeptSummary {
-                result: format!("result:{}", row.id),
+                result: Reference::Result {
+                    id: row.id.clone(),
+                    row: None,
+                }
+                .to_string(),
                 rows: row
                     .rows
                     .ok_or_else(|| StoreError::stored_data("kept result has no rows"))?,

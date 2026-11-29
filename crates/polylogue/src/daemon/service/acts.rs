@@ -226,6 +226,15 @@ fn role_reference(name: &str) -> String {
     format!("role:{name}")
 }
 
+/// `annotation:<root>` for an annotation family.
+fn annotation_reference(root: &str) -> String {
+    polylogue_model::Reference::Annotation(polylogue_model::RevisionReference {
+        root: root.into(),
+        revision: None,
+    })
+    .to_string()
+}
+
 /// The newest running instance of a role: the newest session Polylogue
 /// started for it that it still hosts or whose live state is running.
 pub(crate) fn role_instance(
@@ -529,13 +538,17 @@ fn message_text(
     text: &str,
     about: Option<&str>,
 ) -> String {
-    let mut pack =
-        format!("Message from {author} (delivery:{delivery}, annotation:{message}):\n{text}\n");
+    let family = annotation_reference(message);
+    let first = polylogue_model::Reference::Annotation(polylogue_model::RevisionReference::exact(
+        message.into(),
+        message.into(),
+    ));
+    let mut pack = format!("Message from {author} (delivery:{delivery}, {family}):\n{text}\n");
     if let Some(about) = about {
         pack.push_str(&format!("About: {about}\n"));
     }
     pack.push_str(&format!(
-        "Answer with Polylogue's MCP `rows` operation (tool `polylogue_write`): `selection` and `replies_to` both name `annotation:{message}@{message}`; use a `note` step with `as: finding` and your answer as `text`. Reach the sender with a `send` step (tool `polylogue_act`)."
+        "Answer with Polylogue's MCP `rows` operation (tool `polylogue_write`): `selection` and `replies_to` both name `{first}`; use a `note` step with `as: finding` and your answer as `text`. Reach the sender with a `send` step (tool `polylogue_act`)."
     ));
     pack
 }
@@ -647,7 +660,7 @@ pub(crate) fn send(
                 event: DeliveryEvent::Message,
                 cwd,
                 text: pack.clone(),
-                refs: vec![format!("annotation:{}", message.id)],
+                refs: vec![annotation_reference(&message.id)],
                 left_out: Vec::new(),
                 prepared_position: None,
             }),
@@ -1498,7 +1511,7 @@ fn start(
             role_text(role, text),
             vec![
                 role_reference(&role.name),
-                format!("annotation:{}", role.annotation),
+                annotation_reference(&role.annotation),
             ],
         ),
         None => (text.to_owned(), Vec::new()),
@@ -1576,7 +1589,7 @@ fn message_new_instance(
             text: role_text(role, &pack),
             refs: vec![
                 role_reference(&role.name),
-                format!("annotation:{}", role.annotation),
+                annotation_reference(&role.annotation),
             ],
         },
     )? {

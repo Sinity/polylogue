@@ -302,7 +302,7 @@ impl<'a> ReferenceText<'a> {
         }
         if first.3 || last.3 {
             return Err(StoreError::ReferenceUnavailable {
-                reference: format!("message:{}..{}", first.2, last.2),
+                reference: reference.to_string(),
                 reason: "range endpoints are outside the physical source selection".into(),
             });
         }

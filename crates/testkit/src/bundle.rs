@@ -32,7 +32,7 @@ pub fn session_bundle(reader: &Reader<'_>, id: &SessionId) -> Result<Vec<Record>
         MessagePosition::default(),
         |message, MessageParse { blocks, .. }| {
             records.push(Record::Message(Box::new(MessageRecord {
-                reference: format!("message:{}", message.id),
+                reference: polylogue_model::Reference::Message(message.id.clone()).to_string(),
                 commit: 0,
                 order,
                 source_version: blocks.source_version,

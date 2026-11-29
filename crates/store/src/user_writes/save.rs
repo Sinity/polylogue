@@ -272,7 +272,11 @@ pub(super) fn apply(
         request: request.id.clone(),
         saved: saved_part,
         saved_rows: KeptSummary {
-            result: format!("result:{}", request.id),
+            result: polylogue_model::Reference::Result {
+                id: request.id.clone(),
+                row: None,
+            }
+            .to_string(),
             rows,
             at: request.at,
         },

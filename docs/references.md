@@ -35,6 +35,27 @@ A reference names one thing in the archive, or one thing outside it, in a form e
 | `url:<absolute URL>` | an outside page, stored as text; reading the reference never fetches it |
 | `sinex:<kind>/<id>` | a Sinex object in the shared global form, for example `sinex:ev/<event id>`. Sinex owns its kinds and identities ([Sinex query](https://github.com/Sinity/sinex/blob/master/docs/query.md)); Polylogue resolves it through Sinex's API when Sinex is reachable and shows it `unavailable` otherwise |
 
+### Escapes
+
+IDs are opaque and may hold any character, so a part of a reference that is followed by a separator escapes that separator; then every form splits at its first literal separator and `parse(print(r)) == r` for every ID. An escape is `%` and two uppercase hexadecimal digits of the character's UTF-8 byte, the convention of the shared references crate. A `%` followed by two hexadecimal digits is written `%25`; any other `%`, and every character not listed below, `:` and `~` included, is written as it is, so an ID with none of these characters prints unchanged. Reading decodes every `%XX` in an escaped part, in either case; the other parts are read as written.
+
+```
+reference   = kind ":" body
+session id  = origin ":" native            ; origin has no ':', so both split at the first ':'
+message:    = msg-id [ ".." msg-id ]       ; msg-id escapes a '.' followed by '.' or ending the ID
+tool:       = session-id{#} "#" call-id    ; call-id as written
+annotation: = root{@#} [ "@" rev{#} ]      ; also page:, role:
+alternate:  = root{@#} [ "@" rev{#} ] [ "#" n ]
+query:      = key{(} [ "(" name{=,} "=" value{,} *( "," name{=,} "=" value{,} ) ")" ]
+result:     = id{#} [ "#" n ]
+file:       = path{@#} "@" commit          ; commit as written
+block:      = message-id "#" n             ; split at the last '#': the tail is digits
+attachment: = message-id "#" n [ "." k ]
+span:       = reference "#" unit "=" a "-" b
+```
+
+`x{cs}` is the part `x` with the characters `cs` escaped. `session:`, `document:`, `event:`, `run:`, `request:`, `delivery:`, `repo:`, `cwd:` and `url:` hold one part, written as it is. So `tool:ai-studio:a%23b#c#d` names call `c#d` of session `ai-studio:a#b`, and `message:x:a%2E.b..x:c` is the range from `x:a..b` to `x:c`. Saved names, UUIDs and hashes contain no separator; a caller's request ID, and so an annotation root, may. SQL never takes a reference apart: it reads the parts from columns, or through the store's SQL functions that call this parser and printer.
+
 Sinex local forms (`ev:`, `record:`, `key:`, `at:`, `window:`) are refused in Polylogue with the corresponding global form as the correction. A Sinex reference here names a whole object; Sinex resolves revisions and places inside it.
 
 Surfaces also accept shorter forms that resolve to one of the above before anything is stored or sent: the reserved words below, a bare native ID or a unique prefix of at least eight hexadecimal characters and dashes, and a pasted provider URL. Replies print the shortest unique prefix on a terminal and over MCP, and full references in `--json` and bundles; writes always store full references.

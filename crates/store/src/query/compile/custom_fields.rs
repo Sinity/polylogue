@@ -932,10 +932,20 @@ pub(crate) fn links_to(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Str
         let reference = polylogue_model::Reference::parse(&value)
             .map_err(|error| x.bad(value.clone(), error.to_string()))?;
         let p = c.text_param(&reference.to_string());
+        // A root names its record's revisions too; any other reference only itself.
+        let names = match &reference {
+            polylogue_model::Reference::Annotation(root)
+            | polylogue_model::Reference::Page(root)
+            | polylogue_model::Reference::Role(root)
+            | polylogue_model::Reference::Alternate {
+                revision: root,
+                part: None,
+            } if root.revision.is_none() => crate::session_sql::names_record("l.ref", &p),
+            _ => format!("l.ref={p}"),
+        };
         clauses.push(format!(
-            "EXISTS(SELECT 1 FROM authored.annotation_link l WHERE l.annotation={}.id AND l.role<>'about' AND {})",
+            "EXISTS(SELECT 1 FROM authored.annotation_link l WHERE l.annotation={}.id AND l.role<>'about' AND {names})",
             x.row(),
-            crate::session_sql::names_record("l.ref", &p)
         ));
     }
     any_of(x, clauses)
@@ -992,7 +1002,7 @@ fn since_seen(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Quer
     let author = c.text_param(&author);
     let target = match x.unit {
         Unit::Sessions => format!("'session:'||{}.id", x.s()),
-        Unit::Annotations => format!("'annotation:'||{}.root", x.row()),
+        Unit::Annotations => format!("pl_reference('annotation',{}.root)", x.row()),
         Unit::Feed => format!("{}.target", x.row()),
         _ => unreachable!("the binder restricts since:seen to supported units"),
     };

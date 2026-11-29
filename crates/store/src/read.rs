@@ -2124,9 +2124,9 @@ pub(crate) fn retitled_sessions(
     let mut sessions = std::collections::BTreeSet::new();
     for root in crate::annotations::changed_roots(conn, after)? {
         sessions.extend(conn.values::<String>(
-            "SELECT DISTINCT substr(l.ref, 9) FROM authored.annotation a \
+            "SELECT DISTINCT pl_reference_session(l.ref) FROM authored.annotation a \
              JOIN authored.annotation_link l ON l.annotation = a.id AND l.role = 'about' \
-             WHERE a.root = ?1 AND a.kind = 'title' AND l.ref LIKE 'session:%'",
+             WHERE a.root = ?1 AND a.kind = 'title' AND l.ref >= 'session:' AND l.ref < 'session;'",
             [&root],
         )?);
     }
