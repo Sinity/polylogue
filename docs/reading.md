@@ -228,7 +228,7 @@ The `compare` view shows two or more rows side by side, each column with its hea
 
 ```console
 $ polylogue '@1,2' save
-kept    result:01JD7Q4M (2 rows, 16 Nov 14:02)
+rows    result:01JD7Q4M (2 rows, 16 Nov 14:02)
 $ polylogue result:01JD7Q4M read --view compare --blind
 ```
 

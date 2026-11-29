@@ -1056,7 +1056,7 @@ static QUERIES: UnitSpec = UnitSpec {
         ("text", T("{r}.text"), Text),
         ("saved_at", T("{r}.saved_at"), Time),
         (
-            "kept",
+            "saved_result",
             T(
                 "(SELECT 'result:'||k.id FROM authored.saved_result k WHERE k.name={r}.name ORDER BY k.id DESC LIMIT 1)",
             ),
