@@ -15,12 +15,22 @@ fn stop_during_a_pass_keeps_committed_rows() {
     fault::clear();
     fault::arm("parse", "stop-2", Action::Hold, 0, 1);
     for (i, name) in names.iter().enumerate() {
-        // Each later session is shorter, so the worker takes them in order.
+        // Each later session is older: new files are read newest first, so
+        // the one worker takes them in this order.
         let text = format!("{name} ").repeat(60 - 5 * i);
         let records: String = (0..3)
             .map(|n| polylogue_testkit::claude_user(&format!("{name}-{n}"), name, &text))
             .collect();
-        std::fs::write(project.join(format!("{name}.jsonl")), records).unwrap();
+        let path = project.join(format!("{name}.jsonl"));
+        std::fs::write(&path, records).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000 - i as u64),
+            )
+            .unwrap();
     }
     assert!(
         fault::wait_held_within(std::time::Duration::from_secs(30)),
@@ -287,6 +297,9 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
     .unwrap();
     let _release = runtime.daemon.archive.stop().on_cancel(fault::release);
     assert!(fault::wait_held_within(Duration::from_secs(30)));
+    // What the worker handed over before the held parse is stored and
+    // committed by the writer's own threads; wait for them, not the pool.
+    runtime.daemon.writes.flush_rows().unwrap();
     let reader = runtime.daemon.reads.reader().unwrap();
     for (id, shown) in [
         ("claude-code:claude-new", 1),
