@@ -1,0 +1,544 @@
+//! How long the remaining work will take, computed by status itself.
+//!
+//! Each kind of pending work status counts is measured in the unit it is
+//! paid in: reading stored files by messages written (the writer's own
+//! record, since parsing and composing cost per message and per row, not
+//! per byte), session details by sessions, search by texts, a table group's
+//! recompute by its own stage's rows. A sample of each kind's work done and
+//! work pending is kept at every status snapshot (after commits) for
+//! [`KEPT_FOR`]. The rate is measured over the last [`WINDOW`], in three
+//! equal parts: the time left runs from the remaining work at the fastest
+//! part's rate to the remaining work at the slowest, so the range is as
+//! wide as the rate's recent spread. Less than [`ENOUGH`] of samples, or
+//! fewer than [`ENOUGH_SAMPLES`], gives no number ("not enough yet"); a
+//! rate of zero over the last part gives "no progress".
+//!
+//! For files not read yet only their stored bytes are known. Their messages
+//! are estimated from the messages per stored byte of the files of the same
+//! origin already read (or of all origins, for an origin with none read),
+//! and the answer says the count is an estimate.
+//!
+//! The kinds run at once (reading files makes more session details and
+//! search texts), so the overall time left is not their sum: it is the
+//! longest of them, soonest bound against soonest and latest against
+//! latest; when any kind still pending has no number, neither does the
+//! whole.
+use polylogue_model::missing::{minutes, stages, thousands};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+/// Samples older than this are dropped.
+pub(crate) const KEPT_FOR: Duration = Duration::from_secs(15 * 60);
+/// The span the rate is measured over.
+pub(crate) const WINDOW: Duration = Duration::from_secs(5 * 60);
+/// Less measured time than this gives no number.
+pub(crate) const ENOUGH: Duration = Duration::from_secs(60);
+/// Fewer samples in the window than this give no number.
+pub(crate) const ENOUGH_SAMPLES: usize = 3;
+/// Samples closer together than this replace the newest one.
+const SAMPLE_EVERY: Duration = Duration::from_secs(5);
+
+polylogue_model::stored_names! {
+    /// A kind of pending work status estimates.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum WorkKind {
+        Reading => "reading",
+        SessionDetails => "session_details",
+        Search => "search",
+        Recompute => "recompute",
+    }
+}
+
+impl WorkKind {
+    /// The work in words, after "left for".
+    fn words(self) -> &'static str {
+        match self {
+            Self::Reading => stages::READING,
+            Self::SessionDetails => "titles, counts and transcript lines",
+            Self::Search => "search",
+            Self::Recompute => "recomputing tables",
+        }
+    }
+
+    /// The unit it is paid in.
+    fn unit(self) -> &'static str {
+        match self {
+            Self::Reading => "messages",
+            Self::SessionDetails => "sessions",
+            Self::Search => "texts",
+            Self::Recompute => "rows",
+        }
+    }
+}
+
+/// One kind's work at one snapshot: work done so far (only ever grows) and
+/// work still pending, in the kind's unit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Sample {
+    pub at: Instant,
+    pub done: f64,
+    pub pending: f64,
+}
+
+/// What a snapshot measured of one kind: the pending work, whether it is
+/// an estimate or a lower bound, and the work done so far.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Measured {
+    pub kind: WorkKind,
+    pub done: f64,
+    /// NaN when it cannot be computed yet (no file of any origin read to
+    /// judge messages per byte by).
+    pub pending: f64,
+    /// The pending count is computed from stored bytes, not counted.
+    pub estimated: bool,
+    /// The pending count stopped at its bound: there is at least this much.
+    pub at_least: bool,
+    /// What the pending work is in the units status counts it in, for the
+    /// words: `34,800 files`.
+    pub counted: Option<String>,
+    /// Reading only: the stored bytes of files read so far.
+    pub read_bytes: u64,
+}
+
+/// The samples of every kind, kept in daemon memory.
+#[derive(Default)]
+pub(crate) struct Samples {
+    kinds: BTreeMap<WorkKind, VecDeque<Sample>>,
+    /// The latest measurement of each kind, for the words.
+    latest: BTreeMap<WorkKind, Measured>,
+    /// Messages written and bytes read when reading was first measured in
+    /// this run: the start of the run's own messages-per-byte ratio.
+    reading_start: Option<(u64, u64)>,
+}
+
+impl Samples {
+    /// Records what one snapshot measured; a kind with nothing pending and
+    /// not measured again is dropped.
+    pub(crate) fn record(&mut self, at: Instant, measured: Vec<Measured>) {
+        let present: Vec<WorkKind> = measured.iter().map(|m| m.kind).collect();
+        self.kinds.retain(|kind, _| present.contains(kind));
+        self.latest.retain(|kind, _| present.contains(kind));
+        for m in measured {
+            let samples = self.kinds.entry(m.kind).or_default();
+            let sample = Sample {
+                at,
+                done: m.done,
+                pending: m.pending,
+            };
+            match samples.back_mut() {
+                Some(newest) if at.saturating_duration_since(newest.at) < SAMPLE_EVERY => {
+                    *newest = sample;
+                }
+                _ => samples.push_back(sample),
+            }
+            while samples
+                .front()
+                .is_some_and(|oldest| at.saturating_duration_since(oldest.at) > KEPT_FOR)
+            {
+                samples.pop_front();
+            }
+            if m.kind == WorkKind::Reading && self.reading_start.is_none() {
+                self.reading_start = Some((m.done as u64, m.read_bytes));
+            }
+            self.latest.insert(m.kind, m);
+        }
+    }
+
+    /// The time left of each kind with work pending, and overall, at `now`.
+    pub(crate) fn time_left(&self, now: Instant) -> TimeLeft {
+        let kinds: Vec<KindLeft> = self
+            .latest
+            .values()
+            .filter(|m| !(m.pending <= 0.))
+            .map(|m| {
+                let samples: Vec<Sample> = self
+                    .kinds
+                    .get(&m.kind)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                kind_left(m, &samples, now)
+            })
+            .collect();
+        TimeLeft::of(kinds)
+    }
+}
+
+/// One kind's estimate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct KindLeft {
+    pub kind: WorkKind,
+    /// Work pending in `unit`.
+    pub pending: u64,
+    pub unit: String,
+    /// `pending` is computed from stored bytes and the messages per byte
+    /// of files already read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
+    /// `pending` stopped at its bound; the time left is at least the range.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_least: bool,
+    /// Units per second over the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_second: Option<f64>,
+    /// The seconds the rate was measured over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_seconds: Option<f64>,
+    /// Seconds left, soonest and latest; absent when there is not enough
+    /// history or no progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_seconds: Option<[u64; 2]>,
+    /// The estimate in words, as the view prints it.
+    pub words: String,
+}
+
+/// The time left of every kind, and overall.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TimeLeft {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<KindLeft>,
+    /// Soonest and latest for all of it: the longest kind, since they run
+    /// at once; absent when a kind still pending has no number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_seconds: Option<[u64; 2]>,
+    /// The overall estimate in words.
+    pub words: String,
+}
+
+impl TimeLeft {
+    fn of(kinds: Vec<KindLeft>) -> Self {
+        let left_seconds = if kinds.is_empty() {
+            None
+        } else {
+            kinds
+                .iter()
+                .try_fold([0_u64, 0], |[soonest, latest], kind| {
+                    kind.left_seconds
+                        .map(|[s, l]| [soonest.max(s), latest.max(l)])
+                })
+        };
+        let words = match (&left_seconds, kinds.is_empty()) {
+            (_, true) => "nothing left to do".to_owned(),
+            (Some(left), false) => format!("{} in all", range_words(*left)),
+            (None, false) => "not enough yet to say how long in all".to_owned(),
+        };
+        Self {
+            kinds,
+            left_seconds,
+            words,
+        }
+    }
+
+    /// The overall time left, as the headline and missing items carry it.
+    pub fn of_kind(&self, kind: WorkKind) -> Option<[u64; 2]> {
+        self.kinds
+            .iter()
+            .find(|k| k.kind == kind)
+            .and_then(|k| k.left_seconds)
+    }
+}
+
+/// The estimate of one kind from its samples.
+fn kind_left(m: &Measured, samples: &[Sample], now: Instant) -> KindLeft {
+    let unknown = m.pending.is_nan();
+    let pending = if unknown { 0. } else { m.pending.max(0.) };
+    let mut left = KindLeft {
+        kind: m.kind,
+        pending: pending.round() as u64,
+        unit: m.kind.unit().to_owned(),
+        estimated: m.estimated,
+        at_least: m.at_least,
+        per_second: None,
+        rate_seconds: None,
+        left_seconds: None,
+        words: String::new(),
+    };
+    let what = m.kind.words();
+    let more = if m.at_least { "more than " } else { "" };
+    let amount = if m.estimated {
+        format!("an estimated {} {}", thousands(left.pending), left.unit)
+    } else {
+        format!("{more}{} {}", thousands(left.pending), left.unit)
+    };
+    let counted = match &m.counted {
+        Some(counted) if !unknown => format!("{amount} in {counted}"),
+        Some(counted) => counted.clone(),
+        None => amount,
+    };
+    if unknown {
+        left.words = format!(
+            "not enough read yet to say how many {} are left for {what} ({counted})",
+            left.unit
+        );
+        return left;
+    }
+    left.words = match rates(samples, now) {
+        Rates::NotEnough => format!("not enough yet to say how long {what} will take ({counted})"),
+        Rates::Stalled(seconds) => format!(
+            "no progress on {what} for {} ({counted})",
+            minutes(seconds.max(60.) as u64)
+        ),
+        Rates::Measured {
+            overall,
+            fastest,
+            slowest,
+            seconds,
+        } => {
+            left.per_second = Some(overall);
+            left.rate_seconds = Some(seconds);
+            let range = [
+                (pending / fastest).ceil() as u64,
+                (pending / slowest).ceil() as u64,
+            ];
+            left.left_seconds = Some(range);
+            let words = if m.at_least {
+                format!(
+                    "at least {}",
+                    range_words(range).trim_start_matches("about ")
+                )
+            } else {
+                range_words(range)
+            };
+            format!("{words} for {what} ({counted}, {}/s)", rate_number(overall))
+        }
+    };
+    left
+}
+
+/// The rates over the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Rates {
+    NotEnough,
+    /// Nothing done over the last part of the window, for this many seconds.
+    Stalled(f64),
+    Measured {
+        overall: f64,
+        fastest: f64,
+        slowest: f64,
+        seconds: f64,
+    },
+}
+
+/// Units done per second over the last [`WINDOW`] of `samples` and over
+/// each third of it. The newest sample's work is carried to `now`: status
+/// samples after each commit, so a stretch without samples is a stretch
+/// without work.
+pub(crate) fn rates(samples: &[Sample], now: Instant) -> Rates {
+    let Some(newest) = samples.last() else {
+        return Rates::NotEnough;
+    };
+    let mut points: Vec<(f64, f64)> = samples
+        .iter()
+        .filter(|s| now.saturating_duration_since(s.at) <= WINDOW)
+        .map(|s| (-now.saturating_duration_since(s.at).as_secs_f64(), s.done))
+        .collect();
+    if now > newest.at {
+        points.push((0., newest.done));
+    }
+    let Some(&(first, _)) = points.first() else {
+        return Rates::NotEnough;
+    };
+    let seconds = -first;
+    let measured_samples = points.len() - usize::from(now > newest.at);
+    if seconds < ENOUGH.as_secs_f64() || measured_samples < ENOUGH_SAMPLES {
+        return Rates::NotEnough;
+    }
+    // Work done at a time, by straight lines between the points.
+    let at = |t: f64| -> f64 {
+        let mut before = points[0];
+        for &point in &points {
+            if point.0 >= t {
+                if point.0 == before.0 {
+                    return point.1;
+                }
+                let share = (t - before.0) / (point.0 - before.0);
+                return before.1 + share * (point.1 - before.1);
+            }
+            before = point;
+        }
+        before.1
+    };
+    let third = seconds / 3.;
+    let parts: Vec<f64> = (0..3)
+        .map(|n| {
+            let from = first + third * n as f64;
+            ((at(from + third) - at(from)) / third).max(0.)
+        })
+        .collect();
+    let overall = ((at(0.) - at(first)) / seconds).max(0.);
+    if parts[2] <= 0. || overall <= 0. {
+        // Seconds since work last moved.
+        let still = points
+            .windows(2)
+            .rev()
+            .take_while(|pair| pair[1].1 <= pair[0].1)
+            .last()
+            .map_or(seconds, |pair| -pair[0].0);
+        return Rates::Stalled(still);
+    }
+    let fastest = parts.iter().copied().fold(overall, f64::max);
+    let slowest = parts
+        .iter()
+        .copied()
+        .filter(|rate| *rate > 0.)
+        .fold(overall, f64::min);
+    Rates::Measured {
+        overall,
+        fastest,
+        slowest,
+        seconds,
+    }
+}
+
+/// `about 12 min`, `12 to 18 min`, followed by `left`.
+fn range_words([soonest, latest]: [u64; 2]) -> String {
+    let (s, l) = (minutes(soonest), minutes(latest));
+    if s == l {
+        format!("about {s} left")
+    } else {
+        format!("about {} to {l} left", s.trim_end_matches(" min"))
+    }
+}
+
+fn rate_number(rate: f64) -> String {
+    if rate >= 1000. {
+        thousands(rate.round() as u64)
+    } else if rate >= 10. {
+        format!("{rate:.0}")
+    } else {
+        format!("{rate:.1}")
+    }
+}
+
+/// What a snapshot measures of each kind. Reading's pending messages are
+/// estimated from the stored bytes not read yet and the messages written
+/// per byte read in this run (from the first sample on); before any file is
+/// read in this run, from the archive's messages per byte read.
+pub(crate) fn measure(
+    files: Option<&polylogue_store::read::FileCounts>,
+    archive_messages: Option<u64>,
+    messages_written: u64,
+    summaries_pending: Option<u64>,
+    search_pending: Option<(u64, bool)>,
+    work: &[polylogue_store::activity::Stage],
+    previous: Option<&Samples>,
+) -> Vec<Measured> {
+    use polylogue_store::read::FileState;
+    let mut measured = Vec::new();
+    if let Some(files) = files.filter(|files| !files.from_previous_run) {
+        let read_bytes: u64 = files
+            .counts
+            .iter()
+            .filter(|count| count.state == FileState::Read)
+            .map(|count| count.bytes)
+            .sum();
+        let (files_pending, bytes_pending) = files
+            .counts
+            .iter()
+            .filter(|count| {
+                matches!(
+                    count.state,
+                    FileState::NotRead | FileState::ReadAgain | FileState::NewLines
+                )
+            })
+            .fold((0_u64, 0_u64), |(n, b), count| {
+                (n + count.count, b + count.bytes)
+            });
+        if files_pending > 0 {
+            let run =
+                previous
+                    .and_then(|samples| samples.reading_start)
+                    .and_then(|(messages, read)| {
+                        let (messages, read) = (
+                            messages_written.saturating_sub(messages),
+                            read_bytes.saturating_sub(read),
+                        );
+                        (messages > 0 && read > 0).then(|| messages as f64 / read as f64)
+                    });
+            let archive = archive_messages
+                .filter(|n| *n > 0 && read_bytes > 0)
+                .map(|n| n as f64 / read_bytes as f64);
+            let ratio = run.or(archive);
+            measured.push(Measured {
+                kind: WorkKind::Reading,
+                done: messages_written as f64,
+                // With no file read to judge their messages by, the count
+                // is unknown, and so is the time.
+                pending: ratio.map_or(f64::NAN, |ratio| ratio * bytes_pending as f64),
+                estimated: true,
+                at_least: false,
+                counted: Some(format!(
+                    "{} {}",
+                    thousands(files_pending),
+                    if files_pending == 1 { "file" } else { "files" }
+                )),
+                read_bytes,
+            });
+        }
+    }
+    let previous_done = |kind| {
+        previous
+            .and_then(|samples| samples.kinds.get(&kind))
+            .and_then(|samples| samples.back())
+            .map(|s| (s.done, s.pending))
+    };
+    // Net drain: the work done grows by every decrease of the pending
+    // count, so arrivals that outpace the work read as no progress.
+    let drained = |kind, pending: u64| -> f64 {
+        match previous_done(kind) {
+            Some((done, before)) => done + (before - pending as f64).max(0.),
+            None => 0.,
+        }
+    };
+    if let Some(sessions) = summaries_pending.filter(|n| *n > 0) {
+        measured.push(Measured {
+            kind: WorkKind::SessionDetails,
+            done: drained(WorkKind::SessionDetails, sessions),
+            pending: sessions as f64,
+            estimated: false,
+            at_least: false,
+            counted: None,
+            read_bytes: 0,
+        });
+    }
+    if let Some((texts, at_least)) = search_pending.filter(|(n, _)| *n > 0) {
+        measured.push(Measured {
+            kind: WorkKind::Search,
+            done: drained(WorkKind::Search, texts),
+            pending: texts as f64,
+            estimated: false,
+            at_least,
+            counted: None,
+            read_bytes: 0,
+        });
+    }
+    let recompute = [
+        stages::SESSIONS_AGAIN,
+        stages::LIVE_STATES,
+        stages::CAPTURE_FACTS,
+    ];
+    if let Some(stage) = work.iter().find(|stage| {
+        stage.ended.is_none()
+            && (recompute.contains(&stage.name.as_str())
+                || stage.name.starts_with("recomputing the "))
+    }) && let Some(total) = stage.total
+        && total > stage.done
+    {
+        measured.push(Measured {
+            kind: WorkKind::Recompute,
+            done: stage.done as f64,
+            pending: (total - stage.done) as f64,
+            estimated: false,
+            at_least: false,
+            counted: None,
+            read_bytes: 0,
+        });
+    }
+    measured
+}
+
+#[cfg(test)]
+#[path = "time_left/tests.rs"]
+mod tests;

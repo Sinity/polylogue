@@ -182,7 +182,11 @@ impl Daemon {
         let contracts = polylogue_engine::reading_contracts();
         let missing = reader.missing_during_catch_up(&contracts)?;
         let mut missing = self.missing_at(missing, &loop_status);
-        super::status::with_time_left(&mut missing, &polylogue_store::activity::stages());
+        super::status::with_time_left(
+            &mut missing,
+            &polylogue_store::activity::stages(),
+            &self.status_snapshot.time_left(),
+        );
         Ok(missing)
     }
 
