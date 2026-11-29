@@ -318,9 +318,7 @@ fn an_unrelated_provider_scope_does_not_taint_known_boundary_counts() {
 
 #[test]
 fn complete_request_usage_keeps_its_daily_values_and_baseline() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let s = session(&mut f, "claude-code:daily");
+    let mut w = WriterArchive::new();
     let usage = Usage {
         input: Some(10),
         cached_input: Some(0),
@@ -329,17 +327,19 @@ fn complete_request_usage_keeps_its_daily_values_and_baseline() {
         reasoning: Some(0),
         ..Usage::default()
     };
-    for n in 0..8 {
-        model_message(
-            &mut f,
-            s,
-            &format!("claude-code:m{n}"),
-            "gpt-6.1-sol",
-            T0 + n * DAY,
-            &usage,
-        );
-    }
-    let pool = f.reads().unwrap();
+    let messages = (0..8)
+        .map(|n| {
+            model_message(
+                "claude-code:daily",
+                &format!("claude-code:m{n}"),
+                "gpt-6.1-sol",
+                T0 + n * DAY,
+                &usage,
+            )
+        })
+        .collect();
+    w.write_session(session("claude-code:daily"), messages);
+    let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let daily = crate::measure::daily::daily(
         &reader,
