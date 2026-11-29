@@ -48,7 +48,7 @@ fn a_zip_group_commits_all_member_links_or_retries_after_an_uncommitted_tail() {
         let extent = store
             .extent(&hashed_blobs::Hash(BlobHash::of(MEMBER).0))
             .unwrap();
-        let length = std::fs::metadata(archive.root.join(&extent.segment))
+        let length = std::fs::metadata(archive.paths.archive_dir().join(&extent.segment))
             .unwrap()
             .len();
         let results = writer
@@ -56,7 +56,7 @@ fn a_zip_group_commits_all_member_links_or_retries_after_an_uncommitted_tail() {
             .unwrap();
         assert!(results.iter().all(Result::is_ok));
         assert_eq!(
-            std::fs::metadata(archive.root.join(&extent.segment))
+            std::fs::metadata(archive.paths.archive_dir().join(&extent.segment))
                 .unwrap()
                 .len(),
             length

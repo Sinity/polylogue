@@ -241,7 +241,7 @@ fn a_rewrite_equal_to_an_earlier_chain_continues_it() {
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.extent"), 2);
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.blob"), 2);
     assert_eq!(
-        w.count("SELECT sum(size) AS n FROM inputs.blob"),
+        w.count("SELECT sum(length) AS n FROM inputs.blob"),
         (one.len() + other.len()) as i64
     );
 }

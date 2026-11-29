@@ -787,10 +787,7 @@ impl Engine {
                 self.inputs.get_mut(&path).expect("known input").facts = None;
                 self.writer.send(batch)?;
             }
-            if let Some(plan) = self.stored_plan(&path)? {
-                seen.insert(path.clone());
-                plans.push(plan);
-            }
+            // Its stored chain, if not yet parsed, is catch-up's.
         }
         // One input is read by one plan at a time. A provider-named input
         // found at one path and remembered at another keeps the plan of the
@@ -814,6 +811,9 @@ impl Engine {
         let plans_failed = pass.errors[errors_before..]
             .iter()
             .any(|failure| failure.cause != polylogue_model::Cause::Content);
+        if plans_failed {
+            self.catch_up.sweep_again();
+        }
         if self.yielding() {
             pass.capture_pending = true;
             return Ok((pass, seen));
@@ -1110,7 +1110,8 @@ impl Engine {
         let st = self.inputs.get_mut(path).expect("tracked input");
         st.facts = Some(now);
         st.unread = None;
-        self.stored_plan(path)
+        // Its stored chain, if not yet parsed, is catch-up's.
+        Ok(None)
     }
 
     /// Plans a found file, live or found by a walk; the pass counts it as
@@ -1122,8 +1123,9 @@ impl Engine {
         pass: &mut Pass,
     ) -> Result<Option<Plan>, EngineError> {
         let state = &self.inputs[path];
+        // Unchanged bytes are parsed by catch-up, in its order.
         let plan = if state.facts == Some(now) && state.stored >= now.size {
-            self.stored_plan(path)?
+            None
         } else {
             self.plan_file(path, now, pass)?
         };
@@ -1277,7 +1279,8 @@ impl Engine {
                 None,
                 Priority::Live,
             ),
-            Change::Unchanged | Change::Disappeared => return self.stored_plan(path),
+            // Unchanged bytes are parsed by catch-up, in its order.
+            Change::Unchanged | Change::Disappeared => return Ok(None),
             Change::Reparse { .. } | Change::Observed { .. } | Change::Shorter { .. } => {
                 unreachable!()
             }

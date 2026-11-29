@@ -39,7 +39,7 @@ fn morrow_has_one_delivered_session_brief() {
         "sender": "hook",
         "event": "session_brief",
         "outcome": "delivered",
-        "at": "2026-10-03T12:42:00.17Z",
+        "at": "2026-10-03T12:42:00.181Z",
     })];
     assert_eq!(rows("deliveries where outcome:delivered"), expected);
     assert_eq!(

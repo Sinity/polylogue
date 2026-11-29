@@ -210,7 +210,11 @@ fn grok_metadata_before_the_shared_recognition_prefix_requires_the_standard_file
     std::fs::create_dir_all(&home).unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
     let _daemon = start_daemon(&env);
-    let conversations = json!([{"conversation":{"id":"metadata-prefix"}, "responses":[
+    // Read whole, an export whose first conversation has responses is
+    // recognized under any name; this one's first has none, so only the
+    // export's own name declares it.
+    let conversations = json!([{"conversation":{"id":"no-responses"}},
+        {"conversation":{"id":"metadata-prefix"}, "responses":[
         {"responseId":"prefix-turn", "sender":"human", "message":"synthetic prefix turn"}
     ]}]);
     let bytes = format!(
