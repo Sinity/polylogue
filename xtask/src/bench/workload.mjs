@@ -178,13 +178,18 @@ async function browserClient(child, profile, base) {
 }
 
 function selectReply(answer) {
-    if (!['ok', 'degraded'].includes(answer?.outcome)) throw Error('request did not return an answer');
+    if (!['ok', 'degraded'].includes(answer?.outcome)) {
+        const error = Error('request did not return an answer');
+        error.kind = answer?.error?.kind ?? answer?.error?.code;
+        throw error;
+    }
     const reply = answer.value?.reply;
     const document = reply?.steps?.[0]?.outcome?.reply?.reply?.document;
     const rows = reply?.rows;
     const content = document?.items ?? rows;
     if (!Array.isArray(content) || content.length === 0) throw Error('answer has no content rows');
-    return { content, next: document?.footer?.next, outcome: answer.outcome };
+    return { content, next: document?.footer?.next, outcome: answer.outcome,
+             missing: answer.missing?.length ?? 0 };
 }
 
 function* strings(value) {
@@ -249,13 +254,16 @@ async function runArm(corpus, build, surface) {
         const base = 'http://127.0.0.1:' + listen;
         const tokenFile = join(scratch, 'browser-token');
         const token = listen ? randomBytes(32).toString('hex') : null;
+        let clientSetupMs = 0;
         if (listen) {
+            const began = performance.now();
             writeFileSync(tokenFile, token, { flag: 'wx', mode: 0o600 });
             const profile = join(scratch, 'browser');
             chrome = spawn(browser, ['--headless=new', '--no-first-run', '--no-default-browser-check',
                 '--disable-background-networking', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
                 '--user-data-dir=' + profile, 'about:blank'], { ...options, stdio: 'ignore' });
             web = await browserClient(chrome, profile, base);
+            clientSetupMs += elapsed(began);
         }
         const started = performance.now();
         daemon = spawn(build.path, [...shared, 'daemon', '--no-sources',
@@ -264,25 +272,31 @@ async function runArm(corpus, build, surface) {
         await waitUntil(() => daemon.exitCode === null && existsSync(join(home, 'daemon.sock')),
                         'isolated daemon did not serve its archive');
         const startupMs = elapsed(started);
-        if (web) await web.authorize(token);
+        if (web) {
+            const began = performance.now();
+            await web.authorize(token);
+            clientSetupMs += elapsed(began);
+        }
         let tool;
         if (surface === 'mcp') {
+            const began = performance.now();
             mcp = spawn(build.path, ['mcp', ...shared], { ...options, stdio: ['pipe', 'pipe', 'ignore'] });
             tool = await mcpClient(mcp);
+            clientSetupMs = elapsed(began);
         }
 
         async function cli(selection, steps, cursor) {
             const result = await command(build.path, [...shared, '--json', selection,
                 ...(steps ? ['read', '--budget', String(steps[0].budget)] : []),
                 ...(cursor ? ['--cursor', cursor] : [])], options).catch(error => {
-                    if ([1, 5].includes(error.code) && error.stdout) return error;
+                    if ([1, 5, 7].includes(error.code) && error.stdout) return error;
                     throw Error('CLI request failed: exit ' + error.code);
                 });
             return JSON.parse(result.stdout);
         }
 
         const arm = { corpus: corpus.name, build: build.name, surface, startupMs, beforeStart,
-                      segmentBytes,
+                      clientSetupMs, segmentBytes,
                       indexBytes: statSync(index).size,
                       indexWalBytes: existsSync(indexWal) ? statSync(indexWal).size : 0, cases: [] };
         report.results.push(arm);
@@ -311,9 +325,12 @@ async function runArm(corpus, build, surface) {
                     }
                     const ms = measured ?? elapsed(started);
                     const hash = verifyContent(scenario, payload, surface, corpus.name);
-                    result.samples.push({ ms, hash, outcome: payload.outcome, round });
+                    result.samples.push({ ms, hash, outcome: payload.outcome, round,
+                        records: payload.content?.length, renderedReferences: payload.refs?.length,
+                        missing: payload.missing });
                 } catch (error) {
-                    result.samples.push({ ms: elapsed(started), error: error.message, round });
+                    result.samples.push({ ms: elapsed(started), error: error.message,
+                                          errorKind: error.kind, round });
                 }
                 if (result.samples.length >= 2 && result.samples.slice(-2).every(sample => sample.error)) break;
             }
