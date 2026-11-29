@@ -271,6 +271,7 @@ fn import_members_move_their_import_counters() {
         let member = ObservedMember {
             observation: observation.into(),
             input: "shared-input".into(),
+            origin: "chatgpt".into(),
             membership: crate::ImportMember {
                 version: 1,
                 import_id: import.into(),
@@ -313,6 +314,7 @@ fn an_identical_reimport_is_not_counted_and_asset_rows_report_only_real_changes(
     let member = ObservedMember {
         observation: "one".into(),
         input: "input-a".into(),
+        origin: "chatgpt".into(),
         membership: crate::ImportMember {
             version: 1,
             import_id: "import-a".into(),

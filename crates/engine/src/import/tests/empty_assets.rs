@@ -71,6 +71,7 @@ fn observed(reader: &polylogue_store::Reader<'_>, member: &str) -> ObservedMembe
     ObservedMember {
         observation: rows[0]["id"].as_str().unwrap().into(),
         input: rows[0]["input"].as_str().unwrap().into(),
+        origin: crate::import::KEPT.into(),
         membership: serde_json::from_value(details["import"].clone()).unwrap(),
     }
 }

@@ -23,6 +23,24 @@ struct StoredImport {
     stored: StoredInput,
 }
 
+/// How an origin's parser reads a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParserKind {
+    Lines,
+    Export,
+    Other,
+}
+
+impl ParserKind {
+    fn of(origin: &OriginSpec, path: &Path) -> Self {
+        match (origin.open)(path) {
+            Some(polylogue_sources::Parse::Lines(_)) => Self::Lines,
+            Some(polylogue_sources::Parse::Export(_)) => Self::Export,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// One path of an import while its members arrive.
 struct ImportRun {
     package: ImportPackage,
@@ -303,6 +321,26 @@ impl Engine {
             return Ok(());
         };
         classify_accepted(report, &mut run.package, &member.path, origin);
+        // A damaged archive kept as its bytes is said so, with the reader's
+        // reason: a person learns their download is broken.
+        if let Some(reason) = &member.not_expanded {
+            if let Some(classification) = report.members.last_mut() {
+                classification.class = "kept as a file, not expanded".into();
+                classification.reason = Some(reason.clone());
+            }
+            // Status shows recent warnings: it says so too.
+            polylogue_store::log!(
+                warning,
+                "{}: kept as a file, not expanded: {reason}",
+                member.path.display()
+            );
+            report.pass.errors.push(polylogue_model::Failure::stated(
+                member.path.display(),
+                polylogue_model::Cause::Content,
+                polylogue_model::Code::Import,
+                format!("kept as a file, not expanded: {reason}"),
+            ));
+        }
         if options.dry_run {
             return Ok(());
         }
@@ -489,8 +527,9 @@ impl Engine {
         const LINE_PLANS: usize = 128;
         let mut lines: Vec<Plan> = Vec::with_capacity(LINE_PLANS);
         for ((at, origin, facts, input), outcome) in metadata.into_iter().zip(outcomes) {
-            let batch_lines =
-                matches!((origin.open)(&at), Some(polylogue_sources::Parse::Lines(_)));
+            // The parser is opened once per member, to learn how it reads.
+            let reads = ParserKind::of(origin, &at);
+            let batch_lines = reads == ParserKind::Lines;
             if !batch_lines
                 || outcome.is_err()
                 || lines.len() == LINE_PLANS
@@ -517,7 +556,7 @@ impl Engine {
                 report.imported.push(at.clone());
                 report.pass.bytes_stored += stored.length;
             }
-            let plan = self.stored_import_plan(&at, origin, input, &stored, facts);
+            let plan = self.stored_import_plan(&at, origin, reads, input, &stored, facts);
             accepted.push(StoredImport {
                 path: at,
                 origin,
@@ -665,6 +704,7 @@ impl Engine {
         &self,
         path: &Path,
         origin: &'static OriginSpec,
+        reads: ParserKind,
         input: InputKey,
         stored: &StoredInput,
         facts: Option<FileFacts>,
@@ -686,12 +726,10 @@ impl Engine {
         if need == ParseNeed::No {
             return Ok(None);
         }
-        let parser = (origin.open)(path);
         // A line import interrupted at a record boundary goes on from there.
         let resume_from = match need {
             ParseNeed::Extend { from }
-                if matches!(parser.as_ref(), Some(polylogue_sources::Parse::Lines(_)))
-                    && (1..size).contains(&from) =>
+                if reads == ParserKind::Lines && (1..size).contains(&from) =>
             {
                 from
             }
@@ -711,7 +749,7 @@ impl Engine {
                 .import_reads
                 .reader()?
                 .stored_chain(&input.id, stored.chain, size)?;
-            if matches!(parser, Some(polylogue_sources::Parse::Export(_))) {
+            if reads == ParserKind::Export {
                 pool::Bytes::Stored(Arc::new(chain))
             } else {
                 pool::Bytes::Import(Arc::new(Mutex::new(read::ImportedBlobReader::from_chain(

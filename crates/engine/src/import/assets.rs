@@ -21,6 +21,14 @@ impl Engine {
             let sidecar = export_assets()
                 .find_map(|rules| (rules.sidecar_kind)(member))
                 .map(str::to_owned);
+            // A member of an origin without attachments, which names no
+            // attachment and no sidecar, has nothing to resolve: a folder of
+            // one-event files records no row per file here.
+            let attaches = polylogue_sources::origin::by_name(&source.origin)
+                .is_some_and(|origin| origin.assets.is_some());
+            if !attaches && source_id.is_none() && sidecar.is_none() {
+                continue;
+            }
             stage(
                 &mut staged,
                 &AssetRow::Member {

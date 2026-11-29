@@ -59,7 +59,14 @@ impl Engine {
             report.imported.push(path.to_path_buf());
             report.pass.bytes_stored += size;
         }
-        self.stored_import_plan(path, origin, input, &stored, facts)
+        self.stored_import_plan(
+            path,
+            origin,
+            super::ParserKind::of(origin, path),
+            input,
+            &stored,
+            facts,
+        )
     }
 }
 

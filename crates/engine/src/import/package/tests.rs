@@ -743,6 +743,36 @@ fn a_damaged_zip_inside_a_container_is_kept_as_its_bytes() {
         .expect("the damaged archive is a member");
     assert_eq!(kept.origin.map(|origin| origin.name), Some(KEPT));
     assert_eq!(kept.bytes.len(), damaged.len() as u64);
+    assert!(
+        kept.not_expanded
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("not a readable ZIP archive")),
+        "{:?}",
+        kept.not_expanded
+    );
+    // Through the import, the report says the download is broken.
+    let home = polylogue_testkit::ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    let report = engine.import(std::slice::from_ref(&source)).unwrap();
+    let said = report
+        .members
+        .iter()
+        .find(|member| member.path.ends_with("health-export.zip"))
+        .unwrap();
+    assert_eq!(said.class, "kept as a file, not expanded");
+    assert!(
+        said.reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("ZIP"))
+    );
+    assert!(
+        report
+            .pass
+            .errors
+            .iter()
+            .any(|error| error.to_string().contains("kept as a file, not expanded")),
+        "{report:?}"
+    );
 }
 
 /// Run only by `package_import_respects_a_bounded_descriptor_window`.

@@ -99,10 +99,12 @@ row! {
     struct ImportObservation {
         id: String,
         input: String,
+        origin: String,
         details_json: String,
     }
     statements {
-        const BETWEEN = "SELECT o.id,o.input,o.details_json FROM inputs.observation o
+        const BETWEEN = "SELECT o.id,o.input,i.origin,o.details_json FROM inputs.observation o
+            JOIN inputs.input i ON i.id=o.input
             WHERE o.commit_number>?1 AND o.commit_number<=?2 AND (?3 IS NULL OR o.input=?3)
               AND o.details_json IS NOT NULL ORDER BY o.commit_number, o.id";
     }
@@ -199,6 +201,8 @@ fn asset_source(
 pub struct ObservedMember {
     pub observation: String,
     pub input: String,
+    /// The origin the member was stored under.
+    pub origin: String,
     pub membership: ImportMember,
 }
 
@@ -358,6 +362,7 @@ fn visit_import_members(
         let ImportObservation {
             id: observation,
             input,
+            origin,
             details_json: details,
         } = row;
         let details: serde_json::Value = serde_json::from_str(&details)?;
@@ -371,6 +376,7 @@ fn visit_import_members(
             visit(ObservedMember {
                 observation,
                 input,
+                origin,
                 membership,
             })?;
         }
