@@ -268,12 +268,13 @@ at 15:10:01, just after its last prompt.
 
 The daemon's delivery record and its outcome are imported from
 `polylogue/delivery.jsonl`. The daemon prepared the session brief 170 ms
-after the prompt and recorded the hook's delivered outcome 1 ms after
-handoff. The delivery row's `at` is the preparation time. Times below are local.
+after the prompt (the delivery ID's time); the hook handed it over at .180
+and its receipt, 1 ms later, wrote the delivery and its `delivered` outcome
+together. The delivery row's `at` is the receipt time. Times below are local.
 
 | Delivery ID | Recipient | Event | Refs | Outcome | At |
 |---|---|---|---|---|---|
-| `01a101c9-1dc0-7000-8000-000000000d01` | #4 | `session_brief` (sender `hook`) | #2 | `delivered` | 10-03 14:42:00.170 |
+| `01a101c9-1dc0-7000-8000-000000000d01` | #4 | `session_brief` (sender `hook`) | #2 | `delivered` | 10-03 14:42:00.181 |
 
 `deliveries where outcome:delivered` returns this one row.
 The Claude-Code-only home has no hook spool.
