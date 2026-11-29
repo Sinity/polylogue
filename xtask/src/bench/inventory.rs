@@ -45,6 +45,9 @@ pub struct Row {
     /// Messages of the session (or sessions) this file holds, from an
     /// existing index's counts (`--message-counts`); `None` when unknown.
     pub messages: Option<u64>,
+    /// The origin an import item is read as (`import --origin`), from an
+    /// `ORIGIN=PATH` line of the import list.
+    pub import_origin: Option<String>,
 }
 
 impl Row {
@@ -54,7 +57,7 @@ impl Row {
             "bytes": self.bytes, "era": self.era, "group": self.group,
             "database": self.database, "compression": self.compression,
             "modified_unix": self.modified_unix, "provider": self.provider,
-            "messages": self.messages,
+            "messages": self.messages, "import_origin": self.import_origin,
         })
     }
 
@@ -75,6 +78,7 @@ impl Row {
             modified_unix: value["modified_unix"].as_u64()?,
             provider: text("provider"),
             messages: value["messages"].as_u64(),
+            import_origin: text("import_origin"),
         })
     }
 }
@@ -384,7 +388,11 @@ fn listed(root: &Path, lister: &Lister) -> Result<Vec<Value>, String> {
 /// The population under `root`, watched files first, then the files in
 /// `root/exports`, then `imports` (files or directories anywhere, offered
 /// to `polylogue import` as they are).
-pub fn list(root: &Path, lister: &Lister, imports: &[PathBuf]) -> Result<Vec<Row>, String> {
+pub fn list(
+    root: &Path,
+    lister: &Lister,
+    imports: &[(PathBuf, Option<String>)],
+) -> Result<Vec<Row>, String> {
     let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
     if !root.join("home").is_dir() {
         return Err(format!("{} has no home/ directory", root.display()));
@@ -427,26 +435,36 @@ pub fn list(root: &Path, lister: &Lister, imports: &[PathBuf]) -> Result<Vec<Row
             modified_unix,
             provider: None,
             messages: None,
+            import_origin: None,
             rel,
         });
     }
     rows.extend(exports(&root)?);
-    for import in imports {
-        rows.push(import_row(import)?);
+    for (import, origin) in imports {
+        let mut row = import_row(import)?;
+        row.import_origin = origin.clone();
+        rows.push(row);
     }
     Ok(rows)
 }
 
 /// The paths an import list names: one per line, `#` starting a comment.
-pub fn read_import_list(path: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn read_import_list(path: &Path) -> Result<Vec<(PathBuf, Option<String>)>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     text.lines()
         .map(|line| line.split('#').next().unwrap_or_default().trim())
         .filter(|line| !line.is_empty())
         .map(|line| {
-            let path = PathBuf::from(line);
+            // `ORIGIN=PATH` reads the item as that origin.
+            let (origin, path) = match line.split_once('=') {
+                Some((origin, path)) if !origin.contains('/') && !origin.is_empty() => {
+                    (Some(origin.to_owned()), path)
+                }
+                _ => (None, line),
+            };
+            let path = PathBuf::from(path);
             if path.is_absolute() {
-                Ok(path)
+                Ok((path, origin))
             } else {
                 Err(format!("an import item must be an absolute path: {line}"))
             }
@@ -480,6 +498,7 @@ fn import_row(path: &Path) -> Result<Row, String> {
         modified_unix,
         provider: Some(provider.into()),
         messages: None,
+        import_origin: None,
         rel,
     })
 }
@@ -519,6 +538,7 @@ fn exports(root: &Path) -> Result<Vec<Row>, String> {
             modified_unix,
             provider: Some(provider.into()),
             messages: None,
+            import_origin: None,
             rel,
         });
     }

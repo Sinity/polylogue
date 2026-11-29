@@ -402,7 +402,7 @@ pub fn create(
         copy_input(&inventory.root.join(&row.rel), &destination, row.database)?;
         let (bytes, blake3) = size_and_hash(&destination)?;
         entries.push(json!({
-            "rel": rel, "source": row.rel, "part": part.name(), "group": row.group, "origin": row.origin,
+            "rel": rel, "source": row.rel, "part": part.name(), "import_origin": row.import_origin, "group": row.group, "origin": row.origin,
             "era": row.era, "bytes": bytes, "population_bytes": row.bytes,
             "blake3": blake3, "database": row.database,
         }));
@@ -518,6 +518,8 @@ pub struct Sample {
     pub bytes: u64,
     /// Paths of the exports, under the sample directory.
     pub exports: Vec<String>,
+    /// The origin an export is imported as, where its import names one.
+    pub export_origins: BTreeMap<String, String>,
     /// Every entry's path and size.
     pub sizes: BTreeMap<String, u64>,
 }
@@ -538,6 +540,7 @@ impl Sample {
             .ok_or("a manifest without entries")?;
         let mut sizes = BTreeMap::new();
         let mut exports = Vec::new();
+        let mut export_origins = BTreeMap::new();
         for entry in entries {
             let rel = entry["rel"]
                 .as_str()
@@ -558,6 +561,9 @@ impl Sample {
             }
             if entry["part"] == "export" {
                 exports.push(rel.clone());
+                if let Some(origin) = entry["import_origin"].as_str() {
+                    export_origins.insert(rel.clone(), origin.to_owned());
+                }
             }
             sizes.insert(rel, bytes);
         }
@@ -571,6 +577,7 @@ impl Sample {
             files: sizes.len(),
             bytes: sizes.values().sum(),
             exports,
+            export_origins,
             sizes,
         })
     }

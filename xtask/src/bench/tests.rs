@@ -17,6 +17,7 @@ fn row(rel: &str, origin: &str, era: &str, bytes: u64) -> Row {
         modified_unix: 0,
         provider: None,
         messages: None,
+        import_origin: None,
     }
 }
 
@@ -1070,6 +1071,16 @@ fn import_items_and_a_recorded_listing_make_a_population_without_a_lister() {
     .unwrap();
     let imports = inventory::read_import_list(&list).unwrap();
     assert_eq!(imports.len(), 2);
+    assert!(imports.iter().all(|(_, origin)| origin.is_none()));
+    fs::write(
+        temp.path().join("named.txt"),
+        format!("hook-spool={}\n", outside.display()),
+    )
+    .unwrap();
+    assert_eq!(
+        inventory::read_import_list(&temp.path().join("named.txt")).unwrap(),
+        [(outside.clone(), Some("hook-spool".to_owned()))]
+    );
     fs::write(temp.path().join("relative.txt"), "sessions\n").unwrap();
     assert!(inventory::read_import_list(&temp.path().join("relative.txt")).is_err());
     let rows = inventory::list(
