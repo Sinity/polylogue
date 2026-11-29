@@ -1,13 +1,13 @@
 use super::*;
 
 #[test]
-fn question_identity_is_only_a_full_query_hash() {
+fn query_identity_is_only_a_full_query_hash() {
     let hash = crate::BlobHash([0xab; 32]);
     assert_eq!(
         Reference::parse(&format!("query:{hash}"))
             .unwrap()
             .query_id(),
-        Some(query_language::identity::QuestionId(hash.0))
+        Some(query_language::identity::QueryId(hash.0))
     );
     for reference in [
         "query:recent".to_owned(),

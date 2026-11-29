@@ -126,7 +126,7 @@ impl Engine {
                         }
                         package::Walked::Member(member) => {
                             let run = run.as_mut().expect("the top is walked before its members");
-                            self.import_member(run, member, options, &mut report)
+                            self.import_member(run, *member, options, &mut report)
                                 .map_err(|error| {
                                     failed = Some(error);
                                     std::io::Error::other("the import stopped")

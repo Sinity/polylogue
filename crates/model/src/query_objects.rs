@@ -9,7 +9,7 @@ use query_language::{
     ast::Query,
     catalog::{OutputSchema, OutputSource},
     cursor::CursorContext,
-    identity::QuestionId,
+    identity::QueryId,
     time::ClockWire,
 };
 use serde::{Deserialize, Serialize};
@@ -35,13 +35,13 @@ impl SourceOutput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryObject {
-    pub id: QuestionId,
+    pub id: QueryId,
     pub normal_form: serde_json::Value,
     pub parameters: BTreeMap<String, String>,
     pub query: Query,
     pub source_outputs: Vec<SourceOutput>,
     pub definitions: Vec<SavedQueryDefinition>,
-    pub dependencies: Vec<QuestionId>,
+    pub dependencies: Vec<QueryId>,
     pub edges: Vec<QueryEdge>,
 }
 
@@ -49,7 +49,7 @@ pub struct QueryObject {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SavedQueryDefinition {
-    pub query_id: QuestionId,
+    pub query_id: QueryId,
     pub normal_form: serde_json::Value,
     pub parameters: BTreeMap<String, String>,
     pub query: Query,
@@ -63,7 +63,7 @@ pub struct FrozenDefinition {
     pub name: String,
     pub root: String,
     pub revision: String,
-    pub query_id: QuestionId,
+    pub query_id: QueryId,
     pub ast: Query,
 }
 
@@ -111,7 +111,7 @@ impl PartialEq for RerunBinding {
         self.bound_ast == other.bound_ast
             && self.source_outputs == other.source_outputs
             && self.definitions == other.definitions
-            && self.context.question == other.context.question
+            && self.context.query == other.context.query
             && self.context.clock == other.context.clock
             && self.context.resolved_times == other.context.resolved_times
             && self.context.random_seed == other.context.random_seed
@@ -310,7 +310,7 @@ run_outcomes! {
 #[serde(deny_unknown_fields)]
 pub struct QueryRun {
     pub id: crate::RunId,
-    pub query_id: Option<QuestionId>,
+    pub query_id: Option<QueryId>,
     pub at: Timestamp,
     pub read_position: ReadPosition,
     pub machine: String,
@@ -452,10 +452,10 @@ fn metadata_hash(tag: &str, value: &impl Serialize) -> Result<crate::BlobHash, s
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "how", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QueryEdge {
-    Saved { query: QuestionId },
+    Saved { query: QueryId },
     Result { result: String },
-    Combine { query: QuestionId },
-    In { query: QuestionId },
+    Combine { query: QueryId },
+    In { query: QueryId },
 }
 
 stored_names! {
