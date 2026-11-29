@@ -208,3 +208,5 @@ fn qualified_sql_creates_in_the_attached_file_and_compares_unqualified() {
     assert!(schema_rows(&conn, "main").unwrap().is_empty());
     assert!(same_schema(&conn, "vectors", &[VECTORS.base]).unwrap());
 }
+
+mod evolution;

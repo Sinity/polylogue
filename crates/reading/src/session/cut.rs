@@ -135,8 +135,10 @@ pub(super) fn page(
     // A forward page at the start that left out the lead lines has them
     // on the page before it.
     let lead_before = start == 0 && continues_forward;
+    let mut lead_reserved = 0;
     if start == 0 && !continues_forward {
         items_out.extend(lead.iter().cloned());
+        lead_reserved = lead.len();
     }
     let mut cache = None;
     let mut laid = reading
@@ -191,8 +193,14 @@ pub(super) fn page(
             EntryKey::Event { .. } => ReadRecordKind::Event,
         };
         let items = laid.pop().expect("the entry the backward page ends in");
-        (ends_inside, starts_inside) =
-            items_before(items, place, target, kind, room.saturating_sub(used))?;
+        (ends_inside, starts_inside) = items_before(
+            items,
+            place,
+            target,
+            kind,
+            room.saturating_sub(used),
+            tokens,
+        )?;
         filled += ends_inside
             .iter()
             .map(|item| serde_json::to_vec(item).map_or(0, |bytes| bytes.len()))
@@ -265,6 +273,11 @@ pub(super) fn page(
     }
     let keep = whole.start..kept_end.max(whole.start);
     let start = start + keep.start as u64;
+    // A backward page that gave up its first entries does not reach the
+    // start, so the lead lines its room was reserved for are not on it.
+    if start > 0 && lead_reserved > 0 {
+        items_out.drain(..lead_reserved);
+    }
     let kept = &page_entries[keep.clone()];
     // The entry after the page: the first one left out, or the one after
     // every entry read.
@@ -588,7 +601,8 @@ fn fragments(
     })
 }
 
-/// The items of an entry before `place`, as much as `room` bytes hold: its
+/// The items of an entry before `place`, as much as `room` bytes and
+/// `tokens` hold: its
 /// whole items before the place's item, then that item up to the place's
 /// character, cut as the forward page that starts there cut it. When the
 /// room holds only the end of that, it is the last part of the item up to the
@@ -599,6 +613,7 @@ fn items_before(
     target: &str,
     kind: ReadRecordKind,
     room: usize,
+    tokens: u64,
 ) -> Result<(Vec<ReadItem>, Option<ItemPlace>), Error> {
     let at = place.item as usize;
     if at >= items.len() {
@@ -678,7 +693,8 @@ fn items_before(
     let (mut low, mut high) = (0, until - 1);
     while low < high {
         let middle = low + (high - low) / 2;
-        if size(&piece(middle))? <= room {
+        let payload = &text[boundaries[middle]..boundaries[until]];
+        if size(&piece(middle))? <= room && estimate_tokens(payload) as u64 <= tokens {
             high = middle;
         } else {
             low = middle + 1;
