@@ -258,7 +258,15 @@ fn copy_input(source: &Path, destination: &Path, database: bool) -> Result<(), S
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let output = if database {
+    // Only a file that is SQLite is copied through its backup (a listing
+    // may mark an origin's JSON files as databases too).
+    let sqlite = database && {
+        let mut magic = [0u8; 16];
+        fs::File::open(source)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+            .is_ok_and(|_| &magic == b"SQLite format 3\0")
+    };
+    let output = if sqlite {
         let target = destination.to_string_lossy().replace('\'', "''");
         Command::new("sqlite3")
             .arg("-readonly")
