@@ -171,8 +171,12 @@ pub enum BenchCommand {
         /// A program that lists a home's inputs as discovery finds them:
         /// called with `--list-inputs --home DIR`, it prints one JSON line
         /// per file with `path`, `origin`, `bytes` and `database`.
-        #[arg(long, required_unless_present = "listing", conflicts_with = "listing")]
+        #[arg(long, conflicts_with_all = ["listing", "discover"])]
         lister: Option<PathBuf>,
+        /// The shipped `polylogue`, listing with its own discovery
+        /// (`dev discover`).
+        #[arg(long, conflicts_with = "listing")]
+        discover: Option<PathBuf>,
         /// A list such a program printed earlier, for ROOT/home.
         #[arg(long)]
         listing: Option<PathBuf>,
@@ -180,6 +184,11 @@ pub enum BenchCommand {
         /// per line, `#` starting a comment.
         #[arg(long)]
         imports: Option<PathBuf>,
+        /// Messages per session from an existing index (TSV: origin, native
+        /// session ID, messages), so the draw can stratify by session
+        /// length.
+        #[arg(long)]
+        message_counts: Option<PathBuf>,
         /// Directory for inventory.jsonl, population.json and summary.json.
         #[arg(long)]
         out: PathBuf,
@@ -386,22 +395,33 @@ pub fn execute(options: Bench) -> ExitCode {
         BenchCommand::Inventory {
             root,
             lister,
+            discover,
             listing,
             imports,
+            message_counts,
             out,
         } => (|| {
-            let lister = match (lister, listing) {
-                (Some(program), _) => inventory::Lister::Program(program),
-                (None, Some(listing)) => inventory::Lister::Listing(listing),
-                (None, None) => {
-                    return Err("--lister or --listing names the watched files".to_owned());
+            let lister = match (lister, discover, listing) {
+                (Some(program), _, _) => inventory::Lister::Program(program),
+                (None, Some(binary), _) => inventory::Lister::Discover(binary),
+                (None, None, Some(listing)) => inventory::Lister::Listing(listing),
+                (None, None, None) => {
+                    return Err(
+                        "--discover, --lister or --listing names the watched files".to_owned()
+                    );
                 }
             };
             let imports = match imports {
                 Some(list) => inventory::read_import_list(&list)?,
                 None => Vec::new(),
             };
-            let rows = inventory::list(&root, &lister, &imports)?;
+            let mut rows = inventory::list(&root, &lister, &imports)?;
+            if let Some(counts) = message_counts {
+                inventory::apply_message_counts(
+                    &mut rows,
+                    &inventory::read_message_counts(&counts)?,
+                );
+            }
             print(&inventory::write(&out, &root, &lister, &rows)?);
             Ok(())
         })(),
