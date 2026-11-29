@@ -1,6 +1,6 @@
 use super::*;
 use polylogue_model::saved_queries::SavedRevision;
-use query_language::identity::QuestionId;
+use query_language::identity::QueryId;
 
 #[test]
 fn history_version_work_uses_immutable_ids_not_original_query_text() {
@@ -14,7 +14,7 @@ fn history_version_work_uses_immutable_ids_not_original_query_text() {
             },
         },
         seed: BlobHash([2; 32]),
-        selection_query_id: QuestionId([1; 32]),
+        selection_query_id: QueryId([1; 32]),
         query: SavedQueryRecord {
             name: "focus".into(),
             revisions: vec![

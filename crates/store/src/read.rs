@@ -1295,7 +1295,7 @@ impl Reader<'_> {
     pub fn open_cursor(
         &self,
         cursor: &query_language::cursor::SealedCursor,
-        query_id: query_language::identity::QuestionId,
+        query_id: query_language::identity::QueryId,
         resolve_zone: impl FnOnce(
             &str,
         )

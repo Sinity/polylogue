@@ -803,7 +803,7 @@ fn assert_same_query(actual: &str, expected: &str) {
     );
     let identity = |text: &str| {
         let query = query_language::parse::parse(text, &catalog).unwrap();
-        query_language::identity::question_id(&query, &catalog, &Default::default()).unwrap()
+        query_language::identity::query_id(&query, &catalog, &Default::default()).unwrap()
     };
     assert_eq!(identity(actual), identity(expected));
 }

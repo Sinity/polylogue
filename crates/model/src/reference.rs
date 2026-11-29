@@ -124,7 +124,7 @@ pub const SINEX_LOCAL_KINDS: [&str; 5] = ["ev", "record", "key", "at", "window"]
 impl Reference {
     /// An exact query identity has canonical lowercase hexadecimal spelling
     /// and no parameters. Named queries remain names until Store resolves them.
-    pub fn query_id(&self) -> Option<query_language::identity::QuestionId> {
+    pub fn query_id(&self) -> Option<query_language::identity::QueryId> {
         let Self::Query { key, parameters } = self else {
             return None;
         };
@@ -133,7 +133,7 @@ impl Reference {
         }
         crate::BlobHash::parse(key)
             .ok()
-            .map(|hash| query_language::identity::QuestionId(hash.0))
+            .map(|hash| query_language::identity::QueryId(hash.0))
     }
     /// Parse a reference, as written by a person or an agent or as stored.
     ///

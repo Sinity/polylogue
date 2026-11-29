@@ -48,7 +48,7 @@ fn catalog(outputs: &[SourceOutput]) -> Arc<Catalog> {
     }
     catalog
 }
-fn parse_id(name: &str) -> Result<QuestionId, QueryError> {
+fn parse_id(name: &str) -> Result<QueryId, QueryError> {
     if name.len() != 64
         || !name
             .bytes()
@@ -59,11 +59,11 @@ fn parse_id(name: &str) -> Result<QuestionId, QueryError> {
         )));
     }
     polylogue_model::BlobHash::parse(name)
-        .map(|hash| QuestionId(hash.0))
+        .map(|hash| QueryId(hash.0))
         .map_err(|_| QueryError::invalid("invalid question identity"))
 }
 /// Parse the `query:<hash>` reference carried by saved figure denominators.
-pub fn query_id_from_reference(reference: &str) -> Result<QuestionId, QueryError> {
+pub fn query_id_from_reference(reference: &str) -> Result<QueryId, QueryError> {
     polylogue_model::Reference::parse(reference)
         .ok()
         .and_then(|reference| reference.query_id())
@@ -120,7 +120,7 @@ pub fn referenced_saved_results(query: &Query) -> Vec<String> {
 
 /// Saved query objects the parsed query names by hash. Other text, field
 /// values and saved names are not object lookups.
-pub fn referenced_query_ids(query: &Query) -> Vec<QuestionId> {
+pub fn referenced_query_ids(query: &Query) -> Vec<QueryId> {
     referenced_saved_names(query)
         .iter()
         .filter_map(|name| parse_id(name).ok())
@@ -196,8 +196,8 @@ fn edge_key(edge: &QueryEdge) -> String {
         QueryEdge::In { query } => format!("in:{query}"),
     }
 }
-fn inline_identity(query: &Query, catalog: &Catalog) -> Result<QuestionId, QueryError> {
-    identity::question_id(query, catalog, &BTreeMap::new()).map_err(language)
+fn inline_identity(query: &Query, catalog: &Catalog) -> Result<QueryId, QueryError> {
+    identity::query_id(query, catalog, &BTreeMap::new()).map_err(language)
 }
 fn edges(query: &Query, catalog: &Catalog) -> Result<Vec<QueryEdge>, QueryError> {
     let output = std::cell::RefCell::new(Vec::new());
@@ -244,7 +244,7 @@ fn edges(query: &Query, catalog: &Catalog) -> Result<Vec<QueryEdge>, QueryError>
     output.dedup();
     Ok(output)
 }
-fn dependencies(edges: &[QueryEdge]) -> Vec<QuestionId> {
+fn dependencies(edges: &[QueryEdge]) -> Vec<QueryId> {
     let mut ids = BTreeMap::new();
     for edge in edges {
         if let QueryEdge::Saved { query } | QueryEdge::Combine { query } | QueryEdge::In { query } =
@@ -259,7 +259,7 @@ fn dependencies(edges: &[QueryEdge]) -> Vec<QuestionId> {
 /// unless one with its identity is already there.
 fn add_inline_definition(
     query: &Query,
-    query_id: QuestionId,
+    query_id: QueryId,
     catalog: &Catalog,
     definitions: &mut Vec<SavedQueryDefinition>,
 ) -> Result<(), QueryError> {
@@ -376,7 +376,7 @@ pub(super) fn root_definition(object: &QueryObject) -> SavedQueryDefinition {
 /// Select a saved node and exactly its dependencies.
 pub(super) fn definition_with_dependencies(
     object: &QueryObject,
-    query_id: QuestionId,
+    query_id: QueryId,
 ) -> Result<(SavedQueryDefinition, Vec<SavedQueryDefinition>), QueryError> {
     validate_object(object)?;
     let node = if query_id == object.id {
@@ -518,14 +518,14 @@ fn expand(query: &Query, catalog: &Catalog, bindings: &Bindings) -> Result<Query
         .into_query())
 }
 fn check_node(
-    id: QuestionId,
+    id: QueryId,
     form: &serde_json::Value,
     parameters: &BTreeMap<String, String>,
     query: &Query,
     outputs: &[SourceOutput],
 ) -> Result<(), QueryError> {
     let catalog = catalog(outputs);
-    let actual = identity::question_id_from_normal_form(form, parameters).map_err(language)?;
+    let actual = identity::query_id_from_normal_form(form, parameters).map_err(language)?;
     // Normal forms are as deep as the query; the shared walkers compare and
     // drop them without recursing on the stack.
     use query_language::depth::json;
@@ -557,7 +557,7 @@ fn check_node(
 /// Check the object against the built-in declarations and the complete
 /// immutable set of definitions. This function performs no reads.
 pub fn validate_object(object: &QueryObject) -> Result<(), QueryError> {
-    let actual = identity::question_id_from_normal_form(&object.normal_form, &object.parameters)
+    let actual = identity::query_id_from_normal_form(&object.normal_form, &object.parameters)
         .map_err(language)?;
     if actual != object.id {
         return Err(QueryError::invalid(
@@ -565,7 +565,7 @@ pub fn validate_object(object: &QueryObject) -> Result<(), QueryError> {
         ));
     }
     for node in &object.definitions {
-        if identity::question_id_from_normal_form(&node.normal_form, &node.parameters)
+        if identity::query_id_from_normal_form(&node.normal_form, &node.parameters)
             .map_err(language)?
             != node.query_id
         {
@@ -672,7 +672,7 @@ pub fn rerun_binding(
             &mut query,
             &mut |query| {
                 let query_id = inline_identity(query, &catalog)?;
-                if query_id == binding.context.question {
+                if query_id == binding.context.query {
                     return Ok(());
                 }
                 add_inline_definition(query, query_id, &catalog, &mut definitions)
@@ -682,7 +682,7 @@ pub fn rerun_binding(
     }
     let edges = edges(&binding.bound_ast, &catalog)?;
     let object = QueryObject {
-        id: binding.context.question,
+        id: binding.context.query,
         normal_form: identity::normal_form(&binding.bound_ast, &catalog).map_err(language)?,
         parameters: BTreeMap::new(),
         query: binding.bound_ast.clone(),

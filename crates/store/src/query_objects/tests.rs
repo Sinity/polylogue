@@ -80,7 +80,7 @@ pub(super) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPositio
                     source_outputs: object.source_outputs.clone(),
                     definitions: vec![],
                     context: CursorContext {
-                        question: object.id,
+                        query: object.id,
                         clock: clock.wire(),
                         resolved_times: vec![],
                         random_seed: 7,

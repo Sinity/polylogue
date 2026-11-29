@@ -127,7 +127,7 @@ pub fn bind_execution(
         source_outputs,
         definitions,
         context: CursorContext {
-            question: context.question,
+            query: context.query,
             clock: context.clock.wire(),
             resolved_times: program.resolved_times.clone(),
             random_seed: context.random_seed,
