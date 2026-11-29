@@ -362,3 +362,58 @@ CREATE TABLE text (
 CREATE UNIQUE INDEX text_hash ON text(hash);
 CREATE INDEX text_group_member ON text(group_id);
 CREATE INDEX text_normalized ON text(normalized_hash, id);
+
+-- Facts parses of repository lookups and of exports state: a recompute of
+-- the parse group refills them as the chains are read again.
+
+-- One repository directory a session worked in, from polylogue-repo-lookup inputs.
+CREATE TABLE repository (
+  path              TEXT PRIMARY KEY,        -- the directory holding .git
+  remote            TEXT,
+  root_commits      TEXT NOT NULL,           -- JSON array, sorted
+  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
+  chain             INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- One import's latest change: an index commit number that moves whenever its
+-- members, asset metadata or sidecars change.
+CREATE TABLE import_change (
+  import_id         TEXT PRIMARY KEY,
+  commit_number     INTEGER NOT NULL         -- was changed
+) STRICT, WITHOUT ROWID;
+
+-- One member of an import, from the import observations' details.
+CREATE TABLE import_member (
+  observation       TEXT PRIMARY KEY,        -- inputs.db observation.id
+  import_id         TEXT NOT NULL,
+  input             TEXT NOT NULL,
+  member            TEXT NOT NULL,
+  source_id         TEXT,
+  sidecar           TEXT
+) STRICT;
+CREATE INDEX import_member_input ON import_member(input, import_id);
+CREATE INDEX import_member_asset ON import_member(import_id, source_id);
+CREATE INDEX import_member_sidecar ON import_member(input) WHERE sidecar IS NOT NULL;
+
+-- One asset an import's sidecar describes.
+CREATE TABLE import_asset_metadata (
+  input             TEXT NOT NULL,
+  sidecar           TEXT NOT NULL,
+  position          INTEGER NOT NULL,
+  source_id         TEXT NOT NULL,
+  name              TEXT,
+  media_type        TEXT,
+  size              TEXT,
+  PRIMARY KEY (input, sidecar, position)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX import_asset_metadata_id ON import_asset_metadata(input, sidecar, source_id);
+
+-- One sidecar of an import and the version it was read at.
+CREATE TABLE import_asset_sidecar (
+  input             TEXT NOT NULL,
+  sidecar           TEXT NOT NULL,
+  version           INTEGER NOT NULL,
+  source_version    TEXT NOT NULL,
+  error             TEXT,
+  PRIMARY KEY (input, sidecar)
+) STRICT, WITHOUT ROWID;

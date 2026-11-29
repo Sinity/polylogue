@@ -58,6 +58,18 @@ pub fn attach(conn: &Connection, paths: &HomePaths, schemas: &[ArchiveSchema]) -
 /// every commit synced. A writer's connection is an in-memory main plus this,
 /// so its SQL names the file's tables as every reader does.
 pub fn attach_writable(conn: &Connection, paths: &HomePaths, schema: ArchiveSchema) -> Result<()> {
+    attach_unopened(conn, paths, schema)?;
+    use_log(conn, schema.name())
+}
+
+/// Attaches one archive file writable with its journal mode untouched, so
+/// [`crate::schema::archive_file::open`] checks its format before anything
+/// changes the file; that open switches it to WAL once it is accepted.
+pub(crate) fn attach_unopened(
+    conn: &Connection,
+    paths: &HomePaths,
+    schema: ArchiveSchema,
+) -> Result<()> {
     let path = schema.path(paths);
     let path = path
         .to_str()
@@ -66,11 +78,15 @@ pub fn attach_writable(conn: &Connection, paths: &HomePaths, schema: ArchiveSche
         "ATTACH DATABASE ?1 AS ?2",
         rusqlite::params![path, schema.name()],
     )?;
-    let name = schema.name();
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(())
+}
+
+/// Puts the attached file `name` in WAL with every commit synced.
+pub(crate) fn use_log(conn: &Connection, name: &str) -> Result<()> {
     conn.execute_batch(&format!(
         "PRAGMA {name}.journal_mode=WAL; PRAGMA {name}.synchronous=FULL;"
     ))?;
-    conn.pragma_update(None, "foreign_keys", true)?;
     Ok(())
 }
 

@@ -125,7 +125,7 @@ pub(crate) fn create_groups(conn: &Connection) -> Result<()> {
     for group in GROUPS {
         conn.execute_batch(group.sql)?;
     }
-    crate::search::files::create(conn, false)?;
+    crate::search::files::create(conn)?;
     crate::archive::generation::create(conn)?;
     conn.pragma_update(None, "application_id", FORMAT_ID)?;
     let versions: BTreeMap<&str, GroupIdentity> =
@@ -183,10 +183,11 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
             None => true,
             Some(have) if have.rule != want.rule => true,
             Some(have) if have.sql != want.sql => {
-                for step in STEPS
+                let pending: Vec<_> = STEPS
                     .iter()
                     .filter(|s| s.group == group.name && !applied.iter().any(|a| a == s.name))
-                {
+                    .collect();
+                for step in pending {
                     tx.execute_batch(step.sql)?;
                     applied.push(step.name.to_owned());
                 }

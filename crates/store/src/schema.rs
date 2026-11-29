@@ -100,26 +100,18 @@ pub fn ensure_index(conn: &Connection) -> Result<GroupCheck> {
     Ok(check)
 }
 
-/// The SQLite name of `schema` for pragmas.
-fn database(schema: &str) -> rusqlite::DatabaseName<'_> {
-    if schema == "main" {
-        rusqlite::DatabaseName::Main
-    } else {
-        rusqlite::DatabaseName::Attached(schema)
-    }
-}
-
 fn format_id(conn: &Connection, schema: &str) -> Result<i32> {
-    Ok(conn.pragma_query_value(Some(database(schema)), "application_id", |r| r.get(0))?)
+    Ok(conn.pragma_query_value(Some(schema), "application_id", |r| r.get(0))?)
 }
 
 /// The `user_version` of one attached schema: 0 for an empty file.
 fn user_version(conn: &Connection, schema: &str) -> Result<u32> {
-    Ok(conn.pragma_query_value(Some(database(schema)), "user_version", |r| r.get(0))?)
+    Ok(conn.pragma_query_value(Some(schema), "user_version", |r| r.get(0))?)
 }
 
 /// Whether the schema `schema` of `conn` holds exactly the tables, indexes,
 /// views and triggers that `sql` creates. Comments and spacing do not count.
+#[cfg(test)]
 pub(crate) fn same_schema(conn: &Connection, schema: &str, sql: &[&str]) -> Result<bool> {
     Ok(schema_rows(conn, schema)? == declared_rows(sql)?)
 }

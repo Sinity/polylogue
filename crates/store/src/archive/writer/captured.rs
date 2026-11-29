@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::ConnExt as _;
+use crate::OptionExt as _;
 use crate::blobs::Change;
 use crate::input_rows::{Extent, InputRows, ObservationRow, Produced, Revision, Seen};
 use crate::row::{Rows as _, row};

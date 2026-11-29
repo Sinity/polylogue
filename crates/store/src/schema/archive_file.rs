@@ -1,8 +1,10 @@
 //! Opening one archive file at this build's format. The connection has the
-//! file attached writable under its schema name ([`crate::source::attach_writable`]).
+//! file attached writable under its schema name
+//! ([`crate::source::attach_unopened`]); the file is switched to WAL only
+//! after its format is accepted, so a refused file is left as it was.
 use super::{
-    ArchiveFile, FORMAT_ID, database, declared_rows, format_id, nearest_difference, qualified,
-    schema_rows, user_version,
+    ArchiveFile, FORMAT_ID, declared_rows, format_id, nearest_difference, qualified, schema_rows,
+    user_version,
 };
 use crate::index::file::ArchiveId;
 use crate::{Result, StoreError};
@@ -41,9 +43,10 @@ pub fn open(
             ),
             [&archive_id.0],
         )?;
-        tx.pragma_update(Some(database(schema)), "application_id", FORMAT_ID)?;
-        tx.pragma_update(Some(database(schema)), "user_version", current)?;
+        tx.pragma_update(Some(schema), "application_id", FORMAT_ID)?;
+        tx.pragma_update(Some(schema), "user_version", current)?;
         tx.commit()?;
+        crate::source::use_log(conn, schema)?;
         return Ok(current);
     }
     let found = user_version(&tx, schema)?;
@@ -86,8 +89,9 @@ pub fn open(
     for addition in &file.additions[found as usize - 1..] {
         tx.execute_batch(&qualified(addition, schema))?;
     }
-    tx.pragma_update(Some(database(schema)), "user_version", current)?;
+    tx.pragma_update(Some(schema), "user_version", current)?;
     tx.commit()?;
+    crate::source::use_log(conn, schema)?;
     Ok(current)
 }
 

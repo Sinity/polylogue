@@ -1,59 +1,8 @@
 -- index/index.db, group `capture_facts`: facts the index takes from
--- inputs.db rows and from Polylogue's own capture, not from parses.
+-- inputs.db rows and paths and from Polylogue's own capture, not from parses.
 -- Recomputed by reading inputs.db again from commit 0 for this group, or (for
--- file_walk) at the next full walk.
-
--- One repository directory a session worked in, from polylogue-repo-lookup inputs.
-CREATE TABLE repository (
-  path              TEXT PRIMARY KEY,        -- the directory holding .git
-  remote            TEXT,
-  root_commits      TEXT NOT NULL,           -- JSON array, sorted
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
-
--- One import's latest change: an index commit number that moves whenever its
--- members, asset metadata or sidecars change.
-CREATE TABLE import_change (
-  import_id         TEXT PRIMARY KEY,
-  commit_number     INTEGER NOT NULL         -- was changed
-) STRICT, WITHOUT ROWID;
-
--- One member of an import, from the import observations' details.
-CREATE TABLE import_member (
-  observation       TEXT PRIMARY KEY,        -- inputs.db observation.id
-  import_id         TEXT NOT NULL,
-  input             TEXT NOT NULL,
-  member            TEXT NOT NULL,
-  source_id         TEXT,
-  sidecar           TEXT
-) STRICT;
-CREATE INDEX import_member_input ON import_member(input, import_id);
-CREATE INDEX import_member_asset ON import_member(import_id, source_id);
-CREATE INDEX import_member_sidecar ON import_member(input) WHERE sidecar IS NOT NULL;
-
--- One asset an import's sidecar describes.
-CREATE TABLE import_asset_metadata (
-  input             TEXT NOT NULL,
-  sidecar           TEXT NOT NULL,
-  position          INTEGER NOT NULL,
-  source_id         TEXT NOT NULL,
-  name              TEXT,
-  media_type        TEXT,
-  size              TEXT,
-  PRIMARY KEY (input, sidecar, position)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX import_asset_metadata_id ON import_asset_metadata(input, sidecar, source_id);
-
--- One sidecar of an import and the version it was read at.
-CREATE TABLE import_asset_sidecar (
-  input             TEXT NOT NULL,
-  sidecar           TEXT NOT NULL,
-  version           INTEGER NOT NULL,
-  source_version    TEXT NOT NULL,
-  error             TEXT,
-  PRIMARY KEY (input, sidecar)
-) STRICT, WITHOUT ROWID;
+-- file_walk) at the next full walk. Repositories and import members come
+-- from parses and are in the `parse` group.
 
 -- One input's current chain and activity time (the newest of its files'
 -- modification times, or for an import of an export the newest message time
@@ -86,8 +35,8 @@ CREATE TABLE file_walk (
 -- path names none; status counts it by origin and kind.
 CREATE TABLE side_file (
   input             TEXT PRIMARY KEY,        -- inputs.db input.id
-  origin            TEXT NOT NULL,
-  kind              TEXT NOT NULL,           -- plain word, e.g. 'tool outputs', 'file history'
+  origin            TEXT NOT NULL,           -- the tool whose file it is ('claude-code'), or the input's origin
+  kind              TEXT NOT NULL,           -- polylogue_sources::locations::SideKind, e.g. 'tool output'
   session_id        TEXT                     -- '<origin>:<native id>' as session.id spells it
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX side_file_session ON side_file(session_id) WHERE session_id IS NOT NULL;

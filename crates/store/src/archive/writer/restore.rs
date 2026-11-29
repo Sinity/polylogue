@@ -79,7 +79,6 @@ impl Inner {
         let mut outcome = UserOutcome {
             id: fact.id.clone(),
             repeat: false,
-            pending: false,
         };
         outcome.repeat = stored_annotation(&self.conn, &fact)?;
         if outcome.repeat

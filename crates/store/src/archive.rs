@@ -281,7 +281,7 @@ impl Archive {
         for file in schema::ARCHIVE_FILES {
             step("opening and checking an archive file");
             let conn = Connection::open_in_memory()?;
-            crate::source::attach_writable(&conn, &archive.paths, file.schema)?;
+            crate::source::attach_unopened(&conn, &archive.paths, file.schema)?;
             let recorded = json.formats.get(file.schema);
             let format = schema::archive_file::open(
                 &conn,

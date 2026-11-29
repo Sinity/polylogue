@@ -122,11 +122,6 @@ impl Archive {
         Ok(conn)
     }
 
-    /// Resolve and inspect the served index path.
-    pub(crate) fn with_index_path<T>(&self, read: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-        read(&self.served_index()?)
-    }
-
     /// The index file readers open, or why there is none to read.
     pub(crate) fn served_index(&self) -> Result<PathBuf> {
         let files = self.index_build.files()?;
@@ -173,9 +168,21 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
         .ok_or_else(|| StoreError::internal("the archive was opened without archive.json"))?
         .archive_id;
     let position = file::archive_position(paths)?;
-    let (files, inspected) = IndexFiles::inspect(paths, &id, position, &mut step)?;
+    let file::Inspected {
+        files,
+        connection: inspected,
+        search_files_invalid,
+    } = IndexFiles::inspect(paths, &id, position, &mut step)?;
     let start = match &files.installed {
         Installed::Current { .. } => {
+            if search_files_invalid {
+                // The writer's connection attaches the full-text files, so
+                // the new set is named first, on a connection without them.
+                step("replacing the invalid full-text files");
+                let index = Connection::open(paths.index_db())?;
+                index.busy_timeout(super::BUSY_TIMEOUT)?;
+                crate::search::files::replace(&index)?;
+            }
             step("opening the installed index writer");
             let index =
                 crate::archive::open_runtime_writer(&paths.index_db(), super::cache::SETUP)?;
@@ -195,10 +202,15 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
                 },
             }
         }
-        Installed::None => IndexStart::NoIndex,
-        Installed::Unusable { why } => why.clone(),
+        Installed::None => {
+            drop(inspected);
+            IndexStart::NoIndex
+        }
+        Installed::Unusable { why } => {
+            drop(inspected);
+            why.clone()
+        }
     };
-    drop(inspected);
     let index = install_empty(archive, &start, &id, &mut step)?;
     crate::fault::check("index.after_creation", "")?;
     crate::archive::generation::open(archive, &index)?;

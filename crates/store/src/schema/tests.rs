@@ -62,7 +62,7 @@ fn an_archive_file_is_created_reopened_and_refused_when_newer() {
         archive_file::open(&conn, &AUTHORED, Some(1), &id()).unwrap(),
         1
     );
-    conn.pragma_update(Some(database("authored")), "user_version", 2)
+    conn.pragma_update(Some("authored"), "user_version", 2)
         .unwrap();
     assert!(matches!(
         archive_file::open(&conn, &AUTHORED, None, &id()),

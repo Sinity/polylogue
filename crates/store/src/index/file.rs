@@ -1,7 +1,7 @@
 //! The installed index (`index/index.db`) and what it means
-//! (docs/architecture.md, Durability: the index file). [`IndexFiles::at`] is
-//! the one derivation from disk: the archive's open and any process that
-//! opens the archive without holding it use it.
+//! (docs/architecture.md, Durability: the index file). The archive's open
+//! derives it from disk with [`IndexFiles::inspect`]; a process that opens
+//! the archive without holding it uses [`IndexFiles::read_paths`].
 //!
 //! An index belongs to one archive: its meta holds the archive's identity
 //! (`archive_id`, from `archive.json`) and the commits of `inputs.db` and
@@ -128,25 +128,32 @@ pub struct IndexFiles {
     pub installed: Installed,
 }
 
-impl IndexFiles {
-    /// The index under `paths`, beside the archive `archive` at `position`.
-    pub(crate) fn at(paths: &HomePaths, archive: &ArchiveId, position: Position) -> Result<Self> {
-        Self::inspect(paths, archive, position, |_| {}).map(|(files, _)| files)
-    }
+/// What the holder's open found of the installed index.
+pub(crate) struct Inspected {
+    pub(crate) files: IndexFiles,
+    /// The reader that inspected it, kept until the writer has opened.
+    pub(crate) connection: Option<Connection>,
+    /// Its full-text files are missing or belong to another set.
+    pub(crate) search_files_invalid: bool,
+}
 
+impl IndexFiles {
     /// Inspects the installed file and keeps its SQLite log open while
-    /// the writer opens its own connection.
+    /// the writer opens its own connection. Full-text files that are
+    /// missing or belong to another set leave the index current: the
+    /// holder's open gives it a new set and queues the `search` group.
     pub(crate) fn inspect(
         paths: &HomePaths,
         archive: &ArchiveId,
         position: Position,
         mut step: impl FnMut(&'static str),
-    ) -> Result<(Self, Option<Connection>)> {
+    ) -> Result<Inspected> {
         step("opening and checking the installed index reader");
         let index = open_installed(&paths.index_db())?;
-        let mut files = Self {
+        let files = Self {
             installed: installed_in(index.as_ref(), Some((archive, position)))?,
         };
+        let mut search_files_invalid = false;
         if files.serves() {
             step("opening and checking the installed search files");
             let conn = index.as_ref().expect("an installed index has a connection");
@@ -160,16 +167,16 @@ impl IndexFiles {
                 }
                 crate::log!(
                     warning,
-                    "index: installed full-text files are invalid: {error}"
+                    "index: installed full-text files are invalid, search is filled again: {error}"
                 );
-                // The full-text files belong to the base of the index: an
-                // index without them starts again.
-                files.installed = Installed::Unusable {
-                    why: IndexStart::BaseChanged,
-                };
+                search_files_invalid = true;
             }
         }
-        Ok((files, index))
+        Ok(Inspected {
+            files,
+            connection: index,
+            search_files_invalid,
+        })
     }
 
     /// The index for a process that does not hold the archive: the
@@ -243,6 +250,7 @@ pub(crate) fn invalid_index_data(error: &StoreError) -> bool {
 }
 
 /// The index generation stored in the main database.
+#[cfg(test)]
 pub(crate) fn index_generation(index: &Connection) -> Result<String> {
     crate::meta_get(index, "index_instance")?
         .filter(|generation| !generation.is_empty())

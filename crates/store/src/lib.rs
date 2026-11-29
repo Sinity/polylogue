@@ -12,7 +12,6 @@
 //! - `scratch/`: work files, cleared at open.
 
 mod helpers;
-pub(crate) use helpers::write_counter;
 pub use helpers::{ConnExt, OptionExt, ResultExt, meta_get, meta_set, to_i64, to_u64};
 
 pub mod annotations;
