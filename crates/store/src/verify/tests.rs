@@ -463,3 +463,17 @@ fn verification_stops_when_its_pace_refuses() {
         "{result:?}"
     );
 }
+
+#[test]
+fn an_archive_file_whose_schema_differs_from_its_format_is_reported() {
+    let stored = two_inputs();
+    stored.edit("CREATE INDEX synthetic_extra ON input(origin)");
+    let found = stored.verify(None);
+    assert_eq!(kinds(&found), [ProblemKind::Schema], "{found:?}");
+    assert_eq!(found.problems[0].subject, "inputs.db");
+    assert!(
+        found.problems[0].detail.contains("synthetic_extra"),
+        "{}",
+        found.problems[0].detail
+    );
+}

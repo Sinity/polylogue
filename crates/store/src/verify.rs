@@ -286,6 +286,9 @@ pub enum ProblemKind {
     RevisionUnreadable,
     /// SQLite's `quick_check` reported something.
     Database,
+    /// An archive file's tables, indexes, views or triggers differ from the
+    /// declared schema of the format it records.
+    Schema,
 }
 
 impl Verification {
@@ -437,7 +440,7 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
 /// of `vectors.db`, which holds paid vectors and is not attached to readers.
 /// `index_only` checks the index and its full-text files alone.
 fn databases(pool: &ReadPool, found: &mut Verification, index_only: bool) -> Result<()> {
-    let vectors = {
+    let paths = {
         let reader = pool.reader()?;
         let conn = reader.conn()?;
         for DatabaseFile {
@@ -457,8 +460,20 @@ fn databases(pool: &ReadPool, found: &mut Verification, index_only: bool) -> Res
             }
             quick_check(conn, &schema, schema.clone(), file, found)?;
         }
-        reader.archive().paths.vectors_db()
+        if !index_only {
+            for file in crate::schema::ARCHIVE_FILES {
+                let attached: bool = conn.scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name = ?1)",
+                    [file.schema.name()],
+                )?;
+                if attached {
+                    schema_check(conn, file, found)?;
+                }
+            }
+        }
+        reader.archive().paths.clone()
     };
+    let vectors = paths.vectors_db();
     if !index_only && vectors.try_exists()? {
         let conn = rusqlite::Connection::open_with_flags(
             &vectors,
@@ -472,6 +487,27 @@ fn databases(pool: &ReadPool, found: &mut Verification, index_only: bool) -> Res
             vectors.display().to_string(),
             found,
         )?;
+        let attached = rusqlite::Connection::open_in_memory()?;
+        crate::source::attach(&attached, &paths, &[crate::source::ArchiveSchema::Vectors])?;
+        schema_check(&attached, &crate::schema::VECTORS, found)?;
+    }
+    Ok(())
+}
+
+/// The structural check of one attached archive file against its declared
+/// formats ([`crate::schema::archive_file::check`]).
+fn schema_check(
+    conn: &rusqlite::Connection,
+    file: &crate::schema::ArchiveFile,
+    found: &mut Verification,
+) -> Result<()> {
+    let _checking = crate::activity::doing_on("checking archive file schema", file.schema.name());
+    if let Some(difference) = crate::schema::archive_file::check(conn, file)? {
+        found.problem(
+            ProblemKind::Schema,
+            format!("{}.db", file.schema.name()),
+            difference,
+        );
     }
     Ok(())
 }

@@ -17,7 +17,10 @@ pub const RULES: u32 = 1;
 /// The meta key holding the archive position through which import
 /// observations are projected. Observations of one commit become visible
 /// together, so a position is a complete cursor.
-const OBSERVATION_ROW_KEY: &str = "import_observation_position";
+/// The meta key holding the last inputs.db commit whose import observations
+/// the import tables have taken in; a recompute of the `parse` group removes
+/// it ([`crate::schema::groups`]).
+pub(crate) const IMPORT_SCAN: &str = "import_observation_position";
 
 #[derive(Debug, Clone)]
 pub struct AssetSource {
@@ -242,7 +245,7 @@ impl Reader<'_> {
         let after: i64 = conn
             .scalar_optional(
                 "SELECT CAST(value AS INTEGER) FROM meta WHERE key=?1",
-                [OBSERVATION_ROW_KEY],
+                [IMPORT_SCAN],
             )?
             .unwrap_or(0);
         let mut out = Vec::new();
@@ -605,7 +608,7 @@ pub(crate) fn install(
             AssetRow::Scan { through } => {
                 tx.execute(
                     "INSERT OR REPLACE INTO meta VALUES (?1,?2)",
-                    params![OBSERVATION_ROW_KEY, through.to_string()],
+                    params![IMPORT_SCAN, through.to_string()],
                 )?;
             }
         }

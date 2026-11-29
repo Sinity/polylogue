@@ -102,6 +102,29 @@ pub fn open(
     Ok(current)
 }
 
+/// What is wrong with the schema of the archive file attached as
+/// `file.schema` (read-only is enough), or `None` when it is the declared
+/// schema of the format its `user_version` names. `status --verify` reports
+/// it; nothing is changed.
+pub fn check(conn: &Connection, file: &ArchiveFile) -> Result<Option<String>> {
+    let schema = file.schema.name();
+    let found = user_version(conn, schema)?;
+    if format_id(conn, schema)? != FORMAT_ID || found == 0 {
+        return Ok(Some(format!(
+            "{schema}.db does not carry Polylogue's format id and a format number"
+        )));
+    }
+    let current = file.format();
+    if found > current {
+        return Ok(Some(format!(
+            "{schema}.db is at format {found}, newer than this build's {current}"
+        )));
+    }
+    let formats = formats_of(file)?;
+    let stored = schema_rows(conn, schema)?;
+    Ok((stored != formats[found as usize - 1]).then(|| nearest_difference(&stored, &formats)))
+}
+
 /// Bytes left free at the end of every page of an archive file, for a page
 /// checksum (SQLite's checksum VFS stores 8). They can be set only before a
 /// file's first page is written, so every archive file is created with them.

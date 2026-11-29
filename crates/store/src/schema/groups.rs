@@ -100,6 +100,13 @@ pub fn identity(group: &Group) -> GroupIdentity {
     }
 }
 
+/// Meta keys outside the groups that say how far a group's rows have taken
+/// in inputs.db: recreating the group starts its key over, so the rows are
+/// filled again from the first commit. The import members, their asset
+/// metadata and sidecars (`parse`) come from the import observations after
+/// this position; `repository` refills as its chains are parsed again.
+const GROUP_CURSORS: &[(&str, &str)] = &[("parse", crate::assets::IMPORT_SCAN)];
+
 const GROUP_VERSIONS: &str = "group_versions";
 const IN_PLACE_STEPS: &str = "in_place_steps";
 /// Groups recreated empty whose rows the writer still has to recompute.
@@ -209,6 +216,9 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     }
     for name in &recompute {
         tx.execute_batch(group(name).sql)?;
+        for (_, key) in GROUP_CURSORS.iter().filter(|(owner, _)| owner == name) {
+            tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        }
     }
     drop_undeclared(&tx)?;
     for group in GROUPS {

@@ -151,6 +151,46 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
     );
 }
 
+/// A recompute of the `parse` group empties the import tables and starts
+/// their scan of import observations over, so the next refresh takes every
+/// import member in again; capture facts keep their rows.
+#[test]
+fn a_parse_recompute_starts_the_import_scan_over() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::sql_functions::register(&conn).unwrap();
+    for group in GROUPS {
+        conn.execute_batch(group.sql).unwrap();
+    }
+    let mut versions: std::collections::BTreeMap<String, GroupIdentity> = GROUPS
+        .iter()
+        .map(|g| (g.name.to_owned(), identity(g)))
+        .collect();
+    conn.execute_batch(
+        "INSERT INTO import_member VALUES ('obs', 'import', 'input', 'member', NULL, NULL);
+         INSERT INTO file_walk(machine, observed_at, payload_json) VALUES ('m', 1, '{}');",
+    )
+    .unwrap();
+    crate::meta_set(&conn, crate::assets::IMPORT_SCAN, "7").unwrap();
+    versions.get_mut("parse").unwrap().rule += 1;
+    crate::meta_set(
+        &conn,
+        "group_versions",
+        serde_json::to_string(&versions).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        check_groups(&conn).unwrap(),
+        GroupCheck::Recompute(vec!["parse", "session", "summary", "live", "search"])
+    );
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM import_member"), 0);
+    assert_eq!(count("SELECT count(*) FROM file_walk"), 1);
+    assert_eq!(
+        crate::meta_get(&conn, crate::assets::IMPORT_SCAN).unwrap(),
+        None
+    );
+}
+
 #[test]
 fn a_changed_base_group_starts_the_index_empty() {
     let conn = Connection::open_in_memory().unwrap();
