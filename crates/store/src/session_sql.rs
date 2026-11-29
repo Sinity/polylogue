@@ -1,5 +1,22 @@
 //! Session populations and current derived fields shared by query readers.
 
+pub fn live_root(s: &str) -> String {
+    format!(
+        "(json_extract({s}.live_facts, '$.root') IS NOT NULL AND json_extract({s}.live_facts, '$.root_gone_at') IS NULL AND json_extract({s}.live_facts, '$.ended_at') IS NULL)"
+    )
+}
+
+/// Candidates include live roots regardless of the age of their last event.
+pub fn live_candidates(s: &str, now: &str) -> String {
+    use polylogue_model::live;
+    format!(
+        "({} OR {s}.live_last_at >= {now}-{} OR ({s}.live_last_at IS NULL AND {s}.last_active_at >= {now}-{}))",
+        live_root(s),
+        live::STALE_FOR_MS + live::LIVE_WINDOW_MS,
+        live::LIVE_WINDOW_MS + 1
+    )
+}
+
 /// Messages shown on the active path, optionally joined to selected sessions.
 pub fn own_messages(x: &str, join: Option<&str>) -> String {
     let session = join
