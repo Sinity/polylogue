@@ -596,7 +596,7 @@ pub(crate) fn event_content_id(e: &Event) -> Result<String> {
 
 fn event_bytes(e: &Event) -> Result<(String, Vec<u8>)> {
     let data = serde_json::to_vec(&e.data)?;
-    if let Some(id) = reading_id(e) {
+    if let Some(id) = reading_id(e).or_else(|| hook_event_id(e)) {
         return Ok((id, data));
     }
     let mut h = blake3::Hasher::new();
@@ -633,6 +633,31 @@ fn reading_id(e: &Event) -> Option<String> {
     let origin = e.session.as_ref()?.origin();
     let mut h = blake3::Hasher::new_derive_key("polylogue reading v1");
     for part in [e.kind.as_str(), origin.as_str(), reading] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    Some(h.finalize().to_hex().to_string())
+}
+
+/// A hook event that carries its own `event_id` is named by its session and
+/// that ID, so copies of one hook invocation whose bytes differ (saved by two
+/// spools, or re-serialized) are one event. Only the hook reader's routed
+/// kinds carry one.
+fn hook_event_id(e: &Event) -> Option<String> {
+    if !["hook_", "process_", "registry_", "git_"]
+        .iter()
+        .any(|prefix| e.kind.starts_with(prefix))
+    {
+        return None;
+    }
+    let event = e
+        .data
+        .get("event_id")?
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    let session = e.session.as_ref()?.to_string();
+    let mut h = blake3::Hasher::new_derive_key("polylogue hook event v1");
+    for part in [session.as_str(), event] {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }

@@ -387,3 +387,47 @@ fn text_hash_is_blake3_of_the_composed_form() {
     assert_eq!(normalized_text_hash("caf\u{e9}"), composed);
     assert_eq!(normalized_text_hash("cafe\u{301}"), composed);
 }
+
+/// Two copies of one hook invocation, saved with slightly different bytes,
+/// are one event: they share its session and `event_id`. Another
+/// invocation, or the same ID in another session, is another event.
+#[test]
+fn hook_event_copies_with_differing_bytes_share_one_identity() {
+    let event = |session: &str, data: serde_json::Value| Event {
+        at_quality: polylogue_model::TimeQuality::Intrinsic,
+        at_precision: Some(polylogue_model::Precision::Instant),
+        at_until: None,
+        session: Some(polylogue_model::SessionId::parse(session).unwrap()),
+        kind: "hook_stop".into(),
+        at: polylogue_model::Timestamp::from_unix_ms(1_000),
+        after: None,
+        range: Some((0, 10)),
+        data,
+    };
+    let id = |e: &Event| event_content_id(e).unwrap();
+    let first = event("claude-code:s", json!({"event_id": "e1", "cwd": "/w"}));
+    let resaved = event(
+        "claude-code:s",
+        json!({"event_id": "e1", "cwd": "/w", "recorder": "later"}),
+    );
+    assert_eq!(id(&first), id(&resaved));
+    assert_ne!(
+        id(&first),
+        id(&event(
+            "claude-code:s",
+            json!({"event_id": "e2", "cwd": "/w"})
+        ))
+    );
+    assert_ne!(
+        id(&first),
+        id(&event(
+            "claude-code:other",
+            json!({"event_id": "e1", "cwd": "/w"})
+        ))
+    );
+    // Without an event ID the content names the event.
+    assert_ne!(
+        id(&event("claude-code:s", json!({"cwd": "/w"}))),
+        id(&event("claude-code:s", json!({"cwd": "/x"})))
+    );
+}
