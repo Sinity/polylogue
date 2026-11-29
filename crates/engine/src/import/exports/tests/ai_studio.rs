@@ -435,8 +435,8 @@ fn missing_stored_export_prefix_captures_a_full_rewrite() {
     let facts = FileFacts::of(&fs::metadata(&path).unwrap());
     let origin = polylogue_sources::origin::by_name("ai-studio").unwrap();
     fs::rename(&segment, &held).unwrap();
-    let mut bytes_read = 0;
-    let mut plan = e.plan(&path, facts, &mut bytes_read).unwrap().unwrap();
+    let mut capture = crate::FileCaptureWork::default();
+    let mut plan = e.plan(&path, facts, &mut capture).unwrap().unwrap();
     assert_eq!(plan.change, Change::Rewritten);
     let mut pass = Pass::default();
     let result = e.store_plan(&mut plan, &mut pass);

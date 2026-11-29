@@ -126,6 +126,8 @@ pub(crate) struct Plan {
     pub(crate) priority: Priority,
     /// A location the loop keeps watching (not a one-off import).
     pub(crate) tracked: bool,
+    /// Parsing follows a rollout's capture in this pass.
+    pub(crate) capture_followup: bool,
     pub(crate) failed: bool,
     /// The chain's parse state records this plan's failure or refusal.
     pub(crate) failure_recorded: bool,
@@ -189,6 +191,7 @@ impl Plan {
             chunk,
             priority: Priority::Bulk,
             tracked,
+            capture_followup: false,
             failed: false,
             failure_recorded: false,
             failed_at: None,
@@ -246,6 +249,7 @@ impl Plan {
         };
         Job {
             source_read: None,
+            capture_followup: self.capture_followup,
             frozen_file: self.frozen_file.clone(),
             path: self.path.clone(),
             origin: self.origin,

@@ -522,6 +522,7 @@ fn an_append_to_a_stored_rollout_checks_its_prefix_and_parses_only_new_bytes() {
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, appended.len() as u64);
     assert_eq!(pass.messages_written, 2);
+    assert_eq!(pass.file_capture.prefix_bytes, first.len() as u64);
     assert!(
         (first.len() as u64..=(first.len() + 2 * appended.len()) as u64).contains(&pass.bytes_read),
         "read {} bytes for an append of {} to a file of {}",
