@@ -1281,7 +1281,7 @@ impl Engine {
         &mut self,
         path: &Path,
         now: FileFacts,
-        bytes_read: &mut u64,
+        work: &mut FileCaptureWork,
     ) -> Result<Option<i64>, EngineError> {
         let st = &self.inputs[path];
         let reader = self.reads.reader()?;
@@ -1303,7 +1303,7 @@ impl Engine {
                     prefix,
                     &self.blobs,
                     &self.archive.staging_dir(),
-                    bytes_read,
+                    work,
                 )?
                 .0
             }
@@ -1395,7 +1395,11 @@ impl Engine {
         now: FileFacts,
         pass: &mut Pass,
     ) -> Result<Option<Plan>, EngineError> {
-        match self.plan(path, now, &mut pass.bytes_read) {
+        let mut capture = FileCaptureWork::default();
+        let plan = self.plan(path, now, &mut capture);
+        pass.bytes_read += capture.prefix_bytes;
+        pass.file_capture.add(capture);
+        match plan {
             Err(error) if error.source_changed() => {
                 self.retry_source(path.to_path_buf(), pass);
                 Ok(None)
@@ -1419,7 +1423,7 @@ impl Engine {
         &mut self,
         path: &Path,
         now: FileFacts,
-        bytes_read: &mut u64,
+        work: &mut FileCaptureWork,
     ) -> Result<Option<Plan>, EngineError> {
         let origin = self.inputs[path].origin;
         let source = self
@@ -1445,7 +1449,7 @@ impl Engine {
         }
         let was_grown = matches!(change, Change::Appended { .. });
         let may_rejoin = matches!(change, Change::First | Change::Rewritten) && !source_uncertain;
-        if may_rejoin && let Some(chain) = self.shorter_prefix(path, now, bytes_read)? {
+        if may_rejoin && let Some(chain) = self.shorter_prefix(path, now, work)? {
             return self.observe_shorter(path, now, chain);
         }
         let st = self.inputs.get_mut(path).expect("tracked input");
@@ -1472,7 +1476,7 @@ impl Engine {
                     prefix,
                     &self.blobs,
                     &self.archive.staging_dir(),
-                    bytes_read,
+                    work,
                 )?;
                 frozen_file = frozen;
                 equal
@@ -1572,6 +1576,7 @@ impl Engine {
             chunk: self.config.chunk,
             priority,
             tracked: true,
+            capture_followup: false,
             failed: false,
             failure_recorded: false,
             failed_at: None,
@@ -2822,6 +2827,8 @@ impl Engine {
                 let Some(mut plan) = running.remove(&d.path) else {
                     continue;
                 };
+                pass.bytes_read += d.capture.prefix_bytes;
+                pass.file_capture.add(d.capture);
                 if d.cancelled {
                     pass.bytes_stored += d.stored;
                     if let Some(error) = &d.error {

@@ -125,6 +125,8 @@ An update's errors stay in status until a later update checks the failing subjec
 
 **Ingest progress.** During a pass, the loop thread reports its current phase in `threads`. A full source walk also shows the root being walked. Writer threads report when they are applying archive commits, writing parsed rows, summaries or search entries, replacing a reading, installing an index, or checkpointing a SQLite log. Walking or classifying an entry, planning a file or stored chain, and receiving a result from the parse pool or writer advance the thread's progress. The finished pass in `last_pass` lists its `phases` as pairs of a name and seconds, in the order each phase first ran. The time of repeated work is added to its phase. The times are reported to a millisecond and add up to the pass's `seconds`. `LAST CHECK` prints the same breakdown.
 
+For ordinary file ranges and Codex rollout captures, `last_pass.file_capture` reports bytes and time spent comparing the current stored prefix, time waiting after submission to workers, time in workers, and time waiting for the writer's reply. Range reads and parser execution have their own times within worker time. The rollout capture's worker time includes staging bytes, and its subsequent range parse also counts here. The reported durations add work from parallel jobs and so can exceed the pass's elapsed time. A pass without such work omits the section.
+
 During initial capture and replay, the installed index serves its committed
 rows. Completeness reports the remaining parsing, session figures and
 search work. While watched files are still being discovered or collected,
