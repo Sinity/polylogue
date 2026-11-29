@@ -112,3 +112,155 @@ fn a_census_counts_copies_across_cumulative_exports_and_a_long_session_in_its_ba
     );
     assert!(census.notes.iter().any(|note| note.contains("probability")));
 }
+
+fn config(home: &polylogue_testkit::ClaudeHome) -> Config {
+    Config::new(
+        home.home.clone(),
+        BTreeMap::new(),
+        "test-machine".into(),
+        "test".into(),
+        1,
+        polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
+    )
+    .unwrap()
+}
+
+/// Messages and the sessions holding them in the index a pass over `home`
+/// writes: what the census must equal.
+fn indexed(home: &polylogue_testkit::ClaudeHome) -> (u64, u64) {
+    let (mut engine, _lock) = home.engine(1 << 20);
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    drop(engine);
+    let pool = polylogue_store::ReadPool::open(&polylogue_store::Archive::at(&home.root)).unwrap();
+    let rows = pool
+        .reader()
+        .unwrap()
+        .query(
+            "SELECT count(*) AS messages, count(DISTINCT session_pk) AS sessions FROM message",
+            &[],
+        )
+        .unwrap();
+    (
+        rows[0]["messages"].as_u64().unwrap(),
+        rows[0]["sessions"].as_u64().unwrap(),
+    )
+}
+
+/// One Claude Code response written as two records with one message ID is
+/// one message, and a subagent's transcript beside the session is its own
+/// session, as the index composes them.
+#[test]
+fn a_census_counts_claude_code_messages_and_sessions_as_the_index_holds_them() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let record = |kind: &str, uuid: &str, parent: Option<&str>, extra: serde_json::Value| {
+        let mut value = serde_json::json!({
+            "type": kind, "uuid": uuid, "parentUuid": parent, "sessionId": "s1",
+            "timestamp": "2026-03-01T10:00:00Z",
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        format!("{value}\n")
+    };
+    home.append(
+        "s1.jsonl",
+        &record(
+            "user",
+            "u1",
+            None,
+            serde_json::json!({"message": {"role": "user", "content": "Plan it"}}),
+        ),
+    );
+    for (uuid, parent, block) in [
+        (
+            "a1",
+            "u1",
+            serde_json::json!({"type": "text", "text": "First part"}),
+        ),
+        (
+            "a2",
+            "a1",
+            serde_json::json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}),
+        ),
+    ] {
+        home.append(
+            "s1.jsonl",
+            &record(
+                "assistant",
+                uuid,
+                Some(parent),
+                serde_json::json!({"message": {"id": "msg_one", "role": "assistant", "content": [block]}}),
+            ),
+        );
+    }
+    let subagents = home.file("s1/subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    let agent = |uuid: &str, parent: Option<&str>, kind: &str, content: serde_json::Value| {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": kind, "uuid": uuid, "parentUuid": parent, "sessionId": "s1",
+                "agentId": "helper", "isSidechain": true,
+                "timestamp": "2026-03-01T10:00:02Z",
+                "message": {"id": format!("msg_{uuid}"), "role": kind, "content": content},
+            })
+        )
+    };
+    std::fs::write(
+        subagents.join("agent-helper.jsonl"),
+        agent("g1", None, "user", serde_json::json!("Look around"))
+            + &agent(
+                "g2",
+                Some("g1"),
+                "assistant",
+                serde_json::json!([{"type": "text", "text": "Looked"}]),
+            ),
+    )
+    .unwrap();
+
+    let census = census(std::slice::from_ref(&home.home), &[], &config(&home), 1).unwrap();
+    let claude = &census.origins["claude-code"];
+    let (messages, sessions) = indexed(&home);
+    assert_eq!(claude.rows.messages, messages);
+    assert_eq!(claude.sessions.count, sessions);
+    assert_eq!(claude.rows.tool_calls, 1);
+    // Three records of the session make two messages; the subagent's two
+    // records two more, in a session of their own.
+    assert_eq!(claude.rows.messages, 4);
+    assert_eq!(claude.sessions.count, 2);
+}
+
+/// A compressed Codex rollout is read through the capture path's decoder as
+/// the Codex rollout it compresses: the same records and messages.
+#[test]
+fn a_compressed_rollout_counts_as_its_plain_rollout() {
+    const THREAD: &str = "019a0000-0000-7000-8000-000000000003";
+    let rollout = polylogue_testkit::codex::observations(THREAD);
+    let counted = |compressed: bool| {
+        let home = polylogue_testkit::ClaudeHome::new();
+        let sessions = home.home.join(".codex/sessions/2026/10/24");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let name = format!("rollout-synthetic-{THREAD}.jsonl");
+        if compressed {
+            std::fs::write(
+                sessions.join(format!("{name}.zst")),
+                zstd::encode_all(rollout.as_bytes(), 3).unwrap(),
+            )
+            .unwrap();
+        } else {
+            std::fs::write(sessions.join(name), &rollout).unwrap();
+        }
+        let census = census(std::slice::from_ref(&home.home), &[], &config(&home), 1).unwrap();
+        census.origins["codex"].clone()
+    };
+    let plain = counted(false);
+    let compressed = counted(true);
+    assert!(plain.records > 0);
+    assert!(plain.rows.messages > 0);
+    assert_eq!(compressed.records, plain.records);
+    assert_eq!(compressed.rows.messages, plain.rows.messages);
+    assert_eq!(compressed.rows.events, plain.rows.events);
+    assert_eq!(compressed.sessions.count, plain.sessions.count);
+}

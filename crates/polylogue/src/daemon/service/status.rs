@@ -77,6 +77,8 @@ enum Latest {
 pub(crate) struct StatusSnapshot {
     latest: std::sync::Mutex<Latest>,
     quota: std::sync::Mutex<polylogue_store::measure::quota::CurrentReadings>,
+    /// Each kind of pending work's samples, for the time left.
+    progress: std::sync::Mutex<super::time_left::Samples>,
 }
 
 impl Default for StatusSnapshot {
@@ -86,6 +88,7 @@ impl Default for StatusSnapshot {
                 crate::protocol::status::NotReadSince::Start,
             )),
             quota: Default::default(),
+            progress: Default::default(),
         }
     }
 }
@@ -120,8 +123,27 @@ impl StatusSnapshot {
         if let Ok(runs) = reader.stage_runs() {
             polylogue_store::activity::set_earlier_runs(runs);
         }
+        {
+            let store = snapshot.store.as_ref().ok();
+            let mut progress = self.progress.locked();
+            let measured = super::time_left::measure(
+                snapshot.files.as_ref().ok(),
+                store.map(|store| store.messages),
+                polylogue_store::writer::record().messages,
+                store.map(|store| store.summaries_due),
+                store.map(|store| (store.search_pending, store.search_pending_is_minimum)),
+                &polylogue_store::activity::stages(),
+                Some(&progress),
+            );
+            progress.record(std::time::Instant::now(), measured);
+        }
         *self.latest.locked() = Latest::Read(snapshot);
         d.status.changed();
+    }
+
+    /// How long the pending work will take, from the samples so far.
+    pub(crate) fn time_left(&self) -> super::time_left::TimeLeft {
+        self.progress.locked().time_left(std::time::Instant::now())
     }
 
     /// The index was replaced (a new empty index, or a group emptied for
@@ -190,8 +212,35 @@ struct Parts {
     changes: u64,
 }
 
-/// Each missing item's time left, from the running stage that ends it.
-pub(crate) fn with_time_left(missing: &mut [Missing], stages: &[Stage]) {
+/// Each missing item's time left: from status's own estimate of the kind of
+/// work that ends it, else from the running stage that ends it.
+pub(crate) fn with_time_left(
+    missing: &mut [Missing],
+    stages: &[Stage],
+    left: &super::time_left::TimeLeft,
+) {
+    use super::time_left::WorkKind;
+    use polylogue_model::missing::MissingKind;
+    for item in missing.iter_mut() {
+        let kind = match item.kind {
+            MissingKind::FilesNotRead
+            | MissingKind::FilesReadAgain
+            | MissingKind::NewLinesNotRead
+            | MissingKind::IndexBuilding => Some(WorkKind::Reading),
+            MissingKind::SessionDetails => Some(WorkKind::SessionDetails),
+            MissingKind::SearchText => Some(WorkKind::Search),
+            MissingKind::SessionsRebuilt | MissingKind::LiveStates => Some(WorkKind::Recompute),
+            _ => None,
+        };
+        if let Some(found) = kind.and_then(|kind| left.of_kind(kind)) {
+            item.left_seconds = Some(found);
+        }
+    }
+    with_stage_time_left(missing, stages);
+}
+
+/// Each missing item still without a time left takes the running stage's.
+fn with_stage_time_left(missing: &mut [Missing], stages: &[Stage]) {
     fn find<'a>(stages: &'a [Stage], name: &str) -> Option<&'a Stage> {
         stages.iter().find_map(|stage| {
             if stage.name == name && stage.ended.is_none() {
@@ -201,7 +250,10 @@ pub(crate) fn with_time_left(missing: &mut [Missing], stages: &[Stage]) {
             }
         })
     }
-    for item in missing {
+    for item in missing
+        .iter_mut()
+        .filter(|item| item.left_seconds.is_none())
+    {
         if let Some(stage) = item.stage().and_then(|name| find(stages, name)) {
             item.left_seconds = stage.left_seconds;
         }
@@ -277,7 +329,8 @@ fn compose(
         }
         None => d.missing_at(Vec::new(), &loop_status),
     };
-    with_time_left(&mut missing, &work);
+    let time_left = d.status_snapshot.time_left();
+    with_time_left(&mut missing, &work, &time_left);
     problems.extend(loop_status.last_pass.errors.iter().map(ToString::to_string));
     problems.extend(
         loop_status
@@ -319,6 +372,7 @@ fn compose(
         changes,
         caught_up: false,
         missing: Vec::new(),
+        time_left: (!time_left.kinds.is_empty()).then_some(time_left),
         work,
         files: None,
         side_files: Vec::new(),

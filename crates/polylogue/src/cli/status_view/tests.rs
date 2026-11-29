@@ -50,6 +50,7 @@ fn answer() -> Answer {
         changes: 0,
         caught_up: true,
         missing: Vec::new(),
+        time_left: None,
         work: Vec::new(),
         files: None,
         side_files: Vec::new(),
@@ -119,6 +120,7 @@ fn files(counts: &[(&str, FileState, u64)]) -> FileCounts {
                 origin: (*origin).to_owned(),
                 state: *state,
                 count: *count,
+                bytes: 0,
             })
             .collect(),
         from_previous_run: false,
@@ -618,4 +620,67 @@ fn threads_are_listed_when_worth_a_look() {
         "{text}"
     );
     assert!(!text.contains("writer  parsing"), "{text}");
+}
+
+/// Status's own estimate leads NOW: the whole, the longest of the kinds
+/// since they run at once, then each kind in the unit it is paid in; the
+/// headline carries the whole.
+#[test]
+fn catching_up_with_status_estimating_the_time_left() {
+    use crate::daemon::service::time_left::{KindLeft, TimeLeft, WorkKind};
+    let kind = |kind, pending, unit: &str, left, words: &str| KindLeft {
+        kind,
+        pending,
+        unit: unit.into(),
+        estimated: kind == WorkKind::Reading,
+        at_least: false,
+        per_second: Some(600.),
+        rate_seconds: Some(300.),
+        left_seconds: left,
+        words: words.into(),
+    };
+    let mut status = answer();
+    status.caught_up = false;
+    status.missing = vec![
+        left(
+            Missing::files(MissingKind::FilesNotRead, "codex", 34_800),
+            [720, 1_080],
+        ),
+        Missing::counted(MissingKind::SearchText, 10_000, true),
+    ];
+    status.time_left = Some(TimeLeft {
+        kinds: vec![
+            kind(
+                WorkKind::Reading,
+                520_000,
+                "messages",
+                Some([720, 1_080]),
+                "about 12 to 18 min left for reading stored files (an estimated 520,000 messages in 34,800 files, 600/s)",
+            ),
+            kind(
+                WorkKind::Search,
+                10_000,
+                "texts",
+                None,
+                "not enough yet to say how long search will take (more than 10,000 texts)",
+            ),
+        ],
+        left_seconds: None,
+        words: "not enough yet to say how long in all".into(),
+    });
+    let text = plain(&status, &[]);
+    assert!(
+        text.starts_with("polylogue  ◐ catching up · not enough yet to say how long\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "\
+NOW        not enough yet to say how long in all
+           about 12 to 18 min left for reading stored files (an estimated 520,000 messages in 34,800 files, 600/s)
+           not enough yet to say how long search will take (more than 10,000 texts)
+"
+        ),
+        "{text}"
+    );
 }

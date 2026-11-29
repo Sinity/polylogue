@@ -242,7 +242,10 @@ fn empty_active_path_differs_from_missing_flags() {
             .unwrap()["id"]
             .as_str()
             .unwrap();
-        assert_eq!(messages(&env, sid).len(), stored);
+        assert_eq!(stored_messages(&env, sid), stored, "{title}: stored");
+        // The default export leaves out abandoned branches: a session whose
+        // messages are all inactive exports none.
+        assert_eq!(messages(&env, sid).len(), active, "{title}: default export");
         let query = format!("messages where session.title:\"{title}\"");
         let visible = cli(&env, &["--json", &query]);
         assert_eq!(
@@ -338,7 +341,7 @@ fn empty_active_path_differs_from_missing_flags() {
             ],
         );
         assert_eq!(query_rows(&out)["count"], expected, "{condition}");
-        assert_eq!(messages(&env, &empty).len(), 2);
+        assert_eq!(stored_messages(&env, &empty), 2);
         drop(daemon);
     }
     std::fs::remove_file(&state_db).unwrap();
@@ -372,4 +375,32 @@ fn empty_active_path_differs_from_missing_flags() {
             assert_eq!(query_rows(&visible)["count"], expected, "{sid} {condition}");
         }
     }
+}
+
+/// How many messages a session stores, abandoned branches included: its
+/// export with `--show branches` (the default export leaves them out).
+fn stored_messages(env: &crate::Fixture, reference: &str) -> usize {
+    let directory = tempfile::tempdir().unwrap();
+    let target = super::claude_account_text::target(reference);
+    let out = cli(
+        env,
+        &[
+            "--json",
+            &target,
+            "read",
+            "--format",
+            "jsonl",
+            "--show",
+            "branches",
+            "--to",
+            directory.path().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    std::fs::read_to_string(directory.path().join("records.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Record>(line).unwrap())
+        .filter(|record| matches!(record, Record::Message(_)))
+        .count()
 }

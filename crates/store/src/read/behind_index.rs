@@ -65,6 +65,11 @@ pub struct ChainCensus {
     /// Why the chains shown as `parsing` are due, counted by origin: never
     /// parsed, parsed under another parser version, or stored further.
     pub behind: BTreeMap<String, BTreeMap<MissingKind, u64>>,
+    /// The stored bytes of those chains, by origin and how they are shown;
+    /// for a chain that grew, only the part not read yet.
+    pub bytes: BTreeMap<(String, ChainStatusName), u64>,
+    /// The bytes of the pending chains by origin and why they are pending.
+    pub behind_bytes: BTreeMap<String, BTreeMap<MissingKind, u64>>,
 }
 
 impl ChainCensus {
@@ -83,6 +88,8 @@ impl ChainCensus {
 pub(super) struct ChainCount {
     name: ChainStatusName,
     behind: Option<MissingKind>,
+    /// Its stored bytes; for a chain that grew, the part not read yet.
+    bytes: u64,
 }
 
 impl ChainCount {
@@ -91,6 +98,13 @@ impl ChainCount {
             .chains
             .entry((origin.to_owned(), self.name))
             .or_default() += 1;
+        // Only bytes above zero have entries, so a walk and an update agree.
+        if self.bytes > 0 {
+            *census
+                .bytes
+                .entry((origin.to_owned(), self.name))
+                .or_default() += self.bytes;
+        }
         if let Some(why) = self.behind {
             *census
                 .behind
@@ -98,6 +112,14 @@ impl ChainCount {
                 .or_default()
                 .entry(why)
                 .or_default() += 1;
+            if self.bytes > 0 {
+                *census
+                    .behind_bytes
+                    .entry(origin.to_owned())
+                    .or_default()
+                    .entry(why)
+                    .or_default() += self.bytes;
+            }
         }
     }
 
@@ -112,7 +134,27 @@ impl ChainCount {
             }
         }
         remove(&mut census.chains, &(origin.to_owned(), self.name));
+        // Bytes are a sum, so a removal subtracts and drops zero entries.
+        fn subtract<K: Ord>(sums: &mut BTreeMap<K, u64>, key: &K, bytes: u64) {
+            if let Some(sum) = sums.get_mut(key) {
+                *sum = sum.saturating_sub(bytes);
+                if *sum == 0 {
+                    sums.remove(key);
+                }
+            }
+        }
+        subtract(
+            &mut census.bytes,
+            &(origin.to_owned(), self.name),
+            self.bytes,
+        );
         if let Some(why) = self.behind {
+            if let Some(sums) = census.behind_bytes.get_mut(origin) {
+                subtract(sums, &why, self.bytes);
+                if sums.is_empty() {
+                    census.behind_bytes.remove(origin);
+                }
+            }
             let reasons = census
                 .behind
                 .get_mut(origin)
@@ -442,7 +484,20 @@ impl Reader<'_> {
                 Some(version) if parser != Some(version) => MissingKind::FilesReadAgain,
                 Some(_) => MissingKind::NewLinesNotRead,
             });
-            found(input, origin, ChainCount { name, behind });
+            let bytes = if behind == Some(MissingKind::NewLinesNotRead) {
+                stored.saturating_sub(state.parsed_to())
+            } else {
+                stored
+            };
+            found(
+                input,
+                origin,
+                ChainCount {
+                    name,
+                    behind,
+                    bytes,
+                },
+            );
         }
         token.check()
     }

@@ -61,14 +61,17 @@ fn is_compressed(found: &collect::Found) -> bool {
 
 /// The origin whose parser reads a found file: its own, or for a compressed
 /// file the origin it is a compressed form of.
-fn read_as(found: &'static OriginSpec) -> &'static OriginSpec {
+pub(crate) fn read_as(found: &'static OriginSpec) -> &'static OriginSpec {
     found
         .compressed_form_of
         .and_then(polylogue_sources::origin::by_name)
         .unwrap_or(found)
 }
 
-fn decoded(source: &std::fs::File, compressed: bool) -> std::io::Result<Box<dyn BufRead>> {
+pub(crate) fn decoded(
+    source: &std::fs::File,
+    compressed: bool,
+) -> std::io::Result<Box<dyn BufRead>> {
     let mut file = source.try_clone()?;
     file.rewind()?;
     if compressed {
