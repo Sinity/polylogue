@@ -11,7 +11,6 @@ use serde_json::json;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -31,6 +30,8 @@ pub struct StartArgs {
     pub memory_max: Option<String>,
     #[arg(long)]
     pub cpus: Option<String>,
+    #[command(flatten)]
+    pub priority: super::daemon::Priority,
 }
 
 pub fn run(
@@ -48,19 +49,7 @@ pub fn run(
     let home = dir.join("home");
     fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
     let archive = dir.join("archive");
-    let copied = Command::new("cp")
-        .args(["-a", "--reflink=always"])
-        .arg(&args.archive)
-        .arg(&archive)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !copied.status.success() {
-        return Err(format!(
-            "reflink copy of {} failed (--out must be on the archive's filesystem): {}",
-            args.archive.display(),
-            String::from_utf8_lossy(&copied.stderr).trim()
-        ));
-    }
+    cold::copy_archive(&args.archive, &archive)?;
     daemon::check_socket_path(&archive)?;
     let environment = daemon::environment(&dir, &home)?;
     let binary = std::path::absolute(binary).map_err(|e| e.to_string())?;
@@ -80,6 +69,7 @@ pub fn run(
         limits: Limits {
             memory_max: args.memory_max.clone(),
             cpus: args.cpus.clone(),
+            priority: args.priority.clone(),
         },
         wrapper,
         segments: 0,

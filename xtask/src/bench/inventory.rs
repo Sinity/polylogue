@@ -64,7 +64,10 @@ impl Row {
             era: text("era")?,
             group: text("group")?,
             database: value["database"].as_bool()?,
-            compression: compression_of(&text("rel")?),
+            compression: match value["compression"].as_str() {
+                Some("directory") => "directory",
+                _ => compression_of(&text("rel")?),
+            },
             modified_unix: value["modified_unix"].as_u64()?,
             provider: text("provider"),
         })
@@ -140,7 +143,8 @@ pub fn era((year, month): (u32, u32)) -> String {
 }
 
 /// A file's format era: the first date in its name, else in its first
-/// bytes when they are plain text, else its modification time.
+/// bytes when they are plain text (the first after a `timestamp` key when
+/// there is one), else its modification time.
 pub fn era_of(path: &Path, plain: bool, modified_unix: u64) -> String {
     let name = path
         .file_name()
@@ -153,7 +157,11 @@ pub fn era_of(path: &Path, plain: bool, modified_unix: u64) -> String {
         let mut head = vec![0; DATE_PROBE];
         if let Ok(mut file) = fs::File::open(path) {
             let n = file.read(&mut head).unwrap_or(0);
-            if let Some(date) = first_date(&head[..n]) {
+            let head = &head[..n];
+            // A record's own time comes after a `timestamp` key; a date in
+            // the text before it may be anything the session talked about.
+            let from = head.windows(9).position(|w| w == b"timestamp").unwrap_or(0);
+            if let Some(date) = first_date(&head[from..]).or_else(|| first_date(head)) {
                 return era(date);
             }
         }
@@ -295,7 +303,37 @@ pub fn provider_of(members: &[Member]) -> &'static str {
 }
 
 /// The program that lists a home's inputs, run with only that home.
-fn listed(root: &Path, lister: &Path) -> Result<Vec<Value>, String> {
+/// Where the watched files' list comes from: a program that prints
+/// discovery's list for a home, or a list such a program printed earlier
+/// (JSON lines with `path`, `origin`, `bytes` and `database`).
+#[derive(Debug, Clone)]
+pub enum Lister {
+    Program(PathBuf),
+    Listing(PathBuf),
+}
+
+impl Lister {
+    fn to_json(&self) -> Value {
+        match self {
+            Lister::Program(path) => json!({"program": path}),
+            Lister::Listing(path) => json!({"listing": path}),
+        }
+    }
+}
+
+fn listed(root: &Path, lister: &Lister) -> Result<Vec<Value>, String> {
+    let lister = match lister {
+        Lister::Program(program) => program,
+        Lister::Listing(listing) => {
+            let text =
+                fs::read_to_string(listing).map_err(|e| format!("{}: {e}", listing.display()))?;
+            return text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).map_err(|e| format!("{line}: {e}")))
+                .collect();
+        }
+    };
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let home = root.join("home");
     // The environment a benchmark daemon gets, so the lister finds what it
@@ -323,8 +361,10 @@ fn listed(root: &Path, lister: &Path) -> Result<Vec<Value>, String> {
         .collect()
 }
 
-/// The population under `root`, watched files first, then exports.
-pub fn list(root: &Path, lister: &Path) -> Result<Vec<Row>, String> {
+/// The population under `root`, watched files first, then the files in
+/// `root/exports`, then `imports` (files or directories anywhere, offered
+/// to `polylogue import` as they are).
+pub fn list(root: &Path, lister: &Lister, imports: &[PathBuf]) -> Result<Vec<Row>, String> {
     let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
     if !root.join("home").is_dir() {
         return Err(format!("{} has no home/ directory", root.display()));
@@ -364,7 +404,56 @@ pub fn list(root: &Path, lister: &Path) -> Result<Vec<Row>, String> {
         });
     }
     rows.extend(exports(&root)?);
+    for import in imports {
+        rows.push(import_row(import)?);
+    }
     Ok(rows)
+}
+
+/// The paths an import list names: one per line, `#` starting a comment.
+pub fn read_import_list(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let path = PathBuf::from(line);
+            if path.is_absolute() {
+                Ok(path)
+            } else {
+                Err(format!("an import item must be an absolute path: {line}"))
+            }
+        })
+        .collect()
+}
+
+/// An import item outside the population root: its path is its `rel`.
+fn import_row(path: &Path) -> Result<Row, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let rel = path.to_string_lossy().into_owned();
+    let (bytes, compression) = if meta.is_dir() {
+        (super::cold::dir_size(path), "directory")
+    } else {
+        (meta.len(), compression_of(&rel))
+    };
+    let provider = if compression == "zip" {
+        provider_of(&zip_members(path)?)
+    } else {
+        "unknown"
+    };
+    let modified_unix = modified(&meta);
+    Ok(Row {
+        era: era_of(path, false, modified_unix),
+        group: rel.clone(),
+        origin: "export".into(),
+        export: true,
+        bytes,
+        database: false,
+        compression,
+        modified_unix,
+        provider: Some(provider.into()),
+        rel,
+    })
 }
 
 fn exports(root: &Path) -> Result<Vec<Row>, String> {
@@ -543,7 +632,7 @@ pub fn summary(root: &Path, rows: &[Row]) -> Result<Value, String> {
 }
 
 /// Writes `inventory.jsonl`, `population.json` and `summary.json` to `out`.
-pub fn write(out: &Path, root: &Path, lister: &Path, rows: &[Row]) -> Result<Value, String> {
+pub fn write(out: &Path, root: &Path, lister: &Lister, rows: &[Row]) -> Result<Value, String> {
     fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut lines = String::new();
     for row in rows {
@@ -554,7 +643,7 @@ pub fn write(out: &Path, root: &Path, lister: &Path, rows: &[Row]) -> Result<Val
     fs::write(&path, &lines).map_err(|e| format!("{}: {e}", path.display()))?;
     let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let population = json!({
-        "schema": SCHEMA, "root": root, "lister": lister,
+        "schema": SCHEMA, "root": root, "lister": lister.to_json(),
         "listed_unix": super::unix_now(), "inventory_blake3": blake3::hash(lines.as_bytes()).to_hex().to_string(),
     });
     let summary = summary(&root, rows)?;

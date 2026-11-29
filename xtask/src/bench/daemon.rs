@@ -63,6 +63,8 @@ pub struct Reply {
     pub code: Option<i32>,
     pub value: Option<Value>,
     pub seconds: f64,
+    /// The end of what the command wrote to standard error.
+    pub error: String,
 }
 
 impl Reply {
@@ -94,23 +96,24 @@ impl Client {
 
     pub fn request<S: AsRef<OsStr>>(&self, args: &[S]) -> Reply {
         let started = Instant::now();
-        let output = self
-            .command()
-            .args(args)
-            .arg("--json")
-            .stderr(Stdio::null())
-            .output();
+        let output = self.command().args(args).arg("--json").output();
         let seconds = started.elapsed().as_secs_f64();
         match output {
-            Ok(output) => Reply {
-                code: output.status.code(),
-                value: serde_json::from_slice(&output.stdout).ok(),
-                seconds,
-            },
-            Err(_) => Reply {
+            Ok(output) => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                let tail = error.char_indices().rev().nth(1999).map_or(0, |(i, _)| i);
+                Reply {
+                    code: output.status.code(),
+                    value: serde_json::from_slice(&output.stdout).ok(),
+                    seconds,
+                    error: error[tail..].trim().to_owned(),
+                }
+            }
+            Err(e) => Reply {
                 code: None,
                 value: None,
                 seconds,
+                error: e.to_string(),
             },
         }
     }
@@ -176,6 +179,77 @@ pub fn counts_by_origin(reply: &Value) -> Option<BTreeMap<String, u64>> {
 pub struct Limits {
     pub memory_max: Option<String>,
     pub cpus: Option<String>,
+    pub priority: Priority,
+}
+
+/// The priority the measured daemon runs at. A benchmark raises it for the
+/// run only, so the measurement is not starved by the low priority its job
+/// (and the standing daemon) keeps.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct Priority {
+    /// The unit's `IOWeight` (1-10000; systemd's default is 100).
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    pub io_weight: u32,
+    /// The unit's I/O scheduling class.
+    #[arg(long, value_enum, default_value = "best-effort")]
+    pub io_class: IoClass,
+    /// The level within the class, 0 (highest) to 7.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(0..=7))]
+    pub io_level: u8,
+    /// The unit's `CPUWeight` (1-10000; systemd's default is 100).
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    pub cpu_weight: u32,
+    /// The daemon's niceness.
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true, value_parser = clap::value_parser!(i8).range(-20..=19))]
+    pub nice: i8,
+}
+
+impl Default for Priority {
+    fn default() -> Self {
+        Priority {
+            io_weight: 100,
+            io_class: IoClass::BestEffort,
+            io_level: 4,
+            cpu_weight: 100,
+            nice: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum IoClass {
+    Realtime,
+    BestEffort,
+    Idle,
+}
+
+impl Priority {
+    /// The systemd properties that set it.
+    fn class(&self) -> &'static str {
+        match self.io_class {
+            IoClass::Realtime => "realtime",
+            IoClass::BestEffort => "best-effort",
+            IoClass::Idle => "idle",
+        }
+    }
+
+    pub fn properties(&self) -> Vec<String> {
+        let class = self.class();
+        vec![
+            format!("IOWeight={}", self.io_weight),
+            format!("IOSchedulingClass={class}"),
+            format!("IOSchedulingPriority={}", self.io_level),
+            format!("CPUWeight={}", self.cpu_weight),
+            format!("Nice={}", self.nice),
+        ]
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "io_weight": self.io_weight, "io_class": self.class(),
+            "io_level": self.io_level, "cpu_weight": self.cpu_weight, "nice": self.nice,
+        })
+    }
 }
 
 /// What a unit's accounting says its processes cost so far.
@@ -249,26 +323,21 @@ fn unit_number(text: &str) -> Option<u64> {
     text.parse().ok().filter(|n| *n != u64::MAX)
 }
 
-/// The slice and weights of the unit this process runs in, so a measured
-/// unit started from a job yields as the job does and ends with it.
+/// The slice of the unit this process runs in, so a measured unit started
+/// from a job is accounted with the job and ends with it. Its priority comes
+/// from [`Priority`], not from the job.
 fn enclosing() -> Vec<String> {
     let Ok(unit) = systemctl(&["whoami"]) else {
         return Vec::new();
     };
-    let Ok(shown) = systemctl(&["show", &unit, "-p", "Slice,CPUWeight,IOWeight"]) else {
+    let Ok(shown) = systemctl(&["show", &unit, "-p", "Slice"]) else {
         return Vec::new();
     };
     let shown = properties(&shown);
     let Some(slice) = shown.get("Slice").filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
-    let mut taken = vec![format!("Slice={slice}"), format!("BindsTo={unit}")];
-    for weight in ["CPUWeight", "IOWeight"] {
-        if let Some(value) = shown.get(weight).and_then(|v| unit_number(v)) {
-            taken.push(format!("{weight}={value}"));
-        }
-    }
-    taken
+    vec![format!("Slice={slice}"), format!("BindsTo={unit}")]
 }
 
 /// A transient service running one daemon. It stays loaded after its main
@@ -317,7 +386,7 @@ impl Unit {
         if let Some(cpus) = &limits.cpus {
             command.arg("-p").arg(format!("AllowedCPUs={cpus}"));
         }
-        for property in enclosing() {
+        for property in enclosing().into_iter().chain(limits.priority.properties()) {
             command.arg("-p").arg(property);
         }
         for (key, value) in environment {

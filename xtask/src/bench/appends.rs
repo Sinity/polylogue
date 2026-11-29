@@ -64,6 +64,8 @@ pub struct AppendsArgs {
     pub memory_max: Option<String>,
     #[arg(long)]
     pub cpus: Option<String>,
+    #[command(flatten)]
+    pub priority: super::daemon::Priority,
     /// How long the daemon may take to converge before the replay.
     #[arg(long, default_value_t = 86_400)]
     pub timeout_seconds: u64,
@@ -262,9 +264,14 @@ pub type Marker = (u64, u64);
 
 pub fn marker(status: &Value) -> Marker {
     (
-        status["index"]["installed"]["position"]
-            .as_u64()
-            .unwrap_or(0),
+        {
+            // A number, or per stream (`inputs`, `authored`, `queries`).
+            let position = &status["index"]["installed"]["position"];
+            position
+                .as_u64()
+                .or_else(|| position["inputs"].as_u64())
+                .unwrap_or(0)
+        },
         status["changes"].as_u64().unwrap_or(0),
     )
 }
@@ -318,6 +325,7 @@ pub fn run(
     let limits = Limits {
         memory_max: args.memory_max.clone(),
         cpus: args.cpus.clone(),
+        priority: args.priority.clone(),
     };
     let mut run = Run::prepare("appends", &sample, &out, binary, limits, wrapper)?;
     for (path, size) in &plan.start_sizes {
@@ -334,9 +342,17 @@ pub fn run(
     let (first, _) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
     let pid = first["pid"].as_u64().map(|p| p as u32);
     let mut settled = 0;
+    let mut walked = false;
     let converged_seconds = loop {
         thread::sleep(Duration::from_secs(2));
-        settled = if run.client.status().as_ref().is_some_and(cold::converged) {
+        let status = run.client.status();
+        if let Some(status) = &status {
+            walked |= cold::walked([status]);
+        }
+        settled = if status
+            .as_ref()
+            .is_some_and(|status| cold::Judged { status, walked }.converged())
+        {
             settled + 1
         } else {
             0

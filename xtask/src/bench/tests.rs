@@ -203,6 +203,13 @@ fn the_format_era_comes_from_the_name_then_the_content_then_the_time() {
     )
     .unwrap();
     assert_eq!(inventory::era_of(&content, true, 0), "2024H2");
+    let talk = dir.path().join("t.jsonl");
+    fs::write(
+        &talk,
+        "{\"text\":\"back in 2019-01-01\",\"timestamp\":\"2025-02-02T00:00:00Z\"}\n",
+    )
+    .unwrap();
+    assert_eq!(inventory::era_of(&talk, true, 0), "2025H1");
     // A database's content is not read; its modification time decides.
     assert_eq!(inventory::era_of(&content, false, 1_751_328_000), "2025H2");
     assert_eq!(
@@ -408,7 +415,7 @@ fn population() -> (tempfile::TempDir, PathBuf, PathBuf) {
 #[test]
 fn an_inventory_lists_origins_eras_groups_and_export_overlap() {
     let (temp, root, lister) = population();
-    let rows = inventory::list(&root, &lister).unwrap();
+    let rows = inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[]).unwrap();
     let by_rel: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.rel.as_str(), r)).collect();
     let session = by_rel["home/.claude/projects/-w/s1.jsonl"];
     assert_eq!(
@@ -429,7 +436,13 @@ fn an_inventory_lists_origins_eras_groups_and_export_overlap() {
         Some("chatgpt")
     );
     let out = temp.path().join("inventory");
-    let summary = inventory::write(&out, &root, &lister, &rows).unwrap();
+    let summary = inventory::write(
+        &out,
+        &root,
+        &inventory::Lister::Program(lister.clone()),
+        &rows,
+    )
+    .unwrap();
     assert_eq!(summary["watched"]["groups"], 3);
     assert_eq!(summary["by_origin"]["codex"]["files"], 2);
     let exports = summary["exports"].as_array().unwrap();
@@ -457,7 +470,7 @@ fn a_lister_naming_a_file_outside_the_population_is_refused() {
     fs::write(&lister, format!("#!{shell}\necho '{{\"path\":\"/etc/hostname\",\"origin\":\"x\",\"layout\":\"x\",\"bytes\":1}}'\n")).unwrap();
     fs::set_permissions(&lister, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
-        inventory::list(&root, &lister)
+        inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[])
             .unwrap_err()
             .contains("outside the population")
     );
@@ -574,6 +587,24 @@ fn a_draw_marks_its_tail_exports_and_traced_groups() {
             .count(),
         1
     );
+    // The tail keeps to the share large groups have in the population.
+    let mut few_large = rows.clone();
+    few_large.retain(|r| !r.rel.starts_with("home/large/") || r.rel == "home/large/1.jsonl");
+    let small_world = sample::draw(&few_large, 1_000_000_000, 1, &BTreeSet::new());
+    let watched: u64 = few_large
+        .iter()
+        .filter(|r| !r.export)
+        .map(|r| r.bytes)
+        .sum();
+    let tail: u64 = small_world
+        .chosen
+        .iter()
+        .filter(|(p, _)| *p == Part::Tail)
+        .count() as u64;
+    assert_eq!(
+        tail,
+        u64::from(1_000_000_000 * (90u64 << 20) / watched >= 90 << 20)
+    );
     let at_20g = sample::draw(&rows, 20_000_000_000, 1, &BTreeSet::new());
     let tail: BTreeSet<&str> = at_20g
         .chosen
@@ -602,9 +633,15 @@ fn a_draw_marks_its_tail_exports_and_traced_groups() {
 #[test]
 fn a_sample_is_copied_with_its_layout_and_refused_once_a_copy_changes() {
     let (temp, root, lister) = population();
-    let rows = inventory::list(&root, &lister).unwrap();
+    let rows = inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[]).unwrap();
     let inventory_dir = temp.path().join("inventory");
-    inventory::write(&inventory_dir, &root, &lister, &rows).unwrap();
+    inventory::write(
+        &inventory_dir,
+        &root,
+        &inventory::Lister::Program(lister.clone()),
+        &rows,
+    )
+    .unwrap();
     let samples = temp.path().join("samples");
     let created = sample::create(&inventory_dir, 1_000_000_000, 3, &samples, "tiny", None).unwrap();
     let dir = samples.join("tiny");
@@ -693,10 +730,21 @@ fn a_comparison_pairs_runs_and_puts_work_first() {
 // Daemon runs.
 
 fn status(caught_up: bool, parsing: &str, search: &str, derivation: &str, pending: u64) -> Value {
+    let mut missing = Vec::new();
+    if parsing != "complete" {
+        missing.push(json!({"kind": "files_not_read", "origin": "codex", "count": 2}));
+    }
+    if search != "complete" {
+        missing.push(json!({"kind": "search_text", "count": 9}));
+    }
+    if derivation != "complete" {
+        missing.push(json!({"kind": "session_details", "count": 1}));
+    }
+    missing.push(json!({"kind": "count_from_previous_run"}));
     json!({
         "pid": 9, "caught_up": caught_up, "changes": 3,
-        "index": {"installed": {"position": 5}, "rebuilding": {"state": "no"}},
-        "freshness": {"local": {"parsing": {"state": parsing}, "search": {"state": search}, "derivation": {"state": derivation}}},
+        "index": {"installed": {"position": {"inputs": 5, "authored": 0, "queries": 0}}},
+        "missing": missing,
         "store": {"search_pending": pending, "summaries_due": 0, "stored_bytes": 600, "messages": 40},
         "threads": [{"doing": [{"what": "answering a request"}]}],
     })
@@ -716,6 +764,7 @@ fn observation(
             .iter()
             .map(|(o, t)| ((*o).to_owned(), (*t).to_owned()))
             .collect(),
+        archive_files: BTreeMap::new(),
     }
 }
 
@@ -979,5 +1028,189 @@ fn a_write_is_read_at_the_first_caught_up_poll_past_its_marker() {
     assert_eq!(
         appends::marker(&status(true, "complete", "complete", "complete", 0)),
         (5, 3)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn import_items_and_a_recorded_listing_make_a_population_without_a_lister() {
+    let (temp, root, lister) = population();
+    let listing = temp.path().join("recorded.jsonl");
+    let printed = Command::new(&lister)
+        .args(["--list-inputs", "--home", "x"])
+        .output()
+        .unwrap();
+    fs::write(&listing, &printed.stdout).unwrap();
+    let outside = temp.path().join("elsewhere");
+    fs::create_dir_all(outside.join("sessions/2026/01")).unwrap();
+    fs::write(
+        outside.join("sessions/2026/01/rollout-2026-01-05T00-00-00-v.jsonl"),
+        "{}\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("extra.zip"),
+        zip(&[("users.json", 5, b"[]")], false),
+    )
+    .unwrap();
+    let list = temp.path().join("imports.txt");
+    fs::write(
+        &list,
+        format!(
+            "# items\n{}\n{}  # a zip\n",
+            outside.display(),
+            temp.path().join("extra.zip").display()
+        ),
+    )
+    .unwrap();
+    let imports = inventory::read_import_list(&list).unwrap();
+    assert_eq!(imports.len(), 2);
+    fs::write(temp.path().join("relative.txt"), "sessions\n").unwrap();
+    assert!(inventory::read_import_list(&temp.path().join("relative.txt")).is_err());
+    let rows = inventory::list(
+        &root,
+        &inventory::Lister::Listing(listing.clone()),
+        &imports,
+    )
+    .unwrap();
+    let from_program =
+        inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[]).unwrap();
+    assert_eq!(rows[..from_program.len()], from_program[..]);
+    let folder = rows
+        .iter()
+        .find(|r| r.rel == outside.to_string_lossy())
+        .unwrap();
+    assert_eq!((folder.compression, folder.bytes), ("directory", 3));
+    assert_eq!(rows.last().unwrap().provider.as_deref(), Some("claude-ai"));
+    let inventory_dir = temp.path().join("inventory");
+    inventory::write(
+        &inventory_dir,
+        &root,
+        &inventory::Lister::Listing(listing),
+        &rows,
+    )
+    .unwrap();
+    assert_eq!(inventory::read(&inventory_dir).unwrap().rows, rows);
+    let samples = temp.path().join("samples");
+    sample::create(
+        &inventory_dir,
+        1_000_000_000,
+        1,
+        &samples,
+        "with-imports",
+        None,
+    )
+    .unwrap();
+    let loaded = sample::Sample::load(&samples.join("with-imports")).unwrap();
+    let copied: Vec<&String> = loaded
+        .exports
+        .iter()
+        .filter(|rel| rel.starts_with("imports/"))
+        .collect();
+    assert_eq!(copied.len(), 2, "{:?}", loaded.exports);
+    assert!(copied.iter().any(|rel| rel.ends_with("-elsewhere")));
+    assert_eq!(sample::copy_path("home/a"), "home/a");
+}
+
+#[test]
+fn the_measured_unit_takes_its_priority_from_arguments() {
+    use clap::Parser;
+    let crate::Cli::Bench(Bench {
+        command: BenchCommand::Cold(args),
+        ..
+    }) = crate::Cli::try_parse_from([
+        "xtask",
+        "bench",
+        "cold",
+        "--sample",
+        "/s",
+        "--io-weight",
+        "500",
+        "--io-class",
+        "best-effort",
+        "--io-level",
+        "2",
+        "--nice",
+        "-5",
+    ])
+    .unwrap()
+    else {
+        panic!("a cold run");
+    };
+    assert_eq!(
+        args.priority.properties(),
+        [
+            "IOWeight=500",
+            "IOSchedulingClass=best-effort",
+            "IOSchedulingPriority=2",
+            "CPUWeight=100",
+            "Nice=-5"
+        ]
+    );
+    assert_eq!(args.priority.to_json()["io_class"], "best-effort");
+    assert_eq!(
+        daemon::Priority::default(),
+        daemon::Priority {
+            io_weight: 100,
+            io_class: daemon::IoClass::BestEffort,
+            io_level: 4,
+            cpu_weight: 100,
+            nice: 0
+        }
+    );
+}
+
+#[test]
+fn later_checks_of_the_folders_are_not_missing_work_once_the_first_ended() {
+    let mut checking = status(false, "complete", "complete", "complete", 0);
+    checking["missing"] = json!([{"kind": "folders_being_checked"}]);
+    let mut done = status(true, "complete", "complete", "complete", 0);
+    // Status leaves `missing` out when nothing is missing.
+    done.as_object_mut().unwrap().remove("missing");
+    assert!(
+        cold::Judged {
+            status: &done,
+            walked: false
+        }
+        .converged()
+    );
+    assert!(
+        !cold::Judged {
+            status: &checking,
+            walked: false
+        }
+        .converged()
+    );
+    assert!(
+        cold::Judged {
+            status: &checking,
+            walked: true
+        }
+        .converged()
+    );
+    assert!(!cold::walked([&checking]));
+    assert!(cold::walked([&checking, &done]));
+    let observations: Vec<Observation> = [&checking, &done, &checking, &done]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| observation(10.0 * (i + 1) as f64, (*s).clone(), &[], &[]))
+        .collect();
+    assert_eq!(
+        cold::milestones(&observations, Some(0.0)).converged,
+        Some(20.0)
+    );
+}
+
+#[test]
+fn the_daemon_s_own_counters_are_flattened_into_figures() {
+    let counters = cold::product_counters(
+        &json!({"bytes_stored": 10, "capture_pending": false, "archive_write": {"blob_append_seconds": 1.5, "x": "y"}}),
+    );
+    assert_eq!(
+        counters,
+        [
+            ("archive_write.blob_append_seconds".to_owned(), 1.5),
+            ("bytes_stored".to_owned(), 10.0)
+        ]
     );
 }

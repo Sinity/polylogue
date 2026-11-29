@@ -57,6 +57,8 @@ pub struct ColdArgs {
     /// The CPUs the daemon may run on, systemd syntax (`0,2,4,6` or `0-7`).
     #[arg(long)]
     pub cpus: Option<String>,
+    #[command(flatten)]
+    pub priority: super::daemon::Priority,
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
     pub poll_seconds: u64,
     /// Reads (a listing, a session read and a search, in turn) per minute
@@ -199,31 +201,88 @@ impl StopAt {
     }
 }
 
-fn complete(status: &Value, dimension: &str) -> bool {
-    status["freshness"]["local"][dimension]["state"] == "complete"
+/// Whether status lists missing work of any of `kinds` (its `missing`
+/// list: what a reply would lack, by kind, origin and count).
+fn missing_any(status: &Value, kinds: &[&str]) -> bool {
+    // Status leaves `missing` out when nothing is missing.
+    status["missing"].as_array().is_some_and(|missing| {
+        missing
+            .iter()
+            .any(|m| m["kind"].as_str().is_some_and(|k| kinds.contains(&k)))
+    })
 }
 
-/// Status says every discovered input is parsed: caught up, parsing
-/// complete, no index rebuild running. Status judges this against what it
-/// has found so far; the caller adds that the imports have returned.
-pub fn parsed(status: &Value) -> bool {
-    status["caught_up"] == true
-        && complete(status, "parsing")
-        && status["index"]["rebuilding"]["state"]
-            .as_str()
-            .is_none_or(|s| s == "no")
+/// Missing work that means some stored or discovered file is not read.
+const UNREAD: &[&str] = &[
+    "folders_being_checked",
+    "files_not_read",
+    "files_read_again",
+    "new_lines_not_read",
+    "index_building",
+    "sessions_rebuilt",
+];
+
+/// Whether status shows the watched folders being checked.
+pub fn checking(status: &Value) -> bool {
+    missing_any(status, &["folders_being_checked"])
 }
 
-pub fn searched(status: &Value) -> bool {
-    parsed(status) && complete(status, "search") && status["store"]["search_pending"] == 0
+/// What a poll is judged by: its status, and whether an earlier poll (or
+/// this one) showed the first check of the watched folders finished. The
+/// daemon checks the folders again every few seconds, and status names
+/// each later check `folders_being_checked` too, which is not missing work
+/// once the first check is done.
+#[derive(Debug, Clone, Copy)]
+pub struct Judged<'a> {
+    pub status: &'a Value,
+    pub walked: bool,
 }
 
-pub fn summarized(status: &Value) -> bool {
-    parsed(status) && complete(status, "derivation") && status["store"]["summaries_due"] == 0
+impl Judged<'_> {
+    fn unread(&self) -> &'static [&'static str] {
+        if self.walked { &UNREAD[1..] } else { UNREAD }
+    }
+
+    /// Every discovered input is read: nothing unread missing, and caught
+    /// up unless the only thing in the way is a later check of the folders.
+    /// Status judges this against what it has found so far; the caller
+    /// adds that the imports have returned.
+    pub fn parsed(&self) -> bool {
+        (self.status["caught_up"] == true || (self.walked && checking(self.status)))
+            && !missing_any(self.status, self.unread())
+    }
+
+    pub fn searched(&self) -> bool {
+        self.parsed()
+            && !missing_any(self.status, &["search_text"])
+            && self.status["store"]["search_pending"] == 0
+    }
+
+    pub fn summarized(&self) -> bool {
+        self.parsed()
+            && !missing_any(self.status, &["session_details"])
+            && self.status["store"]["summaries_due"] == 0
+    }
+
+    /// Everything read, searchable and summarized, with nothing else
+    /// missing but notes that never degrade a reply.
+    pub fn converged(&self) -> bool {
+        self.searched()
+            && self.summarized()
+            && self.status["missing"].as_array().is_none_or(|missing| {
+                missing.iter().all(|m| {
+                    m["kind"] == "count_from_previous_run"
+                        || (self.walked && m["kind"] == "folders_being_checked")
+                })
+            })
+    }
 }
 
-pub fn converged(status: &Value) -> bool {
-    searched(status) && summarized(status)
+/// Whether a run of polls has seen the first check of the folders end.
+pub fn walked<'a>(statuses: impl IntoIterator<Item = &'a Value>) -> bool {
+    statuses
+        .into_iter()
+        .any(|status| status.is_object() && !checking(status))
 }
 
 /// One poll of a running daemon.
@@ -233,12 +292,16 @@ pub struct Observation {
     pub status: Option<Value>,
     pub origins: BTreeMap<String, u64>,
     pub newest: BTreeMap<String, String>,
+    /// Bytes of each top-level entry of the archive directory (databases,
+    /// their logs, search files, segments), for write rates per file.
+    pub archive_files: BTreeMap<String, u64>,
 }
 
 impl Observation {
     fn to_json(&self) -> Value {
         json!({"seconds": self.seconds, "status": self.status,
-               "sessions_by_origin": self.origins, "newest_session_by_origin": self.newest})
+               "sessions_by_origin": self.origins, "newest_session_by_origin": self.newest,
+               "archive_files": self.archive_files})
     }
 }
 
@@ -298,14 +361,26 @@ pub fn milestones(observations: &[Observation], imports_done: Option<f64>) -> Mi
                 *slot = Some(observation.seconds);
             }
         };
-        first(&mut found.parsed, parsed(status));
-        first(&mut found.search_complete, searched(status));
-        first(&mut found.summaries_complete, summarized(status));
+        let walked = walked(
+            observations[..=index]
+                .iter()
+                .filter_map(|o| o.status.as_ref()),
+        );
+        let judged = Judged { status, walked };
+        first(&mut found.parsed, judged.parsed());
+        first(&mut found.search_complete, judged.searched());
+        first(&mut found.summaries_complete, judged.summarized());
         let next_converged = observations
             .get(index + 1)
             .and_then(|next| next.status.as_ref())
-            .is_some_and(converged);
-        first(&mut found.converged, converged(status) && next_converged);
+            .is_some_and(|status| {
+                Judged {
+                    status,
+                    walked: true,
+                }
+                .converged()
+            });
+        first(&mut found.converged, judged.converged() && next_converged);
     }
     found
 }
@@ -343,6 +418,27 @@ fn reflink(source: &Path, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Copies an archive. Its files are kept without copy-on-write, so a
+/// reflink is refused and the copy is a full one (a new file, so its pages
+/// start uncached all the same).
+pub fn copy_archive(source: &Path, destination: &Path) -> Result<(), String> {
+    let output = Command::new("cp")
+        .args(["-a", "--reflink=auto"])
+        .arg(source)
+        .arg(destination)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "copy of {} into {} failed: {}",
+            source.display(),
+            destination.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 impl Run {
     pub fn prepare(
         workload: &str,
@@ -355,7 +451,13 @@ impl Run {
         let id = super::run_id(workload);
         let out = std::path::absolute(out).map_err(|e| e.to_string())?;
         let dir = out.join(&id);
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Copies of private inputs and their archive: readable by their
+        // owner only.
+        for private in [&out, &dir] {
+            fs::create_dir_all(private).map_err(|e| format!("{}: {e}", private.display()))?;
+            fs::set_permissions(private, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .map_err(|e| format!("{}: {e}", private.display()))?;
+        }
         let home = dir.join("home");
         let source_home = sample.dir.join("home");
         if source_home.is_dir() {
@@ -447,7 +549,7 @@ impl Run {
     pub fn conditions(&self, extra: Value) -> Value {
         let mut conditions = json!({
             "memory_max": self.limits.memory_max, "cpus": self.limits.cpus,
-            "wrapper": self.wrapper.name(),
+            "priority": self.limits.priority.to_json(), "wrapper": self.wrapper.name(),
         });
         if let (Some(base), Some(extra)) = (conditions.as_object_mut(), extra.as_object()) {
             base.extend(extra.clone());
@@ -467,6 +569,42 @@ pub fn signal(pid: Option<u32>, signal: i32) {
 
 fn pid_of(status: &Value) -> Option<u32> {
     status["pid"].as_u64().map(|p| p as u32)
+}
+
+/// The numbers in a status object, one level of nesting flattened with a
+/// dot (`archive_write.blob_append_seconds`).
+pub fn product_counters(object: &Value) -> Vec<(String, f64)> {
+    let mut counters = Vec::new();
+    for (name, value) in object.as_object().into_iter().flatten() {
+        match value {
+            Value::Number(n) => counters.extend(n.as_f64().map(|v| (name.clone(), v))),
+            Value::Object(inner) => counters.extend(
+                inner
+                    .iter()
+                    .filter_map(|(k, v)| Some((format!("{name}.{k}"), v.as_f64()?))),
+            ),
+            _ => {}
+        }
+    }
+    counters.sort_by(|a, b| a.0.cmp(&b.0));
+    counters
+}
+
+/// The size of each top-level entry of `dir`.
+pub fn entry_sizes(dir: &Path) -> BTreeMap<String, u64> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return BTreeMap::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let size = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => dir_size(&entry.path()),
+                _ => entry.metadata().map_or(0, |m| m.len()),
+            };
+            (entry.file_name().to_string_lossy().into_owned(), size)
+        })
+        .collect()
 }
 
 /// Total size of the files under `dir`.
@@ -496,16 +634,19 @@ fn import_all(
 ) {
     for (rel, path) in exports {
         let offered = started.elapsed().as_secs_f64();
-        let mut attempts = 0;
+        // Offered again only when no reply came (the daemon restarting);
+        // a reply of any outcome ends the export's turn.
+        let mut attempts = Vec::new();
         let reply = loop {
-            attempts += 1;
             let reply = client.request(&[
                 OsString::from("import"),
                 path.clone().into_os_string(),
                 "--deadline".into(),
                 "none".into(),
             ]);
-            if matches!(reply.code, Some(0 | 5)) || stop.load(Ordering::Relaxed) {
+            attempts.push(json!({"exit_code": reply.code, "seconds": reply.seconds,
+                                 "answered": reply.value.is_some(), "stderr": reply.error}));
+            if reply.value.is_some() || stop.load(Ordering::Relaxed) || attempts.len() >= 30 {
                 break reply;
             }
             thread::sleep(Duration::from_secs(2));
@@ -518,7 +659,8 @@ fn import_all(
         log.lock().expect("import log").push(json!({
             "export": rel, "offered_seconds": offered,
             "returned_seconds": started.elapsed().as_secs_f64(),
-            "exit_code": reply.code, "attempts": attempts,
+            "exit_code": reply.code, "outcome": reply.value.as_ref().map(|v| v["outcome"].clone()),
+            "attempts": attempts,
             "sessions": packages.iter().filter_map(|p| p["sessions"].as_u64()).sum::<u64>(),
             "refused": reply.value.as_ref().and_then(|v| v["value"]["refused"].as_array().map(Vec::len)),
         }));
@@ -671,6 +813,7 @@ pub fn run(
     let limits = Limits {
         memory_max: args.memory_max.clone(),
         cpus: args.cpus.clone(),
+        priority: args.priority.clone(),
     };
     let workload = match (from, stops.is_empty()) {
         (Some(_), _) => "reindex",
@@ -682,7 +825,7 @@ pub fn run(
     // imported again.
     let mut removed_index = Vec::new();
     if let Some(from) = from {
-        reflink(&from.archive, &run.archive)?;
+        copy_archive(&from.archive, &run.archive)?;
         removed_index = remove_index(&run.archive, &from.index)?;
     }
     let exports: Vec<String> = if from.is_some() {
@@ -738,6 +881,7 @@ pub fn run(
             .collect();
         probes += 2 + origins.len() as u64;
         let observation = Observation {
+            archive_files: entry_sizes(&run.archive),
             seconds,
             status,
             origins,
@@ -793,10 +937,13 @@ pub fn run(
             continue;
         }
         let imported = imports_done.lock().expect("import end").is_some();
+        let walked = walked(observations.iter().filter_map(|o| o.status.as_ref()));
         let settled = observations.len() >= 2
-            && observations[observations.len() - 2..]
-                .iter()
-                .all(|o| o.status.as_ref().is_some_and(converged));
+            && observations[observations.len() - 2..].iter().all(|o| {
+                o.status
+                    .as_ref()
+                    .is_some_and(|status| Judged { status, walked }.converged())
+            });
         if imported && settled && pending.is_empty() {
             break "completed";
         }
@@ -825,6 +972,18 @@ pub fn run(
         .unwrap_or(Value::Null);
     let mut figures = Figures::default();
     accounting_figures(&mut figures, accounting, instructions, sample.bytes);
+    if let Some(files) = observations.last().map(|o| &o.archive_files) {
+        for (name, bytes) in files {
+            figures.work(
+                format!("files.{name}_per_input_byte"),
+                Some(*bytes as f64 / sample.bytes.max(1) as f64),
+            );
+        }
+    }
+    // The daemon's own counters since it started, as it reports them.
+    for (name, value) in product_counters(&last_status["since_start"]) {
+        figures.work(format!("product.{name}"), Some(value));
+    }
     figures.work(
         "archive_bytes_per_input_byte",
         Some(dir_size(&run.archive) as f64 / sample.bytes.max(1) as f64),

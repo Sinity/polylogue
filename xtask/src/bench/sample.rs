@@ -10,10 +10,11 @@
 //!   order that reaches that share. Larger sizes take longer prefixes of the
 //!   same order, so with one seed the 1G body lies inside the 5G body, which
 //!   lies inside the 20G body.
-//! - **tail**: the three largest groups of each origin of 64 MiB and over
-//!   that fit in an eighth of the size. The largest inputs are where memory,
-//!   the longest single job and head-of-line waiting show; the stratified
-//!   share alone would never take them.
+//! - **tail**: groups of 64 MiB and over, as large a share of the size as
+//!   such groups have in the population: round by round each origin's next
+//!   largest group that fits an eighth of the size, at most three per
+//!   origin. The largest inputs are where memory, the longest single job and
+//!   head-of-line waiting show; the stratified share alone never takes them.
 //! - **export**: per provider, its exports oldest first while they fit in
 //!   15% of the size, so overlapping snapshots of one provider appear
 //!   together.
@@ -153,20 +154,46 @@ pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> 
     {
         large.entry(&group.origin).or_default().push(group);
     }
-    let mut tail_left_out = Vec::new();
-    for members in large.values_mut() {
-        members.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key)));
-        let mut taken = 0;
-        for group in members.iter() {
-            if taken < TAIL_PER_ORIGIN && group.bytes <= target / TAIL_DIVISOR {
+    // The tail takes the share of the size that large groups have in the
+    // population, filled round by round: each origin's next largest group
+    // that fits an eighth of the size, at most three per origin.
+    let watched: u64 = groups.iter().map(|g| g.bytes).sum();
+    let large_bytes: u64 = large.values().flatten().map(|g| g.bytes).sum();
+    let mut budget =
+        (u128::from(target) * u128::from(large_bytes) / u128::from(watched.max(1))) as u64;
+    let mut queues: Vec<Vec<&Group>> = large
+        .into_values()
+        .map(|mut members| {
+            members.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key)));
+            members
+        })
+        .collect();
+    queues.sort_by(|a, b| {
+        b[0].bytes
+            .cmp(&a[0].bytes)
+            .then_with(|| a[0].key.cmp(&b[0].key))
+    });
+    let mut taken_tail: BTreeSet<&str> = BTreeSet::new();
+    for _ in 0..TAIL_PER_ORIGIN {
+        for queue in &queues {
+            if let Some(group) = queue.iter().find(|g| {
+                !taken_tail.contains(g.key.as_str())
+                    && g.bytes <= target / TAIL_DIVISOR
+                    && g.bytes <= budget
+            }) {
+                taken_tail.insert(&group.key);
                 chosen.push((Part::Tail, group.key.clone()));
                 used += group.bytes;
-                taken += 1;
-            } else {
-                tail_left_out.push((group.key.clone(), group.bytes));
+                budget -= group.bytes;
             }
         }
     }
+    let tail_left_out: Vec<(String, u64)> = queues
+        .iter()
+        .flatten()
+        .filter(|g| !taken_tail.contains(g.key.as_str()))
+        .map(|g| (g.key.clone(), g.bytes))
+        .collect();
     let mut exports: Vec<&Row> = rows.iter().filter(|r| r.export).collect();
     exports.sort_by(|a, b| {
         (&a.provider, a.modified_unix, &a.rel).cmp(&(&b.provider, b.modified_unix, &b.rel))
@@ -220,7 +247,7 @@ fn copy_input(source: &Path, destination: &Path, database: bool) -> Result<(), S
             .output()
     } else {
         Command::new("cp")
-            .args(["--reflink=auto", "--preserve=timestamps"])
+            .args(["-R", "--reflink=auto", "--preserve=timestamps"])
             .arg(source)
             .arg(destination)
             .output()
@@ -234,6 +261,70 @@ fn copy_input(source: &Path, destination: &Path, database: bool) -> Result<(), S
         ));
     }
     Ok(())
+}
+
+/// Where a population entry lies in a sample: at its own path, or for an
+/// import item named by absolute path, under `imports/` by a name that
+/// keeps its file name and tells apart items with the same one.
+pub fn copy_path(rel: &str) -> String {
+    match rel.strip_prefix('/') {
+        None => rel.to_owned(),
+        Some(_) => {
+            let name = Path::new(rel)
+                .file_name()
+                .map_or_else(|| "item".into(), |n| n.to_string_lossy().into_owned());
+            format!(
+                "imports/{}-{name}",
+                &blake3::hash(rel.as_bytes()).to_hex()[..12]
+            )
+        }
+    }
+}
+
+/// A copy's size and BLAKE3; for a directory, the total size of its files
+/// and the hash of their paths, sizes and hashes in path order.
+pub fn size_and_hash(path: &Path) -> Result<(u64, String), String> {
+    if !path.is_dir() {
+        let bytes = fs::metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        return Ok((
+            bytes,
+            devkit::bench::hash_file(path).map_err(|e| e.to_string())?,
+        ));
+    }
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64, String)>) -> Result<(), String> {
+        for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_dir() {
+                walk(&path, base, out)?;
+            } else {
+                let rel = path
+                    .strip_prefix(base)
+                    .expect("under the base")
+                    .to_string_lossy()
+                    .into_owned();
+                let bytes = fs::metadata(&path).map_err(|e| e.to_string())?.len();
+                out.push((
+                    rel,
+                    bytes,
+                    devkit::bench::hash_file(&path).map_err(|e| e.to_string())?,
+                ));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(path, path, &mut files)?;
+    files.sort();
+    let mut hasher = blake3::Hasher::new();
+    for (rel, bytes, hash) in &files {
+        hasher.update(format!("{rel}\t{bytes}\t{hash}\n").as_bytes());
+    }
+    Ok((
+        files.iter().map(|f| f.1).sum(),
+        hasher.finalize().to_hex().to_string(),
+    ))
 }
 
 /// The manifest's hash: over each entry's path, part, size and BLAKE3.
@@ -286,12 +377,12 @@ pub fn create(
         let Some(part) = part_of.get(row.group.as_str()) else {
             continue;
         };
-        let destination = dir.join(&row.rel);
+        let rel = copy_path(&row.rel);
+        let destination = dir.join(&rel);
         copy_input(&inventory.root.join(&row.rel), &destination, row.database)?;
-        let bytes = fs::metadata(&destination).map_err(|e| e.to_string())?.len();
-        let blake3 = devkit::bench::hash_file(&destination).map_err(|e| e.to_string())?;
+        let (bytes, blake3) = size_and_hash(&destination)?;
         entries.push(json!({
-            "rel": row.rel, "part": part.name(), "group": row.group, "origin": row.origin,
+            "rel": rel, "source": row.rel, "part": part.name(), "group": row.group, "origin": row.origin,
             "era": row.era, "bytes": bytes, "population_bytes": row.bytes,
             "blake3": blake3, "database": row.database,
         }));
@@ -401,7 +492,12 @@ impl Sample {
                 .ok_or("an entry without rel")?
                 .to_owned();
             let bytes = entry["bytes"].as_u64().ok_or("an entry without bytes")?;
-            let actual = fs::metadata(dir.join(&rel)).map(|m| m.len()).ok();
+            let copy = dir.join(&rel);
+            let actual = if copy.is_dir() {
+                Some(super::cold::dir_size(&copy))
+            } else {
+                fs::metadata(&copy).map(|m| m.len()).ok()
+            };
             if actual != Some(bytes) {
                 return Err(format!(
                     "{} is not the copy the manifest names; draw the sample again",
