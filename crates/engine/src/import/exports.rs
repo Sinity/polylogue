@@ -252,7 +252,7 @@ pub(crate) fn deliver_export(
     let items = stage
         .child("items")
         .unit(polylogue_store::activity::Unit::Records);
-    let mut in_flight = None;
+    let mut in_flight = InFlightDelivery(None);
     let mut pending = ExportBatch::default();
     let mut read = parse_export(plan, parser, blobs, |mut item| {
         // A request or an import's deadline stops the export after its last
@@ -284,7 +284,7 @@ pub(crate) fn deliver_export(
     if !pending.steps.is_empty() {
         send_export_batch(plan, pending, writer, &mut in_flight)?;
     }
-    if let Some(answer) = in_flight.take() {
+    if let Some(answer) = in_flight.0.take() {
         committed(answer)?;
     }
     if plan.origin.is_row_dump(&plan.path) {
@@ -301,9 +301,9 @@ fn send_export_batch(
     plan: &Plan,
     pending: ExportBatch,
     writer: &polylogue_store::WriterSender,
-    in_flight: &mut Option<pool::Answer>,
+    in_flight: &mut InFlightDelivery,
 ) -> Result<(), EngineError> {
-    if let Some(answer) = in_flight.take() {
+    if let Some(answer) = in_flight.0.take() {
         committed(answer)?;
     }
     let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
@@ -316,8 +316,22 @@ fn send_export_batch(
             files: pending.files,
         }],
     )?;
-    *in_flight = Some(answer);
+    in_flight.0 = Some(answer);
     Ok(())
+}
+
+/// The delivery handed to the writer and not yet answered. However the
+/// export ends (a failure, a parser's panic), it waits for that delivery's
+/// commit first: the failure recorded after it must not be overwritten by
+/// the delivery's later commit of the parse state it carries.
+struct InFlightDelivery(Option<pool::Answer>);
+
+impl Drop for InFlightDelivery {
+    fn drop(&mut self) {
+        if let Some(answer) = self.0.take() {
+            let _ = answer.recv();
+        }
+    }
 }
 
 /// Waits for a batch's commit and reports its failure.
