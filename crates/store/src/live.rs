@@ -198,10 +198,12 @@ impl crate::Reader<'_> {
         let mut rows = if let Some(roots) = self.status_roots()? {
             statement = conn.prepare_cached(
                 "WITH candidate(id) AS (
-                     SELECT id FROM session WHERE live_last_at >= ?1
-                     UNION SELECT id FROM session WHERE last_active_at >= ?2 AND live_last_at IS NULL
-                     UNION SELECT value FROM json_each(?3)
-                 ) SELECT s.id,s.live_facts,s.last_active_at,s.cwd FROM candidate c
+                     SELECT id FROM session INDEXED BY session_live WHERE live_last_at >= ?1
+                     UNION ALL SELECT id FROM session INDEXED BY session_last_active
+                         WHERE last_active_at >= ?2 AND live_last_at IS NULL
+                     UNION ALL SELECT value FROM json_each(?3)
+                 ) SELECT s.id,s.live_facts,s.last_active_at,s.cwd
+                   FROM (SELECT DISTINCT id FROM candidate) c
                    CROSS JOIN session s ON s.id=c.id",
             )?;
             statement.query(params![

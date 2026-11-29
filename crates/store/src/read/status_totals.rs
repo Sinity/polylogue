@@ -116,12 +116,12 @@ impl Reader<'_> {
             static DELTA: LazyLock<String> = LazyLock::new(|| {
                 format!(
                 "WITH changed(id) AS (
-                  SELECT id FROM main.session WHERE changed > ?1
-                  UNION SELECT id FROM main.session WHERE summary_changed > ?1
-                  UNION SELECT id FROM main.session WHERE live_changed > ?1
-                  UNION SELECT session_id FROM main.removed_session WHERE changed > ?1
-                ) SELECT changed.id,coalesce(s.message_count,0),coalesce(s.tool_call_count,0),coalesce(s.has_transcript,0),{}
-                  FROM changed LEFT JOIN main.session s ON s.id=changed.id", crate::session_sql::live_root("s"),
+                  SELECT id FROM main.session INDEXED BY session_changed WHERE changed > ?1
+                  UNION ALL SELECT id FROM main.session INDEXED BY session_summary_changed WHERE summary_changed > ?1
+                  UNION ALL SELECT id FROM main.session INDEXED BY session_live_changed WHERE live_changed > ?1
+                  UNION ALL SELECT session_id FROM main.removed_session INDEXED BY removed_session_changed WHERE changed > ?1
+                ) SELECT c.id,coalesce(s.message_count,0),coalesce(s.tool_call_count,0),coalesce(s.has_transcript,0),{}
+                  FROM (SELECT DISTINCT id FROM changed) c LEFT JOIN main.session s ON s.id=c.id", crate::session_sql::live_root("s"),
             )
             });
             statement = conn.prepare_cached(&DELTA)?;
