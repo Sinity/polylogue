@@ -249,6 +249,27 @@ fn the_manifest_names_each_revision_with_the_hash_of_its_bytes() {
 }
 
 #[test]
+fn the_blob_scan_covers_the_catalog_counted_at_the_start() {
+    let stored = two_inputs();
+    stored.writer.flush().unwrap();
+    let pool = ReadPool::open(&stored.archive).unwrap();
+    let blobs = Arc::new(stored.archive.blobs().unwrap());
+    let mut calls = 0;
+    let checked = verify(&pool, &blobs, None, &mut |_| {
+        calls += 1;
+        if calls == 2 {
+            stored.store("arrived-during-check", 0, b"later");
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(checked.counts.blobs, 4);
+    assert_eq!(checked.blobs.checked, 4);
+    assert!(checked.problems.is_empty());
+    assert_eq!(stored.verify(None).blobs.checked, 5);
+}
+
+#[test]
 fn a_corrupted_stored_byte_is_named_and_left_as_it_is() {
     let stored = two_inputs();
     stored.writer.flush().unwrap();
