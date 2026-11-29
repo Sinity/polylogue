@@ -90,10 +90,11 @@ enum Msg {
     /// Parsed rows of stored bytes, answered once committed when a caller
     /// waits for them.
     Batch(capture::Parsed),
-    Flush(SyncSender<Result<WriteReport>>, bool),
+    Flush(SyncSender<Result<WriteReport>>, Option<SearchReply>),
     /// Run the derive step over sessions whose derived rows are stale;
     /// answered with the number of sessions derived.
-    Derive(SyncSender<Result<u64>>),
+    Derive(SyncSender<Result<u64>>, Option<SearchReply>),
+    FinishSearch(SearchReply),
     DeriveInBackground(SyncSender<Result<bool>>),
     DeriveCommittedSummaries,
     /// One wave of derived values from the derive thread, answered with
@@ -339,6 +340,7 @@ impl Writer {
                 installed.clone(),
                 queue.clone(),
                 serves,
+                stop.child(),
                 archive.memory_budget().search_cache_mib(),
             )?,
             derive: derive_thread::DeriveThread::start(
@@ -576,10 +578,23 @@ impl WriterSender {
         self.0.ask(|reply| Msg::LiveClock(sessions, reply))
     }
 
-    /// Derives the products of sessions changed since they were last derived,
-    /// after the batches already queued.
+    /// Derives changed sessions and settles full-text work queued by the
+    /// time the writer starts the derivation.
     pub fn derive(&self) -> Result<u64> {
-        self.0.ask(Msg::Derive)
+        let (search, wait) = sync_channel(1);
+        let derived = self.0.ask(|reply| Msg::Derive(reply, Some(search)))?;
+        wait.recv().map_err(|_| StoreError::WriterGone)??;
+        Ok(derived)
+    }
+
+    /// Derives changed sessions while full-text upkeep continues independently.
+    pub fn derive_summaries(&self) -> Result<u64> {
+        self.0.ask(|reply| Msg::Derive(reply, None))
+    }
+
+    /// Settles full-text work queued when this request reaches the writer.
+    pub fn finish_search(&self) -> Result<()> {
+        self.0.ask(Msg::FinishSearch)
     }
 
     /// Continue pending derivations without waiting for their computation.
@@ -607,19 +622,30 @@ impl WriterSender {
     /// Outside a first build what it reports is also derived and searchable;
     /// a first build derives and indexes once, when it ends.
     pub fn flush(&self) -> Result<WriteReport> {
-        self.flush_with_derivation(true)
+        let (search, wait) = sync_channel(1);
+        let mut report = self.flush_at(Some(search))?;
+        if let Err(error) = wait
+            .recv()
+            .map_err(|_| StoreError::WriterGone)
+            .and_then(|result| result)
+        {
+            report
+                .errors
+                .push(polylogue_model::Failure::new("search", &error));
+        }
+        Ok(report)
     }
 
     /// Commits queued rows; the engine derives once its round is complete.
     pub fn flush_rows(&self) -> Result<WriteReport> {
-        self.flush_with_derivation(false)
+        self.flush_at(None)
     }
 
     /// The archive's queued groups commit first, so a report covers every
     /// write handed over before the flush.
-    fn flush_with_derivation(&self, derive: bool) -> Result<WriteReport> {
+    fn flush_at(&self, search: Option<SearchReply>) -> Result<WriteReport> {
         self.0.archive.flush()?;
-        self.0.ask(|reply| Msg::Flush(reply, derive))
+        self.0.ask(|reply| Msg::Flush(reply, search))
     }
 }
 
@@ -658,6 +684,7 @@ impl Inner {
         let mut background_derives = Vec::new();
         let mut derive_writes = Vec::new();
         let mut search_writes = Vec::new();
+        let mut search_fences = Vec::new();
         let mut assets = Vec::new();
         let mut coverage = Vec::new();
         let mut live_clock = Vec::new();
@@ -740,13 +767,17 @@ impl Inner {
                     group.push(parsed);
                     true
                 }
-                Msg::Flush(reply, derive) => {
-                    flushes.push((reply, derive));
+                Msg::Flush(reply, search) => {
+                    flushes.push((reply, search));
                     false
                 }
 
-                Msg::Derive(reply) => {
-                    derives.push(reply);
+                Msg::Derive(reply, search) => {
+                    derives.push((reply, search));
+                    false
+                }
+                Msg::FinishSearch(reply) => {
+                    search_fences.push(reply);
                     false
                 }
                 Msg::DeriveInBackground(reply) => {
@@ -831,7 +862,13 @@ impl Inner {
                 let _ = reply.send(self.install_build());
             }
 
-            for reply in derives.drain(..) {
+            for reply in search_fences.drain(..) {
+                self.finish_search(reply);
+            }
+            for (reply, search) in derives.drain(..) {
+                if let Some(search) = search {
+                    self.finish_search(search);
+                }
                 // With no installed index there are no rows to derive from.
                 if !self.serves() {
                     let _ = reply.send(Ok(0));
@@ -879,16 +916,17 @@ impl Inner {
                     ));
                 }
             }
-            for (reply, derive) in flushes.drain(..) {
+            for (reply, search) in flushes.drain(..) {
                 let mut report = std::mem::take(&mut self.report);
                 merge_report(&mut report, self.followed.take_report());
-                // Whatever a flush reports written is also derived, when
-                // there is an installed index.
-                if derive && self.serves() {
-                    self.request_derive(derive_thread::Waiting::Flush(reply, Box::new(report)));
-                } else {
-                    let _ = reply.send(Ok(report));
+                if let Some(search) = search {
+                    self.finish_search(search);
+                    if self.serves() {
+                        self.request_derive(derive_thread::Waiting::Flush(reply, Box::new(report)));
+                        continue;
+                    }
                 }
+                let _ = reply.send(Ok(report));
             }
             self.restart_full_logs();
 
@@ -958,21 +996,33 @@ impl Inner {
         Ok(())
     }
 
-    /// Projects every alternate's text into the index.
-    fn project_alternate_text(&mut self) -> Result<()> {
-        let before = self.index.get()?.total_changes();
-        let tx = self.index.get_mut()?.transaction()?;
-        crate::alternates::project(&tx)?;
-        let changed = tx.total_changes() != before;
-        if changed {
-            bump_counter(&tx)?;
+    /// Gives the search worker the end of the currently committed queue.
+    /// The writer must remain available to apply that worker's batches.
+    fn finish_search(&self, reply: SearchReply) {
+        let boundary = (|| {
+            self.stop.check()?;
+            if !self.serves() {
+                return Ok(None);
+            }
+            let index = self.index.get()?;
+            let through = index.prepare_cached(
+                "SELECT text_id, fts_table FROM search_pending ORDER BY text_id DESC, fts_table DESC LIMIT 1"
+            )?.query_row([], |row| <crate::text_rows::SearchKey>::try_from(row)).optional()?;
+            through
+                .map(|key| Ok((index_generation(index)?, key)))
+                .transpose()
+        })();
+        match boundary {
+            Ok(Some((generation, through))) => {
+                self.search.finish_through(generation, through, reply)
+            }
+            Ok(None) => {
+                let _ = reply.send(Ok(()));
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
         }
-        tx.commit()?;
-        if changed {
-            self.commits
-                .committed(crate::completion::Committed::AUTHORED);
-        }
-        Ok(())
     }
 
     /// Between transactions, starts over a write-ahead log grown past its
@@ -1055,23 +1105,15 @@ impl Inner {
 
     /// Starts a derive pass on the derive thread, answering `waiting` once
     /// it is done; the writer goes on with other work meanwhile. Here the
-    /// writer only marks what the pass must see: sessions whose derivation
-    /// version moved, alternates' text and the search entries waiting.
+    /// writer marks sessions whose derivation version moved. The archive
+    /// follower handles alternate text and the search worker handles FTS.
     fn request_derive(&mut self, waiting: derive_thread::Waiting) {
         let prepared = self
             .until_stopped(|inner| {
                 if inner.stop.is_cancelled() {
                     return Err(StoreError::WriterGone);
                 }
-                inner.project_alternate_text()?;
-                // Search text settled here is a commit its readers are told
-                // of, as the search thread's batches are: status reads its
-                // snapshot again and stops saying search text is pending.
-                if crate::text_rows::index_pending(inner.index.get()?)? > 0 {
-                    inner
-                        .commits
-                        .committed(crate::completion::Committed::CONTENT);
-                }
+                inner.follow_archive()?;
                 crate::summary::mark_moved_versions(inner.index.get_mut()?)
             })
             .and_then(|prepared| prepared.ok_or(StoreError::WriterGone));

@@ -5,10 +5,22 @@
 //! is the one connection that writes the index.
 
 use super::*;
+use crate::text_rows::{FIRST_SEARCH_KEY, LAST_SEARCH_KEY, SearchKey};
+use std::sync::mpsc::{Sender, channel};
+
+pub(super) type SearchReply = SyncSender<Result<()>>;
+
+struct Fence {
+    generation: String,
+    through: SearchKey,
+    reply: SearchReply,
+}
 
 /// The search thread's handle. Dropping it stops the thread.
 pub(super) struct Search {
     wake: Option<SyncSender<()>>,
+    fences: Sender<Fence>,
+    stop: crate::cancellation::Cancellation,
     ready: Arc<std::sync::atomic::AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -18,16 +30,26 @@ impl Search {
         index_db: std::path::PathBuf,
         queue: WriterQueue,
         ready: bool,
+        stop: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(ready));
         let (wake, rx) = sync_channel::<()>(1);
-        let seen = flag.clone();
-        let handle = polylogue_model::spawn_named("polylogue-search", move || {
-            search_thread(&index_db, &queue, &seen, &rx, cache_mib)
-        })?;
+        let (fences, requests) = channel();
+        let worker = Worker {
+            index_db,
+            queue,
+            ready: flag.clone(),
+            stop: stop.clone(),
+            cache_mib,
+            opened: None,
+        };
+        let handle =
+            polylogue_model::spawn_named("polylogue-search", move || worker.run(rx, requests))?;
         Ok(Self {
             wake: Some(wake),
+            fences,
+            stop,
             ready: flag,
             handle: Some(handle),
         })
@@ -39,6 +61,22 @@ impl Search {
         }
     }
 
+    pub(super) fn finish_through(
+        &self,
+        generation: String,
+        through: SearchKey,
+        reply: SearchReply,
+    ) {
+        if let Err(refused) = self.fences.send(Fence {
+            generation,
+            through,
+            reply,
+        }) {
+            let _ = refused.0.reply.send(Err(StoreError::WriterGone));
+        }
+        self.wake();
+    }
+
     /// The index has left its first build: the thread may open it.
     pub(super) fn ready(&self) {
         self.ready.store(true, std::sync::atomic::Ordering::Release);
@@ -48,6 +86,7 @@ impl Search {
     /// Ends the thread. The writer has stopped taking messages, so a batch
     /// the thread sends is refused rather than waiting.
     pub(super) fn stop(&mut self) {
+        self.stop.cancel();
         self.wake.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -67,66 +106,131 @@ impl Drop for Search {
     }
 }
 
-/// Computes waiting search entries whenever woken, and once a second. The
-/// connection opens on the installed WAL index. A private build completes
-/// its own search installation before publishing that file.
-fn search_thread(
-    index_db: &std::path::Path,
-    queue: &WriterQueue,
-    ready: &std::sync::atomic::AtomicBool,
-    wake: &Receiver<()>,
+/// The worker reads the installed WAL index. A private build completes
+/// its own full-text files before installing them.
+struct Worker {
+    index_db: std::path::PathBuf,
+    queue: WriterQueue,
+    ready: Arc<std::sync::atomic::AtomicBool>,
+    stop: crate::cancellation::Cancellation,
     cache_mib: i64,
-) {
-    let mut opened: Option<(Connection, String)> = None;
-    loop {
-        match wake.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-        }
-        if !ready.load(std::sync::atomic::Ordering::Acquire) {
-            continue;
-        }
-        if opened
-            .as_ref()
-            .is_none_or(|(_, generation)| !queue.published.is_generation(generation))
-        {
-            opened.take();
-            let reads = crate::archive::index_build::Reads::Serving;
-            match queue
-                .location
-                .open_index_connection(index_db, reads)
-                .and_then(|c| {
-                    c.pragma_update(None, "cache_size", -(cache_mib * 1024))?;
-                    let generation = index_generation(&c)?;
-                    Ok((c, generation))
-                }) {
-                Ok(c) => opened = Some(c),
-                Err(e) => {
-                    crate::log!(warning, "search thread: open the index: {e}");
-                    continue;
-                }
-            }
-        }
-        if let Some((conn, generation)) = &opened {
-            match drain(conn, generation, queue) {
-                Ok(()) | Err(StoreError::WriterGone) => {}
-                Err(e) => crate::log!(warning, "search thread: {e}"),
-            }
-        }
-    }
+    opened: Option<(Connection, String)>,
 }
 
-/// Computes and sends batches until the queue reads empty.
-fn drain(conn: &Connection, generation: &str, queue: &WriterQueue) -> Result<()> {
-    while queue.published.is_generation(generation) {
-        crate::fault::check("search.read_queue", "")?;
-        let entries = crate::text_rows::pending_entries(conn, crate::text_rows::SEARCH_BYTES)?;
-        if entries.is_empty() {
+impl Worker {
+    fn run(mut self, wake: Receiver<()>, requests: Receiver<Fence>) {
+        let mut more = false;
+        loop {
+            if !more {
+                match wake.recv_timeout(std::time::Duration::from_secs(1)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            if self.stop.is_cancelled() {
+                return;
+            }
+            if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            let fences: Vec<_> = requests.try_iter().collect();
+            if fences.is_empty() {
+                // Check for requests between batches even when the queue
+                // never empties.
+                match self
+                    .open()
+                    .and_then(|()| self.batch(FIRST_SEARCH_KEY, LAST_SEARCH_KEY))
+                {
+                    Ok(Some(_)) => more = true,
+                    Ok(None) => more = false,
+                    Err(error) => {
+                        more = false;
+                        if !matches!(error, StoreError::WriterGone | StoreError::ScopeChanged) {
+                            crate::log!(warning, "search thread: {error}");
+                        }
+                    }
+                }
+            } else {
+                let opened = self.open();
+                for fence in fences {
+                    let result = match &opened {
+                        Ok(()) => self.finish(&fence),
+                        Err(error) => Err(StoreError::Failed(polylogue_model::Failure::new(
+                            "open the search index",
+                            error,
+                        ))),
+                    };
+                    let _ = fence.reply.send(result);
+                }
+                more = true;
+            }
+        }
+    }
+
+    fn open(&mut self) -> Result<()> {
+        if self
+            .opened
+            .as_ref()
+            .is_some_and(|(_, generation)| self.queue.published.is_generation(generation))
+        {
             return Ok(());
         }
-        // A batch the writer settled before applying it writes nothing; the
-        // next read no longer sees its queue rows.
-        queue.ask(|reply| Msg::SearchWrite(generation.to_owned(), Box::new(entries), reply))?;
+        self.opened.take();
+        let conn = self
+            .queue
+            .location
+            .open_index_connection(&self.index_db, crate::archive::index_build::Reads::Serving)?;
+        conn.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
+        let stop = self.stop.clone();
+        crate::cancellation::interrupt_on(&conn, move || stop.check())?;
+        let generation = index_generation(&conn)?;
+        self.opened = Some((conn, generation));
+        Ok(())
     }
-    Ok(())
+
+    fn finish(&self, fence: &Fence) -> Result<()> {
+        if !self.queue.published.is_generation(&fence.generation) {
+            return Err(StoreError::ScopeChanged);
+        }
+        // Walk the prefix present at the writer's boundary. New work above
+        // `through`, or requeued behind this cursor, belongs to later upkeep.
+        let mut after = FIRST_SEARCH_KEY;
+        while let Some(next) = self.batch(after, fence.through)? {
+            after = next;
+        }
+        Ok(())
+    }
+
+    fn batch(&self, after: SearchKey, through: SearchKey) -> Result<Option<SearchKey>> {
+        self.stop.check()?;
+        let (conn, generation) = self.opened.as_ref().expect("search index was opened");
+        if !self.queue.published.is_generation(generation) {
+            return Err(StoreError::ScopeChanged);
+        }
+        let kind = if through == LAST_SEARCH_KEY {
+            "background"
+        } else {
+            "finish"
+        };
+        crate::fault::check("search.read_queue", kind)?;
+        let entries = crate::text_rows::pending_entries(
+            conn,
+            crate::text_rows::SEARCH_BYTES,
+            after,
+            through,
+        )?;
+        let Some(last) = entries.last_key() else {
+            if !self.queue.published.is_generation(generation) {
+                return Err(StoreError::ScopeChanged);
+            }
+            return Ok(None);
+        };
+        crate::fault::check("search.before_apply", kind)?;
+        self.stop.check()?;
+        self.queue
+            .ask(|reply| Msg::SearchWrite(generation.clone(), Box::new(entries), reply))?;
+        // A later commit that overtook this read leaves its queue entry
+        // for ordinary upkeep. It cannot keep the older request here.
+        Ok(Some(last))
+    }
 }

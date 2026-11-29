@@ -53,6 +53,7 @@ fn finished_pass_times_its_work_in_execution_order() {
             "storing and reading new files",
             "committing changes",
             "computing session figures",
+            "finishing search",
         ]
     );
     assert_eq!(

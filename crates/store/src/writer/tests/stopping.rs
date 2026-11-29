@@ -80,7 +80,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                     sender.send(b).unwrap();
                     {
                         let (reply, report) = sync_channel(1);
-                        sender.0.send(Msg::Flush(reply, false)).unwrap();
+                        sender.0.send(Msg::Flush(reply, None)).unwrap();
                         {
                             let report = report.recv().unwrap().unwrap();
                             report.batches == 0 && report.errors.is_empty()
@@ -308,7 +308,7 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
                 sender.send(normal).unwrap();
                 sender.send(diagnosis).unwrap();
                 let (reply, report) = sync_channel(1);
-                sender.0.send(Msg::Flush(reply, false)).unwrap();
+                sender.0.send(Msg::Flush(reply, None)).unwrap();
                 gate.unwrap().send(()).unwrap();
                 report.recv().unwrap().unwrap().errors.is_empty()
             };

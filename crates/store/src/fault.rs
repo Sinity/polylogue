@@ -42,6 +42,7 @@ const DECLARED_POINTS: &[&str] = &[
     "reparse.prepare",
     "repo_lookup.refresh",
     "scope_index.apply",
+    "search.before_apply",
     "search.before_queue",
     "search.build.before_commit",
     "search.build.fold_text",
