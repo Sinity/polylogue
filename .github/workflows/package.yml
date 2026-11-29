@@ -1,8 +1,8 @@
 name: package
 
 # Builds the Nix package of each master commit and publishes its runtime
-# closure to sinity.cachix.org, where Sinnix fetches it when it moves its pin
-# to that commit; Sinnix never compiles a product. The build is the flake at
+# closure and separate debug output to sinity.cachix.org. Sinnix fetches the
+# runtime when it moves its pin to that commit. The build is the flake at
 # the pushed revision, so it is the same derivation Sinnix evaluates (the
 # product keeps its own nixpkgs). Sinnix can pin a revision master does not
 # contain, such as a deployment branch's head: build it with
@@ -41,11 +41,27 @@ jobs:
         run: |
           ref="github:${GITHUB_REPOSITORY}/${REV}"
           nix flake metadata --json "$ref"
-          out=$(nix build --no-link --print-build-logs --print-out-paths "$ref#default")
-          echo "built $out"
-          echo "out=$out" >> "$GITHUB_ENV"
-      - name: Publish the package and its compiler dependencies to sinity.cachix.org
+          outputs=$(nix build --no-link --print-build-logs --json "$ref#default^out,debug")
+          out=$(jq -er '.[0].outputs.out' <<< "$outputs")
+          debug=$(jq -er '.[0].outputs.debug' <<< "$outputs")
+          binary="$out/bin/polylogue"
+          build_id() { readelf --notes "$1" | awk '/Build ID:/ { print $3 }'; }
+          id=$(build_id "$binary")
+          [[ "$id" =~ ^[0-9a-f]{40}$ ]]
+          symbols="$debug/lib/debug/.build-id/${id:0:2}/${id:2}.debug"
+          test "$(build_id "$symbols")" = "$id"
+          readelf --wide --sections "$symbols" | grep -E '\.debug_line[[:space:]]'
+          if readelf --wide --sections "$binary" | grep -E '\.(symtab|debug_[a-z_]+)[[:space:]]'; then
+            echo "packaged executable still contains static symbols or debug sections" >&2
+            exit 1
+          fi
+          echo "built $out and $debug (build ID $id)"
+          {
+            echo "out=$out"
+            echo "debug=$debug"
+          } >> "$GITHUB_ENV"
+      - name: Publish the package, debug output and compiler dependencies to sinity.cachix.org
         run: |
           dependencies=$(nix build --no-link --print-out-paths "github:${GITHUB_REPOSITORY}/${REV}#polylogue-dependencies")
-          cachix push sinity "$out" "$dependencies"
+          cachix push sinity "$out" "$debug" "$dependencies"
           nix path-info --closure-size --human-readable "$out"
