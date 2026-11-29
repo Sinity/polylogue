@@ -7,7 +7,9 @@
 //! median from the order statistics of the ratios. With six pairs the
 //! interval [smallest, largest] covers the median with probability 96.9%;
 //! with five or fewer no interval reaches 95%, and the coverage reached is
-//! stated. Work figures come first, then times.
+//! stated. Work figures come first, then times; times are compared only
+//! when every run was quiet (nothing else used the machine, by the rule in
+//! `daemon::quiet`).
 use super::results::{self, Kind, Recorded};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -107,6 +109,7 @@ pub fn compare(a: &[Recorded], b: &[Recorded]) -> Result<Value, String> {
     }
     same(a, b)?;
     let paired = a.len() == b.len();
+    let all_quiet = a.iter().chain(b).all(|run| run.quiet == Some(true));
     let mut names: Vec<(Kind, String)> = a
         .iter()
         .chain(b)
@@ -139,6 +142,8 @@ pub fn compare(a: &[Recorded], b: &[Recorded]) -> Result<Value, String> {
             let ratio = median(&mut ratios);
             let interval = median_interval(&ratios);
             let verdict = match (ratio, interval) {
+                // Times hold only from runs made alone.
+                _ if *kind == Kind::Time && !all_quiet => "time under load: not compared",
                 (None, _) => "not comparable",
                 (Some(_), None) => "one pair: no interval",
                 (Some(_), Some((low, _, _))) if low > 1.0 => "B higher",

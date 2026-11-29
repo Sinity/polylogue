@@ -75,6 +75,10 @@ pub struct Results {
     /// `completed`, or what ended the run early (`timeout`,
     /// `daemon_exited`, `failed`).
     pub outcome: String,
+    /// Whether nothing else used the machine beyond the rule in
+    /// `daemon::quiet`; `None` when not measured. Times count only from a
+    /// quiet run.
+    pub quiet: Option<bool>,
     pub figures: Figures,
     pub detail: Value,
 }
@@ -90,6 +94,7 @@ impl Results {
             "sample": self.sample,
             "conditions": self.conditions,
             "outcome": self.outcome,
+            "quiet": self.quiet,
             "figures": self.figures.to_json(),
             "detail": self.detail,
         })
@@ -118,6 +123,7 @@ pub struct Recorded {
     pub sample: Value,
     pub conditions: Value,
     pub outcome: String,
+    pub quiet: Option<bool>,
     pub figures: Figures,
 }
 
@@ -146,6 +152,7 @@ pub fn read(path: &Path) -> Result<Recorded, String> {
         sample: value["sample"].clone(),
         conditions: value["conditions"].clone(),
         outcome: value["outcome"].as_str().unwrap_or_default().to_owned(),
+        quiet: value["quiet"].as_bool(),
         figures,
     })
 }

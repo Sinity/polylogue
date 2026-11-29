@@ -44,6 +44,7 @@ fn a_results_file_reads_back_and_is_never_replaced() {
         sample: json!({"manifest_hash": "h"}),
         conditions: json!({"wrapper": "none"}),
         outcome: "completed".into(),
+        quiet: Some(true),
         figures,
         detail: json!({}),
     };
@@ -691,6 +692,7 @@ fn recorded(cpu: f64, wall: f64) -> results::Recorded {
         sample: json!({"manifest_hash": "h"}),
         conditions: json!({"wrapper": "perf-stat"}),
         outcome: "completed".into(),
+        quiet: Some(true),
         figures,
     }
 }
@@ -1215,4 +1217,55 @@ fn the_daemon_s_own_counters_are_flattened_into_figures() {
             ("bytes_stored".to_owned(), 10.0)
         ]
     );
+}
+
+#[test]
+fn times_from_a_loaded_run_are_not_compared_and_what_ran_beside_is_measured() {
+    let a: Vec<_> = (0..6)
+        .map(|i| recorded(100.0 + f64::from(i), 50.0))
+        .collect();
+    let mut b: Vec<_> = (0..6)
+        .map(|i| recorded(80.0 + f64::from(i), 90.0))
+        .collect();
+    b[2].quiet = Some(false);
+    let report = compare::compare(&a, &b).unwrap();
+    assert_eq!(report["figures"][0]["verdict"], "B lower");
+    assert_eq!(
+        report["figures"][1]["verdict"],
+        "time under load: not compared"
+    );
+    assert_eq!(
+        daemon::busy_seconds("cpu  100 0 50 800 50 0 0 0 0 0\n"),
+        1.5
+    );
+    let disks = "259 0 nvme0n1 1 0 10 0 1 0 20 0\n259 1 nvme0n1p1 1 0 999 0 1 0 999 0\n8 0 sda 1 0 2 0 1 0 4 0\n";
+    assert_eq!(daemon::disk_bytes(disks), (12 * 512, 24 * 512));
+    assert_eq!(
+        daemon::pressure_totals(
+            "some avg10=1.0 avg60=0 avg300=0 total=500\nfull avg10=0 avg60=0 avg300=0 total=7\n"
+        ),
+        (500, 7)
+    );
+    let before = daemon::Host {
+        busy_seconds: 10.0,
+        disk_read: 0,
+        disk_written: 0,
+    };
+    let after = daemon::Host {
+        busy_seconds: 40.0,
+        disk_read: 30_000_000,
+        disk_written: 0,
+    };
+    let unit = daemon::Accounting {
+        cpu_seconds: Some(25.0),
+        read_bytes: Some(10_000_000),
+        ..Default::default()
+    };
+    let others = after.others(before, unit, 10.0);
+    assert_eq!(others["cpu_cores"], 0.5);
+    assert_eq!(others["disk_read_mb_per_s"], 2.0);
+    assert!(!daemon::quiet(&others));
+    assert!(daemon::quiet(
+        &json!({"cpu_cores": 0.1, "disk_read_mb_per_s": 2.0, "disk_written_mb_per_s": 3.0})
+    ));
 }

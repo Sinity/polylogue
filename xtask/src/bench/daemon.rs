@@ -410,6 +410,15 @@ impl Unit {
         })
     }
 
+    /// The unit's own pressure stall totals so far (its cgroup's
+    /// `cpu.pressure`, `io.pressure` and `memory.pressure`).
+    pub fn pressure(&self) -> Option<Pressure> {
+        let group = systemctl(&["show", &self.name, "-p", "ControlGroup", "--value"]).ok()?;
+        (!group.is_empty()).then(|| {
+            Pressure::read(&Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/')))
+        })
+    }
+
     fn show(&self) -> BTreeMap<String, String> {
         systemctl(&[
             "show",
@@ -493,6 +502,172 @@ impl Drop for Unit {
             self.unload();
         }
     }
+}
+
+/// Pressure stall totals in microseconds: the time some task (or every
+/// task, for `full`) waited for the CPU, I/O or memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Pressure {
+    pub cpu_some: u64,
+    pub io_some: u64,
+    pub io_full: u64,
+    pub memory_some: u64,
+    pub memory_full: u64,
+}
+
+/// The `total=` of a pressure file's `some` and `full` lines.
+pub fn pressure_totals(text: &str) -> (u64, u64) {
+    let total = |kind: &str| {
+        text.lines()
+            .find(|line| line.starts_with(kind))
+            .and_then(|line| {
+                line.split_whitespace()
+                    .find_map(|f| f.strip_prefix("total="))
+            })
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    (total("some"), total("full"))
+}
+
+impl Pressure {
+    /// Totals from the pressure files in `dir` (`/proc/pressure` for the
+    /// host, a cgroup directory for a unit).
+    pub fn read(dir: &Path) -> Pressure {
+        let file =
+            |name: &str| pressure_totals(&fs::read_to_string(dir.join(name)).unwrap_or_default());
+        let (cpu_some, _) = file(if dir.ends_with("pressure") {
+            "cpu"
+        } else {
+            "cpu.pressure"
+        });
+        let (io_some, io_full) = file(if dir.ends_with("pressure") {
+            "io"
+        } else {
+            "io.pressure"
+        });
+        let (memory_some, memory_full) = file(if dir.ends_with("pressure") {
+            "memory"
+        } else {
+            "memory.pressure"
+        });
+        Pressure {
+            cpu_some,
+            io_some,
+            io_full,
+            memory_some,
+            memory_full,
+        }
+    }
+
+    pub fn host() -> Pressure {
+        Pressure::read(Path::new("/proc/pressure"))
+    }
+
+    pub fn add(self, other: Pressure) -> Pressure {
+        Pressure {
+            cpu_some: self.cpu_some + other.cpu_some,
+            io_some: self.io_some + other.io_some,
+            io_full: self.io_full + other.io_full,
+            memory_some: self.memory_some + other.memory_some,
+            memory_full: self.memory_full + other.memory_full,
+        }
+    }
+
+    /// Each stall as a share of `seconds` of wall time, from `earlier`.
+    pub fn shares(self, earlier: Pressure, seconds: f64) -> Value {
+        let share = |now: u64, then: u64| now.saturating_sub(then) as f64 / 1e6 / seconds.max(1e-9);
+        serde_json::json!({
+            "cpu_some": share(self.cpu_some, earlier.cpu_some),
+            "io_some": share(self.io_some, earlier.io_some),
+            "io_full": share(self.io_full, earlier.io_full),
+            "memory_some": share(self.memory_some, earlier.memory_some),
+            "memory_full": share(self.memory_full, earlier.memory_full),
+        })
+    }
+}
+
+/// The host's busy CPU time and whole-disk bytes so far, for what ran
+/// beside a measured daemon: the host's totals less the unit's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Host {
+    pub busy_seconds: f64,
+    pub disk_read: u64,
+    pub disk_written: u64,
+}
+
+/// Busy CPU seconds from `/proc/stat`'s first line (all but idle and
+/// iowait), at 100 ticks a second.
+pub fn busy_seconds(stat: &str) -> f64 {
+    let ticks: Vec<f64> = stat
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let total: f64 = ticks.iter().take(8).sum();
+    let idle = ticks.get(3).copied().unwrap_or(0.0) + ticks.get(4).copied().unwrap_or(0.0);
+    (total - idle) / 100.0
+}
+
+/// Bytes read and written on whole disks (`nvme0n1`, `sda`, not their
+/// partitions) from `/proc/diskstats`.
+pub fn disk_bytes(diskstats: &str) -> (u64, u64) {
+    let whole = |name: &str| {
+        (name.starts_with("nvme") && !name.contains('p'))
+            || (name.starts_with("sd") && name.len() == 3)
+    };
+    diskstats
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            (f.len() > 9 && whole(f[2])).then(|| {
+                let sectors = |i: usize| f[i].parse::<u64>().unwrap_or(0) * 512;
+                (sectors(5), sectors(9))
+            })
+        })
+        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+
+impl Host {
+    pub fn now() -> Host {
+        let (disk_read, disk_written) =
+            disk_bytes(&fs::read_to_string("/proc/diskstats").unwrap_or_default());
+        Host {
+            busy_seconds: busy_seconds(&fs::read_to_string("/proc/stat").unwrap_or_default()),
+            disk_read,
+            disk_written,
+        }
+    }
+
+    /// What everything but the unit used between `earlier` and now, per
+    /// second of the run: CPU cores, disk MB/s read and written.
+    pub fn others(self, earlier: Host, unit: Accounting, seconds: f64) -> Value {
+        let seconds = seconds.max(1e-9);
+        let less = |a: u64, b: u64, own: Option<u64>| {
+            a.saturating_sub(b).saturating_sub(own.unwrap_or(0)) as f64
+        };
+        serde_json::json!({
+            "cpu_cores": ((self.busy_seconds - earlier.busy_seconds) - unit.cpu_seconds.unwrap_or(0.0)).max(0.0) / seconds,
+            "disk_read_mb_per_s": less(self.disk_read, earlier.disk_read, unit.read_bytes) / 1e6 / seconds,
+            "disk_written_mb_per_s": less(self.disk_written, earlier.disk_written, unit.written_bytes) / 1e6 / seconds,
+        })
+    }
+}
+
+/// The rule that makes a run's times count: over the run, everything but
+/// the measured unit used less than half a core and moved less than
+/// 10 MB/s on the disks. A run outside it keeps its work figures; its times
+/// are not compared.
+pub const QUIET_CPU_CORES: f64 = 0.5;
+pub const QUIET_DISK_MB_PER_S: f64 = 10.0;
+
+pub fn quiet(others: &Value) -> bool {
+    let number = |key: &str| others[key].as_f64().unwrap_or(f64::INFINITY);
+    number("cpu_cores") < QUIET_CPU_CORES
+        && number("disk_read_mb_per_s") + number("disk_written_mb_per_s") < QUIET_DISK_MB_PER_S
 }
 
 /// The program prefix a daemon runs under: nothing, `perf stat` for its

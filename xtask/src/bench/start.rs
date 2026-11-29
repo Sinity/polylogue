@@ -129,6 +129,8 @@ pub fn run(
         sample: json!({"archive": args.archive, "archive_bytes": archive_bytes}),
         conditions: run.conditions(json!({})),
         outcome: "completed".into(),
+        // Not measured for this workload yet: its times count as under load.
+        quiet: None,
         figures,
         detail: serde_json::Value::Object(detail),
     };
