@@ -237,6 +237,9 @@ async fn picker_call(
         .map_err(crate::daemon::Failure::from)
 }
 
+/// The line answer, when the answer carries one: a line that ended in a
+/// failed step (`ErrorAfter`) still carries the reports of the steps that
+/// completed, which are printed before the failure decides the exit.
 fn decoded(answer: &Answer<Value>) -> Result<LineAnswer, command_surface::Failure> {
     if let Outcome::Error(error) = &answer.outcome {
         return Err(error.clone());
@@ -432,7 +435,7 @@ fn choose_in_picker(
                     "the line omitted its requested population",
                 ));
             };
-            if let Outcome::Error(error) = &population.outcome {
+            if let Some(error) = population.outcome.failure() {
                 return failed(error);
             }
             match population

@@ -478,6 +478,10 @@ pub fn into_value<T>(answer: Answer<T>) -> Result<T, Failure> {
         command_surface::Answer {
             outcome: command_surface::Outcome::Error(error),
             ..
+        }
+        | command_surface::Answer {
+            outcome: command_surface::Outcome::ErrorAfter { error, .. },
+            ..
         } => Err(error),
     }
 }

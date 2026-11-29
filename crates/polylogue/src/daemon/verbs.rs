@@ -180,7 +180,9 @@ impl StepDone {
                 value: (),
                 missing: missing.clone(),
             },
-            Outcome::Error(error) => Outcome::Error(error.clone()),
+            Outcome::Error(error) | Outcome::ErrorAfter { error, .. } => {
+                Outcome::Error(error.clone())
+            }
         }
     }
 }
@@ -389,7 +391,7 @@ pub(crate) fn gather<T>(
     envelope.notes.extend(answer.envelope.notes);
     envelope.next.extend(answer.envelope.next);
     match answer.outcome {
-        Outcome::Error(error) => Err(Failure::from(error)),
+        Outcome::Error(error) | Outcome::ErrorAfter { error, .. } => Err(Failure::from(error)),
         Outcome::Ok(value) => {
             merge_outcome(outcome, Outcome::Ok(()));
             Ok(value)

@@ -127,7 +127,7 @@ fn selection_resolved_once_across_steps() {
 #[test]
 fn failing_step_stops_line_and_prints_undo() {
     let d = test_daemon::start("first prompt");
-    let steps = steps(
+    let answer = line(
         &d,
         "line",
         json!({
@@ -139,6 +139,17 @@ fn failing_step_stops_line_and_prints_undo() {
             ],
         }),
     );
+    // The line ends in the failure and still carries what completed.
+    assert!(
+        matches!(answer.outcome, command_surface::Outcome::ErrorAfter { .. }),
+        "{answer:?}"
+    );
+    assert_eq!(
+        answer.failure().map(|failure| failure.kind),
+        Some(command_surface::FailureKind::BadRequest)
+    );
+    let value = answer.value().unwrap().clone();
+    let steps = value["reply"]["steps"].as_array().unwrap().clone();
     let statuses: Vec<&Value> = steps
         .iter()
         .map(|step| &step["outcome"]["status"])
@@ -607,6 +618,40 @@ fn socket_events(d: &TestDaemon, id: &str, arguments: Value) -> Vec<(String, Val
     .expect("the line answers");
     events.push(("answer".into(), serde_json::to_value(answer).unwrap()));
     events
+}
+
+/// Through the socket, a line whose step failed answers `error` with the
+/// failure and the reports of the steps that completed before it.
+#[test]
+fn a_failed_step_answers_error_with_the_completed_reports_over_the_socket() {
+    let d = test_daemon::start("socket failure prompt");
+    let events = socket_events(
+        &d,
+        "failed-after",
+        json!({
+            "selection": "session:claude-code:s1",
+            "steps": [
+                {"verb": "note", "text": "kept before the failure"},
+                {"verb": "edit", "text": "refused"},
+            ],
+        }),
+    );
+    let (name, answer) = events.last().unwrap();
+    assert_eq!(name, "answer");
+    assert_eq!(answer["outcome"], "error", "{answer}");
+    assert_eq!(answer["error"]["kind"], "bad_request", "{answer}");
+    let statuses: Vec<&Value> = answer["value"]["reply"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| &step["outcome"]["status"])
+        .collect();
+    assert_eq!(statuses, ["done", "failed"], "{answer}");
+    let typed: command_surface::Answer<Value> = serde_json::from_value(answer.clone()).unwrap();
+    assert_eq!(
+        typed.exit_code(),
+        command_surface::FailureKind::BadRequest.exit_code()
+    );
 }
 
 #[test]

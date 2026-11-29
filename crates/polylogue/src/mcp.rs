@@ -455,7 +455,8 @@ async fn run(
     }) || matches!(
         answer,
         Ok(command_surface::Answer {
-            outcome: command_surface::Outcome::Error(_),
+            outcome: command_surface::Outcome::Error(_)
+                | command_surface::Outcome::ErrorAfter { .. },
             ..
         }) | Err(_)
     );

@@ -680,7 +680,10 @@ fn attach_population(answer: &mut Answer<StepsAnswer>, selection: &Selection, ca
     })()
     .unwrap_or_else(|error: Failure| error.answer());
     let steps = match &mut answer.outcome {
-        Outcome::Ok(value) | Outcome::Empty(value) | Outcome::Degraded { value, .. } => value,
+        Outcome::Ok(value)
+        | Outcome::Empty(value)
+        | Outcome::Degraded { value, .. }
+        | Outcome::ErrorAfter { value, .. } => value,
         Outcome::Error(_) => return,
     };
     if let Some(resolved) = &mut steps.resolved {
@@ -810,15 +813,20 @@ fn execute_steps(
                     Outcome::Ok(reply)
                     | Outcome::Empty(reply)
                     | Outcome::Degraded { value: reply, .. } => reply,
-                    Outcome::Error(_) => unreachable!("a failed step answer is its failure"),
+                    Outcome::Error(_) | Outcome::ErrorAfter { .. } => {
+                        unreachable!("a failed step answer is its failure")
+                    }
                 };
                 StepOutcome::Done { reply, undo }
             }
             Err(failure) => {
                 failed = true;
-                if matches!(outcome, Outcome::Empty(())) {
-                    outcome = Outcome::Ok(());
-                }
+                // The line ends in the failure, and its answer still carries
+                // the reports of the steps that completed before it.
+                outcome = Outcome::ErrorAfter {
+                    value: (),
+                    error: failure.error.clone(),
+                };
                 StepOutcome::Failed {
                     error: failure.error,
                 }

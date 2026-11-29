@@ -656,7 +656,9 @@ fn respond<O: Operation>(
             Ok(()) => failure.answer(),
         };
     }
-    if let Outcome::Error(failure) = &mut answer.outcome {
+    if let Outcome::Error(failure) | Outcome::ErrorAfter { error: failure, .. } =
+        &mut answer.outcome
+    {
         // A cursor that no longer names its place suggests the same request
         // from the start, unless the operation named a better one.
         if failure.code.as_deref() == Some(polylogue_model::Code::StaleCursor.as_str())

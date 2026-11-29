@@ -47,7 +47,10 @@ impl Verb for Resume {
             (None, session) => {
                 let answer = resume(session, call)?;
                 let found = match answer.outcome {
-                    command_surface::Outcome::Error(error) => return Err(error.into()),
+                    command_surface::Outcome::Error(error)
+                    | command_surface::Outcome::ErrorAfter { error, .. } => {
+                        return Err(error.into());
+                    }
                     command_surface::Outcome::Ok(found)
                     | command_surface::Outcome::Empty(found)
                     | command_surface::Outcome::Degraded { value: found, .. } => found,

@@ -641,7 +641,7 @@ pub(super) fn with_verification(
     let (verification, problems) = match checked.outcome {
         Outcome::Ok(found) | Outcome::Empty(found) => (found, Vec::new()),
         Outcome::Degraded { value, missing } => (value, missing),
-        Outcome::Error(error) => {
+        Outcome::Error(error) | Outcome::ErrorAfter { error, .. } => {
             return Answer {
                 envelope: status.envelope,
                 outcome: Outcome::Error(error),
@@ -651,7 +651,7 @@ pub(super) fn with_verification(
     let (mut value, mut missing) = match status.outcome {
         Outcome::Ok(value) | Outcome::Empty(value) => (value, Vec::new()),
         Outcome::Degraded { value, missing } => (value, missing),
-        Outcome::Error(error) => {
+        Outcome::Error(error) | Outcome::ErrorAfter { error, .. } => {
             return Answer {
                 envelope: status.envelope,
                 outcome: Outcome::Error(error),

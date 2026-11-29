@@ -557,7 +557,7 @@ pub static COMMANDS: &[Command] = &[
         examples: &["polylogue set browser.actions"],
         help: "List the typed runtime settings catalog, read KEY, or write KEY VALUE. Includes reading.alternates, browser.actions, embed.* and plan.*. Standalone attention settings are local; in primary mode Sinex holds attention settings",
         reason: "Inspect declared runtime settings and author changes at their declared scope",
-        latency: command_surface::LatencyClass::Local,
+        latency: command_surface::LatencyClass::Write,
         run: Run::Daemon(daemon::<H::Setting>()),
         tool: Some(Tool::Write),
         http: true,
@@ -586,6 +586,7 @@ pub static COMMANDS: &[Command] = &[
         tool: Some(Tool::Act),
         http: true,
         writes: true,
+        latency: command_surface::LatencyClass::Write,
         ..CLI
     },
     Command {
@@ -663,6 +664,7 @@ pub static COMMANDS: &[Command] = &[
         cli: Cli::Hidden,
         writes: true,
         tool: None,
+        latency: command_surface::LatencyClass::Write,
         ..CLI
     },
     Command {
@@ -673,6 +675,7 @@ pub static COMMANDS: &[Command] = &[
         cli: Cli::Hidden,
         writes: true,
         tool: None,
+        latency: command_surface::LatencyClass::Write,
         ..CLI
     },
     Command {
@@ -683,6 +686,7 @@ pub static COMMANDS: &[Command] = &[
         cli: Cli::Hidden,
         writes: true,
         tool: None,
+        latency: command_surface::LatencyClass::Write,
         ..CLI
     },
     Command {
@@ -693,6 +697,7 @@ pub static COMMANDS: &[Command] = &[
         cli: Cli::Hidden,
         writes: true,
         tool: None,
+        latency: command_surface::LatencyClass::Write,
         ..CLI
     },
     Command {
@@ -703,6 +708,7 @@ pub static COMMANDS: &[Command] = &[
         cli: Cli::Hidden,
         writes: true,
         tool: None,
+        latency: command_surface::LatencyClass::Write,
         ..CLI
     },
     Command {
@@ -713,6 +719,7 @@ pub static COMMANDS: &[Command] = &[
         cli: Cli::Hidden,
         writes: true,
         tool: None,
+        latency: command_surface::LatencyClass::Write,
         ..CLI
     },
     Command {
@@ -732,6 +739,7 @@ pub static COMMANDS: &[Command] = &[
         cli: Cli::Hidden,
         writes: true,
         tool: None,
+        latency: command_surface::LatencyClass::Write,
         ..CLI
     },
     Command {
@@ -742,6 +750,7 @@ pub static COMMANDS: &[Command] = &[
         cli: Cli::Hidden,
         writes: true,
         tool: None,
+        latency: command_surface::LatencyClass::Write,
         ..CLI
     },
     Command {
@@ -788,6 +797,7 @@ pub static COMMANDS: &[Command] = &[
         cli: Cli::Hidden,
         writes: true,
         tool: None,
+        latency: command_surface::LatencyClass::Write,
         ..CLI
     },
 ];
