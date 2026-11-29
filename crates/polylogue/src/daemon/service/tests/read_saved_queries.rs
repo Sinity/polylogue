@@ -64,7 +64,7 @@ fn history(page: &ReadPage) -> polylogue_model::saved_queries::SavedQueryRecord 
     for item in history_items(page) {
         match item {
             SavedQueryItem::Revision(revision) => record.revisions.push(revision.clone()),
-            SavedQueryItem::Kept(kept) => record.saved_rows.push(kept.clone()),
+            SavedQueryItem::SavedResult(kept) => record.saved_rows.push(kept.clone()),
             SavedQueryItem::Watch { reference } => record.watch.clone_from(reference),
             SavedQueryItem::Dependent { reference, .. } => {
                 record.dependents.push(reference.clone())

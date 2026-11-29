@@ -177,7 +177,7 @@ pub(crate) fn options(
     let mut options = execution_options(reader, ask, seed)?;
     let named = reader.selection_definitions(ask.text, &options.origins)?;
     options.saved = named.saved;
-    options.kept = named.kept;
+    options.saved_results = named.saved_results;
     Ok(options)
 }
 
@@ -207,7 +207,7 @@ pub(crate) fn execution_options(
             .transpose()?,
         seen_marks_of: Some(ask.context.authorship.author.to_string()),
         saved: Default::default(),
-        kept: Default::default(),
+        saved_results: Default::default(),
         fields: ask.fields.to_vec(),
         provider_catalog: Some(polylogue_sources::origin::conversation_catalog()),
     })
@@ -345,7 +345,7 @@ fn saved_rows(
                     .map_err(Failure::bad_value)?;
             let mut match_options = opts.clone();
             match_options.saved = plan.bindings().saved.clone();
-            match_options.kept = plan.bindings().kept.clone();
+            match_options.saved_results = plan.bindings().saved_results.clone();
             polylogue_query::compile(&format!("{syntax} | matches"), &match_options)
         }
     {
@@ -530,7 +530,7 @@ pub(crate) fn accepted_population(
         .into_iter()
         .map(|row| match row {
             Value::Object(fields) => Ok(fields),
-            _ => Err(Failure::internal("a kept row is not a record")),
+            _ => Err(Failure::internal("a saved row is not a record")),
         })
         .collect::<Result<_, _>>()?;
     let empty = rows.is_empty();
