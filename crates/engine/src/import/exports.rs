@@ -139,9 +139,9 @@ pub(crate) fn run_export(
     archive: &polylogue_store::Archive,
     blobs: &Arc<polylogue_store::blobs::Blobs>,
     writer: &polylogue_store::WriterSender,
-    read_memory: u64,
+    settings: &pool::ChainSettings,
 ) -> Result<ExportRead, EngineError> {
-    let reads = polylogue_store::ReadPool::with_budget(archive, 1, read_memory)?;
+    let reads = polylogue_store::ReadPool::with_budget(archive, 1, settings.read_memory)?;
     if matches!(plan.source, pool::Bytes::File) {
         store_export(plan, archive, writer, &reads)?;
     } else if let pool::Bytes::Unloaded { chain, length, .. } = plan.source {
@@ -156,7 +156,14 @@ pub(crate) fn run_export(
             "an export task's origin reads no export",
         ));
     };
-    let read = deliver_export(plan, &mut *parser, archive, blobs, writer)?;
+    let read = deliver_export(
+        plan,
+        &mut *parser,
+        archive,
+        blobs,
+        writer,
+        &settings.yielding,
+    )?;
     if read.complete {
         plan.parse_pos = plan.size;
     } else {
@@ -231,6 +238,7 @@ pub(crate) fn deliver_export(
     archive: &polylogue_store::Archive,
     blobs: &Arc<polylogue_store::blobs::Blobs>,
     writer: &polylogue_store::WriterSender,
+    yielding: &std::sync::atomic::AtomicBool,
 ) -> Result<ExportRead, EngineError> {
     let stage = polylogue_store::activity::StageHandle::start("parsing an export")
         .unit(polylogue_store::activity::Unit::Bytes);
@@ -238,6 +246,11 @@ pub(crate) fn deliver_export(
     stage.total(plan.size);
     let mut pending = ExportBatch::default();
     let mut read = parse_export(plan, parser, blobs, |mut item| {
+        // A request or an import's deadline stops the export after its last
+        // committed batch; the next parse continues from its cursor.
+        if yielding.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(EngineError::Stopped);
+        }
         for blob in std::mem::take(&mut item.output.blobs) {
             let (new_blob, file) = archive.prepare_blob(&blob.bytes)?;
             if new_blob.hash != blob.hash || new_blob.size != blob.size {

@@ -1680,7 +1680,11 @@ impl Engine {
             self.finish_plan(plan, pass);
             return Ok(None);
         }
-        if let Err(error) = self.observe_local_references(&plan, pass) {
+        // A transcript's local files are looked at when its bytes are
+        // captured, not each time its chain is parsed again.
+        if plan.capture_followup
+            && let Err(error) = self.observe_local_references(&plan, pass)
+        {
             self.chain_failed(&mut plan, "local references", error, pass);
             self.finish_plan(plan, pass);
             return Ok(None);
@@ -1763,7 +1767,10 @@ impl Engine {
         let mut exports = Vec::new();
         let mut plans: std::collections::VecDeque<Plan> = plans.into();
         while let Some(plan) = plans.pop_front() {
-            if self.archive.stop().is_cancelled() || self.poll_request() {
+            if self.archive.stop().is_cancelled()
+                || self.poll_request()
+                || self.import_deadline.is_some_and(|at| Instant::now() >= at)
+            {
                 break;
             }
             let admitted = self.admit(plan, pass)?;
@@ -1910,6 +1917,21 @@ impl Engine {
             // Rollout captures on workers, by path, with the input each names.
             let mut capturing: HashMap<PathBuf, String> = HashMap::new();
             'work: loop {
+                if !yielding && self.import_deadline.is_some_and(|at| Instant::now() >= at) {
+                    // An import answers now; what it has not parsed stays
+                    // pending for the catch-up sweep. Running exports stop
+                    // after their last committed batch.
+                    yielding = true;
+                    workers
+                        .yielding
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    waiting.clear();
+                    chains.clear();
+                    exports.clear();
+                    self.rollout_captures.clear();
+                    outstanding -=
+                        self.cancel_pool(pool, &mut active_chains, &mut capturing, &mut exporting);
+                }
                 if !yielding && self.poll_request() {
                     yielding = true;
                     waiting.clear();
@@ -2296,6 +2318,11 @@ impl Engine {
                     // The next part of the same input keeps its place.
                     waiting.push_front(plan);
                 }
+            }
+            if self.import_deadline.is_some() {
+                workers
+                    .yielding
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
             pass.record_writes(self.flush_writes()?);
             for (mut plan, failure) in refused {

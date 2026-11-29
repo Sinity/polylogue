@@ -162,7 +162,6 @@ pub(crate) struct RolloutCapture {
     found_origin: &'static OriginSpec,
     pub(crate) facts: FileFacts,
     context: crate::capture_read::SourceReadContext,
-    original_context: Option<crate::capture_read::SourceReadContext>,
     observation: Observation,
     /// A build's storing turn stores the rollout and leaves its reading to
     /// the build's workers, as it does for every other found file
@@ -187,7 +186,6 @@ pub(crate) struct CapturedRollout {
 }
 
 struct Captured {
-    original_added: u64,
     added: u64,
     /// Bytes of the file read to capture it.
     read: u64,
@@ -300,7 +298,6 @@ impl RolloutCapture {
         let found_origin = self.found_origin;
         let facts = self.facts;
         let context = &self.context;
-        let original_context = &self.original_context;
         let mut observation = self.observation.clone();
         let origin = read_as(found_origin);
         let compressed = found_origin.compressed_form_of.is_some();
@@ -326,10 +323,17 @@ impl RolloutCapture {
                 (source, read::file_snapshot(&metadata)?)
             }
         };
-        // The compressed file itself, with the read context taken before it.
-        let original = match original_context {
-            Some(context) => Some((archive.prepare_bytes(&mut source)?, context)),
-            None => None,
+        // The compressed file is recorded as the container of its decoded
+        // bytes, by its hash and length; its own bytes are not stored.
+        let original = if compressed {
+            let mut hasher = blake3::Hasher::new();
+            let length = std::io::copy(&mut source, &mut hasher)?;
+            Some((
+                polylogue_model::BlobHash(*hasher.finalize().as_bytes()),
+                length,
+            ))
+        } else {
+            None
         };
         // A read holds the index file against the writer's commits, so each
         // read ends before the file's bytes are compared or prepared.
@@ -405,45 +409,25 @@ impl RolloutCapture {
         } else {
             prepared.as_ref().expect("new bytes").len()
         };
-        let original_observation = observation.clone();
         let mut group = Vec::new();
-        let mut original_added = 0;
-        if let Some((original, original_context)) = original {
-            let original_id = original.hash().to_string();
-            let exists = reads.reader()?.latest_chain(&original_id)?.is_some();
-            if !exists {
-                original_added = original.len();
-            }
-            let original_length = original.len();
-            group.push(Engine::rollout_batch(
-                if exists {
-                    Change::Unchanged
-                } else {
-                    Change::First
-                },
-                original_observation,
-                Some(original.clone()),
-                original_context,
-                original_context.observed_file(
-                    crate::plan::input_key(original_id.clone(), found_origin, true),
-                    observed.clone(),
-                    polylogue_store::capture_read::RawStreamRole::ProviderBytes,
-                    polylogue_store::capture_read::RawRange {
-                        start: 0,
-                        end: original_length,
-                    },
-                ),
-            ));
+        if let Some((container, container_length)) = original {
             observation.container = Some(polylogue_store::InContainer {
-                input: original_id,
-                member_index: 0,
-                kind: "zstd".into(),
+                container,
+                format: "zstd".into(),
+                container_length,
+                member_count: 1,
+                position: 0,
+                kind: "file".into(),
                 path_bytes: path
                     .with_extension("")
                     .file_name()
                     .unwrap_or_default()
                     .as_encoded_bytes()
                     .to_vec(),
+                stored_length: Some(container_length),
+                checksum: None,
+                modified_at: i64::try_from(facts.mtime_ns / 1_000_000).ok(),
+                within: None,
             });
         }
         let change = if shorter.is_some() {
@@ -501,7 +485,6 @@ impl RolloutCapture {
         let reply = writer.enqueue_group(group)?;
         Ok(Some((
             Captured {
-                original_added,
                 added,
                 read: facts.size,
             },
@@ -574,15 +557,6 @@ impl Engine {
             polylogue_store::capture_read::ReadRoute::NativeCapture,
         );
         context.facts = Some(facts);
-        let original_context = if compressed {
-            Some(self.source_read_context(
-                path,
-                found.origin.name,
-                polylogue_store::capture_read::ReadRoute::NativeCapture,
-            ))
-        } else {
-            None
-        };
         if self
             .inputs
             .get(path)
@@ -612,7 +586,6 @@ impl Engine {
             found_origin: found.origin,
             facts,
             context,
-            original_context,
             observation: self.observation(path, Some(facts)),
             storing_only: false,
         })))
@@ -654,7 +627,7 @@ impl Engine {
             return Ok(None);
         };
         pass.bytes_read += captured.read;
-        pass.bytes_stored += captured.original_added + captured.added;
+        pass.bytes_stored += captured.added;
         let progress = self.reads.reader()?.latest_chain(&id)?.ok_or_else(|| {
             EngineError::internal("captured rollout input has no current revision")
         })?;

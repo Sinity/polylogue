@@ -19,7 +19,7 @@ pub(super) fn structures() -> Vec<String> {
             ORIGINS
                 .iter()
                 .filter_map(|origin| match origin.import.alone {
-                    Alone::Structure(name) => Some(name),
+                    Alone::Structure(name) | Alone::LayoutOrRecordedId(name) => Some(name),
                     _ => None,
                 }),
         )
@@ -56,16 +56,28 @@ pub(super) fn declared(
     }
     // A declared structure wherever it lies; then a tool's file outside its
     // root, by its preserved layout.
-    let structure = ORIGINS.iter().find(|o| {
+    let mut structure = ORIGINS.iter().find(|o| {
         matches!(o.import.alone, Alone::Structure(_))
             && o.importable()
             && (o.recognize)(path, &head)
     });
+    for origin in ORIGINS {
+        if structure.is_some() {
+            break;
+        }
+        if matches!(origin.import.alone, Alone::LayoutOrRecordedId(_)) && origin.importable() {
+            rewind_past_byte_order_mark(file)?;
+            if origin.states_its_id(path, &mut std::io::BufReader::new(&mut *file))? {
+                structure = Some(origin);
+            }
+        }
+    }
+    rewind_past_byte_order_mark(file)?;
     // A path that keeps the tool's own directory with the location
     // (`.codex/history.jsonl`) names that tool before a bare location match.
     let layout = |rooted: bool| {
         ORIGINS.iter().find(|o| {
-            matches!(o.import.alone, Alone::Layout)
+            matches!(o.import.alone, Alone::Layout | Alone::LayoutOrRecordedId(_))
                 && o.importable()
                 && o.locations.iter().any(|p| {
                     if rooted {

@@ -556,13 +556,7 @@ fn work(
                 }
                 let mut plan = *plan;
                 let outcome = polylogue_model::caught(|| {
-                    crate::import::exports::run_export(
-                        &mut plan,
-                        archive,
-                        store,
-                        writer,
-                        chains.read_memory,
-                    )
+                    crate::import::exports::run_export(&mut plan, archive, store, writer, chains)
                 })
                 .unwrap_or_else(|panic| Err(polylogue_model::ChainFailure::from(panic).into()));
                 if acknowledge

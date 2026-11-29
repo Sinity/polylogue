@@ -22,6 +22,7 @@ impl Engine {
             &self.archive,
             &self.blobs,
             &self.writer.sender(),
+            &std::sync::atomic::AtomicBool::new(false),
         )?;
         pass.bytes_read += read.bytes_read;
         if read.complete {

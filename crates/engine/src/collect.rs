@@ -119,7 +119,7 @@ pub fn discover(config: &Config) -> Vec<DiscoveredFile> {
                 Some(polylogue_sources::Parse::Export(_))
             ) {
                 FileKind::Export
-            } else if recognize(&found) {
+            } else if found.origin.support == polylogue_sources::Support::Parsed {
                 FileKind::Watched
             } else {
                 FileKind::Side
@@ -439,15 +439,41 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
             let (class, pattern, reason) = if let Some((pattern, reason)) = ignored {
                 (Class::Ignored, pattern.to_owned(), Some(reason.to_owned()))
             } else if let Some((origin, pattern)) = matched {
-                scan.found.push(Found {
-                    path: path.clone(),
-                    origin,
-                });
-                (Class::Collected, pattern.to_owned(), None)
+                // One decision per file: what capture tracks is what the
+                // walk counts as collected.
+                match origin.claims(&path) {
+                    Ok(true) => {
+                        scan.found.push(Found {
+                            path: path.clone(),
+                            origin,
+                        });
+                        (Class::Collected, pattern.to_owned(), None)
+                    }
+                    Ok(false) => (
+                        Class::Declined,
+                        pattern.to_owned(),
+                        Some(format!("not a {} file by its first bytes", origin.name)),
+                    ),
+                    Err(error) => {
+                        scan.unreadable.push(path.clone());
+                        scan.errors.push(
+                            polylogue_model::Failure::new(
+                                path.display(),
+                                &crate::EngineError::from(error),
+                            )
+                            .doing("reading its first bytes"),
+                        );
+                        (
+                            Class::Declined,
+                            pattern.to_owned(),
+                            Some("its first bytes could not be read".to_owned()),
+                        )
+                    }
+                }
             } else {
                 (
                     Class::Unrecognized,
-                    "**".into(),
+                    polylogue_sources::locations::unrecognized_pattern(relative),
                     Some("no declared collection or ignore pattern matched".into()),
                 )
             };
@@ -528,7 +554,9 @@ fn context_origin(tool: &polylogue_sources::locations::Tool, path: &Path) -> &'s
     let parsed = tool
         .parsed_by
         .and_then(polylogue_sources::origin::by_name)
-        .filter(|origin| (origin.open)(path).is_some());
+        // A file the parser does not claim is still the tool's: kept as
+        // its context.
+        .filter(|origin| (origin.open)(path).is_some() && origin.claims(path).unwrap_or(false));
     let compressed = tool
         .compressed
         .filter(|_| path.extension().is_some_and(|e| e == "zst"));
@@ -654,10 +682,7 @@ fn match_path(path: &Path, pattern: &str, explicit_hidden: bool) -> bool {
 
 /// Whether `found.origin` claims the file, from its path and first bytes.
 pub fn recognize(found: &Found) -> bool {
-    let head = fs::File::open(&found.path)
-        .and_then(|mut f| polylogue_sources::document::read_head(&mut f))
-        .unwrap_or_default();
-    (found.origin.recognize)(&found.path, &polylogue_sources::document::Head::new(&head))
+    found.origin.claims(&found.path).unwrap_or(false)
 }
 
 /// An existing input directory is watched recursively. Until it exists,

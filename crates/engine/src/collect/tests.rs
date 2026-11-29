@@ -570,3 +570,81 @@ fn unknown_directories_share_a_bounded_bucket_and_links_are_explicitly_ignored()
     );
     assert!(found.is_empty());
 }
+
+/// A file at a location its origin does not claim is declined, not
+/// collected, and capture is not handed it; unmatched files are counted by
+/// top directory and extension (docs/capture.md, Every file in one class).
+#[test]
+fn a_located_file_its_origin_declines_is_not_counted_as_collected() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let mut config = crate::test_config();
+    config.home = home.home.clone();
+    config.tool_dirs.clear();
+    let root = home.home.join(".claude");
+    let write = |relative: &str, body: &[u8]| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let valid = write(
+        "projects/-home-op-w/5f0c1d2e-0000-4000-8000-00000000000a.jsonl",
+        b"{\"type\":\"user\"}\n",
+    );
+    let broken = write(
+        "projects/-home-op-w/5f0c1d2e-0000-4000-8000-00000000000b.jsonl",
+        b"not json\n",
+    );
+    write("stray/a.bin", b"12");
+    write("stray/b.bin", b"345");
+    write("stray/c.txt", b"6");
+    write("notes.md", b"78");
+    let scan = scan_with_coverage(&config);
+    assert!(scan.found.iter().any(|f| f.path == valid));
+    assert!(scan.found.iter().all(|f| f.path != broken));
+    let rows: Vec<_> = coverage(&scan)
+        .into_iter()
+        .filter(|row| row.root == root && row.class != Class::Ignored)
+        .map(|row| (row.class, row.pattern, row.reason, row.files, row.bytes))
+        .collect();
+    let unmatched = Some("no declared collection or ignore pattern matched".to_owned());
+    for expected in [
+        (
+            Class::Collected,
+            "projects/*/*.jsonl".to_owned(),
+            None,
+            1,
+            16,
+        ),
+        (
+            Class::Declined,
+            "projects/*/*.jsonl".to_owned(),
+            Some("not a claude-code file by its first bytes".to_owned()),
+            1,
+            9,
+        ),
+        (
+            Class::Unrecognized,
+            "stray/**/*.bin".to_owned(),
+            unmatched.clone(),
+            2,
+            5,
+        ),
+        (
+            Class::Unrecognized,
+            "stray/**/*.txt".to_owned(),
+            unmatched.clone(),
+            1,
+            1,
+        ),
+        (
+            Class::Unrecognized,
+            "*.md".to_owned(),
+            unmatched.clone(),
+            1,
+            2,
+        ),
+    ] {
+        assert!(rows.contains(&expected), "{expected:?} in {rows:?}");
+    }
+}

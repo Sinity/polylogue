@@ -31,7 +31,21 @@ impl Engine {
         self.import_with_options(paths, &ImportOptions::default())
     }
 
+    /// The import answers once its bytes are committed and it has waited up
+    /// to `live_every` for their parse; what is not parsed by then stays
+    /// pending for the catch-up sweep, and the report's position is the one
+    /// a client waits on to read it.
     pub fn import_with_options(
+        &mut self,
+        paths: &[PathBuf],
+        options: &ImportOptions,
+    ) -> Result<ImportReport, EngineError> {
+        let report = self.import_paths(paths, options);
+        self.import_deadline = None;
+        report
+    }
+
+    fn import_paths(
         &mut self,
         paths: &[PathBuf],
         options: &ImportOptions,
@@ -177,7 +191,6 @@ impl Engine {
         };
         let mut authored_records = Vec::new();
         let mut items = Vec::new();
-        let mut hashes = std::collections::BTreeMap::new();
         let mut original = None;
         let classify_only = options.dry_run;
         let import_id = import_identity(
@@ -188,7 +201,7 @@ impl Engine {
                 .iter()
                 .map(|member| (member.path.as_path(), member.bytes.hash())),
         );
-        for (index, member) in members.into_iter().enumerate() {
+        for member in members {
             let Some(origin) = member.origin else {
                 let reason = member
                     .refusal
@@ -202,13 +215,14 @@ impl Engine {
                 });
                 continue;
             };
-            classify_accepted(report, &mut package, &member.path, origin, member.container);
+            classify_accepted(report, &mut package, &member.path, origin);
             if classify_only {
                 continue;
             }
-            if member.parent.is_none() && member.path == path {
+            if member.in_container.is_none() && member.path == path {
                 original = Some(member.bytes.hash());
             }
+            let name = member.container_name();
             let authored_bytes = (origin.name == polylogue_sources::polylogue_bundle::ORIGIN)
                 .then(|| member.bytes.clone());
             let mut captured = Captured {
@@ -216,27 +230,14 @@ impl Engine {
                 member: None,
                 container: None,
             };
-            hashes.insert(index, captured.prepared.hash().to_string());
             captured.member = Some(import_member(
                 path,
                 &member.path,
-                member.parent.is_some(),
+                name,
                 import_id.clone(),
                 options,
             ));
-            captured.container = member.parent.and_then(|(parent, member_index)| {
-                hashes
-                    .get(&parent)
-                    .map(|input| polylogue_store::InContainer {
-                        input: input.clone(),
-                        member_index,
-                        kind: member
-                            .container_kind
-                            .clone()
-                            .unwrap_or_else(|| "container".into()),
-                        path_bytes: member.member_path_bytes.clone().unwrap_or_default(),
-                    })
-            });
+            captured.container = member.in_container;
             if origin.name == polylogue_sources::polylogue_bundle::ORIGIN {
                 authored_records.push((
                     member.path.clone(),
@@ -325,6 +326,18 @@ impl Engine {
         outcomes: Vec<polylogue_store::Result<StoredInput>>,
         report: &mut ImportReport,
     ) -> Result<(BTreeSet<String>, Vec<StoredImport>), EngineError> {
+        // The writer answers one outcome per batch, in order: a short or
+        // long answer would pair members with other members' outcomes.
+        if outcomes.len() != metadata.len() {
+            return Err(EngineError::internal(format!(
+                "the writer answered {} outcomes for {} import members",
+                outcomes.len(),
+                metadata.len()
+            )));
+        }
+        // The bytes are committed: the parse gets until `live_every` from now.
+        self.import_deadline
+            .get_or_insert_with(|| Instant::now() + self.config.live_every);
         let mut executed = BTreeSet::new();
         let mut accepted = Vec::new();
         // Retain the raw group before feeding independent line streams (any
@@ -594,10 +607,12 @@ fn member_name(name: &std::ffi::OsStr) -> String {
     }
 }
 
+/// The import membership of a member at `at` of the import of `path`; a
+/// container's member is named by its raw name in the container.
 fn import_member(
     path: &Path,
     at: &Path,
-    nested: bool,
+    container_name: Option<String>,
     import_id: String,
     options: &ImportOptions,
 ) -> polylogue_store::ImportMember {
@@ -610,12 +625,8 @@ fn import_member(
                 .clone()
                 .unwrap_or_else(default_import_authorship),
         ),
-        member: if nested {
-            at.to_string_lossy()
-                .rsplit("!/")
-                .next()
-                .expect("member name")
-                .to_owned()
+        member: if let Some(name) = container_name {
+            name
         } else if at == path {
             member_name(at.file_name().unwrap_or_default())
         } else {
@@ -637,7 +648,6 @@ fn classify_accepted(
     package: &mut ImportPackage,
     at: &Path,
     origin: &OriginSpec,
-    container: bool,
 ) {
     report.members.push(ImportClassification {
         path: at.to_path_buf(),
@@ -650,7 +660,7 @@ fn classify_accepted(
         .into(),
         reason: None,
     });
-    if origin.support == Support::Kept && !container {
+    if origin.support == Support::Kept {
         package.assets += 1;
     }
 }
