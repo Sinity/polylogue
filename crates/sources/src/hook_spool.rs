@@ -81,15 +81,28 @@ fn is_spool_file(path: &Path) -> bool {
         .is_some_and(|e| e == "jsonl" || e == "ndjson")
 }
 
+/// The Python predecessor's one-event files (`pending/<date>/<id>.json`,
+/// `acknowledged/…`): one dated-file line, newline included, alone in a
+/// `.json` file. No live location holds them; import reads them with
+/// `--origin hook-spool`.
+fn is_one_event_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "json")
+}
+
 /// A spool line starts `{"event_type"` (per-session files), `{"event_id"`
-/// (dated files) or `{"at_ns"` (the hook command's files).
+/// (dated files and one-event files) or `{"at_ns"` (the hook command's
+/// files).
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
     let head = head.bytes;
-    is_spool_file(path) && matches!(first_key(head), Some("event_type" | "event_id" | "at_ns"))
+    match first_key(head) {
+        Some("event_type" | "at_ns") => is_spool_file(path),
+        Some("event_id") => is_spool_file(path) || is_one_event_file(path),
+        _ => false,
+    }
 }
 
 pub fn open(path: &Path) -> Option<Parse> {
-    is_spool_file(path).then(|| {
+    (is_spool_file(path) || is_one_event_file(path)).then(|| {
         Parse::Lines(Box::new(HookSpool {
             provider: provider_of(path),
         }))

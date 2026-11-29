@@ -559,3 +559,31 @@ fn an_empty_xdg_variable_is_unset() {
     assert_eq!(paths.config, PathBuf::from("/home/op/.config"));
     assert_eq!(paths.data, PathBuf::from("/data"));
 }
+
+/// Codex's database root follows `sqlite_home` in Codex's own config file,
+/// so its databases are found where Codex keeps them (docs/capture.md,
+/// Roots, locations and the ignored list).
+#[test]
+fn codex_s_sqlite_home_setting_moves_its_database_root() {
+    let root = tempfile::tempdir().unwrap();
+    let codex = root.path().join("codex home");
+    std::fs::create_dir_all(&codex).unwrap();
+    let mut process = process(root.path());
+    process
+        .environment
+        .values
+        .insert("CODEX_HOME".into(), codex.clone().into_os_string());
+    let database_root = |process: &ProcessInputs| {
+        loaded(process, Overrides::default())
+            .unwrap()
+            .engine
+            .root(polylogue_sources::codex::database::ROOT)
+    };
+    assert_eq!(database_root(&process), codex);
+    std::fs::write(
+        codex.join("config.toml"),
+        "model = \"m\"\nsqlite_home = \"/data/codex-sqlite\"\n",
+    )
+    .unwrap();
+    assert_eq!(database_root(&process), PathBuf::from("/data/codex-sqlite"));
+}

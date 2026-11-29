@@ -88,6 +88,22 @@ fn every_catalog_key_changes_an_output() {
             .unwrap()
             .to_string()
         }),
+        ("drive.client_secret", "synthetic-secret", &[], |settings| {
+            let secret = match settings.get("drive.client_secret") {
+                Ok(Some(Value::Text(value))) => Some(value.to_string()),
+                _ => None,
+            };
+            format!(
+                "{:?}",
+                crate::auth::exchange_form(
+                    "synthetic-client",
+                    secret.as_deref(),
+                    "code",
+                    "verifier",
+                    "http://127.0.0.1:1234/",
+                )
+            )
+        }),
         ("reading.alternates", r#"["translation:pl"]"#, &[], |s| {
             format!("{:?}", s.reading_alternates())
         }),

@@ -525,3 +525,43 @@ fn install_drive_keeps_token_published_during_consent() {
         1
     );
 }
+
+/// A Desktop client's secret, when set, goes with the PKCE exchange, is
+/// kept in the token file, and goes with the collector's refresh
+/// (docs/installing.md, Drive).
+#[test]
+fn install_drive_sends_a_set_client_secret_with_the_exchange_and_the_refresh() {
+    let (_dir, mut fixture, startup) = setup(Some("synthetic-client"));
+    fixture
+        .setting("drive.client_secret", "synthetic-secret")
+        .unwrap();
+    let server = Provider::good();
+    let driver = server.driver();
+    assert_eq!(install(&startup, &driver, &[]).0, ExitCode::SUCCESS);
+    let path = token_path(&startup.engine.state_dir());
+    let user: AuthorizedUser = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(user.client_secret.as_deref(), Some("synthetic-secret"));
+    let collector = polylogue_sources::ai_studio::drive::Drive {
+        endpoints: polylogue_sources::ai_studio::drive::Endpoints {
+            api: format!("{}/drive", server.base),
+            token: driver.token.clone(),
+        },
+        token_path: path,
+        spool: fixture.archive.root.join("spool"),
+    };
+    assert_eq!(collector.sync().unwrap().prompts, 0);
+    let exchanges: Vec<_> = server
+        .finish()
+        .into_iter()
+        .filter(|request| request.path == "/token")
+        .collect();
+    assert_eq!(exchanges.len(), 2);
+    for (exchange, grant) in exchanges
+        .iter()
+        .zip(["authorization_code", "refresh_token"])
+    {
+        assert_eq!(exchange.form["grant_type"], grant);
+        assert_eq!(exchange.form["client_secret"], "synthetic-secret");
+    }
+    assert!(!exchanges[0].form["code_verifier"].is_empty());
+}

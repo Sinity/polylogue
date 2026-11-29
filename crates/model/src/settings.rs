@@ -45,6 +45,16 @@ pub const CATALOG: &[Declaration] = &[
         scope: Scope::Archive,
         standalone_only: false,
     },
+    // Google issues a Desktop client a secret it does not treat as
+    // confidential (an installed app cannot keep one); its token endpoint
+    // asks for it beside PKCE.
+    Declaration {
+        key: "drive.client_secret",
+        kind: Kind::Text,
+        default: None,
+        scope: Scope::Archive,
+        standalone_only: false,
+    },
     Declaration {
         key: "reading.alternates",
         kind: Kind::Alternates,

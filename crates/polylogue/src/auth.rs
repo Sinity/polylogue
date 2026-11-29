@@ -48,6 +48,7 @@ impl Drive {
         &self,
         state: &Path,
         client_id: Option<&str>,
+        client_secret: Option<&str>,
         remove: bool,
         dry_run: bool,
         wait: Option<Duration>,
@@ -130,7 +131,7 @@ impl Drive {
             return Ok(Installation::NotAuthorized { path });
         }
         let client_id = client_id.filter(|id| !id.trim().is_empty()).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "Register a Google Desktop OAuth client, then run `polylogue set drive.client_id CLIENT_ID` before `polylogue install drive`")
+            io::Error::new(io::ErrorKind::InvalidInput, "Register a Google Desktop OAuth client, then run `polylogue set drive.client_id CLIENT_ID` and `polylogue set drive.client_secret CLIENT_SECRET` before `polylogue install drive`")
         })?;
         let verifier = random_secret();
         let state = random_secret();
@@ -145,15 +146,16 @@ impl Drive {
         }
         (self.browser)(url.as_str())?;
         let code = callback.code(wait)?;
+        let client_secret = client_secret.filter(|secret| !secret.trim().is_empty());
         let mut response = agent
             .post(&self.token)
-            .send_form([
-                ("client_id", client_id),
-                ("code", code.as_str()),
-                ("code_verifier", verifier.as_str()),
-                ("grant_type", "authorization_code"),
-                ("redirect_uri", redirect.as_str()),
-            ])
+            .send_form(exchange_form(
+                client_id,
+                client_secret,
+                &code,
+                &verifier,
+                &redirect,
+            ))
             .map_err(|error| io::Error::other(format!("Drive token exchange failed: {error}")))?;
         let status = response.status();
         if !status.is_success() {
@@ -185,12 +187,35 @@ impl Drive {
                     "Drive did not return a refresh token; authorize offline access again",
                 )
             })?;
-        let user = AuthorizedUser::new(client_id.into(), refresh.into());
+        let mut user = AuthorizedUser::new(client_id.into(), refresh.into());
+        // The collector's refresh sends what the exchange sent.
+        user.client_secret = client_secret.map(str::to_owned);
         let bytes = serde_json::to_vec_pretty(&user).map_err(io::Error::other)?;
         fs::create_dir_all(&directory)?;
         polylogue_model::atomic_write::write_atomic_if_absent(&path, &bytes)?;
         Ok(Installation::Authorized { path })
     }
+}
+
+/// The authorization-code exchange of Google's installed-app flow: the
+/// PKCE verifier, and the client's secret when the operator set one (a
+/// Desktop client has one, and Google's token endpoint asks for it).
+pub(crate) fn exchange_form<'a>(
+    client_id: &'a str,
+    client_secret: Option<&'a str>,
+    code: &'a str,
+    verifier: &'a str,
+    redirect: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    let mut form = vec![("client_id", client_id)];
+    form.extend(client_secret.map(|secret| ("client_secret", secret)));
+    form.extend([
+        ("code", code),
+        ("code_verifier", verifier),
+        ("grant_type", "authorization_code"),
+        ("redirect_uri", redirect),
+    ]);
+    form
 }
 
 pub(crate) fn consent_url(

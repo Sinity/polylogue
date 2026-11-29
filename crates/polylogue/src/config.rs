@@ -411,6 +411,14 @@ pub(crate) fn create_private_dir(directory: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
 }
 
+/// A top-level string setting of a tool's TOML configuration file; `None`
+/// when the file, or the key, is absent or the file is not TOML.
+fn tool_setting(file: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let table = toml::from_str::<toml::Table>(&text).ok()?;
+    table.get(key)?.as_str().map(str::to_owned)
+}
+
 fn absolute(path: PathBuf, base: &Path) -> PathBuf {
     use std::path::Component;
     let joined = if path.is_absolute() {
@@ -603,15 +611,25 @@ impl Startup {
         };
         let mode_refusal = mode_refusal(&mode_path);
         let standalone = mode_refusal.is_none();
-        let tool_dirs = polylogue_sources::origin::variable_roots()
-            .into_iter()
-            .filter_map(|(name, _)| {
-                process
-                    .environment
-                    .get_os(name)
-                    .map(|value| (name.to_string(), absolute(value.into(), &cwd)))
-            })
-            .collect();
+        let mut tool_dirs: std::collections::BTreeMap<String, PathBuf> =
+            polylogue_sources::origin::variable_roots()
+                .into_iter()
+                .filter_map(|(name, _)| {
+                    process
+                        .environment
+                        .get_os(name)
+                        .map(|value| (name.to_string(), absolute(value.into(), &cwd)))
+                })
+                .collect();
+        // Roots a tool's own configuration file moves (Codex's
+        // `sqlite_home`), resolved as the tool resolves them.
+        for setting in polylogue_sources::origin::ROOT_SETTINGS {
+            let Some(variable) = setting.root.env else {
+                continue;
+            };
+            let dir = setting.resolve(&client.paths.home, &tool_dirs, tool_setting);
+            tool_dirs.insert(variable.to_string(), dir);
+        }
         let signals = SignalDeployment::read(&base.join("signals.toml"))?;
         let notification_bus_address = process
             .environment

@@ -362,3 +362,56 @@ fn an_origin_claims_a_located_file_by_its_first_bytes() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Codex's SQLite home is `sqlite_home` in its config file (relative to the
+/// file's directory), then `$CODEX_SQLITE_HOME`, then `$CODEX_HOME`, then
+/// `~/.codex`.
+#[test]
+fn codex_s_database_root_follows_codex_s_own_rule() {
+    let setting = crate::codex::database::SQLITE_HOME;
+    let home = Path::new("/home/op");
+    let dirs = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, PathBuf> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), PathBuf::from(v)))
+            .collect()
+    };
+    let none = |_: &Path, _: &str| None;
+    let both = dirs(&[
+        ("CODEX_HOME", "/srv/codex"),
+        ("CODEX_SQLITE_HOME", "/srv/db"),
+    ]);
+    let mut read = None;
+    assert_eq!(
+        setting.resolve(home, &both, |file, key| {
+            read = Some((file.to_path_buf(), key.to_owned()));
+            Some("/data/codex-sqlite".to_owned())
+        }),
+        PathBuf::from("/data/codex-sqlite")
+    );
+    assert_eq!(
+        read,
+        Some((
+            PathBuf::from("/srv/codex/config.toml"),
+            "sqlite_home".to_owned()
+        ))
+    );
+    assert_eq!(
+        setting.resolve(home, &both, |_, _| Some("sqlite".to_owned())),
+        PathBuf::from("/srv/codex/sqlite")
+    );
+    assert_eq!(setting.resolve(home, &both, none), PathBuf::from("/srv/db"));
+    assert_eq!(
+        setting.resolve(home, &dirs(&[("CODEX_HOME", "/srv/codex")]), none),
+        PathBuf::from("/srv/codex")
+    );
+    assert_eq!(
+        setting.resolve(home, &dirs(&[]), none),
+        PathBuf::from("/home/op/.codex")
+    );
+    assert!(
+        variable_roots()
+            .iter()
+            .any(|(variable, _)| *variable == "CODEX_SQLITE_HOME")
+    );
+}

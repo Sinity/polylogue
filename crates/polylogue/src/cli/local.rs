@@ -446,27 +446,33 @@ fn install_drive(
         let archive = polylogue_store::Archive::at(&startup.config.archive);
         let state = startup.engine.state_dir();
         let path = polylogue_sources::ai_studio::drive::token_path(&state);
-        let client_id = if arguments.remove || path.exists() || !archive.root.exists() {
-            None
-        } else {
-            let pool = polylogue_store::ReadPool::with_budget(
-                &archive,
-                1,
-                startup
-                    .engine
-                    .reader_memory_per_connection()
-                    .map_err(std::io::Error::other)?,
-            )
-            .map_err(std::io::Error::other)?;
-            let reader = pool.reader().map_err(std::io::Error::other)?;
-            match reader
-                .setting_value("drive.client_id", &startup.config.identity.machine)
-                .map_err(std::io::Error::other)?
-            {
-                Some(polylogue_model::settings::Value::Text(value)) => Some(value),
-                _ => None,
-            }
-        };
+        let (client_id, client_secret) =
+            if arguments.remove || path.exists() || !archive.root.exists() {
+                (None, None)
+            } else {
+                let pool = polylogue_store::ReadPool::with_budget(
+                    &archive,
+                    1,
+                    startup
+                        .engine
+                        .reader_memory_per_connection()
+                        .map_err(std::io::Error::other)?,
+                )
+                .map_err(std::io::Error::other)?;
+                let reader = pool.reader().map_err(std::io::Error::other)?;
+                let text = |key: &str| -> std::io::Result<Option<String>> {
+                    Ok(
+                        match reader
+                            .setting_value(key, &startup.config.identity.machine)
+                            .map_err(std::io::Error::other)?
+                        {
+                            Some(polylogue_model::settings::Value::Text(value)) => Some(value),
+                            _ => None,
+                        },
+                    )
+                };
+                (text("drive.client_id")?, text("drive.client_secret")?)
+            };
         let wait = match parsed.request.deadline {
             command_surface::Deadline::Default => Some(std::time::Duration::from_secs(600)),
             command_surface::Deadline::None => None,
@@ -477,6 +483,7 @@ fn install_drive(
         let report = drive.install(
             &state,
             client_id.as_deref(),
+            client_secret.as_deref(),
             arguments.remove,
             arguments.dry_run,
             wait,

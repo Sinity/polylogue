@@ -28,6 +28,21 @@ use std::path::Path;
 /// diagnostic log databases are not captured.
 const DATABASES: &[&str] = &["state_", "goals_", "memories_", "queue_"];
 
+/// Codex's SQLite home: `sqlite_home` in `$CODEX_HOME/config.toml`, then
+/// `$CODEX_SQLITE_HOME`, then `$CODEX_HOME` (Codex's `config_toml.rs`).
+pub const ROOT: crate::origin::Root = crate::origin::Root {
+    env: Some("CODEX_SQLITE_HOME"),
+    default: ".codex",
+};
+
+pub const SQLITE_HOME: crate::origin::RootSetting = crate::origin::RootSetting {
+    root: ROOT,
+    file_root: super::ROOT,
+    file: "config.toml",
+    key: "sqlite_home",
+    otherwise: super::ROOT,
+};
+
 pub const LOCATIONS: &[&str] = &[
     "state_*.sqlite",
     "goals_*.sqlite",

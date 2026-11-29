@@ -342,3 +342,42 @@ fn a_per_session_or_dated_files_name_gives_the_provider_its_lines_omit() {
     let (step, _) = parser.step(None, &input, 0, false).unwrap();
     assert_eq!(step.counts.unreadable["Stop: no provider"], 1);
 }
+
+/// The predecessor's one-event files hold one dated-file line each; two
+/// files of one session land on that session like lines of one carrier.
+/// A `.json` file of another shape, or a per-session line in one, is not
+/// a one-event file.
+#[test]
+fn one_event_files_are_read_as_their_one_line() {
+    let event = |id: &str, kind: &str| {
+        lines(&[
+            json!({"event_id": id, "event_type": kind, "observed_at_ms": 1790531444000_i64,
+            "provider": "codex", "session_id": "s7", "timestamp": "2026-09-27T17:50:44Z",
+            "payload": {"session_id": "s7", "hook_event_name": kind, "cwd": "/repo"}}),
+        ])
+    };
+    let mut kinds = Vec::new();
+    for (id, kind) in [("e1", "SessionStart"), ("e2", "UserPromptSubmit")] {
+        let input = event(id, kind);
+        let path = std::path::PathBuf::from(format!("/s/hooks/pending/2026-09-27/{id}.json"));
+        assert!(recognize(&path, &input[..40]));
+        assert!(matches!(open(&path), Some(Parse::Lines(_))));
+        assert_eq!(provider_of(&path), None);
+        let step = run(&HookSpool::default(), &mut NoState::default(), &input, 0).unwrap();
+        let [found] = &step.output.events[..] else {
+            panic!("{:?}", step.output.events);
+        };
+        assert_eq!(found.session.as_ref().unwrap().to_string(), "codex:s7");
+        assert_eq!(found.data["event_id"], id);
+        kinds.push(found.kind.clone());
+    }
+    assert_eq!(kinds, ["hook_session_start", "hook_user_prompt_submit"]);
+    assert!(!recognize(
+        Path::new("/s/hooks/pending/2026-09-27/x.json"),
+        b"{\"event_type\": \"SessionStart\""
+    ));
+    assert!(!recognize(
+        Path::new("/s/hooks/pending/2026-09-27/x.json"),
+        b"{\"mapping\": {}"
+    ));
+}

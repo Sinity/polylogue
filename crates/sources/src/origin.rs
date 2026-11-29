@@ -296,6 +296,56 @@ impl Root {
     };
 }
 
+/// A root a tool lets its own configuration file move: the tool reads
+/// `key` from `file` (under the root `file_root`) first, then the root's
+/// variable, and otherwise uses the root `otherwise`. Polylogue resolves it
+/// the same way, once, where it reads the environment.
+#[derive(Debug, Clone, Copy)]
+pub struct RootSetting {
+    pub root: Root,
+    pub file_root: Root,
+    pub file: &'static str,
+    pub key: &'static str,
+    pub otherwise: Root,
+}
+
+/// Every root a tool's configuration can move.
+pub static ROOT_SETTINGS: &[RootSetting] = &[crate::codex::database::SQLITE_HOME];
+
+/// Where `root` lies, given the absolute directories the root variables
+/// name (`dirs`, by variable) and `home`.
+pub fn root_dir(
+    root: Root,
+    home: &Path,
+    dirs: &std::collections::BTreeMap<String, PathBuf>,
+) -> PathBuf {
+    match root.env.and_then(|variable| dirs.get(variable)) {
+        Some(dir) => dir.clone(),
+        None => home.join(root.default),
+    }
+}
+
+impl RootSetting {
+    /// The directory this root lies in. `configured` reads the setting from
+    /// the tool's configuration file at the path it is given; a relative
+    /// value is relative to that file's directory.
+    pub fn resolve(
+        &self,
+        home: &Path,
+        dirs: &std::collections::BTreeMap<String, PathBuf>,
+        configured: impl FnOnce(&Path, &str) -> Option<String>,
+    ) -> PathBuf {
+        let directory = root_dir(self.file_root, home, dirs);
+        if let Some(value) = configured(&directory.join(self.file), self.key) {
+            return directory.join(value);
+        }
+        match self.root.env.and_then(|variable| dirs.get(variable)) {
+            Some(dir) => dir.clone(),
+            None => root_dir(self.otherwise, home, dirs),
+        }
+    }
+}
+
 /// Polylogue's own directory under [`Root::STATE`]. Every spool origin's
 /// locations lie under it.
 pub const STATE_DIR: &str = "polylogue";
@@ -752,7 +802,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::row_dump,
             crate::inline_bytes
         ),
-        root: crate::codex::ROOT,
+        root: crate::codex::database::ROOT,
         locations: crate::codex::database::LOCATIONS,
         capture: Capture::RowDump {
             is_input: crate::codex::database::is_row_dump,
