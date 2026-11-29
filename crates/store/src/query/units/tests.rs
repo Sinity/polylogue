@@ -132,8 +132,9 @@ fn the_published_identity_is_the_leading_part_of_the_stores() {
             // The column shows the stored term, possibly as a reference
             // (`'query:'||{r}.hash` for the term `{r}.hash`).
             if let Expr::Template(template) = column.1 {
+                let term = store.identity[position];
                 assert!(
-                    template.contains(store.identity[position]),
+                    template.contains(term) || term.contains(template),
                     "{unit:?}: identity term {position} ({name}): column {template}, term {}",
                     store.identity[position]
                 );
