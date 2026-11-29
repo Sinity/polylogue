@@ -63,7 +63,7 @@ pub(crate) fn render(status: &Answer, problems: &[String], view: &View<'_>) -> S
             if building {
                 Vec::new()
             } else {
-                reading(status, view)
+                reading(status)
             },
         ),
         ("INDEX", index(status, view)),
@@ -344,7 +344,7 @@ fn parse_state_words(state: ChainStatusName) -> &'static str {
     }
 }
 
-fn reading(status: &Answer, view: &View<'_>) -> Vec<String> {
+fn reading(status: &Answer) -> Vec<String> {
     let Some(store) = &status.store else {
         return Vec::new();
     };
