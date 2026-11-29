@@ -58,14 +58,19 @@ pub fn finish<T>(
     };
     // The answer cites `run:<id>`, so its outcome is committed before the
     // answer returns: a caller that reads the run next sees how it ended.
-    let committed = writer
-        .archive()
-        .finish_query_run(outcome)
-        .and_then(|committed| {
-            committed
-                .recv()
-                .map_err(|_| polylogue_store::StoreError::WriterGone)?
-        });
+    let committed = polylogue_store::read::limit::ReadLimit::during_stage(
+        "query outcome acknowledgement",
+        || {
+            writer
+                .archive()
+                .finish_query_run(outcome)
+                .and_then(|committed| {
+                    committed
+                        .recv()
+                        .map_err(|_| polylogue_store::StoreError::WriterGone)?
+                })
+        },
+    );
     committed?;
     result
 }
