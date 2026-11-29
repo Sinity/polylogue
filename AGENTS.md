@@ -157,6 +157,11 @@ sites in one pass. Type-check each layer you write with the `compile`
 operation; it reports every type error at once. Run the tests you wrote or
 changed once the change is coherent.
 
+Exercise daemon, capture and client changes in the checkout's development
+shell against a reusable scratch archive. See [Development](docs/development.md#a-daemon-to-probe).
+Use the installed service to verify the selected release and behavior that
+depends on host configuration or the real client.
+
 **Review your own work before verifying it.** Read the whole diff once
 against the task, the owning page, `docs/architecture.md` and the
 earlier Python Polylogue's behaviour, and list everything wrong in that one pass: a

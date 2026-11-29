@@ -47,7 +47,27 @@ Use `--once` for one cycle or `--dry-run` to see its batch without pushing or me
 
 ## A daemon to probe
 
-`cargo xtask run` builds and starts a standalone daemon on a scratch root under `$TMPDIR` and removes the temporary root at shutdown. Give `--root DIR` to reuse a root and reopen its archive. Put session files in the printed home, open the printed web address, or use the printed CLI script with `status`. The testkit sandbox passes through `PATH`, sets home, XDG, source and temporary directories under the root, and chooses a free web port.
+For everyday development, enter `nix develop` in the checkout and start
+its daemon in a scratch home.
+
+```sh
+dev_root=$(mktemp -d "${TMPDIR:?}/polylogue-dev.XXXXXXXX")
+cargo xtask run --root "$dev_root" --watch
+```
+
+Put a representative source file in the printed home. Use the printed CLI
+path from a second terminal to read the conversation, or open the printed web
+address. Reuse `"$dev_root"` to keep the archive and inputs across restarts.
+Omit `--root` for a temporary archive removed on shutdown. The sandbox passes
+through `PATH`, sets home, XDG, source and temporary directories under the
+root, and chooses a free web port.
+
+Use a fresh root when testing first capture. For a replay comparison,
+start both binaries from separate copies of the same stopped archive and
+check which parser and conversation calculation versions the copies contain.
+A version change can schedule work across the entire archive even for a
+small append. For installation, service configuration and real-client
+acceptance, deploy the selected package and repeat the relevant client probe.
 
 Use `--watch` to rebuild on source changes and restart on success. A failed build leaves the previous daemon serving. Each checkout builds and serves one development daemon at a time from its own sources. Use `--binary PATH` instead of `--watch` to serve a prebuilt binary. Stopping the command stops the daemon, including on Ctrl-C or SIGTERM.
 
