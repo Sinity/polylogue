@@ -114,7 +114,7 @@ pub fn referenced_saved_results(query: &Query) -> Vec<String> {
         },
         &mut |_| Ok(()),
     )
-    .expect("collecting typed kept references is infallible");
+    .expect("collecting typed saved result references is infallible");
     ids.into_inner().into_iter().collect()
 }
 
@@ -443,7 +443,7 @@ fn rerun_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, Q
         if let OutputSource::Result { reference, part } = &output.source {
             let id = reference
                 .strip_prefix("result:")
-                .ok_or_else(|| QueryError::invalid("kept output has no stored result identity"))?;
+                .ok_or_else(|| QueryError::invalid("saved output has no stored result identity"))?;
             let unit = output.schema.unit.clone().unwrap_or_default();
             let columns = output
                 .schema
@@ -478,34 +478,33 @@ fn rerun_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, Q
                     }
                 })
                 .collect();
-            let kept =
-                bindings
-                    .kept
-                    .entry(id.to_owned())
-                    .or_insert_with(|| crate::SavedResultSource {
-                        output_metadata: Default::default(),
-                        shape: None,
-                        row_identity: false,
-                        unit: unit.clone(),
-                        columns: vec![],
-                        match_columns: vec![],
-                    });
-            if !kept.unit.is_empty() && !unit.is_empty() && kept.unit != unit {
+            let saved_result = bindings
+                .saved_results
+                .entry(id.to_owned())
+                .or_insert_with(|| crate::SavedResultSource {
+                    output_metadata: Default::default(),
+                    shape: None,
+                    row_identity: false,
+                    unit: unit.clone(),
+                    columns: vec![],
+                    match_columns: vec![],
+                });
+            if !saved_result.unit.is_empty() && !unit.is_empty() && saved_result.unit != unit {
                 return Err(QueryError::invalid(
-                    "kept output parts disagree about their row domain",
+                    "saved output parts disagree about their row domain",
                 ));
             }
-            if kept.unit.is_empty() {
-                kept.unit = unit;
+            if saved_result.unit.is_empty() {
+                saved_result.unit = unit;
             }
             match part {
                 ResultPart::Rows => {
-                    kept.columns = columns;
-                    kept.output_metadata.rows = Some(output.schema.clone());
+                    saved_result.columns = columns;
+                    saved_result.output_metadata.rows = Some(output.schema.clone());
                 }
                 ResultPart::Matches => {
-                    kept.match_columns = columns;
-                    kept.output_metadata.matches = Some(output.schema.clone());
+                    saved_result.match_columns = columns;
+                    saved_result.output_metadata.matches = Some(output.schema.clone());
                 }
             }
         }
@@ -621,7 +620,7 @@ pub fn validate_object(object: &QueryObject) -> Result<(), QueryError> {
     }
     let bindings = rerun_bindings(object, &catalog)?;
     // A supplied schema cannot add a field outside the relation its saved
-    // definition declares. Kept outputs remain identified immutable inputs.
+    // definition declares. Saved outputs remain identified immutable inputs.
     for output in &catalog.source_outputs {
         if let OutputSource::Saved { name, arguments } = &output.source {
             let source = Query {

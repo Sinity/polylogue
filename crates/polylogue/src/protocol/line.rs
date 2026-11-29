@@ -203,6 +203,6 @@ polylogue_model::stored_names! {
         Query => "query",
         Reference => "reference",
         References => "references",
-        SavedResult => "kept_result",
+        SavedResult => "saved_result",
     }
 }

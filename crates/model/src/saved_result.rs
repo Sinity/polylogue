@@ -28,7 +28,7 @@ struct BodyMetadata {
 /// Read a kept body's output declaration; a body without one declares nothing.
 pub fn body_metadata(text: &str) -> Result<OutputMetadata, String> {
     if !text.trim_start().starts_with('{') {
-        return Err("a kept body must be an object".into());
+        return Err("a saved body must be an object".into());
     }
     let mut parser = serde_json::Deserializer::from_str(text);
     parser.disable_recursion_limit();
