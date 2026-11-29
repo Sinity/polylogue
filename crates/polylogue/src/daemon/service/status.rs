@@ -156,7 +156,15 @@ pub(super) fn answer(
     // A snapshot from before a build that serves no index is of an index
     // that can no longer be read.
     if build_serves_no_index(d, &build) {
-        return unread(d, AnswersFrom::Build, build, vectors, whole_log, changes);
+        return unread(
+            d,
+            AnswersFrom::Build,
+            build,
+            vectors,
+            whole_log,
+            details,
+            changes,
+        );
     }
     let snapshot = match d.status_snapshot.latest() {
         Latest::Read(snapshot) => snapshot,
@@ -167,6 +175,7 @@ pub(super) fn answer(
                 build,
                 vectors,
                 whole_log,
+                details,
                 changes,
             );
         }
@@ -362,7 +371,7 @@ pub(super) fn answer(
             .map(Ok)
             .or_else(|| status.vectors_error.clone().map(Err))
     });
-    unread(d, source, build, vectors, whole_log, changes)
+    unread(d, source, build, vectors, whole_log, details, changes)
 }
 
 /// Answers with `answer` once the status it composes has caught up after
@@ -446,6 +455,7 @@ fn unread(
     build: Option<Build>,
     vectors: Option<Result<polylogue_store::vectors::VectorStatus, String>>,
     whole_log: bool,
+    details: bool,
     changes: u64,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
     use polylogue_model::freshness::{
