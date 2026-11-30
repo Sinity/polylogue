@@ -570,7 +570,7 @@ pub(super) fn run(
     chosen.extend(listed(
         &served[0],
         format!(
-            "sessions | sort by messages desc | limit {sessions} offset {}",
+            "sessions | sort by messages desc | offset {} | limit {sessions}",
             total / 2
         ),
     )?);
