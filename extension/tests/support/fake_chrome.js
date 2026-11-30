@@ -158,6 +158,7 @@ export function fakeChrome({ operations = {}, pages = {}, tabs = [], installed =
     storage: { local: storageArea(), session: storageArea(), onChanged: event() },
     alarms: { created: [], create: async (name, info) => { chrome.alarms.created.push([name, info]); }, onAlarm: event() },
     tabs: {
+      onUpdated: event(),
       list: tabList,
       get: async (id) => {
         const tab = tabList.find((t) => t.id === id);

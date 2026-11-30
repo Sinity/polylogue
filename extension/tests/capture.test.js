@@ -748,6 +748,27 @@ describe("the background worker's own messages", () => {
     return { host, chrome, extension: start(chrome, { indexedDB: new IDBFactory() }) };
   }
 
+  it("captures a loaded chat tab even when its page scripts are missing", async () => {
+    const host = storingHost();
+    const page = chatgptPage();
+    const tab = { id: 1, url: "https://chatgpt.com/c/c1" };
+    const pages = {};
+    const chrome = fakeChrome({ operations: host.operations, pages, tabs: [tab] });
+    const executeScript = chrome.scripting.executeScript;
+    chrome.scripting.executeScript = async (request) => {
+      await executeScript(request);
+      pages[request.target.tabId] = page.answer;
+    };
+    start(chrome, { indexedDB: new IDBFactory() });
+
+    chrome.tabs.onUpdated.fire(tab.id, { status: "complete" }, tab);
+    await until(() => host.stored.length === 1, "the tab's first capture");
+    expect(chrome.scripts).toEqual([{
+      target: { tabId: tab.id }, files: ["src/content/chatgpt.js", "src/content/page.js"],
+    }]);
+    expect(JSON.parse(host.stored[0]).provenance.reason).toBe("opened");
+  });
+
   it("does not capture a tab that closed while its capture waited out the spacing", async () => {
     const { host, chrome, extension } = worker();
     await extension.changed(1, "changed");
