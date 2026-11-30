@@ -680,7 +680,7 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
         .unwrap();
     assert_eq!(
         event.direct_target(),
-        Some(&ReadTarget::Event(event_id.clone().into()))
+        Some(&ReadTarget::Event(event_id.clone()))
     );
     assert_eq!(
         reader

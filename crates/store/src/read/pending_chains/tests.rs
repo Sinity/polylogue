@@ -351,7 +351,7 @@ fn history_work(revisions: usize) -> usize {
         let byte = if within == 0 {
             [u8::try_from(number / 4 + 1).unwrap()]
         } else {
-            [b'r']
+            *b"r"
         };
         store(
             &fixture,
