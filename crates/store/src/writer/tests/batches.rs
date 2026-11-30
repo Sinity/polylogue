@@ -125,6 +125,122 @@ fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
 }
 
 #[test]
+fn background_counts_read_committed_branch_marks() {
+    let w = test_archive();
+    let sender = w.writer.sender();
+    // Keep the automatically scheduled summaries from taking this session.
+    // Run the same background pass below, with its writes going through the
+    // real writer queue and an unrelated catch-up group ahead of its marks.
+    let pause = sender.pause_derive_for_test();
+    let message = |id, parent| {
+        let mut message = text_message(id, "branched", Role::User, id, None);
+        message.parent = parent;
+        row(0, message)
+    };
+    let root = MessageId::parse("claude-code:root").unwrap();
+    let mut branched = batch(
+        "branched",
+        Route::Live,
+        0,
+        vec![
+            message("root", None),
+            message("active", Some(root.clone())),
+            message("abandoned", Some(root)),
+        ],
+        &["branched"],
+    );
+    branched.parse[0]
+        .output
+        .events
+        .push(polylogue_model::Event {
+            session: Some(sid("branched")),
+            kind: "active_leaf".into(),
+            at: None,
+            at_quality: polylogue_model::TimeQuality::Unknown,
+            at_precision: None,
+            at_until: None,
+            after: Some(MessageId::parse("claude-code:active").unwrap()),
+            range: None,
+            data: Json::Null,
+        });
+    w.store_reading(branched, Some(&SOURCE_RECORD)).unwrap();
+    pause.wait().unwrap();
+
+    let unrelated = batch(
+        "unrelated",
+        Route::Live,
+        0,
+        vec![row(
+            0,
+            text_message("unrelated", "unrelated", Role::User, "catch-up", None),
+        )],
+        &["unrelated"],
+    );
+    let mut unrelated = Some(w.commit_source(unrelated, &SOURCE_RECORD).unwrap());
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    crate::summary::Pass::active()
+        .unwrap()
+        .run(
+            &read,
+            &mut |write| {
+                if let Some(catch_up) = unrelated.take() {
+                    // The writer takes this wave next, after writing the
+                    // catch-up group into its still-open transaction.
+                    struct Release;
+                    impl Drop for Release {
+                        fn drop(&mut self) {
+                            fault::release();
+                        }
+                    }
+                    fault::arm("write.index_commit", "", Action::Hold, 0, 1);
+                    let release = Release;
+                    sender.send(catch_up)?;
+                    assert!(fault::wait_held_within(Duration::from_secs(30)));
+                    let (reply, received) = std::sync::mpsc::sync_channel(1);
+                    sender
+                        .0
+                        .send(IndexWriterMessage::DeriveWrite(
+                            Box::new(write),
+                            false,
+                            reply,
+                        ))
+                        .unwrap();
+                    drop(release);
+                    return received.recv_timeout(Duration::from_secs(30)).unwrap();
+                }
+                sender
+                    .0
+                    .ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), false, reply))
+            },
+            &|| false,
+            &Vec::new,
+            false,
+        )
+        .unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    fault::clear();
+    let state = read
+        .query_row(
+            "SELECT s.message_count,
+                    (SELECT count(*) FROM message m WHERE m.session_pk=s.pk AND m.on_active_path=1),
+                    (SELECT count(*) FROM summary_pending d WHERE d.session_pk=s.pk)
+             FROM session s WHERE s.id='claude-code:branched'",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(state, (2, 2, 0), "stored count, active rows, pending");
+    pause.release();
+}
+
+#[test]
 fn a_batch_that_does_not_commit_leaves_the_index_at_the_commit_before_it() {
     let w = test_archive();
     let sender = w.writer.sender();

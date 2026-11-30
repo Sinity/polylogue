@@ -44,7 +44,8 @@ pub(crate) struct State {
 impl OrderedSummary for Counts {
     type State = State;
     const NAME: &'static str = "counts";
-    const VERSION: i64 = 1;
+    // Older counts could be folded before the marks they read committed.
+    const VERSION: i64 = 2;
 
     fn step(
         state: &mut State,
