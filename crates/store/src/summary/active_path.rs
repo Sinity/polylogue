@@ -9,7 +9,7 @@
 
 use super::{Kind, Summary, SummaryTrigger, Version};
 use crate::Result;
-use rusqlite::{Connection, Transaction};
+use rusqlite::Connection;
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "active_path",
@@ -85,7 +85,7 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn apply(tx: &Transaction<'_>, moved: &[(i64, Option<i64>)]) -> Result<()> {
+pub(super) fn apply(tx: &Connection, moved: &[(i64, Option<i64>)]) -> Result<()> {
     let mut set = tx.prepare_cached("UPDATE message SET on_active_path = ?2 WHERE pk = ?1")?;
     for (pk, place) in moved {
         set.execute(rusqlite::params![pk, place])?;

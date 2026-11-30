@@ -82,6 +82,7 @@ pub mod storage_failure;
 mod text_rows;
 pub mod timing;
 pub mod tool_databases;
+mod unit;
 pub(crate) mod user_state;
 pub mod user_writes;
 pub mod vectors;

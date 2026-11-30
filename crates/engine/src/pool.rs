@@ -224,6 +224,9 @@ pub(crate) struct PoolShared {
     chains_running_limit: usize,
     /// The archive's stop request: once made, workers start no further job.
     stop: polylogue_store::cancellation::Cancellation,
+    /// Told when nothing is in flight any more, so the index writer does
+    /// not hold its batch open for work that is not coming.
+    writer: WriterSender,
 }
 
 /// The engine's parse workers and the channel their results arrive on,
@@ -269,6 +272,7 @@ impl Pool {
             limit: bytes_in_flight.max(1),
             chains_running_limit: workers.saturating_sub(1).max(1),
             stop: archive.stop().clone(),
+            writer: writer.clone(),
         });
         let stop_wake = {
             let shared = Arc::downgrade(&shared);
@@ -441,8 +445,15 @@ fn release(shared: &PoolShared, bytes: u64) {
     if bytes == 0 {
         return;
     }
-    shared.queue.locked().in_flight -= bytes;
+    let none_left = {
+        let mut queue = shared.queue.locked();
+        queue.in_flight -= bytes;
+        queue.in_flight == 0
+    };
     shared.room.notify_all();
+    if none_left {
+        shared.writer.nothing_coming();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -825,8 +836,9 @@ pub(crate) type Answer = Receiver<Vec<polylogue_store::Result<polylogue_store::w
 pub(crate) fn hand_over(
     writer: &WriterSender,
     parts: Vec<PreparedBatch>,
+    waits: polylogue_store::writer::Waits,
 ) -> polylogue_store::Result<Answer> {
-    writer.enqueue_group(parts)
+    writer.enqueue_group(parts, waits)
 }
 
 /// Hands a live input's parts over: the writer stores them next rather than
@@ -868,7 +880,7 @@ fn flush(
     let results = if std::mem::take(&mut group.live) {
         hand_over_live(writer, batches)
     } else {
-        hand_over(writer, batches)
+        hand_over(writer, batches, polylogue_store::writer::Waits::Nobody)
     };
     let waiting = waiting.into_iter().map(|(_, result, _)| result).collect();
     acknowledge

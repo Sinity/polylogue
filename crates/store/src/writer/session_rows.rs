@@ -27,7 +27,7 @@ pub(crate) use fresh::{
 
 /// What composition writes with.
 pub(crate) struct Context<'a> {
-    pub tx: &'a Transaction<'a>,
+    pub tx: &'a Connection,
     pub counter: i64,
     pub changes: &'a ChangeSummary,
 }
@@ -368,7 +368,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
 }
 
 impl<'c> CompositionWork<'_, 'c> {
-    fn tx(&self) -> &'c Transaction<'c> {
+    fn tx(&self) -> &'c Connection {
         self.context.tx
     }
 

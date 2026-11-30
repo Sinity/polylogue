@@ -249,7 +249,7 @@ impl IndexWriterThread {
             Some(&input.id),
             &super::Settling::default(),
             |tx, archive, changes, touched| {
-                changes.observed(super::activity_time(tx, &input.id)?);
+                changes.observed(super::activity_time(tx, archive, &input.id)?);
                 write_parse(
                     tx,
                     ParseWrite {
@@ -339,7 +339,7 @@ impl ChainAppends {
     /// first.
     pub(crate) fn write(
         &mut self,
-        tx: &Transaction<'_>,
+        tx: &Connection,
         w: &ParseWrite<'_>,
         step: &mut ParsePart,
         touched: &mut super::parses::ChangedNames,
@@ -358,8 +358,12 @@ impl ChainAppends {
         attachments::normalize_known(step, &self.known)?;
         let replacement = self.first && step.delivery.is_none();
         self.first = false;
-        let source_commit =
-            crate::source::parse_commit(tx, &self.batch.input.id, self.chain, step.parsed_upto)?;
+        let source_commit = crate::source::parse_commit(
+            w.inputs,
+            &self.batch.input.id,
+            self.chain,
+            step.parsed_upto,
+        )?;
         rows::write_append(
             tx,
             &self.batch,
@@ -367,6 +371,7 @@ impl ChainAppends {
             rows::AppendWrite {
                 chain: self.chain,
                 source_commit: &source_commit,
+                inputs: w.inputs,
                 replacement,
                 changes: w.changes,
             },
@@ -388,7 +393,7 @@ impl ChainAppends {
 /// Writes a chain's parse, step by step from its first record, into the
 /// reading tables of `tx`'s index, recording what it states in `touched`.
 fn write_parse(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     w: ParseWrite<'_>,
     input: &InputKey,
     chain: i64,

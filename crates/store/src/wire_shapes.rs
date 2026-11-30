@@ -9,7 +9,7 @@ use polylogue_model::WireShape;
 use polylogue_model::batch::{ExportCursor, ExportDeliverySource, ReadRange};
 mod export;
 pub(crate) use export::admit_export;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -296,13 +296,13 @@ fn stored_parse(tx: &Connection, source: Source<'_>, version: &str) -> Result<Op
 /// frontier is ignored as already counted (only the last range's hash is kept,
 /// so its bytes are not compared); a step that starts inside the frontier and
 /// extends past it, or repeats the last range with different bytes, fails.
-pub fn apply(tx: &Transaction<'_>, source: Source<'_>, step: &ParsePart) -> Result<()> {
+pub fn apply(tx: &Connection, source: Source<'_>, step: &ParsePart) -> Result<()> {
     apply_inner(tx, source, step, false)
 }
 
 /// A whole-chain replacement starts a new aggregate in its existing
 /// transaction. Parser reset flags alone do not grant this operation.
-pub(crate) fn replace(tx: &Transaction<'_>, source: Source<'_>, step: &ParsePart) -> Result<()> {
+pub(crate) fn replace(tx: &Connection, source: Source<'_>, step: &ParsePart) -> Result<()> {
     if !step.reset || step.delivery.is_some() {
         return Err(StoreError::internal(
             "wire replacement requires its first reset step",
@@ -312,7 +312,7 @@ pub(crate) fn replace(tx: &Transaction<'_>, source: Source<'_>, step: &ParsePart
 }
 
 fn apply_inner(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     source: Source<'_>,
     step: &ParsePart,
     replacement: bool,

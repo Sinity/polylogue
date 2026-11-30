@@ -7,7 +7,7 @@
 use super::Output;
 use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, params};
 
 pub(crate) struct Title;
 
@@ -66,7 +66,7 @@ impl OrderedSummary for Title {
     }
 }
 
-pub(super) fn apply(tx: &Transaction<'_>, session_pk: i64, title: Option<&str>) -> Result<()> {
+pub(super) fn apply(tx: &Connection, session_pk: i64, title: Option<&str>) -> Result<()> {
     tx.prepare_cached(
         "UPDATE session SET prompt_title = ?2 WHERE pk = ?1 AND prompt_title IS NOT ?2",
     )?

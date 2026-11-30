@@ -4,7 +4,7 @@
 use super::{Kind, Summary, SummaryTrigger, Version};
 use crate::Result;
 use polylogue_model::read::SessionLineage;
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "lineage",
@@ -21,7 +21,7 @@ pub(super) const SUMMARY: Summary = Summary {
     },
 };
 
-pub(super) fn apply(tx: &Transaction<'_>, pk: i64, value: &SessionLineage) -> Result<()> {
+pub(super) fn apply(tx: &Connection, pk: i64, value: &SessionLineage) -> Result<()> {
     tx.prepare_cached("INSERT INTO session_lineage(session_pk,root,depth,root_pending,issue)
       VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_pk) DO UPDATE SET
       root=excluded.root,depth=excluded.depth,root_pending=excluded.root_pending,issue=excluded.issue")?

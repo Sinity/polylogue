@@ -208,17 +208,31 @@ pub(crate) fn state_of_input(conn: &Connection, input: &str, chain: i64) -> Resu
         .map_or(Ok(ChainState::Unparsed), ParseStateRow::state)
 }
 
-/// Stores `state` as chain `chain`'s state; an unparsed chain has no row.
+/// The number of the latest revision inputs.db holds of chain `chain` of
+/// `input`, read on `inputs` (a connection with inputs.db attached).
+pub(crate) fn latest_revision(inputs: &Connection, input: &str, chain: i64) -> Result<Option<i64>> {
+    Ok(inputs
+        .prepare_cached("SELECT max(number) FROM inputs.revision WHERE input = ?1 AND chain = ?2")?
+        .query_row(params![input, chain], |row| row.get(0))?)
+}
+
+/// Stores `state` as chain `chain`'s state, with the number of its latest
+/// revision ([`latest_revision`]); an unparsed chain has no row.
 pub(crate) fn write(
     conn: &Connection,
     input_pk: i64,
     chain: i64,
     state: &ChainState,
+    latest_revision: Option<i64>,
 ) -> Result<()> {
     match ParseStateRow::of(input_pk, chain, state)? {
         Some(row) => {
             conn.insert(&ParseStateRow::UPSERT, &row)?;
-            take_in_latest_revision(conn, input_pk, chain)?;
+            conn.prepare_cached(
+                "UPDATE parse_state SET latest_revision = ?3
+                 WHERE input_pk = ?1 AND chain = ?2 AND latest_revision IS NOT ?3",
+            )?
+            .execute(params![input_pk, chain, latest_revision])?;
         }
         None => {
             conn.prepare_cached("DELETE FROM parse_state WHERE input_pk = ?1 AND chain = ?2")?

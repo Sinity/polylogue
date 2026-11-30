@@ -52,7 +52,7 @@ mod usage_range;
 mod written_text;
 
 fn write_test_rows(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     batch: &Batch,
     step: &ParsePart,
     chain: i64,
@@ -71,6 +71,7 @@ fn write_test_rows(
         rows::AppendWrite {
             chain,
             source_commit: &fixture_commit(),
+            inputs: tx,
             replacement: false,
             changes: &changes,
         },
@@ -82,7 +83,7 @@ fn write_test_rows(
 
 /// Attachment references in a test step name only bytes the index's
 /// attached register holds, as the sending thread settles them.
-fn normalize_attachments_with(tx: &Transaction<'_>, batch: &mut Batch) -> Result<()> {
+fn normalize_attachments_with(tx: &Connection, batch: &mut Batch) -> Result<()> {
     let pending: HashMap<_, _> = batch
         .new_blob
         .iter()

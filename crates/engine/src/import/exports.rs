@@ -315,6 +315,7 @@ fn send_export_batch(
             batch,
             files: pending.files,
         }],
+        polylogue_store::writer::Waits::Sender,
     )?;
     in_flight.0 = Some(answer);
     Ok(())

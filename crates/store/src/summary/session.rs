@@ -25,7 +25,7 @@ use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use super::{Kind, Output, Summary, Version};
 use crate::Result;
 use polylogue_model::Session;
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -263,11 +263,7 @@ pub(super) fn place(
     })
 }
 
-pub(super) fn apply(
-    tx: &Transaction<'_>,
-    session_pk: i64,
-    facts: &SessionSummaryFacts,
-) -> Result<()> {
+pub(super) fn apply(tx: &Connection, session_pk: i64, facts: &SessionSummaryFacts) -> Result<()> {
     let (at, until, precision) = &facts.last_active;
     tx.prepare_cached(
         "UPDATE session SET last_active_at=?2, last_active_until=?3, last_active_precision=?4

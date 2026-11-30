@@ -277,9 +277,7 @@ fn statement(sql: &str) -> String {
 }
 
 /// Tables in the index and their column names.
-pub(crate) fn index_columns(
-    i: &rusqlite::Transaction<'_>,
-) -> Result<Vec<(String, HashSet<String>)>> {
+pub(crate) fn index_columns(i: &Connection) -> Result<Vec<(String, HashSet<String>)>> {
     let names: Vec<String> = i
         .prepare(
             "SELECT name FROM main.sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'

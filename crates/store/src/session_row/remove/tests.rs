@@ -15,7 +15,7 @@ fn database() -> Connection {
     db
 }
 
-fn message(tx: &Transaction<'_>, pk: i64, session: i64) {
+fn message(tx: &Connection, pk: i64, session: i64) {
     tx.execute(
         "INSERT INTO message(pk,id,session_pk,session_order,role,written_by,input_pk)
         VALUES(?1,?2,?3,?4,'user','human',1)",

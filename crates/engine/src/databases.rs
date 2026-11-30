@@ -363,10 +363,10 @@ impl<'a> InputWriter<'a> {
             }
         }
         // The read transaction has completed before the group is written.
-        self.acknowledgment = Some(
-            self.writer
-                .enqueue_group(std::mem::take(&mut self.staged))?,
-        );
+        self.acknowledgment = Some(self.writer.enqueue_group(
+            std::mem::take(&mut self.staged),
+            polylogue_store::writer::Waits::Sender,
+        )?);
         Ok(())
     }
     fn finish(&mut self) -> Result<(), DatabaseError> {

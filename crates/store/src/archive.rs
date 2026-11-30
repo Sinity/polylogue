@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 /// Raises the index's commit number (`main.meta.commit_number`); one value
 /// per transaction.
-pub(crate) fn bump_counter(tx: &Transaction<'_>) -> Result<i64> {
+pub(crate) fn bump_counter(tx: &Connection) -> Result<i64> {
     raise_commit_number(tx, "main").map(|next| next as i64)
 }
 
@@ -31,7 +31,7 @@ pub(crate) fn bump_file_counter(
     raise_commit_number(tx, schema.name())
 }
 
-fn raise_commit_number(tx: &Transaction<'_>, schema: &str) -> Result<u64> {
+fn raise_commit_number(tx: &Connection, schema: &str) -> Result<u64> {
     let current: Option<String> = tx
         .query_row(
             &format!("SELECT value FROM {schema}.meta WHERE key='commit_number'"),
@@ -496,6 +496,44 @@ pub(crate) fn restart_full_log(
     conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(busy? == 0)
 }
+
+/// Copies the write-ahead log of `conn`'s database `schema` (at `path`)
+/// into the database and makes the next write start the log from its
+/// beginning, once the log file holds `at_least` bytes; returns the frames
+/// copied. The connection that writes the database calls it between two of
+/// its transactions: nothing is being written then, so each page in the log
+/// is copied once, and a page many commits wrote is copied once for all of
+/// them. Readers still on an earlier state of the log are waited for at
+/// most `wait`; with one still there the log is copied as far as it can be
+/// and started over after a later commit.
+pub(crate) fn restart_log(
+    conn: &Connection,
+    schema: &str,
+    path: &Path,
+    at_least: u64,
+    wait: std::time::Duration,
+) -> Result<Option<i64>> {
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    if std::fs::metadata(&log).map_or(0, |log| log.len()) < at_least {
+        return Ok(None);
+    }
+    let _doing = crate::activity::doing("copying a SQLite log into its database");
+    conn.busy_timeout(wait)?;
+    let copied = conn.query_row(
+        &format!("PRAGMA {schema}.wal_checkpoint(RESTART)"),
+        [],
+        |row| row.get::<_, i64>(2),
+    );
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(Some(copied?))
+}
+
+/// The log size at which a writer of an index file copies its log into the
+/// file and starts it over ([`restart_log`]), and how long that waits for
+/// readers.
+pub(crate) const LOG_RESTART_BYTES: u64 = 64 << 20;
+pub(crate) const LOG_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long an archive writer waits with nothing to do before it truncates
 /// its write-ahead log (docs/operations.md, idle and steady-state work).

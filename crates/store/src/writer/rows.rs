@@ -17,6 +17,10 @@ pub(crate) struct AppendWrite<'a> {
     pub chain: i64,
     /// The record commit that holds the step's bytes.
     pub source_commit: &'a crate::wire_shapes::ParseCommit,
+    /// inputs.db, on a connection outside the index transaction: inside
+    /// the writer's open batch nothing reads the attached archive files,
+    /// whose state the transaction would then keep for its whole length.
+    pub inputs: &'a Connection,
     /// The first step of a complete replacement replaces the chain's wire
     /// shapes rather than adding to them.
     pub replacement: bool,
@@ -26,7 +30,7 @@ pub(crate) struct AppendWrite<'a> {
 /// Writes a parse step's rows into its chain's parse, recording what they
 /// state in `touched`; returns the chain's state after the step.
 pub(crate) fn write_append(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     b: &Batch,
     p: &ParsePart,
     w: AppendWrite<'_>,
@@ -103,7 +107,8 @@ pub(crate) fn write_append(
         },
         p,
     )?;
-    crate::parse_state::write(tx, input_pk, chain, &next)?;
+    let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
+    crate::parse_state::write(tx, input_pk, chain, &next, latest_revision)?;
     // An export's activity time is the newest message time it states
     // (layout/ENGINE-LOOP.md, decision 1), its file's time until then.
     if p.delivery.is_some()
@@ -170,7 +175,7 @@ pub(crate) fn write_append(
 /// they state and marks the sessions it touched pending their summaries.
 /// Returns the messages written.
 pub(crate) fn finish(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     mut touched: ChangedNames,
     changes: &ChangeSummary,
     counter: i64,
@@ -209,7 +214,7 @@ pub(crate) fn finish(
 /// Marks the sessions a transaction's session rows changed due for their
 /// summaries. Nothing of a summary is computed here.
 pub(crate) fn finish_summaries(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     changes: &ChangeSummary,
     counter: i64,
 ) -> Result<()> {

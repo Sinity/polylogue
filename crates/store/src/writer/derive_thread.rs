@@ -291,7 +291,8 @@ impl Worker {
                     .archive
                     .dispatch()
                     .reach(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)?;
-                queue.ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), reply))
+                // A reader waits to read these.
+                queue.ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), true, reply))
             },
             &|| stopping.is_cancelled(),
             asked,
@@ -334,7 +335,10 @@ impl Worker {
                     .archive
                     .dispatch()
                     .reach(DERIVE_COMPUTED, DispatchStage::Owned)?;
-                queue.ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), reply))
+                // A pass nobody waits for writes into the writer's open
+                // batch: its sessions read as pending here until that
+                // commits, and a pass takes each session once.
+                queue.ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), every, reply))
             },
             &|| stopping.is_cancelled(),
             asked,

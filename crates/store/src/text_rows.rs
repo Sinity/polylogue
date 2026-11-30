@@ -261,8 +261,7 @@ pub(crate) fn settle_entries(conn: &Connection, written: &WrittenEntries) -> Res
         return Ok(0);
     }
     crate::fault::check("search.before_queue", conn.path().unwrap_or_default())?;
-    // Immediate: a deferred reader cannot wait to upgrade its writer lock.
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = crate::unit::Unit::begin(conn)?;
     let mut settled = 0;
     for (text_id, fts_table, hash) in &written.entries {
         if current(&tx, *text_id, *fts_table, hash.as_deref())? {

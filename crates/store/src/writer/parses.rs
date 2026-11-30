@@ -483,7 +483,7 @@ struct StoredMessageParse {
 
 /// Writes the rows one parse step states into its chain's parse.
 pub(crate) fn write(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     chain: &Chain<'_>,
     batch: &Batch,
     step: &ParsePart,

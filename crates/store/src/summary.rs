@@ -966,16 +966,14 @@ struct SessionWrite {
 /// read under. Returns, per session, whether it was applied; one that was
 /// not keeps its mark and its earlier values.
 pub(crate) fn apply(index: &Connection, write: &Write) -> Result<Vec<bool>> {
-    // Immediate, like the writer's and the search thread's: a deferred
-    // transaction fails to upgrade while the search thread writes.
-    let tx = Transaction::new_unchecked(index, TransactionBehavior::Immediate)?;
+    let tx = crate::unit::Unit::begin(index)?;
     let counter = crate::archive::bump_counter(&tx)?;
     let applied = apply_in(&tx, write, counter)?;
     tx.commit()?;
     Ok(applied)
 }
 
-fn apply_in(tx: &Transaction<'_>, write: &Write, counter: i64) -> Result<Vec<bool>> {
+fn apply_in(tx: &Connection, write: &Write, counter: i64) -> Result<Vec<bool>> {
     let mut applied = Vec::with_capacity(write.sessions.len());
     let versions = builtin_versions()?;
     let mut state = tx.prepare_cached(
@@ -1021,7 +1019,7 @@ fn apply_in(tx: &Transaction<'_>, write: &Write, counter: i64) -> Result<Vec<boo
 }
 
 /// Writes one session's outputs.
-fn apply_output(tx: &Transaction<'_>, pk: i64, output: &Output, counter: i64) -> Result<()> {
+fn apply_output(tx: &Connection, pk: i64, output: &Output, counter: i64) -> Result<()> {
     if let Some(value) = &output.lineage {
         lineage::apply(tx, pk, value)?;
     }

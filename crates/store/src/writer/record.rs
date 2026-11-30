@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 /// The index writer's work since the process started.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct WriterRecord {
-    /// Parse transactions committed.
+    /// Index transactions the writer committed.
     pub transactions: u64,
+    /// Groups of parsed rows written, each a unit inside a transaction.
+    pub units: u64,
     /// Messages the transactions stated.
     pub messages: u64,
     /// Messages composed into session rows on the writer thread. Until
@@ -76,6 +78,7 @@ pub struct WriterRecord {
 
 static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     transactions: 0,
+    units: 0,
     messages: 0,
     composed_messages: 0,
     rows: 0,
@@ -113,7 +116,7 @@ impl WriterRecord {
     pub fn line(&self) -> String {
         let per = |n: u64| n as f64 / self.messages.max(1) as f64;
         format!(
-            "{} transactions, {} messages ({} inserted as planned, {} composed on the writer; \
+            "{} transactions of {} groups, {} messages ({} inserted as planned, {} composed on the writer; \
              {} events inserted as planned; {} plans taken, {} made again on the writer), {} rows, \
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
@@ -122,6 +125,7 @@ impl WriterRecord {
              on the summary thread {}; {} folds read {} session rows; \
              {} checkpoints copied {} pages in {:.3} s",
             self.transactions,
+            self.units,
             self.messages,
             self.planned_messages,
             self.composed_messages,
@@ -168,7 +172,6 @@ pub(super) struct TransactionMeter {
 impl TransactionMeter {
     /// Starts measuring; the connection's page commit number starts again.
     pub(super) fn start(conn: &Connection) -> Self {
-        let _ = cache_writes(conn, true);
         PLANNED.with(|planned| planned.set(0));
         Self {
             changes: conn.total_changes(),
@@ -199,13 +202,13 @@ impl TransactionMeter {
 
     /// The transaction committed with `messages` stated and `composed`
     /// composed: its figures join the record.
-    pub(super) fn committed(self, conn: &Connection, messages: u64, composed: u64) {
-        let commit = self.phase_start.elapsed();
+    /// The unit's rows are written; its pages are counted when the
+    /// transaction holding it commits ([`committed`]).
+    pub(super) fn written(self, conn: &Connection, messages: u64, composed: u64) {
         let statements = crate::activity::writer_statements();
-        let pages = cache_writes(conn, false).unwrap_or(0);
         let mut record = RECORD.locked();
         let planned = PLANNED.with(|planned| planned.take());
-        record.transactions += 1;
+        record.units += 1;
         record.messages += messages;
         record.composed_messages += composed.saturating_sub(planned);
         record.planned_messages += planned;
@@ -214,11 +217,20 @@ impl TransactionMeter {
         record.vm_steps += statements.vm_steps - self.statements.vm_steps;
         record.parse_statements += self.parse_statements.statements;
         record.parse_vm_steps += self.parse_statements.vm_steps;
-        record.pages_written += pages;
         record.parse_rows += self.parse_rows;
         record.compose += self.compose;
-        record.commit += commit;
     }
+}
+
+/// An index transaction of the writer committed after `commit` of commit
+/// time: the pages it wrote to the log since the commit before it, whatever
+/// wrote them (parsed rows, summaries, search settles), are counted here.
+pub(super) fn committed(conn: &Connection, commit: Duration) {
+    let pages = cache_writes(conn, true).unwrap_or(0);
+    let mut record = RECORD.locked();
+    record.transactions += 1;
+    record.pages_written += pages;
+    record.commit += commit;
 }
 
 /// Records one content group decompression, when it runs on the writer or
