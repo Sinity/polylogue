@@ -187,7 +187,7 @@ fn observe_stream_line(
         &parsed,
         &mut Default::default(),
         |callback| {
-            crate::client::receive(&mut bytes.as_slice(), None, &mut |frame| {
+            crate::client::receive(&mut bytes.as_slice(), None, |frame| {
                 let event = frame.event.clone();
                 let stop = callback(frame)?;
                 after(&event);

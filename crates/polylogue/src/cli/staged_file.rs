@@ -30,22 +30,20 @@ impl StagedFile {
         let parent = target.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "output file has no parent")
         })?;
-        // Capture the caller's ordinary creation mode on the empty file. The
-        // temporary must be private while it holds any unpublished bytes.
-        let mut builder = tempfile::Builder::new();
-        if permissions.is_none() {
-            builder.permissions(fs::Permissions::from_mode(0o666));
-        }
-        let temporary = builder.tempfile_in(parent)?;
         let permissions = match permissions {
             Some(permissions) => permissions,
             None => {
-                let file = temporary.as_file();
-                let permissions = file.metadata()?.permissions();
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                permissions
+                // Ask the filesystem for the ordinary creation mode on a
+                // separate empty file. The actual staging file starts private.
+                tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o666))
+                    .tempfile_in(parent)?
+                    .as_file()
+                    .metadata()?
+                    .permissions()
             }
         };
+        let temporary = tempfile::NamedTempFile::new_in(parent)?;
         Ok(Self {
             temporary,
             target,
