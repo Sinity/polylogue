@@ -39,6 +39,7 @@ pub fn needs_authorization(state: &Path) -> bool {
 }
 pub const SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 const FOLDER: &str = "Google AI Studio";
+const PROMPT_MIME: &str = "application/vnd.google-makersuite.prompt";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const STATE: &str = ".revisions.json";
 const PENDING: &str = ".pending";
@@ -361,6 +362,19 @@ fn is_removed(entry: &Json) -> bool {
     entry.bool("removed") == Some(true)
 }
 
+/// Drive keeps uploaded assets in the same folder as the prompt documents.
+fn is_prompt(entry: &Json) -> bool {
+    matches!(
+        entry.str("mimeType"),
+        Some(PROMPT_MIME | "application/json")
+    ) || entry.str("name").is_some_and(|name| {
+        let name = name.to_ascii_lowercase();
+        [".json", ".jsonl", ".jsonl.txt", ".ndjson"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    })
+}
+
 impl Drive {
     pub fn sync(&self, stop: &AtomicBool) -> Result<SyncReport, DriveError> {
         check_stop(stop)?;
@@ -377,11 +391,15 @@ impl Drive {
         };
         let mut state = self.load_state()?;
         let pending = self.pending_revisions()?;
-        for revision in pending.values() {
-            check_stop(stop)?;
-            self.publish(revision)?;
-        }
         let mut listing = self.load_listing()?;
+        let mut pending_prompts = 0;
+        for (id, revision) in &pending {
+            check_stop(stop)?;
+            if listing.get(id).is_none_or(is_prompt) {
+                self.publish(revision)?;
+                pending_prompts += 1;
+            }
+        }
         let followed = match (&state.change_token, &state.folder) {
             (Some(token), Some(folder)) => api
                 .follow(token, folder, &mut listing)?
@@ -418,17 +436,22 @@ impl Drive {
             .expect("JSON value serializes");
         write_if_changed(&self.spool.join(super::LISTING), &bytes)?;
 
-        let removed = listing.values().filter(|f| is_removed(f)).count();
         let mut report = SyncReport {
-            prompts: listing.len() - removed,
-            removed,
-            pending: pending.len(),
+            prompts: listing
+                .values()
+                .filter(|f| is_prompt(f) && !is_removed(f))
+                .count(),
+            removed: listing
+                .values()
+                .filter(|f| is_prompt(f) && is_removed(f))
+                .count(),
+            pending: pending_prompts,
             ..SyncReport::default()
         };
         let mut first_error = None;
         for (id, file) in &listing {
             check_stop(stop)?;
-            if is_removed(file) || pending.contains_key(id) {
+            if !is_prompt(file) || is_removed(file) || pending.contains_key(id) {
                 continue;
             }
             let head = file.str("headRevisionId");

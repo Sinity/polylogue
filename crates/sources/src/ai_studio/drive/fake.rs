@@ -14,10 +14,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 /// The Drive ID of the `Google AI Studio` folder.
 pub const FOLDER_ID: &str = "folder1";
-const PROMPT_MIME: &str = "application/vnd.google-makersuite.prompt";
+use super::PROMPT_MIME;
 
 struct File {
     name: String,
+    mime: String,
     created: String,
     /// In the prompts folder (not elsewhere in the Drive).
     in_folder: bool,
@@ -92,6 +93,12 @@ impl FakeDrive {
         self.add(id, name, created, true);
     }
 
+    pub fn mime(&self, id: &str, mime: &str) {
+        let mut state = self.state();
+        state.files.get_mut(id).expect("created file").mime = mime.into();
+        state.changes.push(id.into());
+    }
+
     /// Creates a file outside the prompts folder.
     pub fn create_elsewhere(&self, id: &str, name: &str, created: &str) {
         self.add(id, name, created, false);
@@ -103,6 +110,7 @@ impl FakeDrive {
             id.to_owned(),
             File {
                 name: name.to_owned(),
+                mime: PROMPT_MIME.into(),
                 created: created.to_owned(),
                 in_folder,
                 deleted: false,
@@ -304,7 +312,7 @@ fn metadata(id: &str, file: &File) -> Json {
     let mut entry = json!({
         "id": id,
         "name": file.name,
-        "mimeType": PROMPT_MIME,
+        "mimeType": file.mime,
         "createdTime": file.created,
     });
     if let Some((revision, modified, _)) = head {

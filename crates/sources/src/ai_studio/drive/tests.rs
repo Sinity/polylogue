@@ -278,6 +278,41 @@ fn a_bad_revision_reply_preserves_the_cursor_and_other_prompts_are_fetched() {
 }
 
 #[test]
+fn uploaded_assets_are_kept_in_the_listing_without_requesting_prompt_revisions() {
+    let drive = drive(&[("r1", "2026-05-17T12:20:00Z")]);
+    let dir = tempfile::tempdir().unwrap();
+    let c = collector(&drive, dir.path());
+    let stop = AtomicBool::default();
+    let at = "2026-05-17T12:00:00Z";
+    drive.create("0Asset", "notes.txt", at);
+    drive.mime("0Asset", "text/plain");
+    drive.save("0Asset", "asset", at, b"Some text");
+    assert_eq!(c.sync(&stop).unwrap().prompts, 1);
+    assert_eq!(listing(&c)["0Asset"]["mimeType"], "text/plain");
+    assert_eq!(published(&c, "1AbC"), "r1");
+    assert!(!c.spool.join("0Asset.json").exists());
+    let old_pending = c
+        .keep_revision("0Asset", Some(revision("asset")), b"Some text")
+        .unwrap()
+        .body;
+
+    drive.create("2Json", "saved.JSON", at);
+    drive.mime("2Json", "text/plain");
+    drive.save("2Json", "copied", at, &body("copied"));
+    drive.create("3Asset", "notes.pdf", at);
+    drive.mime("3Asset", "application/pdf");
+    drive.save("3Asset", "asset", at, b"Some PDF bytes");
+    assert_eq!(c.sync(&stop).unwrap().prompts, 2);
+    assert_eq!(published(&c, "2Json"), "copied");
+    assert!(!c.spool.join("0Asset.json").exists());
+    assert_eq!(std::fs::read(old_pending).unwrap(), b"Some text");
+    assert!(drive.seen().iter().all(|request| {
+        !request.starts_with("/drive/files/0Asset/revisions")
+            && !request.starts_with("/drive/files/3Asset/revisions")
+    }));
+}
+
+#[test]
 fn an_unreadable_revision_time_is_refused() {
     let drive = drive(&[("r1", "17 May 2026")]);
     let dir = tempfile::tempdir().unwrap();
