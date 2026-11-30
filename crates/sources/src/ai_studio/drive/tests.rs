@@ -687,3 +687,133 @@ fn attachments_fetch_only_the_prompt_head_and_keep_exact_bytes() {
         count
     );
 }
+
+const REVISION_DENIED: &str =
+    r#"{"error":{"code":403,"errors":[{"reason":"cannotDownloadRevision"}]}}"#;
+
+#[test]
+fn a_confirmed_old_revision_gap_survives_retry_and_the_head_reaches_the_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let provider = drive(&[
+        ("old", "2026-05-17T12:01:00Z"),
+        ("middle", "2026-05-17T12:02:00Z"),
+        ("head", "2026-05-17T12:03:00Z"),
+    ]);
+    provider.answer_status_when(
+        |target| target.starts_with("/drive/files/1AbC/revisions/old?"),
+        "403 Forbidden",
+        REVISION_DENIED,
+    );
+    let fail_once = AtomicBool::new(true);
+    provider.answer_status_when(
+        move |target| {
+            target.starts_with("/drive/files/1AbC/revisions/middle?")
+                && fail_once.swap(false, Ordering::Relaxed)
+        },
+        "403 Forbidden",
+        r#"{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}]}}"#,
+    );
+    let stop = AtomicBool::new(false);
+    let collector = collector(&provider, temp.path());
+    assert!(matches!(
+        collector.sync(&stop),
+        Err(DriveError::Status {
+            code: 403,
+            revision_download_denied: false,
+            ..
+        })
+    ));
+    let state = collector.load_state().unwrap();
+    assert_eq!(
+        state.undownloadable_revisions,
+        BTreeMap::from([(
+            "1AbC".into(),
+            BTreeMap::from([("old".into(), "2026-05-17T12:01:00Z".into())])
+        )])
+    );
+    assert!(state.accepted.is_empty());
+    assert!(!collector.spool.join("1AbC.json").exists());
+
+    // A restart resumes past the durable gap while retrying the rate error.
+    let restarted = Drive {
+        endpoints: provider.endpoints(),
+        token_path: collector.token_path,
+        spool: collector.spool,
+    };
+    assert_eq!(restarted.sync(&stop).unwrap().pending, 2);
+    assert_eq!(published(&restarted, "1AbC"), "middle");
+    restarted.advance(&|_, _, _| Ok(true)).unwrap();
+    assert_eq!(
+        restarted.load_state().unwrap().revision("1AbC"),
+        Some("middle")
+    );
+    assert_eq!(restarted.sync(&stop).unwrap().pending, 1);
+    assert_eq!(published(&restarted, "1AbC"), "head");
+    assert_eq!(
+        restarted.load_state().unwrap().revision("1AbC"),
+        Some("middle")
+    );
+    restarted.advance(&|_, _, _| Ok(true)).unwrap();
+    let state = restarted.load_state().unwrap();
+    assert_eq!(state.revision("1AbC"), Some("head"));
+    assert_eq!(state.undownloadable_revisions.len(), 1);
+    assert_eq!(
+        provider
+            .seen()
+            .iter()
+            .filter(|path| path.starts_with("/drive/files/1AbC/revisions/old?"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_denied_head_or_unconfirmed_later_head_remains_due() {
+    for revisions in [
+        vec![("denied", "2026-05-17T12:01:00Z")],
+        vec![
+            ("denied", "2026-05-17T12:01:00Z"),
+            ("later", "2026-05-17T12:02:00Z"),
+        ],
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = drive(&revisions);
+        provider.answer_when(
+            |target| target.starts_with("/drive/files/1AbC?fields="),
+            r#"{"headRevisionId":"not-in-revision-list"}"#,
+        );
+        provider.answer_status_when(
+            |target| target.starts_with("/drive/files/1AbC/revisions/denied?"),
+            "403 Forbidden",
+            REVISION_DENIED,
+        );
+        let stop = AtomicBool::new(false);
+        let collector = collector(&provider, temp.path());
+        for _ in 0..2 {
+            assert!(matches!(
+                collector.sync(&stop),
+                Err(DriveError::Status {
+                    code: 403,
+                    revision_download_denied: true,
+                    ..
+                })
+            ));
+            let state = collector.load_state().unwrap();
+            assert!(state.undownloadable_revisions.is_empty());
+            assert!(state.accepted.is_empty());
+        }
+        let requests = provider.seen();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|path| path.starts_with("/drive/files/1AbC/revisions/denied?"))
+                .count(),
+            2
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|path| path.starts_with("/drive/files/1AbC/revisions/later?"))
+        );
+    }
+}

@@ -27,7 +27,7 @@ struct File {
     revisions: Vec<(String, String, Vec<u8>)>,
 }
 
-type Answer = (Box<dyn Fn(&str) -> bool + Send>, String);
+type Answer = (Box<dyn Fn(&str) -> bool + Send>, &'static str, String);
 
 struct State {
     folder: bool,
@@ -151,9 +151,19 @@ impl FakeDrive {
 
     /// Answers requests whose path and query match with `body` instead.
     pub fn answer_when(&self, matches: impl Fn(&str) -> bool + Send + 'static, body: &str) {
+        self.answer_status_when(matches, "200 OK", body);
+    }
+
+    /// Replies with a selected status and body instead of the normal response.
+    pub fn answer_status_when(
+        &self,
+        matches: impl Fn(&str) -> bool + Send + 'static,
+        status: &'static str,
+        body: &str,
+    ) {
         self.state()
             .answers
-            .push((Box::new(matches), body.to_owned()));
+            .push((Box::new(matches), status, body.to_owned()));
     }
 
     /// Every request's path and query, in order.
@@ -189,8 +199,12 @@ fn serve(mut stream: std::net::TcpStream, state: &Mutex<State>) {
     let (status, reply) = {
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
         state.seen.push(target.clone());
-        match state.answers.iter().find(|(matches, _)| matches(&target)) {
-            Some((_, body)) => ("200 OK", body.clone().into_bytes()),
+        match state
+            .answers
+            .iter()
+            .find(|(matches, _, _)| matches(&target))
+        {
+            Some((_, status, body)) => (*status, body.clone().into_bytes()),
             None => answer(&state, &target),
         }
     };

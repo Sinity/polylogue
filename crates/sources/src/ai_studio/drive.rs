@@ -57,7 +57,11 @@ pub enum DriveError {
     #[error("Drive request {0}: {1}")]
     Http(String, String),
     #[error("Drive request {url}: HTTP {code}")]
-    Status { url: String, code: u16 },
+    Status {
+        url: String,
+        code: u16,
+        revision_download_denied: bool,
+    },
     /// A reply that arrived but does not say what the request asks.
     #[error("Drive reply to {0} is unreadable: {1}")]
     Unreadable(String, String),
@@ -172,10 +176,29 @@ impl Api<'_> {
         for (key, value) in query {
             request = request.query(*key, *value);
         }
-        request.call().map_err(|error| match error {
-            ureq::Error::StatusCode(code) => DriveError::Status { url, code },
-            other => DriveError::Http(url, other.to_string()),
-        })
+        let mut response = request
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call()
+            .map_err(|error| DriveError::Http(url.clone(), error.to_string()))?;
+        let status = response.status();
+        if status.is_client_error() || status.is_server_error() {
+            let revision_download_denied = status.as_u16() == 403
+                && response
+                    .body_mut()
+                    .with_config()
+                    .limit(16 * 1024)
+                    .read_to_vec()
+                    .ok()
+                    .is_some_and(|body| is_revision_download_denial(&body));
+            return Err(DriveError::Status {
+                url,
+                code: status.as_u16(),
+                revision_download_denied,
+            });
+        }
+        Ok(response)
     }
 
     fn bytes(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<u8>, DriveError> {
@@ -334,6 +357,23 @@ impl Api<'_> {
     }
 }
 
+/// Recognize the revision-specific denial without copying response text or
+/// classifying permission, quota, or unknown errors as missing history.
+fn is_revision_download_denial(body: &[u8]) -> bool {
+    fn denied(error: &Json) -> bool {
+        matches!(
+            error.str("reason"),
+            Some("cannotDownloadRevision" | "download_restricted_for_revision")
+        )
+    }
+    let Ok(body) = serde_json::from_slice::<Json>(body) else {
+        return false;
+    };
+    body.pointer("/error/errors")
+        .and_then(Json::as_array)
+        .is_some_and(|errors| !errors.is_empty() && errors.iter().all(denied))
+}
+
 /// Applies one change to the listing; false when the change removes the
 /// folder itself.
 fn apply(change: &Json, folder: &str, listing: &mut Listing) -> Result<bool, String> {
@@ -477,7 +517,7 @@ impl Drive {
             if head.is_some() && state.revision(id) == head {
                 continue;
             }
-            match self.fetch_next(&api, &state, id) {
+            match self.fetch_next(&api, &mut state, id) {
                 Ok(0) => {}
                 Ok(pending) => {
                     report.revisions_written += 1;
@@ -505,26 +545,63 @@ impl Drive {
     }
 
     /// Fetches one prompt's next revision and returns how many are still owed.
-    fn fetch_next(&self, api: &Api<'_>, state: &Cursor, id: &str) -> Result<usize, DriveError> {
+    fn fetch_next(&self, api: &Api<'_>, state: &mut Cursor, id: &str) -> Result<usize, DriveError> {
         let revisions = api.revisions(id)?;
         let start = state.next_revision(id, &revisions);
-        let Some(next) = revisions.get(start) else {
-            return Ok(0);
+        let mut confirmed_head = None;
+        let mut head_is_after = |index| -> Result<bool, DriveError> {
+            if index + 1 == revisions.len() {
+                return Ok(false);
+            }
+            if confirmed_head.is_none() {
+                let file = api.json(&format!("/files/{id}"), &[("fields", "headRevisionId")])?;
+                confirmed_head =
+                    Some(file.str("headRevisionId").and_then(|head| {
+                        revisions.iter().position(|revision| revision.id == head)
+                    }));
+            }
+            Ok(confirmed_head.flatten().is_some_and(|head| head > index))
         };
-        let bytes = api.bytes(
-            &format!("/files/{id}/revisions/{}", next.id),
-            &[("alt", "media")],
-        )?;
-        let revision = self.keep_revision(
-            id,
-            Some(DriveRevision {
-                revision: next.id.clone(),
-                modified: Some(next.modified.clone()),
-            }),
-            &bytes,
-        )?;
-        self.publish(&revision)?;
-        Ok(revisions.len() - start)
+
+        for (index, next) in revisions.iter().enumerate().skip(start) {
+            if state
+                .undownloadable_revisions
+                .get(id)
+                .is_some_and(|gaps| gaps.contains_key(&next.id))
+                && head_is_after(index)?
+            {
+                continue;
+            }
+            let bytes = match api.bytes(
+                &format!("/files/{id}/revisions/{}", next.id),
+                &[("alt", "media")],
+            ) {
+                Ok(bytes) => bytes,
+                Err(DriveError::Status {
+                    revision_download_denied: true,
+                    ..
+                }) if head_is_after(index)? => {
+                    state
+                        .undownloadable_revisions
+                        .entry(id.to_owned())
+                        .or_default()
+                        .insert(next.id.clone(), next.modified.clone());
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let revision = self.keep_revision(
+                id,
+                Some(DriveRevision {
+                    revision: next.id.clone(),
+                    modified: Some(next.modified.clone()),
+                }),
+                &bytes,
+            )?;
+            self.publish(&revision)?;
+            return Ok(revisions.len() - index);
+        }
+        Ok(0)
     }
 
     /// The listing the last sync wrote; empty before the first.
@@ -579,26 +656,7 @@ impl Drive {
     }
 
     fn load_state(&self) -> Result<Cursor, DriveError> {
-        let bytes = match std::fs::read(self.spool.join(STATE)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Cursor::default());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let invalid = |error: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
-        let state =
-            serde_json::from_slice::<RevisionState>(&bytes).map_err(|e| invalid(&e.to_string()))?;
-        if state.version != 1 {
-            return Err(invalid("unsupported Drive revision state version").into());
-        }
-        Ok(Cursor {
-            accepted: state.accepted,
-            modified: state.modified,
-            attachments: state.attachments,
-            change_token: state.change_token,
-            folder: state.folder,
-        })
+        load_cursor(&self.spool)
     }
 
     fn keep_revision(
@@ -778,12 +836,49 @@ impl Drive {
             accepted: state.accepted.clone(),
             modified: state.modified.clone(),
             attachments: state.attachments.clone(),
+            undownloadable_revisions: state.undownloadable_revisions.clone(),
             change_token: state.change_token.clone(),
             folder: state.folder.clone(),
         })
         .expect("map serializes");
         write_if_changed(&self.spool.join(STATE), &bytes)
     }
+}
+
+/// Number of prompt revisions whose bodies Drive declined to serve.
+pub fn undownloadable_revision_count(state: &Path) -> Option<usize> {
+    let cursor = load_cursor(&state.join("drive/ai-studio")).ok()?;
+    Some(
+        cursor
+            .undownloadable_revisions
+            .values()
+            .map(BTreeMap::len)
+            .sum(),
+    )
+}
+
+fn load_cursor(spool: &Path) -> Result<Cursor, DriveError> {
+    let bytes = match std::fs::read(spool.join(STATE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Cursor::default());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let invalid = |error: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+    let state =
+        serde_json::from_slice::<RevisionState>(&bytes).map_err(|e| invalid(&e.to_string()))?;
+    if state.version != 1 {
+        return Err(invalid("unsupported Drive revision state version").into());
+    }
+    Ok(Cursor {
+        accepted: state.accepted,
+        modified: state.modified,
+        attachments: state.attachments,
+        undownloadable_revisions: state.undownloadable_revisions,
+        change_token: state.change_token,
+        folder: state.folder,
+    })
 }
 
 /// The collector's saved cursor (`.revisions.json`).
@@ -798,6 +893,10 @@ struct RevisionState {
     /// The last prompt head whose attachment requests reached an outcome.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     attachments: BTreeMap<String, String>,
+    /// Revision-specific provider denials by prompt and revision, with their
+    /// Drive modification times. These are gaps, separate from accepted bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    undownloadable_revisions: BTreeMap<String, BTreeMap<String, String>>,
     /// The changes-feed page token the next sync reads from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     change_token: Option<String>,
@@ -813,6 +912,7 @@ struct Cursor {
     accepted: BTreeMap<String, String>,
     modified: BTreeMap<String, String>,
     attachments: BTreeMap<String, String>,
+    undownloadable_revisions: BTreeMap<String, BTreeMap<String, String>>,
     change_token: Option<String>,
     folder: Option<String>,
 }
@@ -823,6 +923,12 @@ impl Cursor {
     }
 
     fn accept(&mut self, file: String, accepted: DriveRevision) {
+        if let Some(gaps) = self.undownloadable_revisions.get_mut(&file) {
+            gaps.remove(&accepted.revision);
+            if gaps.is_empty() {
+                self.undownloadable_revisions.remove(&file);
+            }
+        }
         match accepted.modified {
             Some(modified) => self.modified.insert(file.clone(), modified),
             None => self.modified.remove(&file),
