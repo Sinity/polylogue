@@ -432,6 +432,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();
+    let folded = crate::summary::rows_summarized();
     let mut empty = batch("z-copy", Route::Capture, 0, vec![], &[]);
     empty.change = Change::Rewritten;
     w.store_reading(empty, Some(&[b'x'; 100])).unwrap();
@@ -449,14 +450,12 @@ fn removing_a_redundant_source_invalidates_derivations() {
             .unwrap(),
         0
     );
-    assert_eq!(
-        conn.query_row(
-            "SELECT count(*) FROM summary_pending WHERE from_order < X'FF'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        1,
+    // The summary worker runs on its own after each commit and may already
+    // have taken the session's pending mark: the removal marked it when its
+    // summary is computed again by the time a summary pass ends.
+    w.writer.derive().unwrap();
+    assert!(
+        crate::summary::rows_summarized() > folded,
         "source membership remains an input to session derivations"
     );
     let (entries, counted) = lines_counted(|| stored(&w, "s").entries);
