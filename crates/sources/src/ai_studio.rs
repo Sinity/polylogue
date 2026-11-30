@@ -867,6 +867,12 @@ fn inline_block(inline: &Json, role: Role, sink: &mut Sink<'_>) -> Block {
     }
 }
 
+fn drive_asset_id(doc: &Json) -> Option<&str> {
+    doc.str("id")
+        .filter(|s| !s.is_empty())
+        .or_else(|| doc.str("fileId").filter(|s| !s.is_empty()))
+}
+
 /// Drive files, inline bytes and YouTube videos attached to a chunk.
 fn media_blocks(chunk: &Json, role: Role, sink: &mut Sink<'_>) -> Vec<Block> {
     let direction = direction(role);
@@ -892,15 +898,7 @@ fn media_blocks(chunk: &Json, role: Role, sink: &mut Sink<'_>) -> Vec<Block> {
                     .str("mimeType")
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
-                source_id: doc
-                    .str("id")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        doc.str("fileId")
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    }),
+                source_id: drive_asset_id(doc).map(str::to_owned),
                 url: None,
                 direction,
                 ..Attachment::default()

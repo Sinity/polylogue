@@ -649,7 +649,7 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
     };
     assert_eq!(error.kind.name(), "bad_value");
     assert_eq!(error.code.as_deref(), Some("bad_value"));
-    let origins = "codex, aider, grok, grok-cli, hermes, llm, pi, ai-studio, chatgpt, claude-ai, hook-spool, openai-chat, openrouter, claude-code, codex-cloud, gemini-app, gemini-cli, antigravity, export-file, otel-genai, tool-context, browser-capture, claude-design, tool-database, codex-database, hermes-snapshot, claude-code-side, codex-compressed, codex-local-file, polylogue-bundle, claude-code-history, antigravity-exports, antigravity-database, polylogue-repo-lookup, ai-studio-drive-assets";
+    let origins = "codex, aider, grok, grok-cli, hermes, llm, pi, ai-studio, chatgpt, claude-ai, hook-spool, openai-chat, openrouter, claude-code, codex-cloud, gemini-app, gemini-cli, antigravity, export-file, otel-genai, tool-context, browser-capture, claude-design, tool-database, codex-database, hermes-snapshot, claude-code-side, codex-compressed, codex-local-file, polylogue-bundle, claude-code-history, antigravity-exports, antigravity-database, polylogue-repo-lookup, ai-studio-drive-assets, ai-studio-drive-attachment";
     assert_eq!(error.candidates(), origins.split(", ").collect::<Vec<_>>());
     assert_eq!(
         error.message.lines().next().unwrap(),

@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub mod assets;
+
 /// One credential location shared by authorization and collection, in
 /// Polylogue's state directory `state` (`$XDG_STATE_HOME/polylogue`), beside
 /// the Drive listing and spool.
@@ -54,6 +56,8 @@ pub enum DriveError {
     Token(PathBuf, String),
     #[error("Drive request {0}: {1}")]
     Http(String, String),
+    #[error("Drive request {url}: HTTP {code}")]
+    Status { url: String, code: u16 },
     /// A reply that arrived but does not say what the request asks.
     #[error("Drive reply to {0} is unreadable: {1}")]
     Unreadable(String, String),
@@ -154,7 +158,11 @@ impl Api<'_> {
         format!("{}{path}", self.base)
     }
 
-    fn bytes(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<u8>, DriveError> {
+    fn response(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<ureq::http::Response<ureq::Body>, DriveError> {
         check_stop(self.stop)?;
         let url = self.url(path);
         let mut request = self
@@ -164,20 +172,31 @@ impl Api<'_> {
         for (key, value) in query {
             request = request.query(*key, *value);
         }
-        let mut reply = request
-            .call()
-            .map_err(|e| DriveError::Http(url.clone(), e.to_string()))?;
-        reply
+        request.call().map_err(|error| match error {
+            ureq::Error::StatusCode(code) => DriveError::Status { url, code },
+            other => DriveError::Http(url, other.to_string()),
+        })
+    }
+
+    fn bytes(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<u8>, DriveError> {
+        self.response(path, query)?
             .body_mut()
             .with_config()
             .limit(u64::MAX)
             .read_to_vec()
-            .map_err(|e| DriveError::Http(url, e.to_string()))
+            .map_err(|e| DriveError::Http(self.url(path), e.to_string()))
     }
 
     fn json(&self, path: &str, query: &[(&str, &str)]) -> Result<Json, DriveError> {
         serde_json::from_slice(&self.bytes(path, query)?)
             .map_err(|e| DriveError::Unreadable(self.url(path), e.to_string()))
+    }
+
+    fn asset_metadata(&self, path: &str, fields: &str) -> Result<Option<Json>, DriveError> {
+        match self.json(path, &[("fields", fields)]) {
+            Err(DriveError::Status { code: 404, .. }) => Ok(None),
+            result => result.map(Some),
+        }
     }
 
     fn unreadable(&self, path: &str, reason: impl Into<String>) -> DriveError {
@@ -470,13 +489,18 @@ impl Drive {
                 }
             }
         }
+        let attachments = self.collect_assets(&api, &mut state, &listing);
+        // A failed prompt sync reads the same changes again. Attachment
+        // retries follow their prompt revision and need no repeated listing.
+        if first_error.is_none() {
+            state.folder = Some(folder);
+            state.change_token = Some(next_token);
+        }
+        self.save_state(&state)?;
         if let Some(error) = first_error {
             return Err(error);
         }
-        // Saved last: a sync that fails reads the same changes again.
-        state.folder = Some(folder);
-        state.change_token = Some(next_token);
-        self.save_state(&state)?;
+        attachments?;
         Ok(report)
     }
 
@@ -571,6 +595,7 @@ impl Drive {
         Ok(Cursor {
             accepted: state.accepted,
             modified: state.modified,
+            attachments: state.attachments,
             change_token: state.change_token,
             folder: state.folder,
         })
@@ -744,7 +769,7 @@ impl Drive {
             }
             std::fs::File::open(self.spool.join(PENDING))?.sync_all()?;
         }
-        Ok(())
+        self.retire_assets(&state, accepted)
     }
 
     fn save_state(&self, state: &Cursor) -> Result<(), DriveError> {
@@ -752,6 +777,7 @@ impl Drive {
             version: 1,
             accepted: state.accepted.clone(),
             modified: state.modified.clone(),
+            attachments: state.attachments.clone(),
             change_token: state.change_token.clone(),
             folder: state.folder.clone(),
         })
@@ -769,6 +795,9 @@ struct RevisionState {
     /// known: it places the cursor once Drive prunes that revision.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     modified: BTreeMap<String, String>,
+    /// The last prompt head whose attachment requests reached an outcome.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    attachments: BTreeMap<String, String>,
     /// The changes-feed page token the next sync reads from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     change_token: Option<String>,
@@ -783,6 +812,7 @@ struct RevisionState {
 struct Cursor {
     accepted: BTreeMap<String, String>,
     modified: BTreeMap<String, String>,
+    attachments: BTreeMap<String, String>,
     change_token: Option<String>,
     folder: Option<String>,
 }

@@ -273,6 +273,22 @@ fn answer(state: &State, target: &str) -> (&'static str, Vec<u8>) {
             let Some(file) = state.files.get(id).filter(|f| !f.deleted) else {
                 return not_found;
             };
+            if rest.is_empty() {
+                let head = file
+                    .revisions
+                    .iter()
+                    .max_by_key(|(_, modified, _)| Timestamp::parse_rfc3339(modified));
+                if param("alt") == Some("media") {
+                    return head.map_or(not_found, |(_, _, body)| ("200 OK", body.clone()));
+                }
+                let mut entry = metadata(id, file);
+                if let Some((revision, _, body)) = head {
+                    entry["version"] = json!(revision);
+                    entry["size"] = json!(body.len().to_string());
+                    entry["capabilities"] = json!({"canDownload": true});
+                }
+                return ok(entry);
+            }
             match rest.strip_prefix("revisions") {
                 Some("") => {
                     let (range, next) = page(file.revisions.len());

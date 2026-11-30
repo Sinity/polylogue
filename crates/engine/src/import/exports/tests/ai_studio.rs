@@ -966,3 +966,105 @@ fn takeout_attachment_evidence_uses_only_original_member_bytes_after_rebuild() {
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     verify(&engine, true, true);
 }
+
+#[test]
+fn watched_drive_assets_follow_the_shown_prompt_bytes_after_spool_removal() {
+    use polylogue_model::{BlobHash, Block, SessionId};
+    use polylogue_sources::ai_studio::drive::assets::{AssetBody, PromptBody};
+    use polylogue_store::assets::AttachmentState;
+
+    let w = ClaudeHome::new();
+    let spool = w.home.join(".local/state/polylogue/drive/ai-studio");
+    fs::create_dir_all(&spool).unwrap();
+    let prompt_path = spool.join("prompt.json");
+    let prompt = |text| {
+        serde_json::to_vec(&json!({
+        "chunkedPrompt": {"chunks":[{"role":"user", "text":text, "driveDocument":{"id":"attachment"}}]}
+    })).unwrap()
+    };
+    let first = prompt("First version");
+    let second = prompt("Second version");
+    let publish = |prompt: &[u8], revision: &str, bytes: &[u8], version: &str| {
+        let path = AssetBody {
+            prompt: PromptBody {
+                id: "prompt".into(),
+                revision: revision.into(),
+                hash: BlobHash::of(prompt),
+                size: prompt.len() as u64,
+            },
+            id: "attachment".into(),
+            version: version.into(),
+            mime: "application/octet-stream".into(),
+            hash: BlobHash::of(bytes),
+            size: bytes.len() as u64,
+        }
+        .path(&spool);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let session = SessionId::parse("ai-studio:prompt").unwrap();
+    let check = |engine: &Engine, state: AttachmentState, bytes: Option<&[u8]>| {
+        let reader = engine.reads.reader().unwrap();
+        let messages = reader.messages(&session, false).unwrap();
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        let block = message
+            .blocks
+            .iter()
+            .position(|block| matches!(block, Block::File(_)))
+            .unwrap();
+        let resolved = reader.attachment(&message.id, block, 0).unwrap();
+        assert_eq!(resolved.state, state);
+        if let Some(bytes) = bytes {
+            assert_eq!(resolved.matches.len(), 1);
+            let matched = &resolved.matches[0];
+            assert_eq!(
+                reader
+                    .attachment_range(matched, 0..bytes.len() as u64)
+                    .unwrap(),
+                bytes
+            );
+        }
+        reader.session_attachment_version(&session).unwrap()
+    };
+
+    fs::write(&prompt_path, &first).unwrap();
+    let first_asset = publish(&first, "r1", b"first original bytes", "a1");
+    {
+        let (mut e, _lock) = engine(&w, 1024);
+        let pass = e.run_pass().unwrap();
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        let first_version = check(
+            &e,
+            AttachmentState::Available,
+            Some(b"first original bytes"),
+        );
+        assert!(first_version.is_some());
+        fs::remove_file(first_asset).unwrap();
+        fs::write(&prompt_path, &second).unwrap();
+        e.run_pass().unwrap();
+        check(&e, AttachmentState::Unknown, None);
+        let second_asset = publish(&second, "r2", b"second original bytes", "a2");
+        e.run_pass().unwrap();
+        assert_ne!(
+            check(
+                &e,
+                AttachmentState::Available,
+                Some(b"second original bytes")
+            ),
+            first_version
+        );
+        fs::remove_file(second_asset).unwrap();
+        let conflicting = publish(&second, "different-revision", b"other original bytes", "a3");
+        e.run_pass().unwrap();
+        check(&e, AttachmentState::Ambiguous, None);
+        fs::remove_file(conflicting).unwrap();
+    }
+    fs::remove_file(prompt_path).unwrap();
+    polylogue_testkit::delete_index(&w.root);
+    let (mut e, _lock) = engine(&w, 1024);
+    let pass = e.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    check(&e, AttachmentState::Ambiguous, None);
+}

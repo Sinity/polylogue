@@ -89,6 +89,8 @@ polylogue_model::stored_names! {
         /// An image, audio file or page an export carries beside its
         /// conversations.
         ExportAsset => "export attachment",
+        /// Raw bytes fetched for a specific revision of an AI Studio prompt.
+        DriveAttachment => "Drive attachment",
     }
 }
 

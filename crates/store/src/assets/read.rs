@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
 use std::sync::Arc;
 
+mod drive;
+
 polylogue_model::stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum AttachmentState {
@@ -81,6 +83,16 @@ impl Reader<'_> {
         let identity = source.source_id.as_deref().filter(|id| !id.is_empty());
         let mut candidate_count = None;
         if let Some(source_id) = identity {
+            if is_ai_studio {
+                drive::matches(
+                    self,
+                    conn,
+                    &source_input,
+                    source_chain,
+                    source_id,
+                    &mut matches,
+                )?;
+            }
             if origin == bundle::FORMAT && source.blob.is_none() && !scopes.is_empty() {
                 let slot = AttachmentSlot {
                     block: block as u64,
