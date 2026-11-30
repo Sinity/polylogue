@@ -80,6 +80,7 @@ impl Engine {
                             name: metadata.name,
                             media_type: metadata.media_type,
                             size: metadata.size,
+                            target: metadata.target,
                         },
                     )
                     .map_err(|e| e.to_string())?;

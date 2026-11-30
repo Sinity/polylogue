@@ -13,6 +13,7 @@ pub use crate::origin::AssetMetadata;
 /// conversations, and the sidecars that name them.
 pub const RULES: crate::origin::ExportAssets = crate::origin::ExportAssets {
     member_id,
+    keep_container: |path| member_id(path).is_some(),
     sidecar_kind,
     metadata: |member, reader, emit| metadata(member, reader, emit),
 };
@@ -76,6 +77,7 @@ pub fn metadata(
                 source_id: source_id.to_owned(),
                 name: optional_text(&value, "file_name")?,
                 media_type: optional_text(&value, "mime_type")?,
+                target: None,
                 size: match value.get("file_size_bytes") {
                     None | Some(Json::Null) => None,
                     Some(value) => Some(
@@ -121,6 +123,7 @@ impl<'de, F: FnMut(AssetMetadata) -> Result<(), String>> Visitor<'de> for Names<
                 name: Some(name),
                 media_type: None,
                 size: None,
+                target: None,
             })
             .map_err(A::Error::custom)?;
         }

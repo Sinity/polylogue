@@ -108,7 +108,8 @@ fn malformed_sidecars_cannot_be_accepted_from_a_valid_prefix() {
             source_id: "file-A".into(),
             name: None,
             media_type: None,
-            size: None
+            size: None,
+            target: None,
         }]
     );
 }
@@ -168,6 +169,7 @@ fn supplied_library_fields_with_unknown_types_do_not_silently_become_absent() {
                 name: name.map(str::to_owned),
                 media_type: media_type.map(str::to_owned),
                 size,
+                target: None,
             }]
         );
     }
@@ -262,7 +264,8 @@ fn absent_library_fields_are_unknown_and_empty_ids_are_rejected() {
                 source_id: "file-A".into(),
                 name: Some("a".into()),
                 media_type: None,
-                size: None
+                size: None,
+                target: None,
             }]
         );
     }

@@ -345,6 +345,7 @@ fn an_identical_reimport_is_not_counted_and_asset_rows_report_only_real_changes(
         name: Some(name),
         media_type: Some("image/png"),
         size: Some("10".into()),
+        target: None,
     };
     assert!(put_metadata(&conn, &row("a.png")).unwrap());
     assert!(!put_metadata(&conn, &row("a.png")).unwrap());

@@ -766,3 +766,165 @@ fn a_copy_s_tool_calls_take_their_ids_in_the_drive_session() {
         }
     }
 }
+
+#[test]
+fn takeout_attachment_evidence_uses_only_original_member_bytes_after_rebuild() {
+    use polylogue_model::{BlobHash, Block, SessionId};
+    use polylogue_store::assets::AttachmentState;
+    use std::io::Write;
+
+    let w = ClaudeHome::new();
+    let original = w.dir.path().join("original.zip");
+    let unrelated = w.dir.path().join("unrelated.zip");
+    let evidence = w
+        .dir
+        .path()
+        .join(polylogue_sources::ai_studio::assets::FILE);
+    // An attachment can itself be a ZIP. Keep its whole body so the
+    // attachment opens the uploaded file, not the inner ZIP's members.
+    let mut attachment = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    attachment
+        .start_file("asset.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    attachment.write_all(b"synthetic attachment bytes").unwrap();
+    let bytes = attachment.finish().unwrap().into_inner();
+    let body = bytes.as_slice();
+    let elsewhere = b"synthetic bytes stored only in a different archive";
+    let write_takeout = |path: &Path, prompt: &str, members: &[(&str, &[u8])]| {
+        let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        let at = |name: &str| format!("Takeout/Drive/Google AI Studio/{name}");
+        zip.start_file(at("Prompt"), options).unwrap();
+        zip.write_all(
+            &serde_json::to_vec(&json!({
+                "chunkedPrompt":{"chunks":[
+                    {"role":"user","text":prompt,"driveDocument":{"id":"file-exact"}},
+                    {"role":"user","text":"Another file","driveDocument":{"id":"file-missing"}}
+                ]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for (name, bytes) in members {
+            zip.start_file(at(name), options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    };
+    write_takeout(
+        &original,
+        "Original prompt",
+        &[
+            ("arbitrary.zip", body),
+            ("copy.zip", body),
+            ("file-exact.dat", b"filename decoy"),
+        ],
+    );
+    write_takeout(
+        &unrelated,
+        "Unrelated prompt",
+        &[("also.bin", body), ("other.bin", elsewhere)],
+    );
+    let hash = BlobHash::of(body);
+    let container = BlobHash::of(&fs::read(&original).unwrap());
+    fs::write(
+        &evidence,
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"ai_studio_drive_assets":{"container":container}}),
+            json!({"id":"file-exact","blob":hash,"size":body.len()}),
+            json!({"id":"file-missing","blob":BlobHash::of(elsewhere),"size":elsewhere.len()})
+        ),
+    )
+    .unwrap();
+
+    let verify =
+        |engine: &Engine, available: bool| {
+            let reader = engine.reads.reader().unwrap();
+            let sessions = reader.query("SELECT id FROM session", &[]).unwrap();
+            assert_eq!(sessions.len(), 2, "{sessions:?}");
+            let mut selected = None;
+            for row in sessions {
+                let sid = SessionId::parse(row["id"].as_str().unwrap()).unwrap();
+                let messages = reader.messages(&sid, false).unwrap();
+                let intended = messages[0].text() == "Original prompt";
+                if intended {
+                    selected = Some(sid);
+                }
+                for message in messages {
+                    let (block, source) = message
+                        .blocks
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, block)| match block {
+                            Block::File(attachment) => Some((i, attachment)),
+                            _ => None,
+                        })
+                        .unwrap();
+                    let resolved = reader.attachment(&message.id, block, 0).unwrap();
+                    if intended && source.source_id.as_deref() == Some("file-exact") && available {
+                        assert_eq!(resolved.state, AttachmentState::Available);
+                        assert_eq!(resolved.matches.len(), 1);
+                        assert_eq!(resolved.matches[0].blob, Some(hash));
+                        assert_eq!(resolved.matches[0].members.len(), 2);
+                        assert!(resolved.matches[0].names.is_empty());
+                        assert_eq!(
+                            reader
+                                .attachment_range(&resolved.matches[0], 0..body.len() as u64)
+                                .unwrap(),
+                            body
+                        );
+                        assert_eq!(resolved.source.blob, None);
+                        let row = reader
+                        .query(
+                            "SELECT lower(hex(version_hash)) AS version FROM message WHERE id=?1",
+                            &[polylogue_store::read::SqlValue::Text(message.id.to_string())],
+                        )
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                        let version = serde_json::from_value(row["version"].clone()).unwrap();
+                        let bindings = reader
+                            .current_attachment_bindings(
+                                &message.id,
+                                version,
+                                &[polylogue_model::attachment_binding::AttachmentSlot {
+                                    block: block as u64,
+                                    attachment: 0,
+                                    source_id: "file-exact".into(),
+                                }],
+                            )
+                            .unwrap();
+                        assert_eq!(bindings[0].candidates[0].hash, hash);
+                    } else {
+                        assert_eq!(resolved.state, AttachmentState::Unavailable);
+                        assert!(resolved.matches.is_empty());
+                    }
+                }
+            }
+            reader
+                .session_attachment_version(&selected.unwrap())
+                .unwrap()
+        };
+
+    {
+        let (mut engine, _lock) = engine(&w, 4);
+        let report = engine
+            .import(&[original.clone(), unrelated.clone()])
+            .unwrap();
+        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        let before = verify(&engine, false);
+        let report = engine.import(std::slice::from_ref(&evidence)).unwrap();
+        assert!(report.refused.is_empty(), "{:?}", report.refused);
+        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        assert_ne!(verify(&engine, true), before);
+    }
+    for path in [original, unrelated, evidence] {
+        fs::remove_file(path).unwrap();
+    }
+    polylogue_testkit::delete_index(&w.root);
+    let (mut engine, _lock) = engine(&w, 4);
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    verify(&engine, true);
+}

@@ -75,7 +75,8 @@ impl Reader<'_> {
                 .into());
             }
         };
-        let scopes = import_scopes(conn, &source_input, source_chain)?;
+        let is_ai_studio = origin == polylogue_sources::ai_studio::ORIGIN;
+        let scopes = attachment_scopes(conn, &source_input, source_chain, is_ai_studio)?;
         let mut matches = BTreeMap::new();
         let identity = source.source_id.as_deref().filter(|id| !id.is_empty());
         let mut candidate_count = None;
@@ -101,7 +102,11 @@ impl Reader<'_> {
             } else {
                 let mut known = HashMap::new();
                 for scope in &scopes {
-                    scope_matches(conn, scope, source_id, &mut known, &mut matches)?;
+                    if is_ai_studio {
+                        takeout_matches(conn, scope, &source_input, source_id, &mut matches)?;
+                    } else {
+                        scope_matches(conn, scope, source_id, &mut known, &mut matches)?;
+                    }
                 }
             }
         }
@@ -225,6 +230,107 @@ fn bundle_matches(
             })
             .members
             .push(member.get(0)?);
+    }
+    Ok(())
+}
+
+/// AI Studio imports made before attachment support may have no projected
+/// member for the prompt. The receiving observation still records the scope.
+fn attachment_scopes(
+    conn: &Connection,
+    input: &str,
+    chain: i64,
+    ai_studio: bool,
+) -> Result<Vec<String>> {
+    if !ai_studio {
+        return import_scopes(conn, input, chain);
+    }
+    let mut scopes = conn.prepare_cached(
+        "SELECT DISTINCT json_extract(o.details_json,'$.import.import_id')
+         FROM inputs.observation o
+         LEFT JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
+         WHERE o.input=?1 AND coalesce(o.chain,r.chain)=?2
+           AND json_type(o.details_json,'$.import.import_id')='text'
+         ORDER BY 1",
+    )?;
+    Ok(scopes
+        .query_map(params![input, chain], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?)
+}
+
+/// An AI Studio export records IDs but may hold the bodies under other names.
+/// A sidecar names the exact original container and the expected body hash.
+/// Both the prompt and the receiving member must be in that container.
+/// An older import may have expanded an attachment that is itself a ZIP.
+/// Its directory still records the whole hash, and a later receiving
+/// observation must record the original member's complete bytes.
+fn takeout_matches(
+    conn: &Connection,
+    scope: &str,
+    prompt: &str,
+    source_id: &str,
+    matches: &mut BTreeMap<String, AssetMatch>,
+) -> Result<()> {
+    let mut query = conn.prepare_cached(
+        "SELECT DISTINCT admission.input, admission.id, CAST(body.path_bytes AS TEXT) AS member, body.length, metadata.blob
+         FROM inputs.container_member prompt
+         JOIN import_asset_metadata metadata ON metadata.container=prompt.container
+         JOIN import_asset_sidecar sidecar ON sidecar.input=metadata.input
+             AND sidecar.sidecar=metadata.sidecar AND sidecar.error IS NULL
+         JOIN inputs.container_member body ON body.container=metadata.container
+             AND ((body.kind='file' AND body.input=lower(hex(metadata.blob)))
+                  OR (body.kind='container' AND body.nested=metadata.blob))
+         JOIN inputs.observation admission ON admission.input=lower(hex(metadata.blob))
+             AND json_extract(admission.details_json,'$.import.import_id')=?1
+             AND json_extract(admission.details_json,'$.import.member')=CAST(body.path_bytes AS TEXT)
+         WHERE prompt.input=?2 AND prompt.kind='file' AND metadata.source_id=?3
+           AND CAST(prompt.path_bytes AS TEXT) GLOB 'Takeout/Drive/Google AI Studio/*'
+           AND CAST(body.path_bytes AS TEXT) GLOB 'Takeout/Drive/Google AI Studio/*'
+           AND metadata.size=CAST(body.length AS TEXT)
+         ORDER BY admission.input, admission.id",
+    )?;
+    let rows = query.query_map(params![scope, prompt, source_id], |row| {
+        <(String, String, String, u64, Vec<u8>)>::try_from(row)
+    })?;
+    for row in rows {
+        let (input, observation, member, size, hash) = row?;
+        let blob = BlobHash(hash.try_into().map_err(|_| {
+            StoreError::stored_data("an AI Studio asset has an invalid stored hash")
+        })?);
+        if let Some(found) = matches.get_mut(&input) {
+            found.members.push(member);
+            continue;
+        }
+        let Some(source) = asset_source(conn, conn, &input, None)? else {
+            continue;
+        };
+        let source = if size == 0 {
+            let Some(bound) =
+                super::empty::source(conn, conn, &input, source.chain, Some(&observation), None)?
+            else {
+                continue;
+            };
+            bound
+        } else {
+            source
+        };
+        if source.length != size || source.blob != Some(blob) {
+            continue;
+        }
+        matches.insert(
+            input.clone(),
+            AssetMatch {
+                input,
+                chain: source.chain,
+                blob: source.blob,
+                source_version: source.version,
+                size,
+                members: vec![member],
+                names: vec![],
+                media_types: vec![],
+                declared_sizes: vec![size],
+            },
+        );
     }
     Ok(())
 }
@@ -359,7 +465,8 @@ impl Reader<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stated = Vec::new();
         for (input, chain, origin) in shown {
-            let scopes = import_scopes(conn, &input, chain)?;
+            let is_ai_studio = origin == polylogue_sources::ai_studio::ORIGIN;
+            let scopes = attachment_scopes(conn, &input, chain, is_ai_studio)?;
             if scopes.is_empty() {
                 continue;
             }
@@ -395,7 +502,11 @@ impl Reader<'_> {
                 for slot in slots {
                     let mut known = std::collections::HashMap::new();
                     let mut matches = std::collections::BTreeMap::new();
-                    scope_matches(conn, &scope, &slot.source_id, &mut known, &mut matches)?;
+                    if is_ai_studio {
+                        takeout_matches(conn, &scope, &input, &slot.source_id, &mut matches)?;
+                    } else {
+                        scope_matches(conn, &scope, &slot.source_id, &mut known, &mut matches)?;
+                    }
                     let mut candidates =
                         std::collections::BTreeMap::<([u8; 32], u64), AttachmentCandidate>::new();
                     for (_, mut asset) in matches {

@@ -444,9 +444,12 @@ CREATE TABLE import_asset_metadata (
   name              TEXT,
   media_type        TEXT,
   size              TEXT,
+  container         BLOB,                    -- exact source container claimed by an asset sidecar
+  blob              BLOB,                    -- exact kept member body claimed by that sidecar
   PRIMARY KEY (input, sidecar, position)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX import_asset_metadata_id ON import_asset_metadata(input, sidecar, source_id);
+CREATE INDEX import_asset_metadata_container ON import_asset_metadata(container, source_id) WHERE container IS NOT NULL;
 
 -- One sidecar of an import and the version it was read at.
 CREATE TABLE import_asset_sidecar (
