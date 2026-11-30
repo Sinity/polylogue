@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 /// release sets this to `true`; from then on snapshot 1 is frozen and every
 /// change is an addition, a raised rule version or an in-place step,
 /// followed by the next snapshot.
-const FIRST_RELEASE_LANDED: bool = false;
+const FIRST_RELEASE_LANDED: bool = true;
 
 /// The command that records the current schema as a snapshot.
 const RECORD: &str = "cargo test -p polylogue-store --lib --features fixture -- --ignored --exact \
