@@ -51,6 +51,7 @@ struct Served {
     client: daemon::Client,
     log: PathBuf,
     daemon: Option<Child>,
+    _runtime: tempfile::TempDir,
 }
 
 impl Drop for Served {
@@ -98,7 +99,7 @@ impl Served {
         fs::create_dir_all(&home).map_err(|e| e.to_string())?;
         let mut environment = daemon::environment(&run, &home)?;
         environment.push(("POLYLOGUE_LOG_PERFORMANCE".into(), "1".into()));
-        daemon::check_socket_path(&archive)?;
+        let runtime = daemon::short_runtime(&mut environment)?;
         Ok(Self {
             client: daemon::Client {
                 binary: side.binary.clone(),
@@ -107,6 +108,7 @@ impl Served {
             },
             log: run.join("daemon.log"),
             daemon: None,
+            _runtime: runtime,
         })
     }
 
