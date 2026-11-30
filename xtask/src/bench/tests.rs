@@ -1595,6 +1595,13 @@ fn the_writer_s_record_becomes_named_figures() {
     assert_eq!(record["checkpoints_copied"], 449.0);
     assert!(!record.contains_key("per_message"));
     assert!(daemon::writer_record("no record").is_empty());
+    let newer = daemon::writer_record(
+        "<6>polylogue: writer: 3953 transactions, 383377 messages (353099 composed on the writer), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message); parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows\n",
+    );
+    assert_eq!(newer["statements"], 11_312_770.0);
+    assert!(!newer.contains_key("writing_parse_rows"));
+    assert_eq!(newer["content_groups_decoded_on_the_writer"], 897_256.0);
+    assert_eq!(newer["on_the_summary_thread"], 898_200.0);
 }
 
 #[test]

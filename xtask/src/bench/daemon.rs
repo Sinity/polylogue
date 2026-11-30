@@ -787,8 +787,22 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
     else {
         return BTreeMap::new();
     };
+    // A parenthesis that gives figures per message is left out whole;
+    // they follow from the counts.
+    let mut kept = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('(') {
+        let close = rest[open..].find(')').map_or(rest.len(), |c| open + c + 1);
+        kept.push_str(&rest[..open]);
+        let inside = &rest[open..close];
+        if !inside.contains("per message") {
+            kept.push_str(inside);
+        }
+        rest = &rest[close..];
+    }
+    kept.push_str(rest);
     let mut figures = BTreeMap::new();
-    for clause in line.split([',', ';', '(', ')']) {
+    for clause in kept.split([',', ';', '(', ')']) {
         let words: Vec<&str> = clause.split_whitespace().collect();
         let mut i = 0;
         let mut before: Vec<&str> = Vec::new();
@@ -810,8 +824,11 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
                     if !before.is_empty() {
                         figures.insert(format!("time.{}", name(&before)), number);
                     }
-                } else if !after.is_empty() && after != ["per", "message"] {
+                } else if !after.is_empty() {
                     figures.insert(name(&after), number);
+                } else if !before.is_empty() {
+                    // `content groups decoded on the writer 897256`
+                    figures.insert(name(&before), number);
                 }
                 before.clear();
                 i = j;
