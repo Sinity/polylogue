@@ -47,6 +47,9 @@ fn replacement_delivers_every_reference_and_policy_before_its_only_new_checkpoin
             .collect(),
     );
     fixture.note("note", None, Some("synthetic note"), "session:test:000");
+    // The note's summaries and search work commit after it; the target
+    // position is read once they have.
+    fixture.writer.derive().unwrap();
     let result = batch(&fixture, Some("old-generation:8:9:9:9"));
     assert_eq!(result[0]["type"], "begin");
     assert_eq!(result[0]["index_instance_changed"], true);
