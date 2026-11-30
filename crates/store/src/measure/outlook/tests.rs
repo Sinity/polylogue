@@ -473,8 +473,8 @@ fn known_usage_is_a_lower_bound_when_response_boundaries_are_unknown() {
     observed(&mut f, s, "untimed-boundary", None, Some(100));
     let conn = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
     conn.execute(
-        "UPDATE message SET attrs_json=?1 WHERE id IN ('unknown-boundary','untimed-boundary')",
-        [r#"{"production":{"response_boundary_unknown":true}}"#],
+        "UPDATE message SET response_boundary_unknown=1 WHERE id IN ('unknown-boundary','untimed-boundary')",
+        [],
     )
     .unwrap();
     let pool = f.reads().unwrap();

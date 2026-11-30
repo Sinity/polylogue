@@ -375,7 +375,7 @@ pub(super) fn unknown_items(
         &format!(
             "SELECT count(*) FROM message m
         WHERE m.role='assistant' AND m.written_by='model' AND {cond} AND (
-        json_extract(m.attrs_json,'$.production.response_boundary_unknown')=1 OR
+        m.response_boundary_unknown=1 OR
         EXISTS(SELECT 1 FROM event e WHERE e.session_pk=m.session_pk AND e.kind='response_boundaries_unknown'))"
         ),
         rusqlite::params_from_iter(params.iter()),

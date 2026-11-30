@@ -121,6 +121,11 @@ pub(crate) struct TimeColumns {
     pub at: Option<i64>,
     pub until: Option<i64>,
     pub precision: Option<polylogue_model::Precision>,
+    /// Nanoseconds past `at`'s millisecond, so the time is kept exactly.
+    pub at_ns: i64,
+    /// For a stated end, the nanoseconds to add to `until`'s millisecond to
+    /// give it exactly; none when the end is implied by the precision.
+    pub until_ns: Option<i64>,
 }
 
 impl TimeColumns {
@@ -141,16 +146,47 @@ impl TimeColumns {
             (_, None) => None,
         };
         let start = at.unix_ms();
+        // A period shorter than a millisecond is stored as one.
+        let until = until.map(|until| until.max(start + 1));
+        let nanos_past = |ns: i128, ms: i64| i64::try_from(ns - i128::from(ms) * 1_000_000).ok();
         Self {
             at: Some(start),
-            // A period shorter than a millisecond is stored as one.
-            until: until.map(|until| until.max(start + 1)),
+            until,
             precision: Some(precision),
+            at_ns: nanos_past(at.unix_ns(), start).unwrap_or(0),
+            until_ns: match (precision, accuracy.until, until) {
+                (Precision::Instant, _, _) => None,
+                (_, Some(stated), Some(until)) => nanos_past(stated.unix_ns(), until),
+                _ => None,
+            },
         }
     }
 
     pub(crate) fn precision_name(&self) -> Option<&'static str> {
         self.precision.map(polylogue_model::Precision::as_str)
+    }
+
+    /// The time and accuracy the columns hold ([`TimeColumns::of`] in
+    /// reverse).
+    pub(crate) fn read(
+        at: Option<i64>,
+        at_ns: i64,
+        until: Option<i64>,
+        until_ns: Option<i64>,
+        precision: Option<&str>,
+        quality: &str,
+    ) -> Result<(Option<Timestamp>, polylogue_model::TimeAccuracy)> {
+        let name = |name: &str| serde_json::Value::String(name.to_owned());
+        let exact =
+            |ms: i64, ns: i64| Timestamp::from_unix_ns(i128::from(ms) * 1_000_000 + i128::from(ns));
+        let accuracy = polylogue_model::TimeAccuracy {
+            quality: serde_json::from_value(name(quality))?,
+            precision: precision
+                .map(|precision| serde_json::from_value(name(precision)))
+                .transpose()?,
+            until: until.zip(until_ns).and_then(|(ms, ns)| exact(ms, ns)),
+        };
+        Ok((at.and_then(|ms| exact(ms, at_ns)), accuracy))
     }
 }
 
@@ -176,7 +212,6 @@ pub(crate) fn read_time(
 pub(crate) struct PreparedMessage {
     pub(crate) id: MessageId,
     pub(crate) block_selection: ShownBlocks,
-    pub(crate) time: Vec<u8>,
     /// The message's content hash: its version.
     pub(crate) hash: [u8; 32],
     /// Each block's text hash, for a block that keeps its text in `text`.
@@ -226,7 +261,6 @@ impl PreparedMessage {
         let content = packer.add(&message_content(message, stored)?)?;
         Ok(Self {
             id: message.id.clone(),
-            time: time_bytes(message.at, message.time_accuracy())?,
             hash: block_selection.source_version.0,
             texts: text_hashes(&message.blocks),
             block_selection,

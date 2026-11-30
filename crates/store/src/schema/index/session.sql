@@ -98,10 +98,12 @@ CREATE TABLE message (
   written_by        TEXT NOT NULL,
   prompt_kind       TEXT,
   model             TEXT,
-  at_time           BLOB NOT NULL DEFAULT X'5b6e756c6c2c7b227175616c697479223a22756e6b6e6f776e227d5d',
   at                INTEGER,
   at_until          INTEGER,
   at_precision      TEXT,
+  at_quality        TEXT NOT NULL DEFAULT 'unknown', -- how the time is known (TimeQuality)
+  at_ns             INTEGER NOT NULL DEFAULT 0, -- nanoseconds past `at`'s millisecond
+  at_until_ns       INTEGER,                 -- a stated end's nanoseconds past `at_until`'s millisecond
   parent_id         TEXT,
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   version_hash      BLOB,
@@ -113,7 +115,14 @@ CREATE TABLE message (
   on_active_path    INTEGER,
   duplicate_of      TEXT,
   duplicate_reason  TEXT,
-  attrs_json        TEXT,
+  -- The shown message's production record, merged across its routes: the
+  -- two facts queries test as their own columns, the rest as JSON. Its
+  -- provider fields come from the main parse's content
+  -- (content::message_attrs).
+  response_boundary_unknown INTEGER CHECK (response_boundary_unknown IN (0, 1)),
+  quota_json        TEXT CHECK (quota_json IS NULL OR json_valid(quota_json)),
+  production_json   TEXT CHECK (production_json IS NULL OR json_valid(production_json)),
+  reported_cost_usd TEXT,                    -- the cost the provider reported, as a JSON number
   input_tokens      INTEGER,
   output_tokens     INTEGER,
   cache_read_tokens INTEGER,

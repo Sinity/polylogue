@@ -306,16 +306,11 @@ fn session_last_activity_reads_real_message_times() {
         .unwrap();
     let conn = Connection::open(fixture.archive.index_db()).unwrap();
     crate::sql_functions::register(&conn).unwrap();
+    // A bounded time from 0 to 10 seconds, as composition writes it.
     conn.execute(
-        "UPDATE message SET at_time=?2 WHERE pk=?1",
-        params![
-            coarse,
-            stored_time(
-                "1970-01-01T00:00:00Z",
-                TimeQuality::Intrinsic,
-                Some("1970-01-01T00:00:10Z")
-            )
-        ],
+        "UPDATE message SET at=0, at_until=10000, at_until_ns=0, at_precision='bounded', at_quality='intrinsic'
+         WHERE pk=?1",
+        params![coarse],
     )
     .unwrap();
     let field = fields::stored_time(Unit::Sessions, "last_active", &Aliases::plain()).unwrap();

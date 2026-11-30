@@ -179,7 +179,7 @@ fn time_bounds_seek_the_time_index() {
     let crate::query::compile::Statements::Keyed(keyed) = &program.statements else {
         panic!("messages are read by key");
     };
-    for function in ["pl_time", "at_time", "json_extract", " OR "] {
+    for function in ["pl_time", "json_extract", " OR "] {
         assert!(!keyed.keys.contains(function), "{function}: {}", keyed.keys);
     }
 }

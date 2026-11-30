@@ -14,6 +14,24 @@ use source_time::read as source_time;
 
 pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_aggregate_function("pl_time_latest", 1, FLAGS, source_time::LatestSourceTime)?;
+    // A message keeps its time as columns (at, at_ns, at_until,
+    // at_until_ns, at_precision, at_quality); the functions here read a
+    // time as one tuple value.
+    conn.create_scalar_function("pl_time_tuple", 6, FLAGS, |ctx| {
+        let precision: Option<String> = ctx.get(4)?;
+        let quality: String = ctx.get(5)?;
+        let (at, accuracy) = crate::encoding::TimeColumns::read(
+            ctx.get(0)?,
+            ctx.get(1)?,
+            ctx.get(2)?,
+            ctx.get(3)?,
+            precision.as_deref(),
+            &quality,
+        )
+        .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+        crate::encoding::time_bytes(at, accuracy)
+            .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+    })?;
     order::register(conn)?;
     conn.create_scalar_function("pl_time_attribute", 3, FLAGS, |ctx| {
         let bytes: Option<Vec<u8>> = ctx.get(0)?;

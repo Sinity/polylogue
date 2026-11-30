@@ -193,8 +193,8 @@ fn composed_rows(w: &TestArchive) -> Vec<String> {
     let mut rows = Vec::new();
     for sql in [
         "SELECT m.id,s.id,i.id,m.source_chain,m.source_start,m.source_length,m.session_order,
-                m.role,m.written_by,m.prompt_kind,m.model,m.at,hex(m.at_time),m.parent_id,m.in_progress,
-                m.input_tokens,m.output_tokens,m.stop_reason,m.attrs_json,m.words,m.cost_nusd
+                m.role,m.written_by,m.prompt_kind,m.model,m.at,m.at_quality,m.parent_id,m.in_progress,
+                m.input_tokens,m.output_tokens,m.stop_reason,m.response_boundary_unknown,m.quota_json,m.words,m.cost_nusd
          FROM message m JOIN session s ON s.pk=m.session_pk JOIN input_key i ON i.pk=m.input_pk",
         "SELECT r.field_group,i.id,r.chain FROM message_route r JOIN input_key i ON i.pk=r.input_pk",
         "SELECT b.position,b.kind,(SELECT pl_text_at(g.body,b.content_start,b.content_length) FROM content_group g WHERE g.id=b.content_group),t.id IS NOT NULL FROM block b LEFT JOIN text t ON t.id=b.text_id",

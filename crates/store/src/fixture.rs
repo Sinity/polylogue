@@ -309,16 +309,18 @@ impl Fixture {
         accuracy
             .validate(at)
             .map_err(polylogue_model::bundle::BundleError::Time)?;
-        let bytes = crate::encoding::time_bytes(at, accuracy)?;
         let time = crate::encoding::TimeColumns::of(at, accuracy);
         self.index.execute(
-            "UPDATE message SET at=?2, at_time=?3, at_until=?4, at_precision=?5 WHERE pk=?1",
+            "UPDATE message SET at=?2, at_quality=?3, at_until=?4, at_precision=?5, at_ns=?6,
+                 at_until_ns=?7 WHERE pk=?1",
             params![
                 message_pk,
                 time.at,
-                bytes,
+                accuracy.quality.as_str(),
                 time.until,
-                time.precision_name()
+                time.precision_name(),
+                time.at_ns,
+                time.until_ns
             ],
         )?;
         // As the session summary does: the latest of its messages' times.
@@ -452,7 +454,7 @@ impl Fixture {
         let words = m.text.map_or(0, |t| t.split_whitespace().count() as i64);
         self.index.execute(
             "INSERT INTO message(id, session_pk, input_pk, session_order, role, written_by, prompt_kind,
-                 model, at, cost_nusd, on_active_path, words, at_time, at_precision)
+                 model, at, cost_nusd, on_active_path, words, at_quality, at_precision)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, iif(?9 IS NULL, NULL, 'instant'))",
             params![
                 m.id,
@@ -479,7 +481,7 @@ impl Fixture {
                 m.cost_nusd,
                 m.on_active_path.map(i64::from),
                 words,
-                fixture_time(m.at)?,
+                if m.at.is_some() { "intrinsic" } else { "unknown" },
             ],
         )?;
         let pk = self.index.last_insert_rowid();
@@ -829,10 +831,10 @@ impl Fixture {
         quota: Option<serde_json::Value>,
     ) -> Result<()> {
         let n = |x: Option<u64>| x.map(|x| x as i64);
-        let attrs = quota.map(|q| serde_json::json!({"production": {"quota": q}}).to_string());
+        let quota = quota.map(|q| q.to_string());
         self.index.execute(
             "UPDATE message SET input_tokens = ?2, cache_read_tokens = ?3, cache_write_tokens = ?4,
-                 output_tokens = ?5, reasoning_tokens = ?6, attrs_json = ?7,
+                 output_tokens = ?5, reasoning_tokens = ?6, quota_json = ?7,
                  cache_write_5m_tokens = ?8, cache_write_1h_tokens = ?9,
                  service_tier = ?10, speed = ?11
              WHERE pk = ?1",
@@ -843,7 +845,7 @@ impl Fixture {
                 n(usage.cache_write),
                 n(usage.output),
                 n(usage.reasoning),
-                attrs,
+                quota,
                 usage
                     .cache_write_1h
                     .and(usage.cache_write)

@@ -10,7 +10,7 @@
 use crate::keys_by_hash::KeysByHash;
 use crate::row::Rows as _;
 use crate::{Result, StoreError};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use std::cell::RefCell;
 use std::ops::Range;
 
@@ -203,6 +203,44 @@ impl<'g> StoredGroupRows<'g> {
             length: to_i64(placed.length)?,
         })
     }
+}
+
+/// The provider fields of message `message_pk`: from the header of its main
+/// parse's piece (`encoding::message_content`, the message without its
+/// blocks), which the content field group always comes from. A message
+/// written without a parse (test archives) has none.
+pub(crate) fn message_attrs(
+    conn: &Connection,
+    reader: &mut Reader,
+    message_pk: impl rusqlite::ToSql,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let range: Option<ContentRange> = conn
+        .prepare_cached(
+            "SELECT r.content_group, r.content_start, r.content_length
+             FROM message m JOIN message_parse r
+             ON r.input_pk=m.input_pk AND r.chain=m.source_chain AND r.source_start=m.source_start
+                AND r.hash=m.version_hash
+             WHERE m.pk=?1 ORDER BY r.message_id=m.id DESC LIMIT 1",
+        )?
+        .query_row([message_pk], |row| {
+            Ok(ContentRange {
+                group: row.get(0)?,
+                start: row.get(1)?,
+                length: row.get(2)?,
+            })
+        })
+        .optional()?;
+    let Some(range) = range else {
+        return Ok(serde_json::Map::new());
+    };
+    let piece = reader.bytes(conn, range)?;
+    let header = parts(piece)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| StoreError::stored(0, "a message piece has no header"))?;
+    let message: polylogue_model::Message = serde_json::from_slice(&piece[header])
+        .map_err(|_| StoreError::stored(0, "a message piece's header is unreadable"))?;
+    Ok(message.attrs)
 }
 
 /// A stored piece: its group's row, start and length.
